@@ -43,15 +43,52 @@ fn planning_hashes_full_blocks_and_both_tail_forms_in_one_source_pass() {
             ..CreationOptions::default()
         };
         let diagnostics = options.execution.diagnostics.clone();
-        let plan = CreationPlan::build(Arc::new(access), &sources, options).unwrap();
+        let access = Arc::new(access);
+        let plan = CreationPlan::build(access.clone(), &sources, options.clone()).unwrap();
+        let source_bytes = lengths.iter().sum::<usize>() as u64;
+        assert_eq!(plan.requirements().source_bytes, source_bytes);
+        assert_eq!(diagnostics.source_io().read_bytes, source_bytes);
+        let blocks = plan.requirements().blocks;
+        drop(plan);
+        let plan =
+            CreationPlan::build_with_recovery_percent(access, &sources, options, 10).unwrap();
         assert_eq!(
-            plan.requirements().source_bytes,
-            lengths.iter().sum::<usize>() as u64
+            plan.requirements().scratch_bytes,
+            blocks.div_ceil(10) * 1024
         );
-        assert_eq!(
-            diagnostics.source_io().read_bytes,
-            plan.requirements().source_bytes
-        );
+        assert_eq!(diagnostics.source_io().read_bytes, 2 * source_bytes);
+    }
+}
+
+#[test]
+fn percentage_planning_charges_the_same_recovery_metadata_as_an_exact_count() {
+    let mut source = MemorySourceAccess::default();
+    source.insert(SourceId(1), 1, vec![1; 65536].into());
+    let access = Arc::new(source);
+    let sources = [CreationSource {
+        name: "data.bin".into(),
+        source: SourceId(1),
+    }];
+    // The source alone fits the larger ceiling, but keeping it alongside
+    // the recovery metadata does not. The smaller ceiling refuses both plans.
+    for retained in [75 << 10, 20 << 10] {
+        let mut options = CreationOptions {
+            block_size: 65536,
+            recovery_count: 128,
+            ..CreationOptions::default()
+        };
+        options.execution.retained_bytes = retained;
+        let memory = options.execution.memory.clone();
+        let exact = CreationPlan::build(access.clone(), &sources, options.clone());
+        assert_eq!(exact.is_ok(), retained == 75 << 10);
+        let charge = memory.used();
+        drop(exact);
+        let percent =
+            CreationPlan::build_with_recovery_percent(access.clone(), &sources, options, 12800);
+        assert_eq!(percent.is_ok(), retained == 75 << 10);
+        assert_eq!(memory.used(), charge);
+        drop(percent);
+        assert_eq!(memory.used(), 0);
     }
 }
 

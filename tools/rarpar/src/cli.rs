@@ -530,7 +530,7 @@ pub struct Par3CreateArgs {
     /// Number of global recovery packets (defaults to one); an interleaved set rounds up to whole rows.
     #[arg(short = 'c', long, conflicts_with = "recovery_percent")]
     pub recovery_count: Option<u64>,
-    /// Recovery percentage of logical blocks after deduplication, rounded up to whole rows when interleaved; planning requires a second source pass.
+    /// Recovery percentage of logical blocks after deduplication, rounded up to whole rows when interleaved.
     #[arg(short = 'r', long, conflicts_with = "recovery_count")]
     pub recovery_percent: Option<u32>,
     #[arg(long, value_enum, default_value_t = Par3Codec::Cauchy)]

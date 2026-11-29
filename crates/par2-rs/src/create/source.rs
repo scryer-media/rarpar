@@ -1437,16 +1437,27 @@ impl FusedSourceHashes {
 /// built on, so a source that changed between planning and creation is
 /// rejected instead of silently written into a packet.
 pub(crate) struct FusedSourceHasher<'a> {
+    files: FileStreamHasher<'a>,
+    slices: InputSliceHasher<'a>,
+}
+
+struct FileStreamHasher<'a> {
     sources: &'a [CreationSource],
     /// Exclusive end of each file's slice range in encoder source order.
     slice_ends: Vec<usize>,
-    block_size: u64,
     next_source_index: usize,
     file_index: usize,
     full_hash: FileHashState,
     first_hash: Md5State,
     first_bytes: u64,
     hash_full: Vec<[u8; 16]>,
+}
+
+struct InputSliceHasher<'a> {
+    sources: &'a [CreationSource],
+    block_size: u64,
+    file_index: usize,
+    next_source_index: usize,
     slice_checksums: Vec<Vec<SliceChecksum>>,
     digests: Vec<[u8; 16]>,
 }
@@ -1469,23 +1480,57 @@ impl<'a> FusedSourceHasher<'a> {
             slice_ends.push(end);
         }
         Ok(Self {
-            sources,
-            slice_ends,
-            block_size,
-            next_source_index: 0,
-            file_index: 0,
-            full_hash: FileHashState::new(),
-            first_hash: Md5State::new(),
-            first_bytes: 0,
-            hash_full: Vec::with_capacity(sources.len()),
-            slice_checksums: sources
-                .iter()
-                .map(|source| Vec::with_capacity(source.slice_checksums.len()))
-                .collect(),
-            digests: Vec::new(),
+            files: FileStreamHasher {
+                sources,
+                slice_ends,
+                next_source_index: 0,
+                file_index: 0,
+                full_hash: FileHashState::new(),
+                first_hash: Md5State::new(),
+                first_bytes: 0,
+                hash_full: Vec::with_capacity(sources.len()),
+            },
+            slices: InputSliceHasher {
+                sources,
+                block_size,
+                file_index: 0,
+                next_source_index: 0,
+                slice_checksums: sources
+                    .iter()
+                    .map(|source| Vec::with_capacity(source.slice_checksums.len()))
+                    .collect(),
+                digests: Vec::new(),
+            },
         })
     }
 
+    /// Each half consumes the same ordered feed and owns its digest state.
+    pub(super) fn split(
+        &mut self,
+    ) -> (
+        &mut dyn ForwardSourceObserver,
+        &mut dyn ForwardSourceObserver,
+    ) {
+        (&mut self.files, &mut self.slices)
+    }
+
+    pub(crate) fn finish(mut self) -> Result<FusedSourceHashes> {
+        while self.files.file_index < self.files.sources.len() {
+            self.files.finish_file()?;
+        }
+        if self.files.next_source_index != self.files.slice_ends.last().copied().unwrap_or(0) {
+            return Err(Par2Error::InvalidCreationOptions {
+                reason: "fused source hashing did not see every source slice".to_string(),
+            });
+        }
+        Ok(FusedSourceHashes {
+            hash_full: self.files.hash_full,
+            slice_checksums: self.slices.slice_checksums,
+        })
+    }
+}
+
+impl FileStreamHasher<'_> {
     fn finish_file(&mut self) -> Result<()> {
         let source =
             self.sources
@@ -1510,42 +1555,22 @@ impl<'a> FusedSourceHasher<'a> {
         self.file_index += 1;
         Ok(())
     }
-
-    /// Finalize every file and hand back the hashes.
-    pub(crate) fn finish(mut self) -> Result<FusedSourceHashes> {
-        while self.file_index < self.sources.len() {
-            self.finish_file()?;
-        }
-        if self.next_source_index != self.slice_ends.last().copied().unwrap_or(0) {
-            return Err(Par2Error::InvalidCreationOptions {
-                reason: "fused source hashing did not see every source slice".to_string(),
-            });
-        }
-        Ok(FusedSourceHashes {
-            hash_full: self.hash_full,
-            slice_checksums: self.slice_checksums,
-        })
-    }
 }
 
 impl ForwardSourceObserver for FusedSourceHasher<'_> {
+    fn observe_slices(&mut self, first: usize, slices: &[&[u8]]) -> Result<()> {
+        self.files.observe_slices(first, slices)?;
+        self.slices.observe_slices(first, slices)
+    }
+}
+
+impl ForwardSourceObserver for FileStreamHasher<'_> {
     fn observe_slices(&mut self, first_source_index: usize, slices: &[&[u8]]) -> Result<()> {
         if first_source_index != self.next_source_index {
             return Err(Par2Error::InvalidCreationOptions {
                 reason: "fused source hashing needs the feed in source order".to_string(),
             });
         }
-        if slices.len() > self.digests.len() {
-            self.digests.resize(slices.len(), [0u8; 16]);
-        }
-        // The whole run is one multi-buffer pass: consecutive slices are
-        // independent, zero-padded messages, which is exactly what the kernel
-        // lanes. The whole-file stream below cannot be laned and stays serial.
-        md5_simd::md5_multi_into(
-            slices,
-            Some(self.block_size),
-            &mut self.digests[..slices.len()],
-        );
         for (offset, bytes) in slices.iter().enumerate() {
             let index = first_source_index + offset;
             while self
@@ -1566,24 +1591,45 @@ impl ForwardSourceObserver for FusedSourceHasher<'_> {
                 &mut self.first_bytes,
                 bytes,
             );
-            let crc32 = checksum::crc32_padded(bytes, self.block_size);
-            self.slice_checksums[self.file_index].push(SliceChecksum {
-                crc32,
-                md5: self.digests[offset],
-            });
         }
         self.next_source_index = first_source_index + slices.len();
         Ok(())
     }
 }
 
-/// Feed one contiguous, in-file-order run of source bytes to the two
-/// whole-file digests.
-///
-/// Both are single serial MD5 streams over the entire file, so neither can be
-/// laned: multi-buffer widens a batch of independent messages, not one message.
-/// They stay scalar (the `md5_asm` backend when built with `crypto-native`) while
-/// the per-slice digests beside them go through the SIMD kernel.
+impl ForwardSourceObserver for InputSliceHasher<'_> {
+    fn observe_slices(&mut self, first: usize, slices: &[&[u8]]) -> Result<()> {
+        if first != self.next_source_index {
+            return Err(Par2Error::InvalidCreationOptions {
+                reason: "slice hashing needs the feed in source order".to_string(),
+            });
+        }
+        self.digests.resize(slices.len(), [0; 16]);
+        md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        for (bytes, &md5) in slices.iter().zip(&self.digests) {
+            while let Some(source) = self.sources.get(self.file_index) {
+                if self.slice_checksums[self.file_index].len() < source.slice_checksums.len() {
+                    break;
+                }
+                self.file_index += 1;
+            }
+            let output = self
+                .slice_checksums
+                .get_mut(self.file_index)
+                .ok_or_else(|| Par2Error::InvalidCreationOptions {
+                    reason: "slice hashing ran past the recovery set".to_string(),
+                })?;
+            output.push(SliceChecksum {
+                md5,
+                crc32: checksum::crc32_padded(bytes, self.block_size),
+            });
+        }
+        self.next_source_index += slices.len();
+        Ok(())
+    }
+}
+
+/// Advance the serial whole-file MD5 and the MD5 of the first 16 KiB.
 fn absorb_file_stream(
     full_hash: &mut FileHashState,
     first_hash: &mut Md5State,
@@ -1718,6 +1764,30 @@ mod tests {
             hydrated[0].slice_checksums[2].crc32,
             checksum::crc32_padded(&payload[16..20], 8)
         );
+    }
+
+    #[test]
+    fn independent_hash_feeds_keep_partial_slices_with_their_files() {
+        let a = b"123456789";
+        let b = b"second";
+        let sources = [planned_source("a", 9, 8, a), planned_source("b", 6, 8, b)];
+        let mut hasher = FusedSourceHasher::new(&sources, 8).unwrap();
+        let (files, slices) = hasher.split();
+        assert!(slices.observe_slices(1, &[b]).is_err());
+        slices.observe_slices(0, &[&a[..8], &a[8..], b]).unwrap();
+        files.observe_slices(0, &[&a[..8]]).unwrap();
+        files.observe_slices(1, &[&a[8..], b]).unwrap();
+        let hashes = hasher.finish().unwrap();
+        assert_eq!(hashes.hash_full, [checksum::md5(a), checksum::md5(b)]);
+        for (checksums, payload) in hashes.slice_checksums.iter().zip([&a[..], &b[..]]) {
+            assert_eq!(checksums.len(), payload.len().div_ceil(8));
+            for (slice, sum) in payload.chunks(8).zip(checksums) {
+                let mut padded = [0; 8];
+                padded[..slice.len()].copy_from_slice(slice);
+                assert_eq!(sum.md5, checksum::md5(&padded));
+                assert_eq!(sum.crc32, checksum::crc32_padded(slice, 8));
+            }
+        }
     }
 
     /// A source swapped after the identity scan for another file of the same

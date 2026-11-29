@@ -1221,9 +1221,8 @@ impl StagedOutputs {
                 volume.file.seek(SeekFrom::Start(slot.header_offset))?;
                 volume.file.write_all(&header)?;
             }
-            volume.file.flush()?;
-            volume.file.sync_all()?;
         }
+        // Validation flushes and syncs each completed volume before reading it back.
         Ok(())
     }
 
@@ -2207,7 +2206,7 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
     }
 
     /// Every slot's chunks of the band, slots in parallel: the packet MD5 and
-    /// the copy into the page cache are the serial tail of each transform
+    /// the copy into the page cache are the serial tail of each encode
     /// pass, and slots share nothing but their volume's handle, which a
     /// positional write does not move.
     fn write_recovery_band<'d>(

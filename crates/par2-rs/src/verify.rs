@@ -1611,7 +1611,8 @@ fn sliced_verify_plan(
     let desc = par2.file_description(file_id)?;
     let checksums = par2.file_checksums(file_id)?;
     let slice_size = par2.slice_size;
-    if desc.length == 0 || slice_size == 0 {
+    // Oversized slices use the bounded streaming verifier.
+    if desc.length == 0 || slice_size == 0 || slice_size > VERIFY_SPAN_TARGET_BYTES as u64 {
         return None;
     }
     let expected_slices = bounded_slice_count(par2, desc.length)?;
@@ -4419,6 +4420,13 @@ mod tests {
             "the parallel driver must also save reads: \
              {parallel_evidenced_bytes} vs {parallel_bytes}"
         );
+    }
+
+    #[test]
+    fn oversized_slices_use_streaming_verification() {
+        let size = VERIFY_SPAN_TARGET_BYTES as u64 + 4;
+        let (set, access, ids) = setup_test_set_multi(&[(b"data", "large-slice.bin")], size);
+        assert!(sliced_verify_plan(&set, &access, &ids[0], None).is_none());
     }
 
     /// A plan built with evidence must name exactly the unproven slices, in

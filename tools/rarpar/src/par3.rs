@@ -700,6 +700,65 @@ fn verify_repair(
     verify_repair_loaded(cli, args, repair, backup, fsync, &loaded)
 }
 
+/// Keep the original session and its verified extents when smart placement
+/// registers additional sources after the first assessment.
+struct PlacementSources(std::sync::RwLock<DiskSourceAccess>);
+
+impl PlacementSources {
+    fn registry(&self) -> std::sync::RwLockReadGuard<'_, DiskSourceAccess> {
+        self.0.read().expect("source registry poisoned")
+    }
+
+    fn register_candidates(&self, paths: BTreeSet<PathBuf>, first: usize) -> Vec<SourceId> {
+        let mut disk = self.0.write().expect("source registry poisoned");
+        paths
+            .into_iter()
+            .filter(|path| !is_carrier(path))
+            .enumerate()
+            .map(|(index, path)| {
+                let id = SourceId((first + index) as u64);
+                disk.insert(id, path);
+                id
+            })
+            .collect()
+    }
+}
+
+impl SourceAccess for PlacementSources {
+    fn snapshot(&self, id: SourceId) -> std::io::Result<Option<par3_rs::source::SourceSnapshot>> {
+        self.registry().snapshot(id)
+    }
+    fn read_at(&self, id: SourceId, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.registry().read_at(id, offset, buf)
+    }
+    fn next_available(
+        &self,
+        id: SourceId,
+        offset: u64,
+    ) -> std::io::Result<Option<std::ops::Range<u64>>> {
+        self.registry().next_available(id, offset)
+    }
+    fn open_sequential(
+        &self,
+        id: SourceId,
+    ) -> std::io::Result<Option<Box<dyn std::io::Read + Send>>> {
+        self.registry().open_sequential(id)
+    }
+    fn open_file(&self, id: SourceId) -> std::io::Result<Option<par3_rs::source::SourceFile>> {
+        self.registry().open_file(id)
+    }
+    fn mount_kind(&self, id: SourceId) -> par3_rs::mount::MountKind {
+        self.registry().mount_kind(id)
+    }
+    fn pin(
+        &self,
+        id: SourceId,
+        options: &ExecutionOptions,
+    ) -> std::io::Result<Option<Arc<dyn SourceAccess>>> {
+        self.registry().pin(id, options)
+    }
+}
+
 fn verify_repair_loaded(
     cli: &Cli,
     args: &Par3Args,
@@ -744,24 +803,9 @@ fn verify_repair_loaded(
             bindings.push((file.path.clone(), id));
         }
     }
-    let mut candidates = Vec::new();
-    if cli.par_placement == ParPlacement::Smart {
-        let mut files = BTreeSet::new();
-        if root.exists() {
-            collect_files(&root, cli, 0, &mut files)?;
-        }
-        for directory in cli.search_dir.iter().chain(&args.search_dirs) {
-            collect_files(directory, cli, 0, &mut files)?;
-        }
-        for path in files.into_iter().filter(|path| !is_carrier(path)) {
-            let id = SourceId((bindings.len() + candidates.len()) as u64);
-            disk.insert(id, path);
-            candidates.push(id);
-        }
-    }
     drop(layout);
     drop(metadata);
-    let access: Arc<dyn SourceAccess> = Arc::new(disk);
+    let access = Arc::new(PlacementSources(disk.into()));
     let mut session = Par3RepairSession::new(loaded.id, access.clone(), options.clone())?;
     for packet in loaded.packets.packets() {
         session.merge(packet.clone())?;
@@ -770,16 +814,25 @@ fn verify_repair_loaded(
         session.bind_file(&name, id)?;
     }
     let mut assessment = session.assess()?;
-    let unresolved: Vec<_> = assessment
-        .files
-        .iter()
-        .map(|file| file.unresolved.clone())
-        .collect();
-    if matches!(
-        assessment.status,
-        RepairStatus::NeedRecovery | RepairStatus::Unsupported
-    ) && !candidates.is_empty()
+    if cli.par_placement == ParPlacement::Smart
+        && matches!(
+            assessment.status,
+            RepairStatus::NeedRecovery | RepairStatus::Unsupported
+        )
     {
+        let unresolved: Vec<_> = assessment
+            .files
+            .iter()
+            .map(|f| f.unresolved.clone())
+            .collect();
+        let mut files = BTreeSet::new();
+        if root.exists() {
+            collect_files(&root, cli, 0, &mut files)?;
+        }
+        for directory in cli.search_dir.iter().chain(&args.search_dirs) {
+            collect_files(directory, cli, 0, &mut files)?;
+        }
+        let candidates = access.register_candidates(files, protected_paths.len());
         let layout = session.layout()?.expect("assessed layout");
         let mut limits = PlacementOptions {
             max_candidates: cli.max_files,
@@ -1048,7 +1101,7 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
             "--first-recovery must be a multiple of the cohort count ({cohorts})"
         )));
     }
-    let mut config = CreationOptions {
+    let config = CreationOptions {
         execution: execution.clone(),
         block_size: args.block_size.unwrap_or(1_048_576),
         codec: match args.codec {
@@ -1089,19 +1142,12 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
         ..CreationOptions::default()
     };
     let access: Arc<dyn SourceAccess> = Arc::new(disk);
-    let mut plan = CreationPlan::build(access.clone(), &sources, config.clone())?;
-    if let Some(percent) = args.recovery_percent {
-        config.recovery_count = whole_rows(
-            plan.requirements()
-                .blocks
-                .checked_mul(u64::from(percent))
-                .ok_or_else(|| RarparError::Resource("recovery percentage overflow".into()))?
-                .div_ceil(100),
-            plan.requirements().cohorts,
-        )?;
-        drop(plan);
-        plan = CreationPlan::build(access, &sources, config)?;
-    }
+    let plan = match args.recovery_percent {
+        Some(percent) => {
+            CreationPlan::build_with_recovery_percent(access, &sources, config, percent)?
+        }
+        None => CreationPlan::build(access, &sources, config)?,
+    };
     let output = cli.place_output(&args.output);
     let stem = if is_carrier(&output) {
         output.with_extension("")

@@ -1445,6 +1445,60 @@ pub(super) fn selection(files: &[ArchiveEntry], censor: &Censor) -> Vec<bool> {
         .collect()
 }
 
+/// Test a full selection using the decoder's parallel folder scheduler. Publish
+/// counts only after success. On a decode failure the normal member walk emits
+/// the same per-file errors and continues with later blocks.
+fn parallel_test(
+    opened: &Opened,
+    setup: &Setup,
+    session: &Session,
+    stats: &mut Stats,
+    selected: &[bool],
+) -> bool {
+    if !setup.test
+        || setup.threads < 2
+        || opened.archive.blocks.len() < 2
+        || session.log_level > 0
+        || stats.hash.is_some()
+        || !selected.iter().all(|&s| s)
+        || (session.password.is_none() && opened.archive.blocks.iter().any(block_is_encrypted))
+    {
+        return false;
+    }
+    let Ok(source) = opened.reader.test_source() else {
+        return false;
+    };
+    // Limit simultaneous decoder allocations. A larger single decoder still
+    // works through the ordinary serial path.
+    let limits = sevenz_turbo::ArchiveLimits {
+        memory_limit_bytes: 256 << 20,
+        ..Default::default()
+    };
+    let source = std::sync::Arc::new(source);
+    let Ok(mut reader) = ArchiveReader::from_archive_with_limits(
+        opened.archive.clone(),
+        sevenz_turbo::ReadAtCursor::new(source.clone()),
+        Password::from(session.password.as_deref().unwrap_or("")),
+        limits,
+    ) else {
+        return false;
+    };
+    reader.set_positional_source(source);
+    reader.set_thread_count(setup.threads);
+    if reader.for_each_entries_unordered(|_| Ok(true)).is_err() {
+        return false;
+    }
+    for entry in &opened.archive.files {
+        if entry.is_directory {
+            stats.folders += 1;
+        } else {
+            stats.files += 1;
+            stats.size += entry.size;
+        }
+    }
+    true
+}
+
 /// Extract (or test) the selected items of an opened archive.
 pub(super) fn extract(
     session: &mut Session,
@@ -1453,6 +1507,12 @@ pub(super) fn extract(
     opened: Opened,
     selected: Vec<bool>,
 ) -> Ending {
+    if parallel_test(&opened, setup, session, stats, &selected) {
+        return Ending::Done {
+            errors: 0,
+            written: 0,
+        };
+    }
     let Opened {
         archive, reader, ..
     } = opened;

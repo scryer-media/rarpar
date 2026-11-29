@@ -575,15 +575,7 @@ fn run_flow(
         })
     {
         expand_deferred_volumes(resolved, &mut par2_set, &[])?;
-        if !resolved.recovery_checked
-            && par2_set
-                .recovery_file_ids
-                .iter()
-                .any(|id| par2_set.file_description(id).is_none())
-        {
-            par2_set = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
-            resolved.recovery_checked = true;
-        }
+        recover_missing_descriptions(resolved, &mut par2_set)?;
     }
     info!(
         elapsed_ms = load_started.elapsed().as_secs_f64() * 1_000.0,
@@ -960,6 +952,22 @@ fn feed_slice(
     }
 }
 
+fn recover_missing_descriptions(
+    resolved: &mut ResolvedPar2Input,
+    set: &mut par2_rs::Par2FileSet,
+) -> Result<(), RarparError> {
+    if !resolved.recovery_checked
+        && set
+            .recovery_file_ids
+            .iter()
+            .any(|id| set.file_description(id).is_none())
+    {
+        *set = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+        resolved.recovery_checked = true;
+    }
+    Ok(())
+}
+
 /// Verifies the protected file `name` from standard input in one forward
 /// pass: each slice is checked as soon as its bytes have arrived, and only
 /// one slice is held at a time.
@@ -978,6 +986,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     // The stream cannot be reread if deferred metadata changes its checksums.
     // Load all volumes before choosing its file and counting recovery blocks.
     expand_deferred_volumes(&mut resolved, &mut set, &[])?;
+    recover_missing_descriptions(&mut resolved, &mut set)?;
     // Names that differ only in `\` and `/` read as one file name, and a
     // malformed set can repeat a name, so every file answering to NAME counts.
     let mut matches: Vec<par2_rs::FileId> = set

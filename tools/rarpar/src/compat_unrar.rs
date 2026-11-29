@@ -518,7 +518,7 @@ fn set_needs_scratch_tree(archive: &unrar_rs::RarArchive) -> bool {
     archive
         .indexed_member_infos()
         .iter()
-        .any(|member| member.info.is_symlink || member.info.is_hardlink || member.info.is_file_copy)
+        .any(|member| crate::rar::needs_scratch_tree(&member.info))
 }
 
 /// Test everything whose volumes are present by decoding each file into a

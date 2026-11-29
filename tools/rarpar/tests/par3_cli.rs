@@ -120,6 +120,21 @@ fn explicit_carrier_limit_counts_candidates_not_unrelated_siblings() {
         ],
         0,
     );
+    // A clean smart verify needs no placement search. The unrelated candidates
+    // exceed its search budget, but they are never enumerated.
+    run(
+        root,
+        &[
+            "par3",
+            "verify",
+            "set.par3",
+            "--max-files",
+            "1",
+            "--par-placement",
+            "smart",
+        ],
+        0,
+    );
     std::fs::copy(root.join("set.par3"), root.join("renamed-recovery")).unwrap();
     let inspected = Command::new(env!("CARGO_BIN_EXE_rarpar"))
         .current_dir(root)

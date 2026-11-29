@@ -158,6 +158,29 @@ fn assert_tree(dir: &Path) {
     }
 }
 
+#[test]
+fn independent_block_test_matches_serial_on_clean_and_corrupt_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("set.7z");
+    write_archive(
+        &path,
+        Shape {
+            solid: false,
+            ..SOLID
+        },
+    );
+    for code in [0, 2] {
+        let serial = facade(temp.path(), &["t", "-mmt1", "set.7z"], b"");
+        let parallel = facade(temp.path(), &["t", "-mmt4", "set.7z"], b"");
+        assert_eq!(expect(&serial, code), expect(&parallel, code));
+        if code == 0 {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[40] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+    }
+}
+
 fn shapes() -> Vec<(&'static str, Shape)> {
     fn copy() -> Vec<EncoderConfiguration> {
         vec![EncoderMethod::COPY.into()]

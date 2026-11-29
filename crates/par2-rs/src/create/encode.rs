@@ -21,6 +21,7 @@ use crate::types::{
 use reedsolomon_rs::gf_simd::{self, PreparedFactorSrc};
 
 use super::plan::default_memory_limit;
+use super::source::FusedSourceHasher;
 use super::transform::{self, TransformPolicy};
 
 pub(crate) use super::transform::EncodeAttempt;
@@ -561,7 +562,7 @@ impl ForwardEncoder {
         provider: &mut P,
         options: &ForwardEncoderOptions,
         sink: &mut S,
-        observer: Option<&mut dyn ForwardSourceObserver>,
+        observer: Option<&mut FusedSourceHasher<'_>>,
     ) -> Result<()> {
         match self.encode_attempt(provider, options, sink, observer)? {
             EncodeAttempt::Complete => Ok(()),
@@ -579,7 +580,7 @@ impl ForwardEncoder {
         provider: &mut P,
         options: &ForwardEncoderOptions,
         sink: &mut S,
-        observer: Option<&mut dyn ForwardSourceObserver>,
+        observer: Option<&mut FusedSourceHasher<'_>>,
     ) -> Result<EncodeAttempt> {
         let mut observer = observer;
         let observer = &mut observer;
@@ -803,20 +804,16 @@ impl ForwardEncoder {
                 )?;
             }
 
-            for (output_index, &exponent) in self.recovery_exponents.iter().enumerate() {
-                let start = output_index
-                    .checked_mul(buffers.row_stride)
-                    .ok_or_else(|| resource_limit("output stripe offset overflow"))?;
-                let end = start
-                    .checked_add(actual_len)
-                    .ok_or_else(|| resource_limit("output stripe end overflow"))?;
-                sink.write_recovery_chunk(
-                    output_index,
-                    exponent,
+            // The buffer plan checked row_count * row_stride at allocation.
+            // Each row's packet can be hashed and written independently.
+            sink.write_recovery_band(self.recovery_exponents.len(), 1, &|row, _| {
+                let start = row * buffers.row_stride;
+                (
+                    self.recovery_exponents[row],
                     stripe_offset as u64,
-                    &output.as_bytes()[start..end],
-                )?;
-            }
+                    &output.as_bytes()[start..start + actual_len],
+                )
+            })?;
 
             stripe_index += 1;
             let completed_stripe = u32::try_from(stripe_index - 1)
@@ -1066,7 +1063,7 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
     #[cfg(target_arch = "x86_64")]
     jit_workspaces: &mut [reedsolomon_rs::xor_jit::packed::PackedJitWorkspace],
     #[cfg(target_arch = "x86_64")] jit_code_budget: usize,
-    observer: Option<&mut dyn ForwardSourceObserver>,
+    observer: Option<&mut FusedSourceHasher<'_>>,
 ) -> Result<()> {
     debug_assert_eq!(output.len(), exponents.len() * geometry.output_stride);
     let band_bytes = checked_mul(
@@ -1082,27 +1079,10 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
     let feed = &feed;
     let source_count = provider.source_count();
 
-    // The source hashing rides the band workers rather than a thread of its
-    // own. It could have a dedicated thread — the queue and the transfer pool
-    // are already the right shape for one — but then the pass runs
-    // `bands + producer + hasher` busy threads on a host that admits `bands`,
-    // and on a 4-core part that is a 50% oversubscription: every time either
-    // feed thread is descheduled the ring drains inside its slack and ALL the
-    // bands stop. Measured on 4 pinned cores, eight 32 MiB sources: the
-    // stripe-major feed alone is 1.07x over the per-batch shape and a
-    // dedicated hasher thread gave 4.3% of that straight back, at identical
-    // CPU time. Sharing the digest out over the bands instead adds
-    // `hash_cost / band_count` to each band, spawns nothing, and leaves the
-    // arithmetic width alone (which is what a narrow host cannot spare).
-    //
-    // The turn is what keeps it correct: a whole-file MD5 is one serial
-    // message per file, so batch `b` must be observed after batch `b - 1`
-    // however the work is shared out. Band `b % band_count` owns batch `b`,
-    // takes the turn once it has accumulated that batch, and passes the turn
-    // on before it releases the area — so a released area is also a hashed
-    // one, and the producer's existing `Arc::get_mut` reclaim proof covers
-    // the raw bytes too.
-    let observer = observer.map(std::sync::Mutex::new);
+    // The producer hashes independent slices while the bands advance the
+    // ordered whole-file digest from previously published slots.
+    let (file_hashes, slice_hashes) = observer.map(FusedSourceHasher::split).unzip();
+    let observer = file_hashes.map(std::sync::Mutex::new);
     let observer = observer.as_ref();
     let mut band_results: Vec<Result<()>> = Vec::with_capacity(band_count);
 
@@ -1151,6 +1131,7 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
             batch_starts,
             geometry,
             source_count,
+            slice_hashes,
             feed,
         );
         if produced.is_err() {
@@ -1194,6 +1175,7 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
     batch_starts: &[usize],
     geometry: StripeGeometry,
     source_count: usize,
+    mut slice_hashes: Option<&mut dyn ForwardSourceObserver>,
     feed: &StripeFeed,
 ) -> Result<()> {
     let slot_stride = transfer_slot_stride(geometry.aligned_len)?;
@@ -1221,13 +1203,24 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
             contract,
             &mut slot.slice_lens,
         )?;
+        let live_inputs = live_batch_inputs(source_count, source_start, contract);
+        if let Some(observer) = slice_hashes.as_deref_mut() {
+            observe_batch(
+                observer,
+                slot.buffer.as_bytes(),
+                source_start,
+                live_inputs,
+                slot_stride,
+                &slot.slice_lens,
+            )?;
+        }
         feed.publish(
             batch_index,
             BatchTicket {
                 staging: std::sync::Arc::clone(&staging[area]),
                 transfer: std::sync::Arc::clone(&transfers[area]),
                 source_start,
-                live_inputs: live_batch_inputs(source_count, source_start, contract),
+                live_inputs,
             },
         );
     }
@@ -3321,6 +3314,15 @@ mod tests {
             );
             assert!(shape.band >= 2 * 1024, "{label}: {shape:?}");
             assert!(shape.passes > 1, "{label}: expected a multi-pass arm");
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn large_slices_with_moderate_recovery_use_parallel_dense_on_apple_silicon() {
+        if configured_create_threads() >= 8 {
+            let (arm, _) = auto_transform_for(512 * 1024, 2048, 614, MEASURED_HOST_LIMIT);
+            assert!(arm.is_none());
         }
     }
 

@@ -533,39 +533,37 @@ fn discover_named_rar_family(
     options: &DiscoveryOptions,
 ) -> Result<Vec<DiscoveredFile>, RarparError> {
     let root = parent_directory(archive);
-    let mut entries = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.path());
-
-    // The labels of the other sets in the directory that are longer than
-    // this one. A `.rev` whose name also continues one of them is that
-    // set's, as it is when the whole directory is grouped: `a901.rev`
-    // beside `a.rar` and `a9.rar` belongs to `a9`. A label in another case
-    // owns it only where the filesystem holds the two spellings as one name.
-    // Only a file can be a volume, so a directory named like one owns nothing.
-    let longer_labels = entries
-        .iter()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|entry| entry.path())
-        .filter(|path| !is_ext(path, "rev") && looks_rarish_by_name(path))
-        .filter_map(|path| set_hint(&path))
-        .filter(|other| other.len() > label.len())
-        .collect::<BTreeSet<_>>();
-
     let mut archive_identity = ArchiveIdentity::new(archive);
-    let mut files = Vec::new();
-    for entry in entries {
-        let file_type = entry.file_type()?;
-        if !file_type.is_file() {
+    let mut candidates = Vec::new();
+    let mut longer_labels = BTreeSet::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
             continue;
         }
-
         let path = entry.path();
+        // A longer archive label may own a .rev whose prefix also matches
+        // this family. Resolve that ambiguity after visiting all siblings.
+        if looks_rarish_by_name(&path)
+            && let Some(other) = set_hint(&path)
+            && other.len() > label.len()
+        {
+            longer_labels.insert(other);
+        }
         let is_archive = archive_identity.is(&path);
-        let is_family_candidate = in_named_family(&path, label)
-            && !longer_labels
+        if is_archive || in_named_family(&path, label) {
+            candidates.push((path, is_archive));
+        }
+    }
+    candidates.sort_unstable();
+    let mut files = Vec::new();
+    for (path, is_archive) in candidates {
+        if !is_archive
+            && is_ext(&path, "rev")
+            && longer_labels
                 .iter()
-                .any(|other| is_ext(&path, "rev") && in_named_family(&path, other));
-        if !is_archive && !is_family_candidate {
+                .any(|other| in_named_family(&path, other))
+        {
             continue;
         }
         if files.len() >= options.max_files {

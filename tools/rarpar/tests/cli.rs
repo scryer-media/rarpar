@@ -3273,6 +3273,16 @@ fn compat_unrar_test_writes_nothing_for_plain_files() {
         "rar5",
         "rar5_multifile_store.rar",
     ]);
+    let native = Command::new(bin())
+        .env("TMPDIR", tmp.path().join("absent"))
+        .env("TMP", tmp.path().join("absent"))
+        .args([OsStr::new("rar"), OsStr::new("test"), store.as_os_str()])
+        .output()
+        .unwrap();
+    assert_success(
+        &native,
+        "native test of plain members without writable scratch",
+    );
     let stdout = String::from_utf8_lossy(
         &Command::new(bin())
             .env("TMPDIR", "/nonexistent-rarpar-test-tmpdir")
