@@ -457,11 +457,14 @@ fn fused_and_separately_read_source_hashes_write_the_same_set() {
         inputs.push(path);
     }
 
-    let build = |stem: &str, memory_limit: Option<usize>| -> (Vec<Vec<u8>>, usize, usize) {
+    let build = |stem: &str,
+                 file_count: usize,
+                 memory_limit: Option<usize>|
+     -> (Vec<Vec<u8>>, usize, usize) {
         let mut options = Par2CreatorOptions::with_output(
-            directory.path().join(stem),
+            directory.path().join(format!("{stem}-{file_count}")),
             Some(directory.path().to_path_buf()),
-            inputs.clone(),
+            inputs[..file_count].to_vec(),
         );
         options.block_sizing = BlockSizing::Bytes(4096);
         options.recovery_amount = RecoveryAmount::Count(5);
@@ -479,27 +482,30 @@ fn fused_and_separately_read_source_hashes_write_the_same_set() {
         (bodies, limit, stripe_bytes)
     };
 
-    let (fused, fused_limit, _) = build("fused-set", None);
-    let (separate, _, separate_stripe_bytes) = build("separate-set", Some(16 * 1024));
-    // A single-stripe pass holds every recovery row for a whole 4096-byte
-    // block at once, so its stripe buffers alone cannot be smaller than
-    // `recovery_count * block_size`. The second build's are, so it is
-    // necessarily multi-stripe and its hashes cannot have come from the feed.
-    assert!(
-        separate_stripe_bytes < 5 * 4096,
-        "the small budget must force more than one stripe"
-    );
-    // The default budget floor is hundreds of megabytes against a working set
-    // of a few, so the first build is necessarily single-stripe.
-    assert!(
-        fused_limit >= 16 * 1024 * 1024,
-        "the default budget must admit one stripe"
-    );
-    assert_eq!(fused.len(), separate.len());
-    assert_eq!(
-        fused, separate,
-        "fused and separately read hashes must agree"
-    );
+    for file_count in [inputs.len(), 1] {
+        let (fused, fused_limit, _) = build("fused-set", file_count, None);
+        let (separate, _, separate_stripe_bytes) =
+            build("separate-set", file_count, Some(16 * 1024));
+        // A single-stripe pass holds every recovery row for a whole 4096-byte
+        // block at once, so its stripe buffers alone cannot be smaller than
+        // `recovery_count * block_size`. The second build's are, so it is
+        // necessarily multi-stripe and its hashes cannot have come from the feed.
+        assert!(
+            separate_stripe_bytes < 5 * 4096,
+            "the small budget must force more than one stripe"
+        );
+        // The default budget floor is hundreds of megabytes against a working set
+        // of a few, so the first build is necessarily single-stripe.
+        assert!(
+            fused_limit >= 16 * 1024 * 1024,
+            "the default budget must admit one stripe"
+        );
+        assert_eq!(fused.len(), separate.len());
+        assert_eq!(
+            fused, separate,
+            "fused and separately read hashes must agree"
+        );
+    }
 }
 
 #[test]

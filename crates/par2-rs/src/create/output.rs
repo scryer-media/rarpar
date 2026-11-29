@@ -1652,7 +1652,7 @@ pub(crate) fn write_outputs(
         // (see `CreationSource`). Dense single-stripe feeds can hash directly.
         // Transform feeds use a file-parallel hashing sweep that also fills
         // their first band (see `DiskSourceProvider::hash_during_first_band`).
-        // Other feeds hydrate the hashes before encoding.
+        // Other feeds need a separate file-order scan.
         let feed = if plan.recovery_count > 0 && matches!(backend, SelectedBackend::Cpu) {
             Some(super::encode::forward_feed_shape(
                 plan.slice_size,
@@ -1670,7 +1670,13 @@ pub(crate) fn write_outputs(
         };
         let fuse_source_hashing = feed.is_some_and(|feed| !feed.transform && feed.passes == 1);
         let hash_during_first_band = !hydrated && feed.is_some_and(|feed| feed.transform);
-        if !fuse_source_hashing && !hash_during_first_band && !hydrated {
+        // A single file has only one ordered file digest. Its bounded,
+        // sequential reader can run beside a stripe-major dense encode.
+        let hash_beside_encode = !hydrated
+            && sources.len() == 1
+            && super::encode::configured_create_threads() > 1
+            && feed.is_some_and(|feed| !feed.transform && feed.passes > 1);
+        if !fuse_source_hashing && !hash_during_first_band && !hash_beside_encode && !hydrated {
             super::source::hydrate_source_hashes(
                 &mut sources,
                 identities,
@@ -1724,13 +1730,27 @@ pub(crate) fn write_outputs(
                                 EncodeAttempt::TransformProbeMismatch => (attempt, None),
                             }
                         } else {
-                            let attempt = encoder.encode_attempt(
-                                &mut provider,
-                                &encoder_options,
-                                &mut sink,
-                                None,
-                            )?;
-                            (attempt, None)
+                            let mut encode = || {
+                                encoder.encode_attempt(
+                                    &mut provider,
+                                    &encoder_options,
+                                    &mut sink,
+                                    None,
+                                )
+                            };
+                            if hash_beside_encode {
+                                let (attempt, hashes) = rayon::join(encode, || {
+                                    super::source::hash_identified_source(
+                                        &sources[0],
+                                        identities,
+                                        plan.slice_size,
+                                        &options.cancellation,
+                                    )
+                                });
+                                (attempt?, Some(hashes?.into()))
+                            } else {
+                                (encode()?, None)
+                            }
                         }
                     }
                     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]

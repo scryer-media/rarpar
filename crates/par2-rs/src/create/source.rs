@@ -1015,11 +1015,9 @@ pub(crate) struct SourceContentHashes {
 /// hashes, handing every byte range read to `on_bytes(slice, offset_in_slice,
 /// bytes)` as it goes.
 ///
-/// Two callers: [`hydrate_source_hashes`], the fallback for a feed that cannot
-/// serve the hashes at all (a non-CPU backend, a pass with no recovery blocks,
-/// or a dense stripe schedule that visits a file's bytes out of file order),
-/// and the first pass of a transform, where [`DiskSourceProvider`] uses
-/// `on_bytes` to fill the pass's band from this same read.
+/// A separate source scan uses this when the encoder cannot supply hashes in
+/// file order. The transform also uses it to fill its first band from the
+/// same read through `on_bytes`.
 fn hash_source_contents(
     file: &File,
     input: &Path,
@@ -1145,8 +1143,8 @@ fn hash_source_contents(
                 let take = (actual_len - done).min(buffer.len());
                 read_exact_at_or_changed(file, &mut buffer[..take], file_offset, input)?;
                 let chunk = &buffer[..take];
-                slice_hash.update(chunk);
-                absorb_file_stream(&mut full_hash, &mut first_hash, &mut first_bytes, chunk);
+                slice_hash.update_with_file_hash(&mut full_hash, chunk);
+                absorb_prefix(&mut first_hash, &mut first_bytes, chunk);
                 on_bytes(slice_index, done, chunk);
                 done += take;
                 file_offset += take as u64;
@@ -1252,6 +1250,35 @@ fn map_bounded<T: Send, R: Send>(
         .collect()
 }
 
+pub(super) fn hash_identified_source(
+    source: &CreationSource,
+    identities: &SourceIdentities,
+    block_size: u64,
+    cancellation: &CancellationToken,
+) -> Result<SourceContentHashes> {
+    if cancellation.is_cancelled() {
+        return Err(Par2Error::Cancelled);
+    }
+    let file = File::open(&source.path).map_err(Par2Error::Io)?;
+    let metadata = file.metadata().map_err(Par2Error::Io)?;
+    identities.check(source, &metadata)?;
+    let hashes = hash_source_contents(
+        &file,
+        &source.path,
+        source.file_length,
+        block_size,
+        source.slice_checksums.len(),
+        cancellation,
+        |_, _, _| {},
+    )?;
+    if hashes.hash_16k != source.hash_16k {
+        return Err(Par2Error::CreationSourceChanged {
+            path: source.path.display().to_string(),
+        });
+    }
+    Ok(hashes)
+}
+
 /// Reads every source for its content hashes, checking each through the
 /// handle just opened against the identity scan's fingerprint.
 pub(crate) fn hydrate_source_hashes(
@@ -1263,26 +1290,7 @@ pub(crate) fn hydrate_source_hashes(
     #[cfg(test)]
     test_probe::record_hydrate();
     let hash_one = |source: &mut CreationSource| -> Result<()> {
-        if cancellation.is_cancelled() {
-            return Err(Par2Error::Cancelled);
-        }
-        let file = File::open(&source.path).map_err(Par2Error::Io)?;
-        let metadata = file.metadata().map_err(Par2Error::Io)?;
-        identities.check(source, &metadata)?;
-        let hashes = hash_source_contents(
-            &file,
-            &source.path,
-            source.file_length,
-            block_size,
-            source.slice_checksums.len(),
-            cancellation,
-            |_, _, _| {},
-        )?;
-        if hashes.hash_16k != source.hash_16k {
-            return Err(Par2Error::CreationSourceChanged {
-                path: source.path.display().to_string(),
-            });
-        }
+        let hashes = hash_identified_source(source, identities, block_size, cancellation)?;
         source.hash_full = hashes.hash_full;
         source.slice_checksums = hashes.slice_checksums;
         Ok(())
@@ -1398,6 +1406,15 @@ pub(crate) mod test_probe {
 pub(crate) struct FusedSourceHashes {
     hash_full: Vec<[u8; 16]>,
     slice_checksums: Vec<Vec<SliceChecksum>>,
+}
+
+impl From<SourceContentHashes> for FusedSourceHashes {
+    fn from(source: SourceContentHashes) -> Self {
+        Self {
+            hash_full: vec![source.hash_full],
+            slice_checksums: vec![source.slice_checksums],
+        }
+    }
 }
 
 impl FusedSourceHashes {
@@ -1637,6 +1654,10 @@ fn absorb_file_stream(
     chunk: &[u8],
 ) {
     full_hash.update(chunk);
+    absorb_prefix(first_hash, first_bytes, chunk);
+}
+
+fn absorb_prefix(first_hash: &mut Md5State, first_bytes: &mut u64, chunk: &[u8]) {
     if *first_bytes < FIRST_HASH_BYTES {
         let take = (FIRST_HASH_BYTES - *first_bytes).min(chunk.len() as u64) as usize;
         first_hash.update(&chunk[..take]);

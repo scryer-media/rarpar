@@ -5,6 +5,8 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.10.0
 
+- Single-file PAR2 creation overlaps source hashing with dense multipass encoding.
+
 - PAR2 creation uses fewer input buffers for large slices and limits default dense encoding buffers to 512 MiB on those sets, with up to 64 MiB of headroom when a complete slice then fits.
 
 - PAR2 creation overlaps whole-file MD5 with slice checksums and writes independent recovery packets in parallel. On Apple Silicon, moderately sized recovery sets with large slices use the faster dense encoder.
