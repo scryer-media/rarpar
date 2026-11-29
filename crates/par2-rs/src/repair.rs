@@ -709,13 +709,13 @@ const NEON_PACKED_BLOCK_BYTES: usize = 32;
 #[cfg(target_arch = "aarch64")]
 const NEON_PACKED_CHECKSUM_BYTES: usize = 16;
 
-/// Selection gate for [`CpuKernelKind::NeonPacked`]. `WEAVER_PAR2_NEON_PACKED=0`
+/// Selection gate for [`CpuKernelKind::NeonPacked`]. `RARPAR_PAR2_NEON_PACKED=0`
 /// pins the previous [`CpuKernelKind::Plain`] contract so the two staging
 /// shapes can be A/B'd in one binary; the default is the oracle's shape.
 #[cfg(target_arch = "aarch64")]
 fn neon_packed_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("WEAVER_PAR2_NEON_PACKED").is_none_or(|v| v != "0"))
+    *ENABLED.get_or_init(|| std::env::var_os("RARPAR_PAR2_NEON_PACKED").is_none_or(|v| v != "0"))
 }
 /// ParPar's XOR-JIT AVX2 compute tile (`gf16mul.cpp`), and the largest tile
 /// the cache rule below may choose.
@@ -1859,11 +1859,11 @@ mod parpar_neon_checksum {
         }
     }
 
-    /// Selection gate. `WEAVER_PAR2_CKSUM_NEON=0` forces the portable arm,
+    /// Selection gate. `RARPAR_PAR2_CKSUM_NEON=0` forces the portable arm,
     /// `=1` forces this port; the default is the measured winner.
     pub(super) fn enabled() -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("WEAVER_PAR2_CKSUM_NEON").is_none_or(|v| v != "0"))
+        *ENABLED.get_or_init(|| std::env::var_os("RARPAR_PAR2_CKSUM_NEON").is_none_or(|v| v != "0"))
     }
 }
 
@@ -4875,7 +4875,7 @@ fn execute_repair_streaming_with_trace(
     let effective_bytes = (n as u64)
         .saturating_mul(total_sources as u64)
         .saturating_mul(plan.slice_size);
-    // WEAVER_GF16_WGPU=1 forces the wgpu GPU arm: the x86 CPU fast tiers are
+    // RARPAR_GF16_WGPU=1 forces the wgpu GPU arm: the x86 CPU fast tiers are
     // disabled for the run so the batch sets take the plain shape the GPU arm
     // consumes (`bufs`), with the universal CPU tier as the fallback.
     #[cfg(feature = "wgpu")]
@@ -4889,10 +4889,10 @@ fn execute_repair_streaming_with_trace(
     // never initialize the wgpu stack here and keep their Metal precedence.
     //
     // Decision table (adapter class × gate, when an x86 fast tier exists):
-    //   WEAVER_GF16_WGPU=1                → GPU owns accumulation (any adapter)
+    //   RARPAR_GF16_WGPU=1                → GPU owns accumulation (any adapter)
     //   auto + DiscreteGpu + ≥ size gate  → GPU owns accumulation
     //   auto + Integrated/Virtual/Cpu/…   → fast tier keeps it
-    //   WEAVER_GF16_WGPU=0                → fast tier keeps it
+    //   RARPAR_GF16_WGPU=0                → fast tier keeps it
     // With no fast tier, `engage` below keeps its own (CPU-rasterizer-only)
     // refusal, unchanged.
     #[cfg(feature = "wgpu")]
@@ -4968,7 +4968,7 @@ fn execute_repair_streaming_with_trace(
     // aarch64 can never reach `Folded` (`altmap_supported()` is x86-only), and
     // `Plain`'s 2-byte contract is not what the oracle stages on ARM. Take the
     // oracle's own packed contract instead. NEON is baseline on aarch64, so
-    // there is no feature to detect; `WEAVER_PAR2_NEON_PACKED=0` pins the old
+    // there is no feature to detect; `RARPAR_PAR2_NEON_PACKED=0` pins the old
     // 2-byte contract for A/B.
     #[cfg(target_arch = "aarch64")]
     let cpu_kernel = if neon_packed_enabled() {
@@ -7876,7 +7876,7 @@ pub(crate) mod tests {
     /// The whole-sweep NEON arm must agree byte-for-byte with the portable arm
     /// it displaces, over every plane count (1-4) and a zero-block edge case.
     /// Both arms are called directly, so this holds regardless of which one the
-    /// `WEAVER_PAR2_CKSUM_NEON` gate happens to select.
+    /// `RARPAR_PAR2_CKSUM_NEON` gate happens to select.
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn parpar_neon_fold_agrees_with_portable_arm() {
@@ -7953,7 +7953,7 @@ pub(crate) mod tests {
         );
 
         // And it must be the default selection.
-        if std::env::var_os("WEAVER_PAR2_NEON_PACKED").is_none() {
+        if std::env::var_os("RARPAR_PAR2_NEON_PACKED").is_none() {
             assert!(
                 neon_packed_enabled(),
                 "NeonPacked must be default-on when the pin is unset"

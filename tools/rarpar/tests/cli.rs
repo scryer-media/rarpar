@@ -824,24 +824,165 @@ fn par_missing_descriptions_refuse_verify_and_repair_without_writes() {
         std::fs::remove_file(root.join("b.bin")).unwrap();
         let before = par_metadata_snapshot(root);
         for placement in ["smart", "canonical"] {
-            for fast in ["0", "1"] {
+            for strict in [false, true] {
                 for (command, dry_run) in [("verify", false), ("repair", false), ("repair", true)] {
                     let mut process = Command::new(bin());
                     process
                         .current_dir(root)
-                        .env("WEAVER_PAR2_FAST_VERIFY", fast)
                         .args(["--json", "--par-placement", placement]);
+                    if strict {
+                        process.arg("--strict");
+                    }
                     if dry_run {
                         process.arg("--dry-run");
                     }
                     let output = process.args(["par", command, "set.par2"]).output().unwrap();
                     assert!(
                         !output.status.success(),
-                        "{main_only} {placement} {fast} {command}: {}",
+                        "{main_only} {placement} {strict} {command}: {}",
                         String::from_utf8_lossy(&output.stdout)
                     );
                     assert_eq!(par_metadata_snapshot(root), before);
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn par_defers_recovery_until_strict_or_damaged_and_repairs_only_from_valid_packets() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let data: Vec<u8> = (0..16384).map(|i| (i / 4096 + i % 173) as u8).collect();
+    let source = root.join("data.bin");
+    std::fs::write(&source, &data).unwrap();
+    assert!(
+        run(&[
+            "par",
+            "create",
+            "--block-size",
+            "4096",
+            "--recovery-count",
+            "2",
+            "set.par2",
+            "data.bin"
+        ])
+        .status
+        .success()
+    );
+    let mut originals = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("par2") {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let original = bytes.clone();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let len =
+                u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap()) as usize;
+            if &bytes[offset + 48..offset + 64] == b"PAR 2.0\0RecvSlic" {
+                bytes[offset + 68] ^= 1;
+            }
+            offset += len;
+        }
+        if bytes != original {
+            std::fs::write(&path, bytes).unwrap();
+            originals.push((path, original));
+        }
+    }
+    assert!(!originals.is_empty());
+    let verify = run(&["par", "verify", "set.par2"]);
+    assert!(verify.status.success());
+    assert!(
+        String::from_utf8_lossy(&verify.stdout).contains("recovery blocks available: unchecked")
+    );
+    let strict = run(&["--strict", "par", "verify", "set.par2"]);
+    assert!(strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("recovery blocks available: 0"));
+    let mut damaged = data.clone();
+    damaged[9000] ^= 1;
+    std::fs::write(&source, &damaged).unwrap();
+    for command in ["verify", "repair"] {
+        let result = run(&["par", command, "set.par2"]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("recovery blocks available: 0"));
+        assert_eq!(std::fs::read(&source).unwrap(), damaged);
+    }
+    let (path, original) = &originals[0];
+    std::fs::write(path, original).unwrap();
+    assert!(run(&["par", "repair", "set.par2"]).status.success());
+    assert_eq!(std::fs::read(source).unwrap(), data);
+}
+
+#[test]
+fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let data = vec![0x59; 32768];
+    std::fs::write(root.join("data.bin"), &data).unwrap();
+    let set = root.join("set.par2");
+    let created = Command::new(bin())
+        .current_dir(root)
+        .args([
+            "par",
+            "create",
+            "--block-size",
+            "4096",
+            "--recovery-count",
+            "0",
+            "set.par2",
+            "data.bin",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+
+    // Keep the slice hashes and File ID intact, but give the file description
+    // a different full MD5 and recompute its packet checksum.
+    let mut packets = std::fs::read(&set).unwrap();
+    let mut remaining = packets.as_mut_slice();
+    while !remaining.is_empty() {
+        let len = u64::from_le_bytes(remaining[8..16].try_into().unwrap()) as usize;
+        let (packet, rest) = remaining.split_at_mut(len);
+        if &packet[48..64] == b"PAR 2.0\0FileDesc" {
+            packet[80] ^= 1;
+            let hash = par2_rs::checksum::md5(&packet[32..]);
+            packet[16..32].copy_from_slice(&hash);
+        }
+        remaining = rest;
+    }
+    std::fs::write(&set, packets).unwrap();
+    for strict in [false, true] {
+        for command in ["verify", "repair"] {
+            let mut args = vec![OsStr::new("par"), OsStr::new(command), set.as_os_str()];
+            if strict {
+                args.push(OsStr::new("--strict"));
+            }
+            assert_eq!(
+                run(&args).status.success(),
+                !strict,
+                "{command}, strict={strict}"
+            );
+            if command == "verify" {
+                args.extend([OsStr::new("--name"), OsStr::new("data.bin")]);
+                assert_eq!(
+                    run_with_input(&args, &data).status.success(),
+                    !strict,
+                    "stdin, strict={strict}"
+                );
             }
         }
     }

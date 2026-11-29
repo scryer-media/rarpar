@@ -12,7 +12,7 @@
 //! engages only when a batch is large enough to amortize dispatch latency;
 //! explicit policy-driven creation sessions bypass that automatic threshold
 //! while still requiring device, environment, shape, and buffer admission.
-//! The environment gate (`WEAVER_GF16_METAL=0` disables, `=1` forces for
+//! The environment gate (`RARPAR_GF16_METAL=0` disables, `=1` forces for
 //! testing) applies to both policies.
 //! Sessions surface admission and execution errors to their callers instead
 //! of panicking; callers choose any higher-level fallback policy.
@@ -313,7 +313,7 @@ fn metal_gate_for_value(value: Option<&str>) -> MetalGate {
 }
 
 fn metal_gate() -> MetalGate {
-    let value = std::env::var("WEAVER_GF16_METAL").ok();
+    let value = std::env::var("RARPAR_GF16_METAL").ok();
     metal_gate_for_value(value.as_deref())
 }
 

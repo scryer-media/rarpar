@@ -75,9 +75,9 @@ const MAX_STAGING_AREA_COUNT: usize = 8;
 const _: () = assert!(DEFAULT_STAGING_AREA_COUNT >= 2);
 const _: () = assert!(DEFAULT_STAGING_AREA_COUNT <= MAX_STAGING_AREA_COUNT);
 
-/// Depth of the staging hand-off ring. `WEAVER_PAR2_CREATE_AREAS=N` (2..=8)
+/// Depth of the staging hand-off ring. `RARPAR_PAR2_CREATE_AREAS=N` (2..=8)
 /// pins it so the depths can be A/B'd from one binary (same escape-hatch
-/// pattern as `WEAVER_PAR2_CREATE_THREADS`); unset, `0`, or out of range means
+/// pattern as `RARPAR_PAR2_CREATE_THREADS`); unset, `0`, or out of range means
 /// [`DEFAULT_STAGING_AREA_COUNT`].
 ///
 /// Process-stable by construction, and read through this one function by both
@@ -86,7 +86,7 @@ const _: () = assert!(DEFAULT_STAGING_AREA_COUNT <= MAX_STAGING_AREA_COUNT);
 fn configured_staging_areas() -> usize {
     static CONFIGURED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CONFIGURED.get_or_init(|| {
-        std::env::var("WEAVER_PAR2_CREATE_AREAS")
+        std::env::var("RARPAR_PAR2_CREATE_AREAS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&areas| (2..=MAX_STAGING_AREA_COUNT).contains(&areas))
@@ -117,10 +117,10 @@ fn transfer_group_lanes() -> usize {
 #[cfg(target_arch = "x86_64")]
 const MAX_FOLDED_GROUPS: usize = DEFAULT_INPUT_GROUPING / gf_simd::FOLDED_GROUP;
 
-/// Worker bands used by forward accumulation. `WEAVER_PAR2_CREATE_THREADS=N`
+/// Worker bands used by forward accumulation. `RARPAR_PAR2_CREATE_THREADS=N`
 /// pins the band count (1 = the sequential pre-banding behavior) so the two
 /// shapes can be A/B'd without a rebuild (same escape-hatch pattern as
-/// `WEAVER_GF16_FOLDED_AVX512`); unset or `0` follows the host CPU count.
+/// `RARPAR_GF16_FOLDED_AVX512`); unset or `0` follows the host CPU count.
 ///
 /// The resolved value is process-stable by construction: it must not read
 /// `rayon::current_num_threads()`, whose answer is pool-relative and would
@@ -133,7 +133,7 @@ const MAX_FOLDED_GROUPS: usize = DEFAULT_INPUT_GROUPING / gf_simd::FOLDED_GROUP;
 /// [`encode_stripe_banded`] for why a work-stealing pool cannot host a
 /// blocking producer/consumer ring), so this is literally the worker count of
 /// a create pass rather than only a partitioning width — a deliberately huge
-/// `WEAVER_PAR2_CREATE_THREADS` now costs that many threads per stripe.
+/// `RARPAR_PAR2_CREATE_THREADS` now costs that many threads per stripe.
 /// Source hashing and staged-volume validation still run on rayon.
 pub(crate) fn configured_create_threads() -> usize {
     static CONFIGURED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -141,7 +141,7 @@ pub(crate) fn configured_create_threads() -> usize {
         // Single-threaded wasm (`wasm32-wasip1`) has no worker pool at all;
         // keep rayon machinery untouched there, exactly as before. On
         // `wasm32-wasip1-threads` the probe reports `true` and the normal
-        // resolution below applies — including `WEAVER_PAR2_CREATE_THREADS`,
+        // resolution below applies — including `RARPAR_PAR2_CREATE_THREADS`,
         // which is how an embedder states the host width, because
         // `available_parallelism()` answers `Ok(1)` under wasi (the guest
         // cannot see the host's core count) and would otherwise pin the
@@ -149,7 +149,7 @@ pub(crate) fn configured_create_threads() -> usize {
         if !reedsolomon_rs::threading::parallel_enabled() {
             return 1;
         }
-        std::env::var("WEAVER_PAR2_CREATE_THREADS")
+        std::env::var("RARPAR_PAR2_CREATE_THREADS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&threads| threads != 0)
@@ -163,9 +163,9 @@ pub(crate) fn configured_create_threads() -> usize {
 
 /// Input grouping for the slice-per-source families that have no structural
 /// group size (`Portable`, `Simd`): the CLMUL grouping on aarch64, the default
-/// elsewhere. `WEAVER_PAR2_CREATE_GROUPING=N` (1..=16) pins it so the two
+/// elsewhere. `RARPAR_PAR2_CREATE_GROUPING=N` (1..=16) pins it so the two
 /// batch shapes can be A/B'd from one binary (same escape-hatch pattern as
-/// `WEAVER_PAR2_CREATE_THREADS`); unset, `0`, or out of range means the
+/// `RARPAR_PAR2_CREATE_THREADS`); unset, `0`, or out of range means the
 /// family default. Process-stable by construction: the staging plan and the
 /// batch loop must agree.
 fn configured_input_grouping() -> usize {
@@ -175,7 +175,7 @@ fn configured_input_grouping() -> usize {
         let family_default = CLMUL_INPUT_GROUPING;
         #[cfg(not(target_arch = "aarch64"))]
         let family_default = DEFAULT_INPUT_GROUPING;
-        std::env::var("WEAVER_PAR2_CREATE_GROUPING")
+        std::env::var("RARPAR_PAR2_CREATE_GROUPING")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&grouping| (1..=MAX_INPUT_GROUPING).contains(&grouping))
@@ -197,9 +197,9 @@ fn configured_input_grouping() -> usize {
 /// holds. The x86 folded family has always done this (`split_encode_scatter`,
 /// six lanes at 32 B) and never aliased.
 ///
-/// `WEAVER_PAR2_CREATE_INTERLEAVE=N` pins the width so the layouts can be A/B'd
+/// `RARPAR_PAR2_CREATE_INTERLEAVE=N` pins the width so the layouts can be A/B'd
 /// without a rebuild (same escape-hatch pattern as
-/// `WEAVER_PAR2_CREATE_GROUPING`); `1` is the lane-major layout this pass
+/// `RARPAR_PAR2_CREATE_GROUPING`); `1` is the lane-major layout this pass
 /// shipped with. Widths below the kernel's own pass width also shorten the
 /// passes, so only `1`, the kernel width and the whole grouping compare
 /// like for like. Off aarch64 an interleaved width selects the portable
@@ -211,7 +211,7 @@ fn configured_input_grouping() -> usize {
 fn configured_interleave_lanes() -> usize {
     static CONFIGURED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CONFIGURED.get_or_init(|| {
-        std::env::var("WEAVER_PAR2_CREATE_INTERLEAVE")
+        std::env::var("RARPAR_PAR2_CREATE_INTERLEAVE")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&lanes| (1..=MAX_INPUT_GROUPING).contains(&lanes))
@@ -669,7 +669,7 @@ impl ForwardEncoder {
         // (342 of each per stripe on the 4096-source create shape).
         //
         // `banded` is false exactly when banding is off (single-threaded wasm
-        // and the `WEAVER_PAR2_CREATE_THREADS=1` escape hatch); the sequential
+        // and the `RARPAR_PAR2_CREATE_THREADS=1` escape hatch); the sequential
         // arm performs the identical operation order on one thread, so the
         // produced bytes cannot differ between the arms.
         let batch_starts: Vec<usize> = (0..provider.source_count())
@@ -1404,7 +1404,7 @@ fn resolve_kernel_with_capabilities(
             // So the folded family (GFNI affine, 512-bit shuffle, or 256-bit
             // shuffle by capability) is the automatic choice wherever it
             // exists, and the packed XOR-JIT stays an explicit request
-            // (`WEAVER_PAR2_CREATE_KERNEL=xor-jit-avx2`) so it can be A/B'd
+            // (`RARPAR_PAR2_CREATE_KERNEL=xor-jit-avx2`) so it can be A/B'd
             // any time. This is create only: the repair side keeps its own
             // AVX2 codebook behind the same gate, where it is measured to
             // win. The AVX-512 JIT is gone entirely (c5-measured; git
@@ -1477,7 +1477,7 @@ const TABLE_TILE_BYTES: usize = 8 * 1024;
 const UNTILED: usize = usize::MAX;
 
 /// A/B override for the per-family tile, in bytes; `0` selects the untiled
-/// shape. Same escape-hatch pattern as `WEAVER_PAR2_CREATE_THREADS`: it exists
+/// shape. Same escape-hatch pattern as `RARPAR_PAR2_CREATE_THREADS`: it exists
 /// so the tiled and untiled shapes can be compared, and the ladder's constants
 /// re-derived on new hardware, without a rebuild. Nothing in the plan depends
 /// on it — the tile lives strictly inside one already-planned stripe, so every
@@ -1489,7 +1489,7 @@ const UNTILED: usize = usize::MAX;
 fn configured_tile_bytes() -> Option<usize> {
     static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *CONFIGURED.get_or_init(|| {
-        std::env::var("WEAVER_PAR2_CREATE_TILE")
+        std::env::var("RARPAR_PAR2_CREATE_TILE")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .map(|bytes| if bytes == 0 { UNTILED } else { bytes })
@@ -1883,7 +1883,7 @@ fn jit_workspace_bytes(kernel: ResolvedKernel, output_count: usize) -> Result<(u
 }
 
 /// Optional cache-oriented cap on one stripe's working set, in MiB, from
-/// `WEAVER_PAR2_CREATE_STRIPE_MIB`. Unset or `0` keeps the shipped behavior:
+/// `RARPAR_PAR2_CREATE_STRIPE_MIB`. Unset or `0` keeps the shipped behavior:
 /// [`BufferPlan`] takes the largest chunk the caller's memory budget allows.
 ///
 /// Why the hatch exists, and why it is not the default. The recovery-output
@@ -1898,7 +1898,7 @@ fn jit_workspace_bytes(kernel: ResolvedKernel, output_count: usize) -> Result<(u
 ///   0.52 -> 0.42 s wall. The cache effect is real and large.
 /// - Apple-silicon aarch64 (18 threads, NEON/CLMUL path): 3.03 -> 4.19 CPU-s.
 ///   The chunk size itself costs nothing there — with banding off
-///   (`WEAVER_PAR2_CREATE_THREADS=1`) the two budgets are indistinguishable
+///   (`RARPAR_PAR2_CREATE_THREADS=1`) the two budgets are indistinguishable
 ///   (2.12 vs 2.14 user-s, 0.05 vs 0.06 sys-s). The whole regression is the
 ///   per-`(stripe, batch)` rayon dispatch, which the smaller chunk multiplies
 ///   by the stripe count.
@@ -1914,7 +1914,7 @@ fn jit_workspace_bytes(kernel: ResolvedKernel, output_count: usize) -> Result<(u
 ///
 /// Process-stable, and read through the same function by both the encoder and
 /// [`estimate_forward_memory`], so a plan and the pass it admits always agree.
-/// Parse a `WEAVER_PAR2_CREATE_KERNEL` value. Split out from the env reader
+/// Parse a `RARPAR_PAR2_CREATE_KERNEL` value. Split out from the env reader
 /// so the mapping is unit-testable without process-global state.
 fn parse_kernel_override(value: &str) -> Result<ForwardKernel> {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -1926,13 +1926,13 @@ fn parse_kernel_override(value: &str) -> Result<ForwardKernel> {
         #[cfg(target_arch = "x86_64")]
         "xor-jit-avx2" => Ok(ForwardKernel::XorJitAvx2),
         other => Err(invalid_input(format!(
-            "WEAVER_PAR2_CREATE_KERNEL={other:?} names no kernel on this \
+            "RARPAR_PAR2_CREATE_KERNEL={other:?} names no kernel on this \
              architecture; use auto, portable, simd, folded or xor-jit-avx2"
         ))),
     }
 }
 
-/// Optional create-kernel override from `WEAVER_PAR2_CREATE_KERNEL`, so a
+/// Optional create-kernel override from `RARPAR_PAR2_CREATE_KERNEL`, so a
 /// tier A/B never needs a rebuild (there is no CLI flag for the kernel).
 ///
 /// The override replaces the caller's requested kernel *before* capability
@@ -1945,7 +1945,7 @@ fn parse_kernel_override(value: &str) -> Result<ForwardKernel> {
 fn configured_kernel_override() -> Result<Option<ForwardKernel>> {
     static CONFIGURED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     CONFIGURED
-        .get_or_init(|| std::env::var("WEAVER_PAR2_CREATE_KERNEL").ok())
+        .get_or_init(|| std::env::var("RARPAR_PAR2_CREATE_KERNEL").ok())
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .map(parse_kernel_override)
@@ -1955,7 +1955,7 @@ fn configured_kernel_override() -> Result<Option<ForwardKernel>> {
 fn configured_stripe_cap_bytes() -> Option<usize> {
     static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *CONFIGURED.get_or_init(|| {
-        std::env::var("WEAVER_PAR2_CREATE_STRIPE_MIB")
+        std::env::var("RARPAR_PAR2_CREATE_STRIPE_MIB")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&mib| mib != 0)
@@ -4444,7 +4444,7 @@ mod tests {
         let portable = KernelContract::for_kernel(ResolvedKernel::Portable);
         assert_eq!(simd.input_grouping, portable.input_grouping);
         assert!((1..=MAX_INPUT_GROUPING).contains(&simd.input_grouping));
-        if std::env::var_os("WEAVER_PAR2_CREATE_GROUPING").is_none() {
+        if std::env::var_os("RARPAR_PAR2_CREATE_GROUPING").is_none() {
             #[cfg(target_arch = "aarch64")]
             assert_eq!(simd.input_grouping, CLMUL_INPUT_GROUPING);
             #[cfg(not(target_arch = "aarch64"))]
@@ -4700,7 +4700,7 @@ mod tests {
 
         // Groupings that are and are not multiples of the interleave: twelve
         // inputs eight-wide is a group of eight and a group of four, which is
-        // the `WEAVER_PAR2_CREATE_GROUPING=12` pin's shape and the only one
+        // the `RARPAR_PAR2_CREATE_GROUPING=12` pin's shape and the only one
         // where a group's width differs from the nominal interleave.
         for grouping in [12usize, 16, MAX_INPUT_GROUPING] {
             let portable = KernelContract {

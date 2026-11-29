@@ -8,8 +8,10 @@ and no `par2` program needed.
 
 ```toml
 [dependencies]
-par2-rs = "0.12"
+par2-rs = "0.14"
 ```
+
+Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `VerifyOptions::fast_verify` to false for whole-file MD5 verification.
 
 ## Usage
 
@@ -83,7 +85,7 @@ default backend is fast assembly:
   the results are the same.
 
 ```toml
-par2-rs = { version = "0.11", default-features = false, features = ["crypto-rust"] }
+par2-rs = { version = "0.14", default-features = false, features = ["crypto-rust"] }
 ```
 
 Strict single-read verification interleaves the independent file and slice

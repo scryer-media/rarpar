@@ -184,7 +184,7 @@ impl FileAccess for MemoryFileAccess {
 /// Status of a single file after verification.
 #[derive(Debug, Clone)]
 pub enum FileStatus {
-    /// File is complete: full MD5 matches.
+    /// File matches the selected verification checks.
     Complete,
     /// File is damaged: N slices are bad.
     Damaged(u32),
@@ -1321,14 +1321,8 @@ pub struct VerifyOptions {
     /// An entry that proves nothing (all `false`) is treated as absent, so an
     /// empty or all-`false` map leaves verification byte-for-byte what it was.
     pub proven_slices: HashMap<FileId, Vec<bool>>,
-    /// Opt-in fast-verify mode (default `false`). When enabled, an intact
-    /// candidate file whose on-disk length already matches the description is
-    /// proven complete from its per-slice IFSC checksums (CRC32 + MD5, tail
-    /// slice zero-padded) scanned span-parallel at read speed, skipping the
-    /// inherently serial full-file MD5. Off by default, in which case
-    /// verification is byte-identical to the strict full-MD5 pipeline. The
-    /// `WEAVER_PAR2_FAST_VERIFY` environment variable overrides this per verify
-    /// call, taking precedence over whatever is set here.
+    /// Verify matching-length files against complete IFSC slice checksums by default.
+    /// Set to false to also require the file description's prefix and whole-file MD5.
     pub fast_verify: bool,
     /// Read a damaged file once on the strict path (default `true`).
     ///
@@ -1350,7 +1344,7 @@ impl Default for VerifyOptions {
             cancel: None,
             progress: None,
             proven_slices: HashMap::new(),
-            fast_verify: false,
+            fast_verify: true,
             single_read: true,
         }
     }
@@ -1394,29 +1388,6 @@ fn proven_slices_for_file<'a>(
     let desc = par2.file_description(file_id)?;
     let slice_count = bounded_slice_count(par2, desc.length)?;
     options.proven_slices_for(file_id, slice_count)
-}
-
-/// Resolve whether the fast-verify path runs for this call. Precedence: the
-/// `WEAVER_PAR2_FAST_VERIFY` environment variable wins — `"1"` forces the fast
-/// path on, `"0"` forces it off — and any other or absent value falls back to
-/// the caller's `flag`. Read once per verify call so a single process can flip
-/// the behavior via the environment without recompiling.
-fn fast_verify_enabled(flag: bool) -> bool {
-    resolve_fast_verify(
-        std::env::var("WEAVER_PAR2_FAST_VERIFY").ok().as_deref(),
-        flag,
-    )
-}
-
-/// Pure precedence rule behind [`fast_verify_enabled`], split out so the
-/// override semantics can be unit-tested without mutating process environment
-/// state shared by concurrently running tests.
-fn resolve_fast_verify(env_value: Option<&str>, flag: bool) -> bool {
-    match env_value {
-        Some("1") => true,
-        Some("0") => false,
-        _ => flag,
-    }
 }
 
 /// Verify all files in a PAR2 set.
@@ -1465,13 +1436,10 @@ pub fn verify_selected_file_ids_parallel(
 /// (cancellation and progress are not surfaced here, as documented on the base
 /// function). Per-slice evidence is applied first and reads only the slices it
 /// does not already prove; it subsumes the fast arm for the files it covers,
-/// because both prove completeness from the same IFSC entries. When
-/// fast verify resolves on (via the flag or `WEAVER_PAR2_FAST_VERIFY`), each
+/// because both prove completeness from the same IFSC entries. By default each
 /// eligible file is proven complete from its IFSC slice checksums instead of a
-/// full-file MD5 — span-parallel for a lone file and file-parallel otherwise,
-/// the same single-axis rule as the post-repair readback. Ineligible files
-/// fall back to the serial pipeline. With fast verify off this is
-/// byte-identical to [`verify_selected_file_ids_parallel`].
+/// full-file MD5 — span-parallel for a lone or dominant file and file-parallel for peers. Ineligible files
+/// fall back to the serial pipeline. Strict mode checks the file description hashes.
 pub fn verify_selected_file_ids_parallel_with_options(
     par2: &Par2FileSet,
     access: &(dyn FileAccess + Sync),
@@ -1479,51 +1447,62 @@ pub fn verify_selected_file_ids_parallel_with_options(
     options: &VerifyOptions,
 ) -> VerificationResult {
     use rayon::prelude::*;
-    let fast_verify = fast_verify_enabled(options.fast_verify);
-    // Parallelism runs on exactly one axis: span-parallel for a lone file,
-    // else file-parallel with each file's spans serial (mirrors
-    // `verify_repaired_file_ids_parallel`).
-    let span_parallel = file_ids.len() == 1;
-    let partials: Vec<VerificationResult> = file_ids
-        .par_iter()
-        .map(|file_id| {
-            // Per-slice evidence first: it subsumes the fast arm (both prove
-            // from the same IFSC entries) and reads strictly less.
-            if let Some(proven) = proven_slices_for_file(par2, options, file_id)
-                && let Some(file) = verify_file_sliced_with_evidence(
-                    par2,
-                    access,
-                    file_id,
-                    span_parallel,
-                    Some(proven),
-                )
-            {
-                return single_file_result(par2, file);
-            }
-            if fast_verify
-                && let Some(file) = verify_file_sliced(par2, access, file_id, span_parallel)
-            {
-                return single_file_result(par2, file);
-            }
-            // A lone file has no other rayon axis in flight, so the strict
-            // pipeline's damaged branch may fan out across this file's spans.
-            // Otherwise identical to the `verify_selected_file_ids` call this
-            // replaced, `fast_verify` included — an eligible file was already
-            // handled above, and an ineligible one reaches the same branch
-            // either way.
-            verify_selected_file_ids_resolved(
-                par2,
-                access,
-                span_parallel.then_some(access),
-                std::slice::from_ref(file_id),
-                &VerifyOptions {
-                    single_read: options.single_read,
-                    ..VerifyOptions::default()
-                },
-                fast_verify,
-            )
+    let fast_verify = options.fast_verify;
+    // When one file accounts for most of the data, verify it across spans
+    // outside the file-parallel loop. This also covers a large survivor
+    // alongside a smaller missing volume without nesting Rayon iterators.
+    let dominant = if fast_verify && file_ids.len() > 1 {
+        let sizes = file_ids
+            .iter()
+            .map(|id| par2.file_description(id).map_or(0, |desc| desc.length));
+        let total: u128 = sizes.clone().map(u128::from).sum();
+        sizes.enumerate().find_map(|(index, bytes)| {
+            (bytes > VERIFY_SPAN_TARGET_BYTES as u64 && u128::from(bytes) * 2 > total)
+                .then_some(index)
         })
+    } else {
+        None
+    };
+    let verify = |file_id: &FileId, span_parallel: bool| {
+        // Per-slice evidence first: it subsumes the fast arm (both prove
+        // from the same IFSC entries) and reads strictly less.
+        if let Some(proven) = proven_slices_for_file(par2, options, file_id)
+            && let Some(file) =
+                verify_file_sliced_with_evidence(par2, access, file_id, span_parallel, Some(proven))
+        {
+            return single_file_result(par2, file);
+        }
+        if fast_verify && let Some(file) = verify_file_sliced(par2, access, file_id, span_parallel)
+        {
+            return single_file_result(par2, file);
+        }
+        // A lone file has no other rayon axis in flight, so the strict
+        // pipeline's damaged branch may fan out across this file's spans.
+        // Otherwise identical to the `verify_selected_file_ids` call this
+        // replaced, `fast_verify` included — an eligible file was already
+        // handled above, and an ineligible one reaches the same branch
+        // either way.
+        verify_selected_file_ids_resolved(
+            par2,
+            access,
+            span_parallel.then_some(access),
+            std::slice::from_ref(file_id),
+            &VerifyOptions {
+                single_read: options.single_read,
+                ..VerifyOptions::default()
+            },
+            fast_verify,
+        )
+    };
+    let mut partials: Vec<_> = file_ids
+        .par_iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != dominant)
+        .map(|(_, id)| verify(id, file_ids.len() == 1))
         .collect();
+    if let Some(index) = dominant {
+        partials.insert(index, verify(&file_ids[index], true));
+    }
     combine_partial_results(par2, partials)
 }
 
@@ -1609,7 +1588,7 @@ enum SlicedVerifyWork {
 /// ineligible for slice-proof verification: no file description, no or
 /// incomplete IFSC checksums (the count must equal the expected slice count),
 /// zero length or slice size, or an on-disk length that does not match the
-/// description. These are exactly the preconditions the opt-in fast-verify
+/// description. These are exactly the preconditions the fast-verify
 /// path and the post-repair readback share; an ineligible file falls back to
 /// the serial full-hash pipeline.
 ///
@@ -1812,7 +1791,7 @@ fn check_slice_indices(
 
 /// Verify one `(start, count)` slice span against its IFSC checksums (CRC32 +
 /// MD5, tail slice zero-padded to `slice_size`). Returns one bool per slice in
-/// the span; a read error or short read fails the whole span. Shared verbatim
+/// the span. A failed span read is retried by slice. Shared verbatim
 /// by the serial and span-parallel drivers.
 ///
 /// The span is read into the caller's `scratch` buffer (grown once, reused
@@ -1844,12 +1823,11 @@ fn check_slice_span(
     if scratch.len() < want_len {
         scratch.resize(want_len, 0);
     }
-    let Ok(read) = read_file_slice_into(file_id, offset, want, access, &mut scratch[..want_len])
-    else {
-        return vec![false; count];
-    };
-    if read != want_len {
-        return vec![false; count];
+    if !matches!(read_file_slice_into(file_id, offset, want, access, &mut scratch[..want_len]), Ok(n) if n == want_len)
+    {
+        // A bad sector or a short file can affect just one slice in the span.
+        let indices: Vec<_> = (start..start + count).collect();
+        return check_slice_indices(access, file_id, checksums, plan, &indices, &mut Vec::new());
     }
     let data = &scratch[..want_len];
 
@@ -1951,20 +1929,8 @@ fn single_file_result(par2: &Par2FileSet, file: FileVerification) -> Verificatio
 /// files (see [`sliced_verify_plan`]); the caller falls back to the serial
 /// full-hash pipeline.
 ///
-/// Why slice proof + length is sound (and why strict full-MD5 stays the
-/// default): the per-slice IFSC checksums are the very CRC32 + MD5 pairs that
-/// gate block reuse during scanning, and together they cover every byte of the
-/// file (the final slice is zero-padded to `slice_size`). With the on-disk
-/// length equal to the description length, a file whose every slice matches
-/// CRC32 **and** MD5 can only diverge from the whole-file MD5 if some slice
-/// suffered a simultaneous MD5 **and** CRC32 collision. The threat model here
-/// is random media damage / bit rot, against which per-slice MD5+CRC32 is as
-/// decisive as a whole-file MD5 — so fast verify trades the inherently serial
-/// full-file MD5 (~0.8 GB/s wall on fast disks) for the same slice checks run
-/// at read speed. It stays **opt-in**: identity establishment and the
-/// misplaced/renamed-file scanner keep the stricter whole-file rule, which
-/// exists to *establish* a found file's identity, not to re-check the content
-/// of a file already matched by length.
+/// Matching-length files with complete IFSC data can be checked one slice at a time.
+/// Strict verification additionally checks the file description's MD5 hashes.
 fn verify_file_sliced(
     par2: &Par2FileSet,
     access: &(dyn FileAccess + Sync),
@@ -2234,17 +2200,10 @@ pub fn verify_selected_file_ids_with_options(
     file_ids: &[FileId],
     options: &VerifyOptions,
 ) -> VerificationResult {
-    // Resolved once per call: env override wins, otherwise the option flag.
-    let fast_verify = fast_verify_enabled(options.fast_verify);
+    let fast_verify = options.fast_verify;
     verify_selected_file_ids_resolved(par2, access, None, file_ids, options, fast_verify)
 }
 
-/// [`verify_selected_file_ids_with_options`] with `fast_verify` already
-/// resolved. Split out (like [`resolve_fast_verify`]) so tests that assert
-/// a specific pipeline's I/O discipline can pin the mode instead of
-/// inheriting an ambient `WEAVER_PAR2_FAST_VERIFY` from the test
-/// environment.
-///
 /// `span_access` is the same object as `access`, supplied only by a caller
 /// that has established there is no other rayon axis in flight (a lone file).
 /// It lets the damaged branch's slice scan fan out across spans instead of
@@ -2312,9 +2271,10 @@ fn verify_selected_file_ids_resolved(
         };
 
         // Empty file: PAR2 spec says 0-length files have 0 slices.
-        // Just verify the file exists and has the expected length.
         if desc.length == 0 {
-            let status = if actual_len == 0 {
+            let hash_matches = fast_verify
+                || (desc.hash_16k == desc.hash_full && desc.hash_full == checksum::md5(&[]));
+            let status = if actual_len == 0 && hash_matches {
                 FileStatus::Complete
             } else {
                 FileStatus::Damaged(0)
@@ -2431,18 +2391,8 @@ fn verify_selected_file_ids_resolved(
             continue;
         }
 
-        // Fast-verify (opt-in): the on-disk length already matches the
-        // description here, so prove completeness from the per-slice IFSC
-        // checksums scanned at read speed instead of the inherently serial
-        // full-file MD5. All slices valid -> Complete; any slice invalid ->
-        // Damaged with the same per-slice vector the strict path yields, so no
-        // full-MD5 fallback adds information (see `verify_file_sliced` for why
-        // slice proof + length is sound and why strict stays the default). The
-        // 16k quick check is intentionally skipped: the slice scan already
-        // covers the file's first bytes. Ineligible files (e.g. an IFSC count
-        // mismatch) return `None` and fall through to the strict pipeline
-        // below. This loop can run inside a file-parallel `par_iter`, so it
-        // uses the span-serial driver to avoid nesting a second rayon axis.
+        // The serial entry point can run within file-parallel verification.
+        // Read its spans on the current worker and fall back when IFSC is incomplete.
         if fast_verify && let Some(fast) = verify_file_sliced_serial(par2, access, file_id) {
             total_missing_blocks = total_missing_blocks.saturating_add(fast.missing_slice_count);
             files.push(fast);
@@ -3370,10 +3320,7 @@ mod tests {
             open_calls: open_calls.clone(),
         };
 
-        // Pinned strict: the single-sequential-pass discipline is a property
-        // of the strict pipeline, and must not depend on an ambient
-        // WEAVER_PAR2_FAST_VERIFY in the test environment (fast verify reads
-        // spans via `read_file_range_into`, which this mock forbids).
+        // The strict path reads the file sequentially.
         let verification = verify_selected_file_ids_resolved(
             &set,
             &access,
@@ -3431,9 +3378,7 @@ mod tests {
             files: access.files,
         };
 
-        // Pinned strict: this asserts the strict pipeline's quick-check
-        // scratch reuse (see the sequential-pass test above for why pinning
-        // beats inheriting ambient WEAVER_PAR2_FAST_VERIFY).
+        // Exercise scratch reuse in the strict verifier.
         let verification = verify_selected_file_ids_resolved(
             &set,
             &access,
@@ -3672,7 +3617,10 @@ mod tests {
     }
 
     fn strict_opts() -> VerifyOptions {
-        VerifyOptions::default()
+        VerifyOptions {
+            fast_verify: false,
+            ..Default::default()
+        }
     }
 
     fn fast_opts() -> VerifyOptions {
@@ -3680,18 +3628,6 @@ mod tests {
             fast_verify: true,
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn resolve_fast_verify_precedence() {
-        // Env override wins over the flag: "1" forces on, "0" forces off.
-        assert!(resolve_fast_verify(Some("1"), false));
-        assert!(!resolve_fast_verify(Some("0"), true));
-        // Absent or unrecognized env falls back to the flag.
-        assert!(resolve_fast_verify(None, true));
-        assert!(!resolve_fast_verify(None, false));
-        assert!(resolve_fast_verify(Some("yes"), true));
-        assert!(!resolve_fast_verify(Some(""), false));
     }
 
     #[test]
@@ -3719,8 +3655,7 @@ mod tests {
     fn fast_verify_uses_only_non_allocating_reads() {
         // The span reader must go through `read_file_slice_into` (looping
         // `read_file_range_into` on a reused scratch buffer), never the
-        // allocating `read_file_range` this mock forbids. Pinned fast so an
-        // ambient WEAVER_PAR2_FAST_VERIFY=0 cannot skip the path under test.
+        // allocating `read_file_range` this mock forbids.
         // 17 full slices + a 460-byte tail exercises several SIMD MD5 lane
         // batches within one span plus the padded-tail lane.
         let file_data = (0..(QUICK_CHECK_16K_BYTES + 1500))
@@ -3840,19 +3775,14 @@ mod tests {
         corrupted[0] ^= 0xFF;
         access.add_file(file_ids[1], corrupted);
 
-        let off = verify_selected_file_ids_with_options(
-            &set,
-            &access,
-            &file_ids,
-            &VerifyOptions::default(),
-        );
+        let off = verify_selected_file_ids_with_options(&set, &access, &file_ids, &strict_opts());
         assert!(matches!(off.files[0].status, FileStatus::Complete));
         assert!(matches!(off.files[1].status, FileStatus::Damaged(1)));
         assert_eq!(off.total_missing_blocks, 1);
 
-        // Flag-off must equal the dedicated strict entry point byte for byte.
-        let strict = verify_selected_file_ids(&set, &access, &file_ids);
-        assert_eq!(format!("{off:?}"), format!("{strict:?}"));
+        // Both modes agree on ordinary damage when the metadata is consistent.
+        let default = verify_selected_file_ids(&set, &access, &file_ids);
+        assert_eq!(format!("{off:?}"), format!("{default:?}"));
     }
 
     #[test]
@@ -3874,7 +3804,12 @@ mod tests {
         access.add_file(file_ids[2], truncated[..2500].to_vec());
 
         // Multi-file: file-parallel, each file's spans serial.
-        let strict = verify_selected_file_ids_parallel(&set, &access, &file_ids);
+        let strict = verify_selected_file_ids_parallel_with_options(
+            &set,
+            &access,
+            &file_ids,
+            &strict_opts(),
+        );
         let fast =
             verify_selected_file_ids_parallel_with_options(&set, &access, &file_ids, &fast_opts());
         assert!(fast.total_missing_blocks > 0, "fixture must have damage");
@@ -3886,8 +3821,12 @@ mod tests {
 
         // Single file: exercises the span-parallel fast path.
         for id in &file_ids {
-            let strict_one =
-                verify_selected_file_ids_parallel(&set, &access, std::slice::from_ref(id));
+            let strict_one = verify_selected_file_ids_parallel_with_options(
+                &set,
+                &access,
+                std::slice::from_ref(id),
+                &strict_opts(),
+            );
             let fast_one = verify_selected_file_ids_parallel_with_options(
                 &set,
                 &access,
@@ -4606,7 +4545,7 @@ mod tests {
     fn two_pass_opts() -> VerifyOptions {
         VerifyOptions {
             single_read: false,
-            ..Default::default()
+            ..strict_opts()
         }
     }
 

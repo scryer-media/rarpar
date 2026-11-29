@@ -370,6 +370,7 @@ fn restore_recovery_volumes(set: &RarSet) -> Result<RarSet, CompatFailure> {
             max_files: 20_000,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         },
     )
@@ -687,6 +688,7 @@ fn resolve_sets(specs: &[PathBuf]) -> Result<Vec<RarSet>, CompatFailure> {
         max_files: 20_000,
         par3_memory_mib: 256,
         par3_workers: None,
+        defer_recovery: false,
         par3_max_lost_blocks: 4096,
     };
     for path in paths {

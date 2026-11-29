@@ -133,7 +133,7 @@ mod imp {
             ] {
                 notes.push(format!("{name} {present}"));
             }
-            // `WEAVER_SVE2=0` pins NEON on an SVE2 host.
+            // `RARPAR_SVE2=0` pins NEON on an SVE2 host.
             notes.push(format!(
                 "sve2 kernels {}",
                 reedsolomon_rs::gf_simd::uses_sve2()
@@ -141,8 +141,8 @@ mod imp {
             // The CLMUL grouped-input gate is crate-private; its only input
             // besides the batch width is this override.
             notes.push(format!(
-                "WEAVER_GF16_CLMUL_BATCH {}",
-                std::env::var("WEAVER_GF16_CLMUL_BATCH").unwrap_or_else(|_| "unset".into())
+                "RARPAR_GF16_CLMUL_BATCH {}",
+                std::env::var("RARPAR_GF16_CLMUL_BATCH").unwrap_or_else(|_| "unset".into())
             ));
         }
         #[cfg(target_arch = "x86_64")]

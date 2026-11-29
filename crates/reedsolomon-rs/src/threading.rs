@@ -69,7 +69,7 @@ pub fn parallel_enabled() -> bool {
 /// `rayon::current_num_threads() > 1` guard would stay false, which would make
 /// the threads target indistinguishable from plain wasip1. `threads` is
 /// therefore supplied by the caller (from the embedder-provided width, e.g.
-/// `WEAVER_PAR2_CREATE_THREADS`).
+/// `RARPAR_PAR2_CREATE_THREADS`).
 ///
 /// Safe to call repeatedly and from anywhere: it runs at most once, and a
 /// failure — which is what `build_global` returns when a pool already exists,

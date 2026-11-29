@@ -1078,6 +1078,64 @@ fn avx2_available() -> bool {
     *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
 }
 
+// Four independent chains let LLVM schedule the scalar and vector operations
+// for Apple Silicon. Use the existing lane plans for final MD5 padding.
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+fn apple_uniform_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) -> bool {
+    let [a, b, c, d] = plans else { return false };
+    let lanes = [a, b, c, d];
+    let body = a.tail_start;
+    if body == 0
+        || lanes.iter().any(|p| {
+            p.tail_start != body || p.data_full_blocks < body || p.total_blocks != a.total_blocks
+        })
+    {
+        return false;
+    }
+
+    macro_rules! lane_op {
+        (splat, $k:expr) => {
+            [$k; 4]
+        };
+        (splat_i, $k:expr) => {
+            [$k; 4]
+        };
+        (add, $x:expr, $y:expr) => {
+            std::array::from_fn::<u32, 4, _>(|i| scalar_op!(add, $x[i], $y[i]))
+        };
+        (rotl, $x:expr, $s:literal, $rs:literal) => {
+            std::array::from_fn::<u32, 4, _>(|i| scalar_op!(rotl, $x[i], $s, $rs))
+        };
+        ($round:ident, $a:expr, $b:expr, $c:expr, $d:expr) => {
+            std::array::from_fn::<u32, 4, _>(|i| scalar_op!($round, $a[i], $b[i], $c[i], $d[i]))
+        };
+    }
+
+    let mut state = [[MD5_A0; 4], [MD5_B0; 4], [MD5_C0; 4], [MD5_D0; 4]];
+    for (sources, count) in [
+        (lanes.map(|p| p.data), body),
+        (lanes.map(|p| p.tail.as_slice()), a.total_blocks - body),
+    ] {
+        for index in 0..count as usize {
+            let blocks = sources.map(|source| &source[index * BLOCK..][..BLOCK]);
+            let words: [[u32; 4]; 16] = std::array::from_fn(|j| {
+                blocks.map(|block| u32::from_le_bytes(block[4 * j..4 * j + 4].try_into().unwrap()))
+            });
+            let [mut a, mut b, mut c, mut d] = state;
+            md5_block_rounds!(lane_op, a, b, c, d, words);
+            for (prev, next) in state.iter_mut().zip([a, b, c, d]) {
+                *prev = lane_op!(add, prev, next);
+            }
+        }
+    }
+    for (lane, digest) in out.iter_mut().take(4).enumerate() {
+        for (chunk, word) in digest.chunks_exact_mut(4).zip(&state) {
+            chunk.copy_from_slice(&word[lane].to_le_bytes());
+        }
+    }
+    true
+}
+
 /// Hash one batch of at most [`max_lanes`] messages.
 fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
     #[cfg(all(
@@ -1113,6 +1171,10 @@ fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
+        #[cfg(target_vendor = "apple")]
+        if apple_uniform_batch(plans, out) {
+            return;
+        }
         unsafe { md5_multi_neon(plans, out) };
         return;
     }

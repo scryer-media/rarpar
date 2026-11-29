@@ -896,10 +896,10 @@ jobs:
 
           {
             echo "UNRAR_BIN=$unrar_bin"
-            # WEAVER_REQUIRE_UNRAR_ORACLE must be set wherever UNRAR_BIN is, so
+            # RARPAR_REQUIRE_UNRAR_ORACLE must be set wherever UNRAR_BIN is, so
             # that a missing binary fails the job instead of silently skipping
             # every oracle comparison.
-            echo "WEAVER_REQUIRE_UNRAR_ORACLE=1"
+            echo "RARPAR_REQUIRE_UNRAR_ORACLE=1"
           } >> "$GITHUB_ENV"
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11

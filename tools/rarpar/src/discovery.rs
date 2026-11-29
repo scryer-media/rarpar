@@ -21,6 +21,7 @@ const RAR14_SIGNATURE: &[u8] = &[0x52, 0x45, 0x7E, 0x5E];
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryOptions {
+    pub defer_recovery: bool,
     pub working_dir: Option<PathBuf>,
     pub recursive: bool,
     pub max_depth: usize,
@@ -33,6 +34,7 @@ pub struct DiscoveryOptions {
 impl DiscoveryOptions {
     pub fn from_cli(cli: &Cli) -> Self {
         Self {
+            defer_recovery: false,
             recursive: !cli.no_recursive,
             working_dir: cli.working_dir.clone(),
             max_depth: cli.max_depth,
@@ -434,7 +436,7 @@ fn discover_with(
                 .push("no authenticated PAR3 packets found".into());
         }
     }
-    let par2_sets = build_par2_sets(&files, reuse);
+    let par2_sets = build_par2_sets(&files, reuse, options.defer_recovery);
     let rar_sets = build_rar_sets(&files);
     let sets = summarize_sets(&rar_sets, &par2_sets);
     let mut planned_actions: Vec<_> = par3_sets.iter().filter(|set| selected_par3_set(set, &roots)).map(|set| PlannedAction { set_id: set.id.clone(), action: "par3_verify_repair".into(), reason: "verify protected data and repair with authenticated PAR3 recovery before extraction".into() }).collect();
@@ -896,7 +898,11 @@ fn collect_path(
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.is_file() {
         *scan_count += 1;
-        files.push(reuse.file(path).unwrap_or_else(|| classify_path(path)));
+        files.push(
+            reuse
+                .file(path)
+                .unwrap_or_else(|| classify_with_recovery_policy(path, options.defer_recovery)),
+        );
         return Ok(());
     }
 
@@ -929,11 +935,9 @@ fn collect_path(
                     options.max_files
                 )));
             }
-            files.push(
-                reuse
-                    .file(&entry_path)
-                    .unwrap_or_else(|| classify_path(&entry_path)),
-            );
+            files.push(reuse.file(&entry_path).unwrap_or_else(|| {
+                classify_with_recovery_policy(&entry_path, options.defer_recovery)
+            }));
         } else if options.recursive && file_type.is_dir() {
             collect_path(
                 &entry_path,
@@ -1035,6 +1039,10 @@ fn listed_entries(
 }
 
 fn classify_path(path: &Path) -> DiscoveredFile {
+    classify_with_recovery_policy(path, false)
+}
+
+fn classify_with_recovery_policy(path: &Path, defer_recovery: bool) -> DiscoveredFile {
     let mut diagnostics = Vec::new();
     let prefix = read_prefix(path, 16).unwrap_or_default();
 
@@ -1049,8 +1057,13 @@ fn classify_path(path: &Path) -> DiscoveredFile {
     }
 
     if looks_like_par2(path, &prefix) {
-        let (scanned, settled) =
-            settled_scan(path, || par2_rs::scan_packets_from_path_with_set_ids(path));
+        let (scanned, settled) = settled_scan(path, || {
+            if defer_recovery {
+                par2_rs::packet::scan_metadata_from_path(path)
+            } else {
+                par2_rs::scan_packets_from_path_with_set_ids(path)
+            }
+        });
         match scanned {
             Ok(packets) if !packets.is_empty() => {
                 let set_id = packets
@@ -1061,6 +1074,27 @@ fn classify_path(path: &Path) -> DiscoveredFile {
                     kind: DiscoveredKind::Par2(Par2FileInfo {
                         recovery_set_id: set_id,
                         packet_count: packets.len(),
+                    }),
+                    set_hint: set_hint(path),
+                    diagnostics,
+                    settled,
+                };
+            }
+            Ok(_)
+                if defer_recovery
+                    && let Ok(header) = read_prefix(path, 64)
+                    && let Ok(header) = par2_rs::packet::PacketHeader::parse(&header, 0)
+                    && header.packet_type == par2_rs::packet::PacketType::RecoverySlice
+                    && header.length >= 68
+                    && path.metadata().is_ok_and(|m| header.length <= m.len()) =>
+            {
+                // A parity-only volume has no authenticated metadata. Its header
+                // groups it for a later full scan, and contributes no usable blocks.
+                return DiscoveredFile {
+                    path: path.to_path_buf(),
+                    kind: DiscoveredKind::Par2(Par2FileInfo {
+                        recovery_set_id: Some(header.recovery_set_id.to_string()),
+                        packet_count: 0,
                     }),
                     set_hint: set_hint(path),
                     diagnostics,
@@ -1153,7 +1187,11 @@ fn classify_path(path: &Path) -> DiscoveredFile {
     }
 }
 
-fn build_par2_sets(files: &[DiscoveredFile], reuse: &Par2Reuse) -> Vec<Par2Set> {
+fn build_par2_sets(
+    files: &[DiscoveredFile],
+    reuse: &Par2Reuse,
+    defer_recovery: bool,
+) -> Vec<Par2Set> {
     let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for file in files {
         let DiscoveredKind::Par2(info) = &file.kind else {
@@ -1181,8 +1219,9 @@ fn build_par2_sets(files: &[DiscoveredFile], reuse: &Par2Reuse) -> Vec<Par2Set> 
                     loaded: previous.loaded.clone(),
                 };
             }
-            let (set, settled) =
-                settled_scan_all(&paths, || par2_rs::Par2FileSet::from_paths(&paths).ok());
+            let (set, settled) = settled_scan_all(&paths, || {
+                crate::par2::scan_paths(&paths, !defer_recovery).ok()
+            });
             let protected_files = set
                 .as_ref()
                 .map(|set| {
@@ -1691,6 +1730,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         };
         let family = |first: &str, label: &str| {
@@ -1732,6 +1772,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         };
         let takes_the_rev = |first: &str, label: &str| {
@@ -1770,6 +1811,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         };
         let names = |files: &[DiscoveredFile]| {
@@ -2166,6 +2208,7 @@ mod tests {
                 working_dir: None,
                 par3_memory_mib: 256,
                 par3_workers: None,
+                defer_recovery: false,
                 par3_max_lost_blocks: 4096,
             },
         )
@@ -2212,6 +2255,7 @@ mod tests {
                 working_dir: None,
                 par3_memory_mib: 256,
                 par3_workers: None,
+                defer_recovery: false,
                 par3_max_lost_blocks: 4096,
             },
         )
@@ -2272,6 +2316,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         }
     }
@@ -2371,6 +2416,7 @@ mod tests {
             working_dir: None,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         }
     }

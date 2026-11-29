@@ -59,7 +59,7 @@ pub enum LinearKernel {
 /// Whether the AVX2 kernels of [`LinearMap8`] and [`LinearMap16`] take their
 /// GFNI form: one `gf2p8affineqb` per 8×8 bit block of the map replaces the
 /// nibble split, the byte shuffles and the XORs that merge them. Setting
-/// `WEAVER_LINEAR_GFNI=0` pins the shuffle form so a GFNI host can A/B the two
+/// `RARPAR_LINEAR_GFNI=0` pins the shuffle form so a GFNI host can A/B the two
 /// without a rebuild. The variable is read once and cached; it never enables
 /// a kernel whose features are absent.
 pub fn linear_uses_gfni() -> bool {
@@ -67,7 +67,7 @@ pub fn linear_uses_gfni() -> bool {
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *ENABLED.get_or_init(|| {
-            !std::env::var_os("WEAVER_LINEAR_GFNI").is_some_and(|v| v == "0")
+            !std::env::var_os("RARPAR_LINEAR_GFNI").is_some_and(|v| v == "0")
                 && is_x86_feature_detected!("gfni")
                 && is_x86_feature_detected!("avx2")
         });
@@ -110,7 +110,7 @@ pub fn linear_uses_wasm_simd128() -> bool {
 /// Whether the aarch64 kernels take their SVE2 form: the GF(2^8) and
 /// GF(2^16) region and grouped-input kernels and the [`LinearMap8`] and
 /// [`LinearMap16`] maps run as vector-length-agnostic SVE2 loops instead of
-/// NEON. Setting `WEAVER_SVE2=0` pins NEON so an SVE2 host can A/B the two
+/// NEON. Setting `RARPAR_SVE2=0` pins NEON so an SVE2 host can A/B the two
 /// without a rebuild. The variable is read once and cached; it never enables
 /// a kernel whose features are absent. Always false off aarch64.
 pub fn uses_sve2() -> bool {
@@ -125,7 +125,7 @@ pub fn uses_sve2() -> bool {
 /// hosts without the GFNI form ([`linear_uses_gfni`]) take them: AVX512BW
 /// without GFNI, such as Skylake-SP. The affine form stays at 256 bits,
 /// where 512 measured a wash on Zen 4 and 2-4% slower end to end on
-/// Sapphire Rapids. Setting `WEAVER_LINEAR_AVX512=0` pins the 256-bit
+/// Sapphire Rapids. Setting `RARPAR_LINEAR_AVX512=0` pins the 256-bit
 /// kernels so an AVX-512 host can A/B the two without a rebuild. The
 /// variable is read once and cached; it never enables a kernel whose
 /// features are absent.
@@ -134,7 +134,7 @@ pub fn linear_uses_avx512() -> bool {
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *ENABLED.get_or_init(|| {
-            !std::env::var_os("WEAVER_LINEAR_AVX512").is_some_and(|v| v == "0")
+            !std::env::var_os("RARPAR_LINEAR_AVX512").is_some_and(|v| v == "0")
                 && !linear_uses_gfni()
                 && is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("avx512bw")
@@ -2768,7 +2768,7 @@ pub fn altmap_supported() -> bool {
 /// form rather than the 128-bit SSSE3 form. Only meaningful when
 /// [`altmap_supported`] is true.
 ///
-/// `WEAVER_GF16_ALTMAP_SSE=1` forces the 128-bit form on an AVX2 host so the
+/// `RARPAR_GF16_ALTMAP_SSE=1` forces the 128-bit form on an AVX2 host so the
 /// SSSE3 tier can be exercised and A/B'd without no-AVX hardware. The variable
 /// is read once and cached; it never *enables* a kernel whose features are
 /// absent.
@@ -2777,7 +2777,7 @@ pub fn altmap_uses_avx2() -> bool {
     {
         static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *AVX2.get_or_init(|| {
-            if std::env::var_os("WEAVER_GF16_ALTMAP_SSE").is_some_and(|v| v == "1")
+            if std::env::var_os("RARPAR_GF16_ALTMAP_SSE").is_some_and(|v| v == "1")
                 && is_x86_feature_detected!("ssse3")
             {
                 return false;
@@ -2814,13 +2814,13 @@ pub fn folded_uses_gfni() -> bool {
 }
 
 /// Whether the fused two-group 512-bit folded kernel can run. Setting
-/// `WEAVER_GF16_FOLDED_AVX512=0` pins the 256-bit kernel so wide hardware can
+/// `RARPAR_GF16_FOLDED_AVX512=0` pins the 256-bit kernel so wide hardware can
 /// A/B the two widths without a rebuild.
 #[cfg(target_arch = "x86_64")]
 fn folded_avx512_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        if std::env::var_os("WEAVER_GF16_FOLDED_AVX512").is_some_and(|v| v == "0") {
+        if std::env::var_os("RARPAR_GF16_FOLDED_AVX512").is_some_and(|v| v == "0") {
             return false;
         }
         is_x86_feature_detected!("gfni")
@@ -2830,12 +2830,12 @@ fn folded_avx512_enabled() -> bool {
 }
 
 /// Whether the planar kernel prefetches each source four strips ahead of its
-/// loads. Setting `WEAVER_GF16_VBMI_PF=0` pins the plain loop so a host can
+/// loads. Setting `RARPAR_GF16_VBMI_PF=0` pins the plain loop so a host can
 /// A/B the hint without a rebuild.
 #[cfg(target_arch = "x86_64")]
 fn vbmi_prefetch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| !std::env::var_os("WEAVER_GF16_VBMI_PF").is_some_and(|v| v == "0"))
+    *ENABLED.get_or_init(|| !std::env::var_os("RARPAR_GF16_VBMI_PF").is_some_and(|v| v == "0"))
 }
 
 /// Bytes ahead of its loads the planar kernel prefetches each source: four
@@ -2852,13 +2852,13 @@ const VBMI_PREFETCH_BYTES: usize = 512;
 /// Whether the planar grouped-input GFNI kernel
 /// ([`mul_acc_input_batch_gfni_avx512vbmi_prepared`]) can run: it needs
 /// AVX512-VBMI's byte permute on top of GFNI+AVX512BW/VL. Setting
-/// `WEAVER_GF16_GFNI_VBMI=0` pins the interleaved kernel so hardware with both
+/// `RARPAR_GF16_GFNI_VBMI=0` pins the interleaved kernel so hardware with both
 /// can A/B the two loop shapes without a rebuild.
 #[cfg(target_arch = "x86_64")]
 fn gfni_vbmi_batch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        if std::env::var_os("WEAVER_GF16_GFNI_VBMI").is_some_and(|v| v == "0") {
+        if std::env::var_os("RARPAR_GF16_GFNI_VBMI").is_some_and(|v| v == "0") {
             return false;
         }
         is_x86_feature_detected!("gfni")
@@ -2869,7 +2869,7 @@ fn gfni_vbmi_batch_enabled() -> bool {
 }
 
 /// Whether the 512-bit shuffle2x kernel can run. Setting
-/// `WEAVER_GF16_SHUFFLE2X_AVX512=0` pins the 256-bit kernel so wide hardware
+/// `RARPAR_GF16_SHUFFLE2X_AVX512=0` pins the 256-bit kernel so wide hardware
 /// can A/B the two widths without a rebuild.
 ///
 /// **Oracle alignment.** ParPar's `default_method` picks `GF16_SHUFFLE_AVX512`
@@ -2881,7 +2881,7 @@ fn gfni_vbmi_batch_enabled() -> bool {
 fn shuffle2x_avx512_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        if std::env::var_os("WEAVER_GF16_SHUFFLE2X_AVX512").is_some_and(|v| v == "0") {
+        if std::env::var_os("RARPAR_GF16_SHUFFLE2X_AVX512").is_some_and(|v| v == "0") {
             return false;
         }
         is_x86_feature_detected!("avx512f")
@@ -2892,14 +2892,14 @@ fn shuffle2x_avx512_enabled() -> bool {
 
 /// Whether the 512-bit shuffle2x path pairs adjacent groups into a single
 /// twelve-source destination pass ([`mul_acc_shuffle2x_pair_avx512`]) rather
-/// than one pass per six-source group. Setting `WEAVER_GF16_SHUFFLE2X_PAIR=0`
+/// than one pass per six-source group. Setting `RARPAR_GF16_SHUFFLE2X_PAIR=0`
 /// pins the single-group loop shape so hardware that runs this tier can A/B
 /// the two shapes — same width, same arithmetic — without a rebuild.
 #[cfg(target_arch = "x86_64")]
 fn shuffle2x_pair_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED
-        .get_or_init(|| !std::env::var_os("WEAVER_GF16_SHUFFLE2X_PAIR").is_some_and(|v| v == "0"))
+        .get_or_init(|| !std::env::var_os("RARPAR_GF16_SHUFFLE2X_PAIR").is_some_and(|v| v == "0"))
 }
 
 // ---------------------------------------------------------------------------
@@ -6921,13 +6921,13 @@ const CLMUL_SRC_GROUP: usize = 8;
 const CLMUL_SRC_GROUP_WIDE: usize = 16;
 
 /// Whether the input-batch dispatch may pick the CLMUL kernels. Setting
-/// `WEAVER_GF16_CLMUL_BATCH=0` pins the VTBL shuffle path so the two can be
+/// `RARPAR_GF16_CLMUL_BATCH=0` pins the VTBL shuffle path so the two can be
 /// A/B'd without a rebuild (same escape-hatch pattern as
-/// `WEAVER_GF16_FOLDED_AVX512`).
+/// `RARPAR_GF16_FOLDED_AVX512`).
 #[cfg(target_arch = "aarch64")]
 fn clmul_batch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("WEAVER_GF16_CLMUL_BATCH").is_none_or(|v| v != "0"))
+    *ENABLED.get_or_init(|| std::env::var_os("RARPAR_GF16_CLMUL_BATCH").is_none_or(|v| v != "0"))
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -6938,10 +6938,10 @@ fn clmul_sha3_available() -> bool {
 
 /// Whether the Apple PMULL+EOR fusion flavor may be used.
 ///
-/// `WEAVER_GF16_CLMUL_APPLE_FUSION=0` selects the non-Apple EOR3-merge flavor
+/// `RARPAR_GF16_CLMUL_APPLE_FUSION=0` selects the non-Apple EOR3-merge flavor
 /// instead — the one a Neoverse part runs — so that flavor can be disassembled
 /// and A/B'd on Apple silicon, which also has FEAT_SHA3. Same escape-hatch
-/// pattern as `WEAVER_GF16_CLMUL_BATCH`. Off Apple there is only one SHA3
+/// pattern as `RARPAR_GF16_CLMUL_BATCH`. Off Apple there is only one SHA3
 /// flavor: the constant is already `false`, the check folds away, and the
 /// environment is never read.
 #[cfg(target_arch = "aarch64")]
@@ -6951,7 +6951,7 @@ fn clmul_apple_fusion_enabled() -> bool {
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED
-        .get_or_init(|| std::env::var_os("WEAVER_GF16_CLMUL_APPLE_FUSION").is_none_or(|v| v != "0"))
+        .get_or_init(|| std::env::var_os("RARPAR_GF16_CLMUL_APPLE_FUSION").is_none_or(|v| v != "0"))
 }
 
 /// Per-source broadcast coefficients: factor split into lo/hi bytes plus the
@@ -7993,7 +7993,7 @@ unsafe fn mul_acc_multi_region_neon(factors_and_dsts: &mut [FactorDst<'_>], src:
 /// of [`crate::sve2::GF16_TABLE_BATCH`]. Zero factors are skipped; a
 /// prepared factor lends its cached tables. It runs where the dispatch would
 /// otherwise take the NEON table kernel: three sources or fewer, or every
-/// batch under `WEAVER_GF16_CLMUL_BATCH=0`. Above three sources the NEON
+/// batch under `RARPAR_GF16_CLMUL_BATCH=0`. Above three sources the NEON
 /// CLMUL kernel stays: on Neoverse V2 it beat both this kernel and an SVE2
 /// CLMUL port by 13-20%.
 ///
@@ -8156,7 +8156,7 @@ unsafe fn mul_acc_input_batch_neon_prepared(
 }
 
 /// Interleaved-layout entry for the VTBL grouped-input kernel: what the
-/// `WEAVER_GF16_CLMUL_BATCH=0` pin and batches of three or fewer live sources
+/// `RARPAR_GF16_CLMUL_BATCH=0` pin and batches of three or fewer live sources
 /// run. Its access pattern is the CLMUL one — every source plus the
 /// destination at the same block offset — so it wants the same single stream.
 ///
@@ -9356,7 +9356,7 @@ mod tests {
                         );
                     }
 
-                    // VTBL: the `WEAVER_GF16_CLMUL_BATCH=0` pin and every batch
+                    // VTBL: the `RARPAR_GF16_CLMUL_BATCH=0` pin and every batch
                     // of three or fewer live sources.
                     let mut lane_out = vec![0x3Du8; len];
                     let mut interleaved_out = vec![0x3Du8; len];
@@ -9718,7 +9718,7 @@ mod tests {
         if !altmap_uses_avx2() {
             eprintln!(
                 "SKIP folded_pair_gfni_avx512_matches_scalar: split layout pinned to the \
-                 128-bit form (WEAVER_GF16_ALTMAP_SSE=1)"
+                 128-bit form (RARPAR_GF16_ALTMAP_SSE=1)"
             );
             return;
         }

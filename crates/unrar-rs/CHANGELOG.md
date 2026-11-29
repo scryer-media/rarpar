@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.16.10
+
+- Test and benchmark environment controls now use the `RARPAR_` prefix.
+- Raise the internal reedsolomon-rs dependency floor to 0.5.0.
+
 ## 0.16.9
 
 - RAR5 BLAKE2sp verification uses 256-bit vector rotates on x86-64 with

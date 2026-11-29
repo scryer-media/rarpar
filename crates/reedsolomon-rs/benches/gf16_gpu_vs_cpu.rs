@@ -140,7 +140,7 @@ fn bench_gpu_vs_cpu(c: &mut Criterion) {
 
         // `try_new_forced` clears both auto-engage gates — the 256 MiB size gate
         // and the device-type gate that refuses CPU rasterizers — without
-        // touching WEAVER_GF16_WGPU, so the bench never perturbs the tier
+        // touching RARPAR_GF16_WGPU, so the bench never perturbs the tier
         // selection the repair path would make. Forced rather than automatic
         // because benchmarking the llvmpipe adapter the automatic path refuses
         // is the whole point: this number is what justifies the refusal.

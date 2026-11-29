@@ -123,7 +123,7 @@ func TestProbeBackupGivesEachRepairRowItsArgs(t *testing.T) {
 	neither := write("rarpar-0.6", "echo '      --verbose  Print progress'")
 	broken := write("rarpar-broken", "exit 3")
 
-	kernel := KernelVariant{Name: "gfni-off", Env: []string{"WEAVER_GF8_GFNI=0"}}
+	kernel := KernelVariant{Name: "gfni-off", Env: []string{"RARPAR_GF8_GFNI=0"}}
 	ops := []string{OpCreate, OpVerify, OpRepair}
 	probe := func(candidate string) (*runner, error) {
 		r := &runner{

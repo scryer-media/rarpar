@@ -368,7 +368,7 @@ pub(crate) fn collect_sources(
     // is the single-threaded-wasm path (no worker pool, matching the crate's
     // other guards; `wasm32-wasip1-threads` probes `true` and hashes in
     // parallel like native)
-    // and the WEAVER_PAR2_CREATE_THREADS=1 pre-banding escape hatch.
+    // and the RARPAR_PAR2_CREATE_THREADS=1 pre-banding escape hatch.
     let width = concurrent_hash_reads(active_inputs.len());
     let scanned: Vec<(CreationSource, SourceFingerprint)> =
         if reedsolomon_rs::threading::parallel_enabled() && width > 1 {

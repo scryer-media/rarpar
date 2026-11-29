@@ -17,7 +17,7 @@
 //! buffer. Readback goes through an explicit MAP_READ staging buffer — no
 //! unified-memory shortcut is assumed.
 //!
-//! Gating mirrors the Metal arm: `WEAVER_GF16_WGPU=0` disables, `=1` forces
+//! Gating mirrors the Metal arm: `RARPAR_GF16_WGPU=0` disables, `=1` forces
 //! (skips size and adapter-type policy), otherwise a session engages when the
 //! repair is large enough to amortize dispatch + PCIe transfer. The automatic
 //! path also refuses `DeviceType::Cpu` adapters because a Vulkan ICD list on a
@@ -146,7 +146,7 @@ enum WgpuGate {
 }
 
 fn wgpu_gate() -> WgpuGate {
-    match std::env::var("WEAVER_GF16_WGPU") {
+    match std::env::var("RARPAR_GF16_WGPU") {
         Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => WgpuGate::Off,
         Ok(v) if v == "1" || v.eq_ignore_ascii_case("true") => WgpuGate::Force,
         _ => WgpuGate::Auto,
@@ -291,7 +291,7 @@ fn shared_context() -> Option<&'static WgpuShared> {
 /// every host it was written for, since Apple, Adreno and Mali all report
 /// `IntegratedGpu` — while `PowerPreference::HighPerformance` already prefers a
 /// discrete GPU when the host has both. A host whose integrated GPU really is
-/// slower than its CPU tier already has the `WEAVER_GF16_WGPU=0` kill switch;
+/// slower than its CPU tier already has the `RARPAR_GF16_WGPU=0` kill switch;
 /// a second knob would be encoding a guess. If that case is ever measured on a
 /// host the automatic path can reach, the measurement should drive the policy.
 ///
@@ -329,7 +329,7 @@ pub fn auto_refused_cpu_adapter() -> bool {
             .is_some_and(|shared| !auto_engageable(shared.device_type))
 }
 
-/// True when `WEAVER_GF16_WGPU=1` demands the wgpu arm regardless of CPU
+/// True when `RARPAR_GF16_WGPU=1` demands the wgpu arm regardless of CPU
 /// fast-path availability. A bench/testing override: the caller must then
 /// shape its streaming buffers for the GPU arm (plain fill) and keep the
 /// universal CPU tier as the fallback.
@@ -370,7 +370,7 @@ fn discrete_auto_candidate_resolved(
 /// and no end-to-end win has been shown on an AVX2 host.
 /// `Other`/`VirtualGpu` are refused as unmeasured against a fast tier (the
 /// possibility of an under-reporting driver does not outweigh a
-/// measured-fast CPU). `WEAVER_GF16_WGPU=1` remains the override for all of
+/// measured-fast CPU). `RARPAR_GF16_WGPU=1` remains the override for all of
 /// them, and `=0` still kills the arm entirely.
 ///
 /// Cost: on the first affirmative-looking call this initializes the shared
@@ -419,18 +419,18 @@ impl WgpuGf16Session {
     /// Engage a session when a suitable adapter exists and the whole repair is
     /// big enough to amortize dispatch + transfer (`effective_bytes` = outputs
     /// × sources × region bytes). The automatic path additionally refuses CPU
-    /// rasterizers; `WEAVER_GF16_WGPU=1` skips these two policy gates, while
+    /// rasterizers; `RARPAR_GF16_WGPU=1` skips these two policy gates, while
     /// `=0` refuses everything. Device, shape, and allocation checks still apply.
     pub fn try_new(outputs: usize, max_region_bytes: usize, effective_bytes: u64) -> Option<Self> {
         Self::try_new_gated(wgpu_gate(), outputs, max_region_bytes, effective_bytes)
     }
 
     /// Engage on whatever adapter the host offers — CPU rasterizers included —
-    /// exactly as `WEAVER_GF16_WGPU=1` would, but without writing a
+    /// exactly as `RARPAR_GF16_WGPU=1` would, but without writing a
     /// process-global env var.
     ///
     /// For benches and conformance tests that must exercise the shader on the
-    /// adapter `VK_DRIVER_FILES` selected. `WEAVER_GF16_WGPU=0` still wins: the
+    /// adapter `VK_DRIVER_FILES` selected. `RARPAR_GF16_WGPU=0` still wins: the
     /// shared device initialization enforces that kill switch for forced calls too.
     pub fn try_new_forced(outputs: usize, max_region_bytes: usize) -> Option<Self> {
         Self::try_new_gated(WgpuGate::Force, outputs, max_region_bytes, 0)
@@ -901,9 +901,9 @@ mod tests {
     /// on a real GPU it pins that the arm still engages.
     #[test]
     fn auto_gate_refuses_cpu_adapters() {
-        // `WEAVER_GF16_WGPU` would otherwise decide the answer for us.
+        // `RARPAR_GF16_WGPU` would otherwise decide the answer for us.
         if !matches!(wgpu_gate(), WgpuGate::Auto) {
-            eprintln!("WEAVER_GF16_WGPU overrides the auto gate; skipping");
+            eprintln!("RARPAR_GF16_WGPU overrides the auto gate; skipping");
             return;
         }
         let Some(shared) = shared_context() else {

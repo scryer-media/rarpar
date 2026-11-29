@@ -30,8 +30,8 @@ impl NativeMetalEnvGuard {
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = std::env::var_os("WEAVER_GF16_METAL");
-        unsafe { std::env::set_var("WEAVER_GF16_METAL", value) };
+        let previous = std::env::var_os("RARPAR_GF16_METAL");
+        unsafe { std::env::set_var("RARPAR_GF16_METAL", value) };
         Self {
             _lock: lock,
             previous,
@@ -43,8 +43,8 @@ impl NativeMetalEnvGuard {
 impl Drop for NativeMetalEnvGuard {
     fn drop(&mut self) {
         match self.previous.take() {
-            Some(value) => unsafe { std::env::set_var("WEAVER_GF16_METAL", value) },
-            None => unsafe { std::env::remove_var("WEAVER_GF16_METAL") },
+            Some(value) => unsafe { std::env::set_var("RARPAR_GF16_METAL", value) },
+            None => unsafe { std::env::remove_var("RARPAR_GF16_METAL") },
         }
     }
 }

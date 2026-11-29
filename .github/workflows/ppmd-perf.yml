@@ -73,7 +73,7 @@ jobs:
         env:
           RARPAR_BIN: ${{ github.workspace }}/target/release/rarpar
           UNRAR_BIN: ${{ steps.unrar.outputs.bin }}
-          WEAVER_REQUIRE_PPMD_PERF: "1"
+          RARPAR_REQUIRE_PPMD_PERF: "1"
           PPMD_PERF_JSON: ${{ runner.temp }}/ppmd-perf-${{ matrix.platform }}.json
         run: cargo bench --locked -p unrar-rs --bench ppmd_compare
 

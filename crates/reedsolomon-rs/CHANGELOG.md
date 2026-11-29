@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+- Kernel and benchmark environment overrides use the `RARPAR_` prefix. Existing values and kernel selection rules are preserved.
+
 ## 0.4.12
 
 - `matrix_tiled::invert_augmented_tiled` checks its slice lengths in release

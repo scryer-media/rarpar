@@ -5,6 +5,10 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.9.9
 
+- Clean PAR2 verification skips recovery payload hashes by default. Strict verification and verification that finds damage authenticate recovery packets before reporting available blocks. Full scans authenticate neighboring recovery packets in parallel. On Apple Silicon, verification also hashes four equal-sized slices together using a faster MD5 round implementation.
+
+- PAR2 verification and repair check slices in parallel by default. Use `--strict` to check file-description hashes as well. Tuning variables now use the `RARPAR_` prefix.
+
 - Extracting RAR5 members with BLAKE2sp checksums is faster on x86-64
   CPUs with AVX-512VL and for single-CPU bulk verification on AArch64
   with SVE2, through unrar-rs 0.16.9.

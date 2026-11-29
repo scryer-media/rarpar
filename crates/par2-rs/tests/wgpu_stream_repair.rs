@@ -1,6 +1,6 @@
 //! End-to-end streaming repair through the wgpu GPU arm.
 //!
-//! Deliberately the ONLY test in this binary: it must set `WEAVER_GF16_WGPU=1`
+//! Deliberately the ONLY test in this binary: it must set `RARPAR_GF16_WGPU=1`
 //! to force the arm past the size gate, and `std::env::set_var` is only sound
 //! while no other thread can call `getenv` concurrently. A lone test in its
 //! own binary sets the variable on the main thread before any GPU/driver or
@@ -28,7 +28,7 @@ fn repair_streaming_through_wgpu_arm() {
     eprintln!("\n=== repair_streaming_through_wgpu_arm ===");
     // SAFETY: single-test binary; set on the main thread before any code that
     // could spawn env-reading threads (GPU stack, rayon) runs. See module doc.
-    unsafe { std::env::set_var("WEAVER_GF16_WGPU", "1") };
+    unsafe { std::env::set_var("RARPAR_GF16_WGPU", "1") };
 
     let mut rng = Rng::new(0x57EA_11ED_6F00_0001);
     let synthetic = build_synthetic_par2(&[4 * 1024 * 1024], 65536, 16, &mut rng);

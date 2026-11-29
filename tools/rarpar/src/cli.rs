@@ -73,6 +73,10 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub working_dir: Option<PathBuf>,
 
+    /// Check PAR2 prefix, whole-file and recovery packet MD5 hashes even for clean sources.
+    #[arg(long, global = true)]
+    pub strict: bool,
+
     /// Additional directory to search for parity-protected data files.
     #[arg(long, global = true, value_name = "DIR")]
     pub search_dir: Vec<PathBuf>,

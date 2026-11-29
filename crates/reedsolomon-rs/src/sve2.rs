@@ -22,7 +22,7 @@
 //! every predicate register as a clobbered `pN`.
 //!
 //! Dispatch: [`enabled`] is true on a host that reports SVE2 unless
-//! `WEAVER_SVE2=0` is set, which pins the NEON kernels so the two tiers can be
+//! `RARPAR_SVE2=0` is set, which pins the NEON kernels so the two tiers can be
 //! A/B'd without a rebuild. The variable is read once and never enables a
 //! kernel the host lacks.
 
@@ -30,7 +30,7 @@
 pub(crate) fn enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED
-        .get_or_init(|| !std::env::var_os("WEAVER_SVE2").is_some_and(|v| v == "0") && detected())
+        .get_or_init(|| !std::env::var_os("RARPAR_SVE2").is_some_and(|v| v == "0") && detected())
 }
 
 /// Whether the host reports SVE2, ignoring the override.

@@ -99,7 +99,8 @@ fn run(cli: Cli) -> Result<u8, RarparError> {
 }
 
 fn run_auto(cli: &Cli, mut paths: Vec<std::path::PathBuf>) -> Result<u8, RarparError> {
-    let options = DiscoveryOptions::from_cli(cli);
+    let mut options = DiscoveryOptions::from_cli(cli);
+    options.defer_recovery = !cli.strict && !cli.delete_sources;
     let mut report = discovery::discover(paths.clone(), &options)?;
 
     if !cli.dry_run {

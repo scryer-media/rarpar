@@ -124,6 +124,7 @@ rarpar rar restore-volumes archive.part1.rar archive.part1.rev
 rarpar rar test-volumes archive.part1.rev archive.part2.rev
 
 rarpar par verify release.par2
+rarpar par verify --strict release.par2
 rarpar par repair release.par2
 rarpar par create ./release/release --recovery-percent 5 part01.rar part02.rar
 

@@ -14,7 +14,7 @@ use crate::path::translate_par2_name_to_relative;
 use crate::types::{FileId, MAX_FILES_PER_SET, RecoveryExponent, RecoverySetId, SliceChecksum};
 
 /// Description of a single file in the PAR2 set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileDescription {
     pub file_id: FileId,
     pub hash_full: [u8; 16],
@@ -197,6 +197,7 @@ pub struct Par2FileSet {
 /// is deferred until `finish`, so descriptions split across volumes work in
 /// either order. Recovery payloads remain file-backed.
 pub struct Par2FileSetScanner {
+    authenticate_recovery: bool,
     budget: PacketScanBudget,
     builder: Par2FileSetBuilder,
     failed: bool,
@@ -206,9 +207,20 @@ impl Par2FileSetScanner {
     /// Start an empty scan under caller-selected resource limits.
     pub fn new(limits: PacketScanLimits) -> Self {
         Self {
+            authenticate_recovery: true,
             budget: PacketScanBudget::new(limits),
             builder: Par2FileSetBuilder::new(),
             failed: false,
+        }
+    }
+
+    /// Scan authenticated metadata for source verification, seeking past recovery
+    /// packets. The resulting set contains no usable recovery blocks. Scan the
+    /// volumes with `new` before assessing repairability or starting repair.
+    pub fn metadata_only(limits: PacketScanLimits) -> Self {
+        Self {
+            authenticate_recovery: false,
+            ..Self::new(limits)
         }
     }
 
@@ -226,7 +238,12 @@ impl Par2FileSetScanner {
                 .add_packet_budgeted(packet, offset, Some(set_id), &self.budget)?;
             Ok(())
         };
-        scan_packets_from_path_bounded(path, &self.budget, &mut sink)?;
+        crate::packet::scan_path_packets(
+            path,
+            &self.budget,
+            &mut sink,
+            self.authenticate_recovery,
+        )?;
         self.failed = false;
         Ok(())
     }

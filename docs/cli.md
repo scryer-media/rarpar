@@ -124,6 +124,21 @@ rarpar par create ./release/release --block-size 1048576 \
   --recovery-percent 5 part01.rar part02.rar
 ```
 
+PAR2 verify and repair check matching-length files against their complete slice
+checksum tables by default. Each slice must match both CRC32 and MD5. If the
+table is unavailable, verification falls back to the file description hashes.
+Pass `--strict` to also require the 16 KiB prefix and whole-file MD5 during
+verification and after repair. The flag applies to automatic PAR2 repair and
+verification from standard input as well. Clean default verification skips
+recovery payload hashes and reports their availability as unchecked. Strict
+verification authenticates recovery packets even for clean sources. When damage
+is found, both modes authenticate recovery packets before reporting usable
+blocks or starting repair. Automatic source deletion retains full PAR2 discovery.
+
+For existing installations, change the prefix on kernel and benchmark
+environment overrides to `RARPAR_`. For PAR2 verification, select the policy
+with `--strict` or use the default slice checks.
+
 `par create` takes one OUTPUT path or stem followed by one or more explicit
 FILE inputs. Directories, recursion, and file-list expansion are rejected. If omitted,
 `--base-path` defaults to OUTPUT's parent, and input names are recorded relative
