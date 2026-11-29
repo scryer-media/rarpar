@@ -104,12 +104,10 @@ fn primed_state(pad_byte: u8, key: &[u8]) -> [u32; 8] {
 fn absorb_and_finish(mut state: [u32; 8], prefix: usize, data: &[u8]) -> [u8; OUT] {
     let total_bits = (prefix as u64 + data.len() as u64) * 8;
 
-    let mut blocks = data.chunks_exact(BLOCK);
-    for block in &mut blocks {
-        let block: &[u8; BLOCK] = block.try_into().expect("chunks_exact yields BLOCK bytes");
+    let (blocks, rest) = data.as_chunks::<BLOCK>();
+    for block in blocks {
         compress256(&mut state, core::slice::from_ref(block));
     }
-    let rest = blocks.remainder();
 
     // Padding: 0x80, zeros, then the 64-bit big-endian bit length. `block`
     // starts zeroed and only `rest` and the 0x80 are ever written into it, so
@@ -131,7 +129,7 @@ fn absorb_and_finish(mut state: [u32; 8], prefix: usize, data: &[u8]) -> [u8; OU
     }
 
     let mut out = [0u8; OUT];
-    for (word, chunk) in state.iter().zip(out.chunks_exact_mut(4)) {
+    for (word, chunk) in state.iter().zip(out.as_chunks_mut::<4>().0.iter_mut()) {
         chunk.copy_from_slice(&word.to_be_bytes());
     }
     out

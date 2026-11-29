@@ -1,9 +1,8 @@
 use std::fs::File;
-use std::io;
 use std::sync::Mutex;
-use std::thread;
 
 use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
+use rayon::prelude::*;
 
 use crate::repairer::read_exact_file_at;
 use crate::{CancellationToken, Par2Error, Result};
@@ -90,26 +89,24 @@ fn thread_limit() -> usize {
     {
         return 1;
     }
-    let available = thread::available_parallelism().map_or(1, usize::from);
-    std::env::var("RAYON_NUM_THREADS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|&count| count > 0)
-        .unwrap_or(available)
-        .min(available)
+    if rayon::current_thread_index().is_none() {
+        reedsolomon_rs::threading::ensure_pool(crate::create::configured_create_threads_for_pool);
+    }
+    rayon::current_num_threads()
 }
 
 fn calculate_values(
     tasks: &[ReadTask],
     inputs: &[Source<'_>],
     slice_size: usize,
-    threads: usize,
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<Digest>> {
     let Some(buffer_bytes) = tasks.iter().map(|task| task.len).max() else {
         return Ok(Vec::new());
     };
-    let worker_count = threads.min(tasks.len()).min(BUFFER_BUDGET / buffer_bytes);
+    let worker_count = thread_limit()
+        .min(tasks.len())
+        .min(BUFFER_BUDGET / buffer_bytes);
     let mut values = vec![[0; 32]; tasks.iter().map(|task| task.value_count).sum()];
     let mut remaining = values.as_mut_slice();
     let work: Vec<_> = tasks
@@ -147,20 +144,9 @@ fn calculate_values(
     if worker_count == 1 {
         run_worker()?;
     } else {
-        thread::scope(|scope| -> Result<()> {
-            let mut workers = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                workers.push(thread::Builder::new().spawn_scoped(scope, run_worker)?);
-            }
-            let mut result = Ok(());
-            for worker in workers {
-                let outcome = worker.join().unwrap_or_else(|_| {
-                    Err(io::Error::other("BLAKE3 source worker panicked").into())
-                });
-                result = result.and(outcome);
-            }
-            result
-        })?;
+        (0..worker_count)
+            .into_par_iter()
+            .try_for_each(|_| run_worker())?;
     }
     Ok(values)
 }
@@ -211,7 +197,7 @@ pub(super) fn hash_files(
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<Digest>> {
     let tasks = read_tasks(inputs, slice_size)?;
-    let values = calculate_values(&tasks, inputs, slice_size, thread_limit(), cancel)?;
+    let values = calculate_values(&tasks, inputs, slice_size, cancel)?;
     if slice_size > SPAN_BYTES {
         Ok(assemble_slices(inputs, slice_size, &values))
     } else {
@@ -224,6 +210,24 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn hashing_uses_the_installed_rayon_pool_width() {
+        if !cfg!(any(unix, windows, target_os = "wasi"))
+            || !reedsolomon_rs::threading::parallel_enabled()
+        {
+            assert_eq!(thread_limit(), 1);
+            return;
+        }
+
+        for width in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(width)
+                .build()
+                .unwrap();
+            assert_eq!(pool.install(thread_limit), width);
+        }
+    }
 
     #[test]
     fn positioned_spans_produce_canonical_roots_across_files_and_slice_tails() {
@@ -256,14 +260,7 @@ mod tests {
                 .flat_map(|file| file.chunks(slice))
                 .map(|slice| *blake3::hash(slice).as_bytes())
                 .collect::<Vec<_>>();
-            let tasks = read_tasks(&inputs, slice).unwrap();
-            let computed = calculate_values(&tasks, &inputs, slice, 4, None).unwrap();
-            let actual = if slice > SPAN_BYTES {
-                assemble_slices(&inputs, slice, &computed)
-            } else {
-                computed
-            };
-            assert_eq!(actual, expected);
+            assert_eq!(hash_files(&inputs, slice, None).unwrap(), expected);
         }
     }
 }

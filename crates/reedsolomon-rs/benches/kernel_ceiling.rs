@@ -327,7 +327,9 @@ mod imp {
                 }));
             }
             let words: Vec<u16> = src
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
             let mut word_dst = vec![0u16; words.len()];

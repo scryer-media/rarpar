@@ -6096,11 +6096,11 @@ fn test_rar4_solid_extracts_all_members_sequentially() {
     let mut archive = unrar_rs::RarArchive::open(std::fs::File::open(&fixture).unwrap()).unwrap();
     let metadata = archive.metadata().clone();
 
-    for member_index in 0..metadata.members.len() {
+    for (member_index, member) in metadata.members.iter().enumerate() {
         let extracted = archive
             .extract_member(member_index, &options, None)
             .unwrap();
-        let expected_size = metadata.members[member_index].unpacked_size.unwrap_or(0);
+        let expected_size = member.unpacked_size.unwrap_or(0);
         assert_eq!(
             extracted.len() as u64,
             expected_size,

@@ -20,7 +20,8 @@ CMD ["nfs", "server"]
 
 # The client carries the pinned Rust toolchain so it can build the tree under
 # test from the read-only source mount, and CMake for the reference.
-FROM rust:1.97.1-slim-trixie@sha256:8e8cf8f7fd54a2d23d5a743b3a03f56e26b6c774276c33fa0595111704ebb15c AS client
+FROM rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67 AS client
+RUN rustup toolchain install 1.100.1 --profile minimal && rustup default 1.100.1
 RUN apt-get update \
  && apt-get install -y --no-install-recommends nfs-common netbase kmod cmake make g++ clang pkg-config perl patch strace iproute2 procps e2fsprogs ca-certificates \
  && rm -rf /var/lib/apt/lists/*

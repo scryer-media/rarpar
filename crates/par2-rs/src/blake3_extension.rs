@@ -1,4 +1,4 @@
-//! Experimental embedded PAR2 digest extension.
+//! Experimental embedded PAR2 digest extension using the 16-byte `BLAKE3v1Manifest` packet type.
 
 mod capture;
 mod hashing;
@@ -22,7 +22,7 @@ use crate::{
     VerificationResult,
 };
 
-const PACKET_TYPE: [u8; 16] = *b"RarPar\0BLAKE3v1\0";
+const PACKET_TYPE: [u8; 16] = *b"BLAKE3v1Manifest";
 const HEADER: usize = 64;
 const MANIFEST_HEADER: usize = 40;
 const ROW: usize = 52;
@@ -146,12 +146,12 @@ impl Manifest {
         }
         let row_offset = MANIFEST_HEADER + source_count * 32;
         let slices = body[MANIFEST_HEADER..row_offset]
-            .chunks_exact(32)
-            .map(|entry| entry.try_into().unwrap())
-            .collect();
+            .as_chunks::<32>()
+            .0
+            .to_vec();
         let mut rows = BTreeMap::new();
         let mut previous = None;
-        for entry in body[row_offset..].chunks_exact(ROW) {
+        for entry in body[row_offset..].as_chunks::<ROW>().0.iter() {
             let exponent = u32::from_le_bytes(entry[..4].try_into().unwrap());
             if exponent > MAX_RECOVERY_EXPONENT || previous.is_some_and(|prev| prev >= exponent) {
                 return Err(unavailable(

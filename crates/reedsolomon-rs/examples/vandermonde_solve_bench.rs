@@ -49,7 +49,7 @@ impl Rng {
 
 fn random_bytes(len: usize, rng: &mut Rng) -> Vec<u8> {
     let mut out = vec![0u8; len];
-    for word in out.chunks_exact_mut(8) {
+    for word in out.as_chunks_mut::<8>().0 {
         word.copy_from_slice(&rng.next().to_le_bytes());
     }
     out
@@ -86,7 +86,7 @@ fn dense_product(out: &mut [u8], sources: &[u8], coefficients: &[u16], rows: usi
     for row in 0..rows {
         refs.push(&sources[row * STRIPE..(row + 1) * STRIPE]);
     }
-    for (row, dst) in out.chunks_exact_mut(STRIPE).enumerate() {
+    for (row, dst) in out.as_chunks_mut::<STRIPE>().0.iter_mut().enumerate() {
         dst.fill(0);
         fold(dst, &refs, &coefficients[row * rows..(row + 1) * rows]);
     }

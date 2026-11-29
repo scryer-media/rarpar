@@ -495,7 +495,12 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
     let mut b = [left[1], right[1]];
     let mut c = [left[2], right[2]];
     let mut d = [left[3], right[3]];
-    for (x, y) in x.chunks_exact(BLOCK).zip(y.chunks_exact(BLOCK)) {
+    for (x, y) in x
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<BLOCK>().0.iter())
+    {
         let mut m = [[0u32; 2]; 16];
         for (i, word) in m.iter_mut().enumerate() {
             *word = [
@@ -519,7 +524,7 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
 pub(crate) fn compress_scalar_state(state: &mut [u32; 4], data: &[u8]) {
     assert_eq!(data.len() % BLOCK, 0);
     let [mut a, mut b, mut c, mut d] = *state;
-    for block in data.chunks_exact(BLOCK) {
+    for block in data.as_chunks::<BLOCK>().0.iter() {
         let m: [u32; 16] = std::array::from_fn(|i| {
             u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap())
         });
@@ -1129,7 +1134,7 @@ fn apple_uniform_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) -> bool {
         }
     }
     for (lane, digest) in out.iter_mut().take(4).enumerate() {
-        for (chunk, word) in digest.chunks_exact_mut(4).zip(&state) {
+        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
             chunk.copy_from_slice(&word[lane].to_le_bytes());
         }
     }

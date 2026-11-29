@@ -196,7 +196,7 @@ impl LinearMap16 {
     /// Prepare fixed-size tables without heap allocation.
     pub fn new(basis: [u16; 16], backend: LinearBackend) -> Self {
         let mut tables = [[0; 16]; 8];
-        for (nibble, pair) in tables.chunks_exact_mut(2).enumerate() {
+        for (nibble, pair) in tables.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let (low, high) = pair.split_at_mut(1);
             for (value, (low, high)) in low[0].iter_mut().zip(&mut high[0]).enumerate() {
                 let product = (0..4)
@@ -753,7 +753,7 @@ impl LinearMap16 {
         };
         for (to, from) in destination[done..]
             .iter_mut()
-            .zip(source[done * 2..].chunks_exact(2))
+            .zip(source[done * 2..].as_chunks::<2>().0.iter())
         {
             *to = self.apply(u16::from_le_bytes([from[0], from[1]]));
         }
@@ -1979,11 +1979,15 @@ mod fused_tests {
                             format!("{tier:?} factor {factor:#x} length {length} offset {offset}");
                         let pairs = &source[offset * 2..(offset + length) * 2];
                         let words: Vec<u16> = pairs
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                             .collect();
                         let start: Vec<u16> = seed[..length * 2]
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                             .collect();
                         let (mut actual, mut expected) = (start.clone(), start.clone());
@@ -2046,7 +2050,9 @@ mod fused_tests {
                         let source =
                             bytes((length + offset) * 8, length as u64 * 31 + offset as u64);
                         let words: Vec<u16> = source
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                             .collect();
                         let stride = length + offset;

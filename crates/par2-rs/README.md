@@ -21,6 +21,12 @@ and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
 extension against a pin obtained through a trusted channel. A standard PAR2
 reader can still verify and repair the set using the standard checksums.
+A clean unpinned BLAKE3 result replaces MD5 verification and trusts the
+embedded digests to the same extent as the PAR2 files themselves.
+
+Default verification uses complete IFSC tables at every slice size. Large
+slices stream through bounded buffers, including on post-repair readback.
+Caller-proven slices can be skipped on this path.
 
 ```rust
 use par2_rs::{DiskFileAccess, Par2FileSet, Repairability, scan_packets_from_path, verify_all};

@@ -774,6 +774,11 @@ fn verify_repair_loaded(
         .clone()
         .unwrap_or_else(|| parent(&loaded.paths[0]));
     reject_symlinks(&root)?;
+    for directory in cli.search_dir.iter().chain(&args.search_dirs) {
+        reject_symlinks(directory)?;
+        // Opening the directory checks access without walking its entries.
+        drop(std::fs::read_dir(directory)?);
+    }
     let mut disk = DiskSourceAccess::with_options(options.clone());
     let mut bindings = Vec::new();
     let mut protected_paths = Vec::new();

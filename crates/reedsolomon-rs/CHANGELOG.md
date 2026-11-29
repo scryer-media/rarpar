@@ -2,6 +2,8 @@
 
 ## 0.5.0
 
+- The minimum supported Rust version is 1.100.1.
+
 - Kernel and benchmark environment overrides use the `RARPAR_` prefix. Existing values and kernel selection rules are preserved.
 
 ## 0.4.12

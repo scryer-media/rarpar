@@ -711,7 +711,7 @@ impl ScanWorkBudget {
     pub(crate) fn charge(&self, bytes: usize) -> EngineResult<()> {
         self.0
             .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes as u64)
                     .filter(|next| *next <= self.0.limit)
             })

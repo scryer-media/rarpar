@@ -952,7 +952,7 @@ mod reference {
                     stack.push(path.clone());
                     Node::Folder(mode)
                 } else {
-                    let mtime = filetime::FileTime::from_last_modification_time(&meta);
+                    let mtime = filetime::FileTime::from_system_time(meta.modified().unwrap());
                     let seconds = mtime.unix_seconds();
                     let seconds = if seconds == SOURCE_TIME { seconds } else { 0 };
                     Node::File(std::fs::read(&path).unwrap(), mode, seconds)
@@ -1108,7 +1108,13 @@ mod reference {
         }
         paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
         for path in paths {
-            filetime::set_symlink_file_times(&path, stamp, stamp).unwrap();
+            std::fs::set_times_nofollow(
+                &path,
+                std::fs::FileTimes::new()
+                    .set_accessed(stamp.into())
+                    .set_modified(stamp.into()),
+            )
+            .unwrap();
         }
     }
 

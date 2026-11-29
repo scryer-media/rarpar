@@ -129,7 +129,8 @@ func BenchmarkPAR2Blake3(b *testing.B) {
 					}
 				}
 				for _, mode := range modes {
-					args := []string{"par", "verify", "--quiet"}
+					// The normal diagnostic tells the benchmark if BLAKE3 fell back.
+					args := []string{"par", "verify"}
 					if mode == "blake3" {
 						args = append(args, "--experimental-blake3")
 					}

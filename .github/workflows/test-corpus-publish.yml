@@ -50,7 +50,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: 1.97.1
+  RUST_TOOLCHAIN: 1.100.1
   SCCACHE_CACHE_VERSION: v1
   # Pinned: signature bundles are only comparable if every publication used the
   # same signer. Bump deliberately.

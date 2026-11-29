@@ -1890,7 +1890,7 @@ fn update_packed_checksum(checksum: &mut [u8], block: &[u8]) {
     // wide path below does — costs more than the vectorization saves.
     if width == 2 {
         let mut acc = gf16_mul2(u16::from_le_bytes([checksum[0], checksum[1]]));
-        for region in block.chunks_exact(2) {
+        for region in block.as_chunks::<2>().0.iter() {
             acc ^= u16::from_le_bytes([region[0], region[1]]);
         }
         checksum.copy_from_slice(&acc.to_le_bytes());
@@ -1965,7 +1965,7 @@ fn fold_packed_checksum(data: &[u8], block_len: usize, checksum_width: usize) ->
         let mut acc = 0u16;
         for block in data.chunks_exact(block_len) {
             let mut folded = 0u16;
-            for region in block.chunks_exact(2) {
+            for region in block.as_chunks::<2>().0.iter() {
                 folded ^= u16::from_le_bytes([region[0], region[1]]);
             }
             acc = gf16_mul2(acc) ^ folded;
@@ -1977,8 +1977,8 @@ fn fold_packed_checksum(data: &[u8], block_len: usize, checksum_width: usize) ->
         let mut acc = 0u64;
         for block in data.chunks_exact(block_len) {
             let mut folded = 0u64;
-            for region in block.chunks_exact(4) {
-                folded ^= u32::from_le_bytes(region.try_into().unwrap()) as u64;
+            for region in block.as_chunks::<4>().0.iter() {
+                folded ^= u32::from_le_bytes(*region) as u64;
             }
             acc = gf16_mul2_x4(acc) ^ folded;
         }
@@ -1989,8 +1989,8 @@ fn fold_packed_checksum(data: &[u8], block_len: usize, checksum_width: usize) ->
         let mut acc = 0u64;
         for block in data.chunks_exact(block_len) {
             let mut folded = 0u64;
-            for region in block.chunks_exact(8) {
-                folded ^= u64::from_le_bytes(region.try_into().unwrap());
+            for region in block.as_chunks::<8>().0.iter() {
+                folded ^= u64::from_le_bytes(*region);
             }
             acc = gf16_mul2_x4(acc) ^ folded;
         }
@@ -3347,7 +3347,9 @@ fn xor_folded_group_into(dst: &mut [u8], staging: &[u8], active_lanes: usize) {
     debug_assert_eq!(staging.len(), dst.len() * crate::gf_simd::FOLDED_GROUP);
     debug_assert!(active_lanes <= crate::gf_simd::FOLDED_GROUP);
     for (block, dst_block) in dst
-        .chunks_exact_mut(crate::gf_simd::SPLIT_BLOCK_BYTES)
+        .as_chunks_mut::<{ crate::gf_simd::SPLIT_BLOCK_BYTES }>()
+        .0
+        .iter_mut()
         .enumerate()
     {
         let staging_block =
@@ -3485,9 +3487,8 @@ fn run_cpu_worker(
                 let chunk_len = (work_end - byte_start).min(context.layout.chunk_len);
                 let byte_end = byte_start + chunk_len;
                 scratch.folded_stagings.clear();
-                for group in 0..groups {
-                    let staging = &staging_bytes(&context.set.staging[group])[byte_start
-                        * crate::gf_simd::FOLDED_GROUP
+                for staging in &context.set.staging[..groups] {
+                    let staging = &staging_bytes(staging)[byte_start * crate::gf_simd::FOLDED_GROUP
                         ..byte_end * crate::gf_simd::FOLDED_GROUP];
                     scratch.folded_stagings.push(CpuFoldedStaging {
                         src: staging.as_ptr(),

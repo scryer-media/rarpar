@@ -474,7 +474,7 @@ impl TransformField {
                 _ if factor == 0 => to.fill(0),
                 Some(plan) => plan.map_le_bytes(from, to),
                 None => {
-                    for (to, from) in to.iter_mut().zip(from.chunks_exact(2)) {
+                    for (to, from) in to.iter_mut().zip(from.as_chunks::<2>().0.iter()) {
                         let value = u16::from_le_bytes([from[0], from[1]]);
                         *to = if factor == 1 {
                             value
@@ -3944,7 +3944,9 @@ mod tests {
                                 width * 2,
                                 (levels as usize * 7919 + width * 131 + row) as u64,
                             )
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]) & mask)
                             .collect()
                         })
@@ -4049,7 +4051,9 @@ mod tests {
                     let original: Vec<Vec<u16>> = (0..count)
                         .map(|row| {
                             random_bytes(width * 2, (row * 13 + width + count) as u64)
-                                .chunks_exact(2)
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
                                 .map(|pair| {
                                     let value = u16::from_le_bytes([pair[0], pair[1]]) & mask;
                                     if zero[row] { 0 } else { value }
@@ -4232,7 +4236,9 @@ mod tests {
                 let original: Vec<Vec<u16>> = (0..count)
                     .map(|row| {
                         random_bytes(width * 2, (row * 7 + width) as u64)
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| {
                                 let value = u16::from_le_bytes([pair[0], pair[1]]) & mask;
                                 if zero[row] { 0 } else { value }
@@ -4248,7 +4254,9 @@ mod tests {
                 let base: Vec<Vec<u16>> = (0..count)
                     .map(|row| {
                         random_bytes(width * 2, (row * 11 + 3) as u64)
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]) & mask)
                             .collect()
                     })
@@ -4566,7 +4574,9 @@ mod tests {
 
     fn words(width: usize, seed: u64, mask: u16) -> Vec<u16> {
         random_bytes(width * 2, seed)
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]) & mask)
             .collect()
     }
@@ -4624,7 +4634,9 @@ mod tests {
             for factor in [0u16, 1, 2, 3, 42, 255, 256, 32768, 65535] {
                 for backend in [LinearBackend::Scalar, LinearBackend::Auto] {
                     let mut expected: Vec<u16> = bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                         .collect();
                     field

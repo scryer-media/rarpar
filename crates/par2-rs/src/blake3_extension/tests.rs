@@ -1,9 +1,11 @@
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use crate::{
-    BlockSizing, DiskFileAccess, Par2CreateOutcome, Par2Creator, Par2CreatorOptions,
-    RecoveryAmount, VerifyOptions, execute_repair, plan_repair, verify_all_with_options,
+    BlockSizing, DiskFileAccess, FileAccess, FileId, MemoryFileAccess, Par2CreateOutcome,
+    Par2Creator, Par2CreatorOptions, RecoveryAmount, VerifyOptions, execute_repair, plan_repair,
+    verify_all_with_options,
 };
 
 use super::*;
@@ -14,16 +16,25 @@ fn create(directory: &Path) -> (Par2CreateOutcome, Blake3Pin, Vec<u8>) {
         .collect();
     let source = directory.join("source.bin");
     fs::write(&source, &data).unwrap();
+    let (outcome, pin) = create_set(directory, vec![source], 8192, 8);
+    (outcome, pin, data)
+}
+
+fn create_set(
+    directory: &Path,
+    sources: Vec<PathBuf>,
+    slice_size: u64,
+    recovery_count: u32,
+) -> (Par2CreateOutcome, Blake3Pin) {
     let mut options = Par2CreatorOptions::with_output(
         directory.join("set.par2"),
         Some(directory.to_path_buf()),
-        vec![source],
+        sources,
     );
-    options.block_sizing = BlockSizing::Bytes(8192);
-    options.recovery_amount = RecoveryAmount::Count(8);
+    options.block_sizing = BlockSizing::Bytes(slice_size);
+    options.recovery_amount = RecoveryAmount::Count(recovery_count);
     let creator = Par2Creator::new(options);
-    let (outcome, pin) = creator.create_blake3(&creator.plan().unwrap()).unwrap();
-    (outcome, pin, data)
+    creator.create_blake3(&creator.plan().unwrap()).unwrap()
 }
 
 fn packet_offset(file: &[u8], kind: PacketType) -> Option<(usize, PacketHeader)> {
@@ -41,6 +52,104 @@ fn packet_offset(file: &[u8], kind: PacketType) -> Option<(usize, PacketHeader)>
 fn rewrite_md5(packet: &mut [u8]) {
     let hash = md5(&packet[32..]);
     packet[16..32].copy_from_slice(&hash);
+}
+
+#[derive(Default)]
+struct ShortReads(MemoryFileAccess);
+
+impl FileAccess for ShortReads {
+    fn read_file_range(&self, id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.0.read_file_range(id, offset, len.min(64 * 1024))
+    }
+
+    fn file_exists(&self, id: &FileId) -> bool {
+        self.0.file_exists(id)
+    }
+
+    fn file_length(&self, id: &FileId) -> Option<u64> {
+        self.0.file_length(id)
+    }
+
+    fn read_file(&self, id: &FileId) -> io::Result<Vec<u8>> {
+        self.0.read_file(id)
+    }
+
+    fn write_file_range(&mut self, id: &FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_file_range(id, offset, bytes)
+    }
+}
+
+#[test]
+fn embedded_verification_and_repair_work_with_short_range_reads_across_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let slice_size = 1024 * 1024 + 4;
+    let sources = [("first.bin", 257, 13u32), ("second.bin", 129, 41)].map(|(name, tail, seed)| {
+        let bytes: Vec<u8> = (0..slice_size + tail)
+            .map(|index| {
+                (index as u32 ^ seed)
+                    .wrapping_mul(2_654_435_761)
+                    .to_le_bytes()[1]
+            })
+            .collect();
+        let path = directory.path().join(name);
+        fs::write(&path, &bytes).unwrap();
+        (name, path, bytes)
+    });
+    let (outcome, _) = create_set(
+        directory.path(),
+        sources.iter().map(|(_, path, _)| path.clone()).collect(),
+        slice_size,
+        2,
+    );
+    let mut set = Par2FileSet::from_paths(&outcome.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&outcome.output_paths, &set).unwrap();
+    let options = VerifyOptions::default();
+    assert!(
+        !verifier
+            .verify_directory(&set, directory.path(), &options)
+            .unwrap()
+            .needs_repair()
+    );
+    let mut access = ShortReads::default();
+    let ids = sources.each_ref().map(|(name, _, bytes)| {
+        let id = set
+            .files
+            .values()
+            .find(|desc| &desc.filename == name)
+            .unwrap()
+            .file_id;
+        access.0.add_file(id, bytes.clone());
+        id
+    });
+    assert!(
+        !verifier
+            .verify(&set, &access, &options)
+            .unwrap()
+            .needs_repair()
+    );
+
+    let mut damage = sources[1].2.clone();
+    damage[slice_size as usize - 1] ^= 0x80;
+    access.0.add_file(ids[1], damage);
+    assert!(verifier.verify(&set, &access, &options).is_err());
+    let mut verdict = verify_all_with_options(&set, &access.0, &options);
+    assert_eq!(verdict.total_missing_blocks, 1);
+    assert_eq!(verifier.prepare_repair(&mut set, &mut verdict).unwrap(), 0);
+    assert_eq!(set.recovery_block_count(), 1);
+    assert!(matches!(
+        set.recovery_slices[&0].data,
+        RecoverySliceData::InMemory(_)
+    ));
+
+    let plan = plan_repair(&set, &verdict).unwrap();
+    execute_repair(&plan, &set, &mut access.0).unwrap();
+    assert_eq!(access.read_file(&ids[1]).unwrap(), sources[1].2);
+    assert!(
+        !verifier
+            .verify(&set, &access, &options)
+            .unwrap()
+            .needs_repair()
+    );
 }
 
 #[test]

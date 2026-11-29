@@ -305,8 +305,9 @@ fn par_create_json_reports_real_outcome_and_writes_outputs() {
 fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("data.bin");
-    let original = b"a short file with a partial final slice";
-    std::fs::write(&source, original).unwrap();
+    let original = vec![0x37; 2 * 1024 * 1024 + 19];
+    std::fs::write(temp.path().join("tail.bin"), b"partial slice").unwrap();
+    std::fs::write(&source, &original).unwrap();
     let invoke = |args: &[&str]| {
         Command::new(bin())
             .current_dir(temp.path())
@@ -320,11 +321,12 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         "--json",
         "--experimental-blake3",
         "-s",
-        "16",
+        "1048580",
         "--recovery-count",
         "2",
         "set.par2",
         "data.bin",
+        "tail.bin",
     ]);
     assert_success(&create, "experimental create");
     let verify = invoke(&[
@@ -340,19 +342,34 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         "{}",
         String::from_utf8_lossy(&verify.stderr)
     );
-    let mut damaged = *original;
+    let mut damaged = original.clone();
     damaged[3] ^= 1;
-    std::fs::write(&source, damaged).unwrap();
-    let repair = invoke(&[
-        "par",
-        "repair",
-        "--quiet",
-        "--experimental-blake3",
-        "set.par2",
-    ]);
+    std::fs::write(&source, &damaged).unwrap();
+    for mode in ["--quiet", "--json"] {
+        let output = invoke(&["par", "verify", mode, "--experimental-blake3", "set.par2"]);
+        assert!(!output.status.success());
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if mode == "--json" {
+            assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
+        }
+    }
+    // Damage the extension packet in the index while preserving the standard packets.
+    let index = temp.path().join("set.par2");
+    let mut packets = std::fs::read(&index).unwrap();
+    let offset = packets
+        .windows(16)
+        .position(|kind| kind == b"BLAKE3v1Manifest")
+        .unwrap();
+    packets[offset + 16] ^= 1;
+    std::fs::write(index, packets).unwrap();
+    let repair = invoke(&["par", "repair", "--experimental-blake3", "set.par2"]);
     assert_success(&repair, "standard repair after a BLAKE3 mismatch");
     assert!(String::from_utf8_lossy(&repair.stderr).contains("using standard PAR2 checks"));
-    assert_eq!(&std::fs::read(source).unwrap(), original);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
     assert_success(
         &invoke(&["par", "verify", "--strict", "set.par2"]),
         "standard verify",
@@ -985,8 +1002,16 @@ fn par_defers_recovery_until_strict_or_damaged_and_repairs_only_from_valid_packe
 fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let data = vec![0x59; 32768];
-    std::fs::write(root.join("data.bin"), &data).unwrap();
+    let data = std::fs::read(fixture(&[
+        "crates",
+        "unrar-rs",
+        "tests",
+        "fixtures",
+        "rar5",
+        "rar5_lz.rar",
+    ]))
+    .unwrap();
+    std::fs::write(root.join("archive.rar"), &data).unwrap();
     let set = root.join("set.par2");
     let created = Command::new(bin())
         .current_dir(root)
@@ -998,7 +1023,7 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
             "--recovery-count",
             "0",
             "set.par2",
-            "data.bin",
+            "archive.rar",
         ])
         .output()
         .unwrap();
@@ -1023,6 +1048,46 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
         remaining = rest;
     }
     std::fs::write(&set, packets).unwrap();
+    let clean_stream = run_with_input(
+        &[
+            OsStr::new("par"),
+            OsStr::new("verify"),
+            set.as_os_str(),
+            OsStr::new("--name"),
+            OsStr::new("archive.rar"),
+            OsStr::new("--json"),
+        ],
+        &data,
+    );
+    let report: serde_json::Value = serde_json::from_slice(&clean_stream.stdout).unwrap();
+    assert_eq!(
+        report["stream"].get("recovery_blocks_available"),
+        Some(&serde_json::Value::Null)
+    );
+    let delete = run(&[
+        OsStr::new("auto"),
+        temp.path().as_os_str(),
+        OsStr::new("--delete-sources"),
+    ]);
+    assert!(!delete.status.success());
+    assert_eq!(std::fs::read(root.join("archive.rar")).unwrap(), data);
+    let direct = Command::new(bin())
+        .current_dir(root)
+        .args([
+            "rar",
+            "extract",
+            "archive.rar",
+            "out",
+            "--delete-sources",
+            "--permanent-delete",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !direct.status.success(),
+        "direct extraction deleted a source with a mismatched description"
+    );
+    assert_eq!(std::fs::read(root.join("archive.rar")).unwrap(), data);
     for strict in [false, true] {
         for command in ["verify", "repair"] {
             let mut args = vec![OsStr::new("par"), OsStr::new(command), set.as_os_str()];
@@ -1038,7 +1103,7 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
                 "{command}, strict={strict}"
             );
             if command == "verify" {
-                args.extend([OsStr::new("--name"), OsStr::new("data.bin")]);
+                args.extend([OsStr::new("--name"), OsStr::new("archive.rar")]);
                 assert_eq!(
                     run_with_input(&args, &data).status.success(),
                     !strict,
@@ -1046,6 +1111,149 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn par_repair_rejects_damaged_files_with_zero_bad_slices() {
+    let temp = tempfile::tempdir().unwrap();
+    // A zero-length description with a nonempty source has no slices to repair.
+    let empty = temp.path();
+    std::fs::write(empty.join("zero.bin"), b"keep").unwrap();
+    assert_success(
+        &Command::new(bin())
+            .current_dir(empty)
+            .args([
+                "par",
+                "create",
+                "--block-size",
+                "16",
+                "--recovery-count",
+                "0",
+                "zero.par2",
+                "zero.bin",
+            ])
+            .output()
+            .unwrap(),
+        "create",
+    );
+    let index = empty.join("zero.par2");
+    let mut bytes = std::fs::read(&index).unwrap();
+    let mut packets = bytes.as_mut_slice();
+    while !packets.is_empty() {
+        let len = u64::from_le_bytes(packets[8..16].try_into().unwrap()) as usize;
+        let (packet, rest) = packets.split_at_mut(len);
+        if &packet[48..64] == b"PAR 2.0\0FileDesc" {
+            packet[112..120].fill(0);
+            let hash = par2_rs::checksum::md5(&packet[32..]);
+            packet[16..32].copy_from_slice(&hash);
+        }
+        packets = rest;
+    }
+    std::fs::write(index, bytes).unwrap();
+    let compat = Command::new(bin())
+        .current_dir(empty)
+        .args(["r", "zero.par2", "zero*"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(compat.stdout)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["All files are correct"]
+    );
+    for command in ["verify", "repair"] {
+        let result = Command::new(bin())
+            .current_dir(empty)
+            .args(["par", command, "zero.par2", "--par-placement", "canonical"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{command}");
+        if command == "repair" {
+            assert!(String::from_utf8_lossy(&result.stderr).contains(
+                "failed PAR2 file-description validation but has no damaged slices to repair"
+            ));
+        }
+        assert_eq!(std::fs::read(empty.join("zero.bin")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn par2cmdline_stdout_contract() {
+    for slice_size in [65536, 4 * 1024 * 1024 + 4] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let source = root.join("data.bin");
+        let data = vec![0x61; slice_size + 128];
+        std::fs::write(&source, &data).unwrap();
+        let run = |args: &[&str]| {
+            Command::new(bin())
+                .current_dir(root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let check = |expected: &[&str]| {
+            let output = run(&["r", "set.par2", "data*"]);
+            assert_eq!(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        };
+        assert_success(
+            &run(&[
+                "par",
+                "create",
+                "--block-size",
+                &slice_size.to_string(),
+                "--recovery-count",
+                "1",
+                "set.par2",
+                "data.bin",
+            ]),
+            "create",
+        );
+        check(&["All files are correct"]);
+        let mut damaged = data.clone();
+        damaged[16] ^= 1;
+        std::fs::write(&source, &damaged).unwrap();
+        check(&[
+            "Repair is required",
+            "Repair is possible",
+            "Repair complete",
+        ]);
+        assert_eq!(std::fs::read(&source).unwrap(), data);
+        for entry in std::fs::read_dir(root).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name().to_string_lossy().contains(".vol") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        std::fs::write(&source, damaged).unwrap();
+        check(&[
+            "Repair is required.",
+            "You need 1 more recovery blocks to be able to repair.",
+        ]);
+        std::fs::write(&source, data).unwrap();
+        let index = root.join("set.par2");
+        let mut bytes = std::fs::read(&index).unwrap();
+        let mut packets = bytes.as_mut_slice();
+        while !packets.is_empty() {
+            let len = u64::from_le_bytes(packets[8..16].try_into().unwrap()) as usize;
+            let (packet, rest) = packets.split_at_mut(len);
+            if &packet[48..64] == b"PAR 2.0\0FileDesc" {
+                packet[80] ^= 1;
+                let hash = par2_rs::checksum::md5(&packet[32..]);
+                packet[16..32].copy_from_slice(&hash);
+            }
+            packets = rest;
+        }
+        std::fs::write(index, bytes).unwrap();
+        check(&["All files are correct"]);
     }
 }
 

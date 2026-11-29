@@ -749,7 +749,11 @@ fn apply_metadata(file: &File, item: &Item) -> Result<(), MetadataError> {
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
-        if let Err(error) = filetime::set_file_handle_times(file, Some(time), Some(time)) {
+        if let Err(error) = file.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(time.into())
+                .set_modified(time.into()),
+        ) {
             first = Some((CANNOT_SET_TIME, error));
         }
     }
@@ -831,7 +835,11 @@ fn set_metadata(path: &Path, item: &Item) -> Result<(), MetadataError> {
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
-        if let Err(error) = filetime::set_file_handle_times(&file, Some(time), Some(time)) {
+        if let Err(error) = file.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(time.into())
+                .set_modified(time.into()),
+        ) {
             first = Some((CANNOT_SET_TIME, error));
         }
     }
@@ -858,7 +866,12 @@ fn set_metadata(path: &Path, item: &Item) -> Result<(), MetadataError> {
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
-        if let Err(error) = filetime::set_symlink_file_times(path, time, time) {
+        if let Err(error) = std::fs::set_times_nofollow(
+            path,
+            std::fs::FileTimes::new()
+                .set_accessed(time.into())
+                .set_modified(time.into()),
+        ) {
             first = Some((CANNOT_SET_TIME, error));
         }
     }

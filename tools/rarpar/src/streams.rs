@@ -245,9 +245,11 @@ impl Staged {
                     io::ErrorKind::PermissionDenied => Ok(()),
                     _ => Err(error),
                 })?;
-            let modified = filetime::FileTime::from_last_modification_time(meta);
-            let accessed = filetime::FileTime::from_last_access_time(meta);
-            filetime::set_file_handle_times(self.file.as_file(), Some(accessed), Some(modified))?;
+            self.file.as_file().set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(meta.accessed()?)
+                    .set_modified(meta.modified()?),
+            )?;
         }
         let destination = self.destination;
         if cli.overwrite {

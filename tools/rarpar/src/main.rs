@@ -518,6 +518,9 @@ fn run_rar_command(cli: &Cli, command: RarCommand) -> Result<u8, RarparError> {
                 &archive,
                 &DiscoveryOptions::from_cli(cli),
             )?;
+            if cli.delete_sources {
+                par2::verify_before_delete(cli, &set)?;
+            }
             let output_dir = dest
                 .or_else(|| cli.output.clone())
                 .unwrap_or_else(|| set.base_dir.clone());

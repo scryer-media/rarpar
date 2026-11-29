@@ -19,7 +19,11 @@ fn inputs() -> Vec<Vec<u8>> {
         .map(|i| ((i * 73 + i / 29) % 256) as u8)
         .collect();
     data.resize(14 * 1024, 0);
-    data.chunks_exact(1024).map(<[u8]>::to_vec).collect()
+    data.as_chunks::<1024>()
+        .0
+        .iter()
+        .map(|block| block.to_vec())
+        .collect()
 }
 
 #[test]
@@ -52,7 +56,12 @@ fn gf16_fft_encoding_and_decoding_match_the_reference() {
         .map(|i| ((i * 73 + i / 29) % 256) as u8)
         .collect();
     data.resize(219 * 64, 0);
-    let input: Vec<_> = data.chunks_exact(64).collect();
+    let input: Vec<_> = data
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .map(<[_; 64]>::as_slice)
+        .collect();
     let mut options = ExecutionOptions::default();
     options.stripe_bytes = 17;
     let codec = FftCodec::new(FftGeometry::new(219, 6).unwrap(), options).unwrap();

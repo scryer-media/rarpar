@@ -2546,8 +2546,10 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
                     let group = lane / layout.interleave;
                     let step = layout.group_width(group) * BLOCK;
                     let mut start = layout.group_base(group) + (lane % layout.interleave) * BLOCK;
-                    for block in
-                        transfer_bytes[slot_start..slot_start + aligned_len].chunks_exact(BLOCK)
+                    for block in transfer_bytes[slot_start..slot_start + aligned_len]
+                        .as_chunks::<BLOCK>()
+                        .0
+                        .iter()
                     {
                         staging_bytes[start..start + BLOCK].copy_from_slice(block);
                         start += step;

@@ -101,7 +101,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub overwrite: bool,
 
-    /// Delete consumed source files only after verified successful extraction.
+    /// Delete consumed sources after verified successful extraction and strict checks on associated PAR2 files.
     #[arg(long, global = true)]
     pub delete_sources: bool,
 

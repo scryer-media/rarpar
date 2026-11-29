@@ -86,7 +86,7 @@ pub fn run_command(cli: &Cli, command: ParCommand) -> Result<u8, RarparError> {
     let mut resolved = resolve_input(cli, &args)?;
     let outcome = run_flow(
         &mut resolved,
-        repair,
+        ParFlow::native(repair),
         cli.dry_run,
         cli.quiet || cli.json,
         cli.strict,
@@ -347,7 +347,14 @@ pub fn dispatch_par2cmdline_compat(args: &[OsString]) -> Option<u8> {
         }
     };
 
-    match run_flow(&mut resolved, true, false, true, input.strict, false) {
+    match run_flow(
+        &mut resolved,
+        ParFlow::CompatRepair,
+        false,
+        true,
+        input.strict,
+        false,
+    ) {
         Ok(outcome) => {
             emit_par2cmdline_outcome(&outcome);
             Some(if outcome.success {
@@ -524,6 +531,30 @@ fn emit_par2cmdline_outcome(outcome: &ParOutcome) {
 /// `auto`'s repair of `set`. Under `--dry-run` it verifies the set and
 /// reports what the repair would do, or that it cannot, and writes nothing.
 pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
+    run_discovered_set(cli, set, true)
+}
+
+/// Check nearby PAR2 sets protecting the explicitly selected archive before
+/// extraction with source deletion. This check never repairs a source.
+pub fn verify_before_delete(
+    cli: &Cli,
+    archive: &crate::discovery::RarSet,
+) -> Result<(), RarparError> {
+    let options = crate::discovery::DiscoveryOptions {
+        recursive: false,
+        ..crate::discovery::DiscoveryOptions::from_cli(cli)
+    };
+    let report = crate::discovery::discover(vec![archive.base_dir.clone()], &options)?;
+    for set in crate::discovery::related_par2_sets(archive, &report.par2_sets) {
+        let outcome = run_discovered_set(cli, set, false)?;
+        if !outcome.success {
+            return Err(RarparError::Data(outcome.message));
+        }
+    }
+    Ok(())
+}
+
+fn run_discovered_set(cli: &Cli, set: &Par2Set, repair: bool) -> Result<ParOutcome, RarparError> {
     let mut resolved = ResolvedPar2Input {
         recovery_checked: cli.strict || cli.delete_sources,
         set_id: set.id.clone(),
@@ -539,23 +570,38 @@ pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
     };
     run_flow(
         &mut resolved,
-        true,
+        ParFlow::native(repair),
         cli.dry_run,
         cli.quiet || cli.json,
-        cli.strict,
+        cli.strict || cli.delete_sources,
         false,
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ParFlow {
+    Verify,
+    Repair,
+    // Downloader clients depend on the par2cmdline stdout verdict for zero bad slices.
+    CompatRepair,
+}
+
+impl ParFlow {
+    fn native(repair: bool) -> Self {
+        if repair { Self::Repair } else { Self::Verify }
+    }
+}
+
 fn run_flow(
     resolved: &mut ResolvedPar2Input,
-    repair: bool,
+    flow: ParFlow,
     dry_run: bool,
     quiet: bool,
     strict: bool,
     experimental_blake3: bool,
 ) -> Result<ParOutcome, RarparError> {
     let started = std::time::Instant::now();
+    let repair = flow != ParFlow::Verify;
     validate_directory_path(&resolved.primary_dir, "working directory")?;
     for dir in &resolved.search_dirs {
         validate_directory_path(dir, "search directory")?;
@@ -595,12 +641,13 @@ fn run_flow(
         match verify_embedded_blake3(resolved, &mut par2_set, &options) {
             Ok(verified) if !verified.needs_repair() => Some(verified),
             Ok(_) => None,
-            Err(error) => {
+            Err(error) if !quiet => {
                 safe_eprintln!(
                     "rarpar: experimental BLAKE3 unavailable ({error}); using standard PAR2 checks"
                 );
                 None
             }
+            Err(_) => None,
         }
     } else {
         None
@@ -655,7 +702,7 @@ fn run_flow(
         );
     }
 
-    if strict
+    if (strict || flow == ParFlow::Repair)
         && !matches!(
             &verification.repairable,
             par2_rs::Repairability::ResourceLimited { .. }
@@ -2234,7 +2281,7 @@ mod tests {
             scanned,
             deferred_par2,
         };
-        let _ = run_flow(&mut resolved, false, false, true, false, false).unwrap();
+        let _ = run_flow(&mut resolved, ParFlow::Verify, false, true, false, false).unwrap();
         assert!(resolved.par2_paths.contains(renamed));
     }
 

@@ -135,6 +135,18 @@ fn explicit_carrier_limit_counts_candidates_not_unrelated_siblings() {
         ],
         0,
     );
+    let missing = Command::new(env!("CARGO_BIN_EXE_rarpar"))
+        .current_dir(root)
+        .args([
+            "par3",
+            "verify",
+            "set.par3",
+            "--search-dir",
+            "missing-directory",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
     std::fs::copy(root.join("set.par3"), root.join("renamed-recovery")).unwrap();
     let inspected = Command::new(env!("CARGO_BIN_EXE_rarpar"))
         .current_dir(root)

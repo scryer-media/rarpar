@@ -251,7 +251,12 @@ pub fn oracle8(coef: &[Vec<u8>], srcs: &[&[u8]], dsts: &mut [Vec<u8>]) {
 pub fn oracle16(coef: &[Vec<u16>], srcs: &[&[u8]], dsts: &mut [Vec<u8>]) {
     for (row, dst) in coef.iter().zip(dsts) {
         for (&factor, src) in row.iter().zip(srcs) {
-            for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+            for (d, s) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0.iter())
+            {
                 let word = u16::from_le_bytes([d[0], d[1]])
                     ^ gf::mul(factor, u16::from_le_bytes([s[0], s[1]]));
                 d.copy_from_slice(&word.to_le_bytes());

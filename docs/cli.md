@@ -110,7 +110,7 @@ code of the first step that fails.
 ### Experimental BLAKE3 checks
 
 Ordinary PAR2 commands use MD5 and CRC32. Pass `--experimental-blake3` to
-embed additional digests at creation or to try them during verification and
+embed a `BLAKE3v1Manifest` packet at creation or to try them during verification and
 the initial check before repair.
 
 ```sh
@@ -121,9 +121,13 @@ rarpar par repair --experimental-blake3 release.par2
 
 Creation computes BLAKE3 from the same source buffers used for MD5 and the
 recovery buffers about to be written. Legacy readers can use the standard
-PAR2 packets. A missing, invalid, or mismatching digest sends verification
-and repair through their usual MD5 path. Only an explicit `--strict` requests
-whole-file MD5 and full recovery checks on clean sets. The experimental
+PAR2 packets. A clean BLAKE3 result replaces the standard MD5 check. The
+embedded digests are as trustworthy as the PAR2 files that carry them.
+Library callers with an independently obtained pin can use `Blake3Verifier::open`.
+A missing, invalid or mismatching digest sends verification and repair through
+their usual MD5 path. The fallback notice is suppressed under `--quiet` and
+`--json`. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
+The experimental
 format supports CPU creation with recovery rows, flat filenames, up to
 1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.
 
@@ -147,7 +151,8 @@ rarpar par create ./release/release --block-size 1048576 \
 ```
 
 PAR2 verify and repair check matching-length files against their complete slice
-checksum tables by default. Each slice must match both CRC32 and MD5. If the
+checksum tables by default at every slice size. Slices larger than 4 MiB
+are checked in bounded chunks. Each slice must match both CRC32 and MD5. If the
 table is unavailable, verification falls back to the file description hashes.
 Pass `--strict` to also require the 16 KiB prefix and whole-file MD5 during
 verification and after repair. The flag applies to automatic PAR2 repair and
@@ -155,7 +160,16 @@ verification from standard input as well. Clean default verification skips
 recovery payload hashes and reports their availability as unchecked. Strict
 verification authenticates recovery packets even for clean sources. When damage
 is found, both modes authenticate recovery packets before reporting usable
-blocks or starting repair. Automatic source deletion retains full PAR2 discovery.
+blocks or starting repair. A clean non-strict stdin verify reports
+`stream.recovery_blocks_available: null` in JSON. Verify fails if any file
+is incomplete. Repair fails without rewriting a file when its description
+fails validation and it has zero damaged slices. The par2cmdline-style `r` command reports “All files are correct”
+for this case by default. Before source deletion,
+auto and direct RAR extraction require strict verification of associated PAR2
+sources, including their prefix and whole-file MD5.
+
+PAR3 verification opens each supplied search directory before assessment.
+Smart placement enumerates candidates only when the set needs them.
 
 For existing installations, change the prefix on kernel and benchmark
 environment overrides to `RARPAR_`. For PAR2 verification, select the policy

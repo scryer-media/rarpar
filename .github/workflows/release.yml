@@ -79,7 +79,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.97.1
+          toolchain: 1.100.1
           components: clippy, rustfmt
       - name: Install native build dependencies
         run: |
@@ -231,6 +231,8 @@ jobs:
     name: build-${{ matrix.platform }}
     needs: [release-trust, preflight]
     runs-on: ${{ matrix.runs_on }}
+    # Both GNU architectures link and smoke-test against glibc 2.35.
+    container: ${{ matrix.build_container }}
     timeout-minutes: 45
     env:
       RARPAR_RELEASE_TARGET_DIR: ${{ github.workspace }}/target/rarpar-release
@@ -276,7 +278,8 @@ jobs:
       matrix:
         include:
           - platform: linux-x86_64-gnu-direct
-            runs_on: ubuntu-22.04
+            runs_on: ubuntu-26.04
+            build_container: &gnu_build_container ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
             features: runtime,crypto-aws-lc,sevenz
@@ -288,7 +291,8 @@ jobs:
             features: runtime,crypto-aws-lc,sevenz,musl-allocator
             package_root: false
           - platform: linux-arm64-gnu-direct
-            runs_on: ubuntu-22.04-arm
+            runs_on: ubuntu-26.04-arm
+            build_container: *gnu_build_container
             target: aarch64-unknown-linux-gnu
             archive_ext: tar.gz
             features: runtime,crypto-aws-lc,sevenz
@@ -300,13 +304,21 @@ jobs:
             features: runtime,crypto-aws-lc,sevenz,musl-allocator
             package_root: false
     steps:
+      - name: Prepare GNU compatibility container
+        if: matrix.build_container != ''
+        run: |
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl file git jq pkg-config python3 sudo xz-utils zstd
+          echo "CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "RARPAR_RELEASE_TARGET_DIR=$GITHUB_WORKSPACE/target/rarpar-release" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.97.1
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - name: Install build dependencies
         run: .github/scripts/release/install-build-dependencies-linux.sh
@@ -410,7 +422,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.97.1
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - name: Install NASM
         run: .github/scripts/release/install-nasm-macos.sh
@@ -505,7 +517,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.97.1
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
       - name: Install NASM
         run: ./.github/scripts/release/install-nasm.ps1

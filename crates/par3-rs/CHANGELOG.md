@@ -2,6 +2,8 @@
 
 ## 0.8.5
 
+- The minimum supported Rust version is 1.100.1.
+
 - Percentage-based creation can resolve recovery counts from the source plan used for encoding.
 
 - Use reedsolomon-rs 0.5.0 with the renamed `RARPAR_` kernel controls.

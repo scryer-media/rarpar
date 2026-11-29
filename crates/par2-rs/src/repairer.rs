@@ -510,8 +510,8 @@ impl ScanCarry {
             let first_block = state.files[file_index].first_block;
             let block_count = state.files[file_index].block_count;
             let safe_path = state.files[file_index].safe_path.clone();
-            for local in 0..block_count {
-                if !attestation.valid_slices[local] {
+            for (local, &valid) in attestation.valid_slices[..block_count].iter().enumerate() {
+                if !valid {
                     continue;
                 }
                 let block_index = first_block + local;
@@ -5169,7 +5169,7 @@ impl OrderedScanMatchBudget {
 
     fn charge(&self, bytes: usize) -> bool {
         self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(bytes)
             })
             .is_ok()

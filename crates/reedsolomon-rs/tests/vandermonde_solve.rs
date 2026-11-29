@@ -56,7 +56,7 @@ impl Scenario {
         let originals: Vec<Vec<u8>> = (0..total)
             .map(|_| {
                 let mut slice = vec![0u8; stripe_len];
-                for word in slice.chunks_exact_mut(2) {
+                for word in slice.as_chunks_mut::<2>().0 {
                     word.copy_from_slice(&(rng.next_u64() as u16).to_le_bytes());
                 }
                 slice

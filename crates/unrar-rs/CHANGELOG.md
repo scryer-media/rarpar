@@ -2,6 +2,8 @@
 
 ## 0.16.10
 
+- The minimum supported Rust version is 1.100.1.
+
 - Test and benchmark environment controls now use the `RARPAR_` prefix.
 - Raise the internal reedsolomon-rs dependency floor to 0.5.0.
 

@@ -109,7 +109,7 @@ Verify repository metadata before the first publish.
 
 ## GitHub Actions
 
-- `rust-toolchain.toml` pins the repo to Rust `1.97.1`; workflows specify the
+- `rust-toolchain.toml` pins the repo to Rust `1.100.1`; workflows specify the
   same toolchain explicitly for action compatibility.
 - `.github/workflows/ci.yml` runs formatting, clippy, workspace tests, and
   package-content checks on pull requests, pushes to `main`, and manual runs.
@@ -144,6 +144,8 @@ Verify repository metadata before the first publish.
   an exact tag for every release and minor plus `latest` tags for stable releases,
   then validates both image architectures and their manifest before publishing
   the GitHub Release and Homebrew update.
+  Linux builds run on Ubuntu 26.04 LTS hosts. Both GNU jobs link and smoke-test
+  inside a pinned Ubuntu 22.04 container to preserve the glibc 2.35 floor.
   Homebrew selects the GNU direct archive on glibc 2.35+ and the musl direct
   archive otherwise.
 - `.github/workflows/publish-crates.yml` publishes to crates.io every

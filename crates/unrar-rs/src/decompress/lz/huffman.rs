@@ -186,8 +186,12 @@ impl HuffmanTable {
     #[inline(always)]
     fn slow_path_bits(&self, bit_field: u32) -> usize {
         let mut bits = MAX_CODE_LENGTH;
-        for i in (self.quick_bits as usize + 1)..MAX_CODE_LENGTH {
-            if bit_field < self.decode_len[i] {
+        for (i, &limit) in self.decode_len[..MAX_CODE_LENGTH]
+            .iter()
+            .enumerate()
+            .skip(self.quick_bits as usize + 1)
+        {
+            if bit_field < limit {
                 bits = i;
                 break;
             }

@@ -1029,7 +1029,7 @@ pub fn verify_slices(
     for (i, result) in results.iter_mut().enumerate() {
         let offset = i as u64 * slice_size;
         let expected_data_len = desc.length.saturating_sub(offset).min(slice_size);
-        let actual = checksum_file_slice_padded(
+        let (actual, _) = checksum_file_slice_padded(
             file_id,
             offset,
             expected_data_len,
@@ -1223,7 +1223,7 @@ fn checksum_file_slice_padded(
     slice_size: u64,
     access: &dyn FileAccess,
     buf: &mut [u8],
-) -> io::Result<SliceChecksum> {
+) -> io::Result<(SliceChecksum, u64)> {
     let mut state = checksum::SliceChecksumState::new();
     let mut consumed = 0u64;
 
@@ -1235,13 +1235,10 @@ fn checksum_file_slice_padded(
         }
         state.update(&buf[..read_len]);
         consumed += read_len as u64;
-        if read_len < take {
-            break;
-        }
     }
 
     let (crc32, md5) = state.finalize(Some(slice_size));
-    Ok(SliceChecksum { crc32, md5 })
+    Ok((SliceChecksum { crc32, md5 }, consumed))
 }
 
 /// Verify file slices using pre-computed CRC32 values instead of reading from disk.
@@ -1321,7 +1318,8 @@ pub struct VerifyOptions {
     /// An entry that proves nothing (all `false`) is treated as absent, so an
     /// empty or all-`false` map leaves verification byte-for-byte what it was.
     pub proven_slices: HashMap<FileId, Vec<bool>>,
-    /// Verify matching-length files against complete IFSC slice checksums by default.
+    /// Verify matching-length files against complete IFSC checksums at every slice size.
+    /// Slices larger than 4 MiB are streamed through bounded worker buffers.
     /// Set to false to also require the file description's prefix and whole-file MD5.
     pub fast_verify: bool,
     /// Read a damaged file once on the strict path (default `true`).
@@ -1611,8 +1609,7 @@ fn sliced_verify_plan(
     let desc = par2.file_description(file_id)?;
     let checksums = par2.file_checksums(file_id)?;
     let slice_size = par2.slice_size;
-    // Oversized slices use the bounded streaming verifier.
-    if desc.length == 0 || slice_size == 0 || slice_size > VERIFY_SPAN_TARGET_BYTES as u64 {
+    if desc.length == 0 || slice_size == 0 {
         return None;
     }
     let expected_slices = bounded_slice_count(par2, desc.length)?;
@@ -1625,6 +1622,12 @@ fn sliced_verify_plan(
     let proven = proven.filter(|proven| proven.len() == expected_slices);
 
     let work = match proven {
+        mask if slice_size > VERIFY_SPAN_TARGET_BYTES as u64 => SlicedVerifyWork::Spans(
+            (0..expected_slices)
+                .filter(|&index| mask.is_none_or(|bits| !bits[index]))
+                .map(|index| (index, 1))
+                .collect(),
+        ),
         None => {
             let span_slices = ((VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1) as usize)
                 .min(expected_slices);
@@ -1818,6 +1821,13 @@ fn check_slice_span(
     let slice_size = plan.slice_size;
     let offset = start as u64 * slice_size;
     let want = (plan.length - offset).min(count as u64 * slice_size);
+    if slice_size > VERIFY_SPAN_TARGET_BYTES as u64 {
+        debug_assert_eq!(count, 1);
+        scratch.resize(want.min(VERIFY_SLICE_CHUNK_BYTES as u64) as usize, 0);
+        let valid = checksum_file_slice_padded(file_id, offset, want, slice_size, access, scratch)
+            .is_ok_and(|(sum, read)| read == want && sum == checksums[start]);
+        return vec![valid];
+    }
     let Ok(want_len) = usize::try_from(want) else {
         return vec![false; count];
     };
@@ -4425,8 +4435,44 @@ mod tests {
     #[test]
     fn oversized_slices_use_streaming_verification() {
         let size = VERIFY_SPAN_TARGET_BYTES as u64 + 4;
-        let (set, access, ids) = setup_test_set_multi(&[(b"data", "large-slice.bin")], size);
-        assert!(sliced_verify_plan(&set, &access, &ids[0], None).is_none());
+        let data = deterministic_bytes(size as usize * 2 + 19, 3);
+        let (set, memory, id) = setup_test_set_with_full_hash(&data, size, Some([0; 16]));
+        let mut access = CountingAccess::new(memory);
+        assert!(sliced_verify_plan(&set, &access, &id, None).is_some());
+        for run in [false, true] {
+            let verify = |access: &CountingAccess, opts: &VerifyOptions| {
+                if run {
+                    verify_selected_file_ids_parallel_with_options(&set, access, &[id], opts)
+                } else {
+                    verify_selected_file_ids_with_options(&set, access, &[id], opts)
+                }
+            };
+            assert!(matches!(
+                verify(&access, &fast_opts()).files[0].status,
+                FileStatus::Complete
+            ));
+            assert!(matches!(
+                verify(&access, &strict_opts()).files[0].status,
+                FileStatus::Damaged(0)
+            ));
+            access.take_bytes_read();
+            let opts = evidence_opts(HashMap::from([(id, vec![true, false, true])]));
+            assert!(matches!(
+                verify(&access, &opts).files[0].status,
+                FileStatus::Complete
+            ));
+            assert_eq!(access.take_bytes_read(), size as usize);
+            access
+                .write_file_range(&id, size + 7, &[data[size as usize + 7] ^ 1])
+                .unwrap();
+            assert_eq!(
+                verify(&access, &fast_opts()).files[0].valid_slices,
+                [true, false, true]
+            );
+            access
+                .write_file_range(&id, size + 7, &data[size as usize + 7..][..1])
+                .unwrap();
+        }
     }
 
     /// A plan built with evidence must name exactly the unproven slices, in

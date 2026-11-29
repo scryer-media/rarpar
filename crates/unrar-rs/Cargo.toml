@@ -4,6 +4,7 @@ description = "RAR archive reading, decompression, streaming extraction, and rep
 readme = "README.md"
 version = "0.16.10"
 edition.workspace = true
+rust-version.workspace = true
 license-file = "LICENSE"
 repository.workspace = true
 # `fuzz_corpus_regressions.rs` reads the seed corpus with `include_bytes!`, so
