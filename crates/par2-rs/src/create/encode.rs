@@ -2011,12 +2011,9 @@ impl BufferPlan {
             Some(cap) => stripe_memory_limit.min(cap),
             None => stripe_memory_limit,
         };
-        let mut chunk_len = if slice_size >= contract.stride {
-            slice_size - slice_size % contract.stride
-        } else {
-            slice_size
-        };
-        chunk_len = chunk_len.max(2);
+        // A full slice need not be SIMD-aligned. The staging and output arenas
+        // already account for padding; only the logical bytes go to the sink.
+        let mut chunk_len = slice_size.max(2);
 
         loop {
             let aligned_chunk_len = round_up(chunk_len.min(slice_size), contract.stride)?;
@@ -2104,7 +2101,7 @@ impl BufferPlan {
             let bytes_per_aligned_byte = data_bytes / aligned_chunk_len;
             let max_aligned_len =
                 (chosen_stripe_limit / bytes_per_aligned_byte) / contract.stride * contract.stride;
-            let smaller_chunk_len = chunk_len.saturating_sub(contract.stride).max(2);
+            let smaller_chunk_len = aligned_chunk_len.saturating_sub(contract.stride).max(2);
             chunk_len = max_aligned_len.max(2).min(smaller_chunk_len);
         }
     }
@@ -4257,6 +4254,11 @@ mod tests {
             encoder
                 .encode_slices_to(&refs, &options(kernel), &mut sink)
                 .unwrap();
+            assert_eq!(
+                sink.chunks.len(),
+                exponents.len(),
+                "one chunk per full slice"
+            );
             let mut next_offset = vec![0u64; exponents.len()];
             for (position, (output_index, exponent, offset, data)) in sink.chunks.iter().enumerate()
             {
