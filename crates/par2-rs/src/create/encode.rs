@@ -76,23 +76,34 @@ const MAX_STAGING_AREA_COUNT: usize = 8;
 const _: () = assert!(DEFAULT_STAGING_AREA_COUNT >= 2);
 const _: () = assert!(DEFAULT_STAGING_AREA_COUNT <= MAX_STAGING_AREA_COUNT);
 
+// At a MiB per slice, both copies of a 16-lane, four-slot input ring alone
+// cost 128 MiB. Keep producer/consumer overlap with two narrower slots.
+const LARGE_SLICE_BYTES: usize = 1024 * 1024;
+const LARGE_SLICE_BUFFER_LIMIT: usize = 512 * 1024 * 1024;
+const SINGLE_PASS_HEADROOM: usize = LARGE_SLICE_BUFFER_LIMIT / 8;
+
 /// Depth of the staging hand-off ring. `RARPAR_PAR2_CREATE_AREAS=N` (2..=8)
 /// pins it so the depths can be A/B'd from one binary (same escape-hatch
 /// pattern as `RARPAR_PAR2_CREATE_THREADS`); unset, `0`, or out of range means
-/// [`DEFAULT_STAGING_AREA_COUNT`].
+/// two slots for large slices and [`DEFAULT_STAGING_AREA_COUNT`] otherwise.
 ///
 /// Process-stable by construction, and read through this one function by both
 /// [`BufferPlan`] and the encoder, so the memory a plan admits is the memory
 /// the pass allocates.
-fn configured_staging_areas() -> usize {
-    static CONFIGURED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CONFIGURED.get_or_init(|| {
-        std::env::var("RARPAR_PAR2_CREATE_AREAS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|&areas| (2..=MAX_STAGING_AREA_COUNT).contains(&areas))
-            .unwrap_or(DEFAULT_STAGING_AREA_COUNT)
-    })
+fn configured_staging_areas(slice_size: usize) -> usize {
+    static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    CONFIGURED
+        .get_or_init(|| {
+            std::env::var("RARPAR_PAR2_CREATE_AREAS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|&areas| (2..=MAX_STAGING_AREA_COUNT).contains(&areas))
+        })
+        .unwrap_or(if slice_size >= LARGE_SLICE_BYTES {
+            2
+        } else {
+            DEFAULT_STAGING_AREA_COUNT
+        })
 }
 
 /// Consecutive sources staged into the transfer buffer at once, and therefore
@@ -169,19 +180,24 @@ pub(crate) fn configured_create_threads() -> usize {
 /// `RARPAR_PAR2_CREATE_THREADS`); unset, `0`, or out of range means the
 /// family default. Process-stable by construction: the staging plan and the
 /// batch loop must agree.
-fn configured_input_grouping() -> usize {
-    static CONFIGURED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CONFIGURED.get_or_init(|| {
-        #[cfg(target_arch = "aarch64")]
-        let family_default = CLMUL_INPUT_GROUPING;
-        #[cfg(not(target_arch = "aarch64"))]
-        let family_default = DEFAULT_INPUT_GROUPING;
-        std::env::var("RARPAR_PAR2_CREATE_GROUPING")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|&grouping| (1..=MAX_INPUT_GROUPING).contains(&grouping))
-            .unwrap_or(family_default)
-    })
+fn configured_input_grouping(slice_size: usize) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    let family_default = CLMUL_INPUT_GROUPING;
+    #[cfg(not(target_arch = "aarch64"))]
+    let family_default = DEFAULT_INPUT_GROUPING;
+    static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    CONFIGURED
+        .get_or_init(|| {
+            std::env::var("RARPAR_PAR2_CREATE_GROUPING")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|&grouping| (1..=MAX_INPUT_GROUPING).contains(&grouping))
+        })
+        .unwrap_or(if slice_size >= LARGE_SLICE_BYTES {
+            4
+        } else {
+            family_default
+        })
 }
 
 /// Source lanes the `Simd` family block-interleaves into one contiguous
@@ -624,7 +640,7 @@ impl ForwardEncoder {
             );
         }
 
-        let contract = KernelContract::for_kernel(kernel);
+        let contract = KernelContract::for_kernel(kernel, self.slice_size);
 
         let factors = FactorSource::new(provider.source_count());
 
@@ -632,7 +648,7 @@ impl ForwardEncoder {
         // worker for the duration of a batch and reclaimed for refilling by
         // `Arc::get_mut` once they have all let go — the hand-off is the
         // ownership, with no aliasing of a mutable buffer anywhere.
-        let staging_areas = configured_staging_areas();
+        let staging_areas = configured_staging_areas(self.slice_size);
         let mut staging: Vec<std::sync::Arc<AlignedBuffer>> = (0..staging_areas)
             .map(|_| std::sync::Arc::new(AlignedBuffer::new(buffers.staging_bytes)))
             .collect();
@@ -1076,7 +1092,7 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
     #[cfg(target_arch = "x86_64")]
     debug_assert_eq!(jit_workspaces.len(), band_count);
     let batch_count = batch_starts.len();
-    let feed = StripeFeed::new(band_count, configured_staging_areas());
+    let feed = StripeFeed::new(band_count, staging.len());
     let feed = &feed;
     let source_count = provider.source_count();
 
@@ -1688,21 +1704,21 @@ struct KernelContract {
 }
 
 impl KernelContract {
-    fn for_kernel(kernel: ResolvedKernel) -> Self {
+    fn for_kernel(kernel: ResolvedKernel, slice_size: usize) -> Self {
         match kernel {
             // The word-wise reference walks one source at a time, so it wants
             // lanes it can address with a plain stride and a granularity of one
             // GF word — the layout this family has always had.
             ResolvedKernel::Portable => Self {
                 stride: 2,
-                input_grouping: configured_input_grouping(),
+                input_grouping: configured_input_grouping(slice_size),
                 tile_bytes: family_tile_bytes(TABLE_TILE_BYTES, 2),
                 skewed_lanes: true,
                 interleave_lanes: 1,
             },
             ResolvedKernel::Simd => Self {
                 stride: simd_stride(),
-                input_grouping: configured_input_grouping(),
+                input_grouping: configured_input_grouping(slice_size),
                 tile_bytes: family_tile_bytes(TABLE_TILE_BYTES, simd_stride()),
                 // With an interleave the skew separates whole groups rather
                 // than single lanes; one rule, either way.
@@ -1753,7 +1769,11 @@ impl KernelContract {
     }
 }
 
-fn factor_workspace_bytes(kernel: ResolvedKernel, source_count: usize) -> Result<usize> {
+fn factor_workspace_bytes(
+    kernel: ResolvedKernel,
+    source_count: usize,
+    slice_size: usize,
+) -> Result<usize> {
     let constants = checked_mul(
         source_count,
         size_of::<u16>(),
@@ -1761,7 +1781,7 @@ fn factor_workspace_bytes(kernel: ResolvedKernel, source_count: usize) -> Result
     )?;
     // The per-row arrays are sized for the widest grouping; the per-chunk
     // vectors below follow the family's actual grouping.
-    let grouping = KernelContract::for_kernel(kernel).input_grouping;
+    let grouping = KernelContract::for_kernel(kernel, slice_size).input_grouping;
     let row = checked_mul(
         MAX_INPUT_GROUPING,
         size_of::<u16>(),
@@ -2050,7 +2070,7 @@ impl BufferPlan {
             )?;
             let data_bytes = checked_add(
                 checked_mul(
-                    configured_staging_areas(),
+                    configured_staging_areas(slice_size),
                     checked_mul(
                         contract.input_grouping,
                         skewed_allocation_bytes,
@@ -2065,7 +2085,7 @@ impl BufferPlan {
                         "output allocation overflow",
                     )?,
                     checked_mul(
-                        configured_staging_areas(),
+                        configured_staging_areas(slice_size),
                         transfer_bytes,
                         "transfer allocation overflow",
                     )?,
@@ -2137,6 +2157,16 @@ fn select_kernel_for_memory(
         }
         return plan(memory_limit.min(128 * 1024 * 1024));
     }
+    if !explicit_memory_limit && slice_size >= LARGE_SLICE_BYTES {
+        // A few extra MiB can avoid a second input pass and retain fused MD5.
+        let candidate = plan(memory_limit.min(LARGE_SLICE_BUFFER_LIMIT + SINGLE_PASS_HEADROOM))?;
+        if candidate.1.chunk_len == slice_size
+            || candidate.1.memory_bytes <= LARGE_SLICE_BUFFER_LIMIT
+        {
+            return Ok(candidate);
+        }
+        return plan(memory_limit.min(LARGE_SLICE_BUFFER_LIMIT));
+    }
     plan(memory_limit)
 }
 
@@ -2158,8 +2188,8 @@ fn select_kernel_for_memory_with_capabilities(
     };
     let mut last_error = None;
     for kernel in candidates {
-        let contract = KernelContract::for_kernel(kernel);
-        let factor_bytes = factor_workspace_bytes(kernel, source_count)?;
+        let contract = KernelContract::for_kernel(kernel, slice_size);
+        let factor_bytes = factor_workspace_bytes(kernel, source_count, slice_size)?;
         // One active multi-row batch per band, recycled between input batches:
         // admission reserves one band-sized arena per band, and the build
         // limit is the largest band's arena bound.
@@ -2379,7 +2409,7 @@ pub(crate) fn estimate_forward_memory(
         explicit_memory_limit,
         requested_kernel,
     )?;
-    let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count)?;
+    let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count, slice_size)?;
     let (jit_workspace_bytes, _) = jit_workspace_bytes(kernel, output_count)?;
     let transform_peak = admit_transform(
         slice_size,
@@ -3462,7 +3492,7 @@ mod tests {
     fn the_stripe_feed_reclaims_an_area_only_after_every_band_is_done() {
         const BATCHES: usize = 37;
         for band_count in [1usize, 2, 5] {
-            let depth = configured_staging_areas();
+            let depth = configured_staging_areas(64);
             let feed = StripeFeed::new(band_count, depth);
             let feed = &feed;
             let mut areas: Vec<std::sync::Arc<AlignedBuffer>> = (0..depth)
@@ -3557,7 +3587,7 @@ mod tests {
     /// `wait_for_hash_turn` waits for a turn whose owner has already stopped.
     #[test]
     fn a_failed_pass_releases_both_sides_of_the_feed() {
-        let feed = StripeFeed::new(2, configured_staging_areas());
+        let feed = StripeFeed::new(2, configured_staging_areas(64));
         feed.fail();
         assert!(feed.acquire(0).is_none(), "a band must stop on failure");
         assert!(
@@ -3565,7 +3595,7 @@ mod tests {
             "a band owing a hashing turn must stop on failure"
         );
         assert!(
-            !feed.wait_for_area(configured_staging_areas()),
+            !feed.wait_for_area(configured_staging_areas(64)),
             "the producer must stop on failure"
         );
     }
@@ -3582,7 +3612,7 @@ mod tests {
             let resolved =
                 resolve_kernel_with_capabilities(requested, runtime_kernel_capabilities())
                     .expect("advertised kernels resolve");
-            let contract = KernelContract::for_kernel(resolved);
+            let contract = KernelContract::for_kernel(resolved, 512);
             let aligned_len = round_up(256, contract.stride).unwrap();
 
             let mut passes = Vec::new();
@@ -3700,7 +3730,7 @@ mod tests {
             let resolved =
                 resolve_kernel_with_capabilities(requested, runtime_kernel_capabilities())
                     .expect("advertised kernels resolve");
-            let base = KernelContract::for_kernel(resolved);
+            let base = KernelContract::for_kernel(resolved, 512);
             if base.tile_bytes == UNTILED {
                 continue;
             }
@@ -4477,13 +4507,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn large_slice_headroom_keeps_a_nearly_fitting_pass_whole() {
+        let slice = 10_000_000;
+        let plan = |explicit| {
+            select_kernel_for_memory(
+                slice,
+                38,
+                190,
+                usize::MAX,
+                explicit,
+                ForwardKernel::Portable,
+            )
+            .unwrap()
+            .1
+        };
+        let unlimited = plan(true);
+        // Tuning overrides may change the input ring or limit the stripe size.
+        if unlimited.chunk_len == slice
+            && unlimited.memory_bytes <= LARGE_SLICE_BUFFER_LIMIT + SINGLE_PASS_HEADROOM
+        {
+            assert_eq!(plan(false).chunk_len, slice);
+        }
+    }
+
+    #[test]
+    fn large_slice_buffer_budget_splits_the_stripe_unless_explicitly_raised() {
+        let slice = 15_000_000;
+        let plan = |explicit| {
+            select_kernel_for_memory(
+                slice,
+                92,
+                461,
+                usize::MAX,
+                explicit,
+                ForwardKernel::Portable,
+            )
+            .unwrap()
+            .1
+        };
+        let automatic = plan(false);
+        assert!(automatic.memory_bytes <= LARGE_SLICE_BUFFER_LIMIT);
+        assert!(automatic.chunk_len < slice);
+        if configured_stripe_cap_bytes().is_none() {
+            assert_eq!(plan(true).chunk_len, slice);
+        }
+    }
+
     /// The slice-per-source families batch by kernel shape: sixteen on the
     /// aarch64 CLMUL family (two full eight-source passes), twelve elsewhere;
     /// the folded and packed XOR-JIT families are structurally twelve.
     #[test]
     fn input_grouping_follows_the_kernel_family() {
-        let simd = KernelContract::for_kernel(ResolvedKernel::Simd);
-        let portable = KernelContract::for_kernel(ResolvedKernel::Portable);
+        let simd = KernelContract::for_kernel(ResolvedKernel::Simd, 512);
+        let portable = KernelContract::for_kernel(ResolvedKernel::Portable, 512);
         assert_eq!(simd.input_grouping, portable.input_grouping);
         assert!((1..=MAX_INPUT_GROUPING).contains(&simd.input_grouping));
         if std::env::var_os("RARPAR_PAR2_CREATE_GROUPING").is_none() {
@@ -4501,7 +4578,7 @@ mod tests {
                 ResolvedKernel::Folded | ResolvedKernel::XorJitAvx2
             ) {
                 assert_eq!(
-                    KernelContract::for_kernel(resolved).input_grouping,
+                    KernelContract::for_kernel(resolved, 512).input_grouping,
                     DEFAULT_INPUT_GROUPING
                 );
             }
@@ -4689,7 +4766,7 @@ mod tests {
             .collect();
         let refs = sources.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let exponents: Vec<RecoveryExponent> = vec![0, 1, 2, 31, 100];
-        let simd = KernelContract::for_kernel(ResolvedKernel::Simd);
+        let simd = KernelContract::for_kernel(ResolvedKernel::Simd, 512);
         let aligned_len = round_up(SLICE, BLOCK).unwrap();
 
         let run = |kernel: ResolvedKernel, contract: KernelContract, live: usize| -> Vec<u8> {
@@ -4747,7 +4824,7 @@ mod tests {
         for grouping in [12usize, 16, MAX_INPUT_GROUPING] {
             let portable = KernelContract {
                 input_grouping: grouping,
-                ..KernelContract::for_kernel(ResolvedKernel::Portable)
+                ..KernelContract::for_kernel(ResolvedKernel::Portable, 512)
             };
             for live in [1usize, 3, 8, 11, grouping] {
                 let live = live.min(grouping).min(refs.len());

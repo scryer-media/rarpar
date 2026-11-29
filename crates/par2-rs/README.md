@@ -73,6 +73,14 @@ arrive in a later volume. Propagate scan errors; a failed scanner cannot finish.
 - Finds renamed and moved files by their content.
 - Skips malformed or truncated packets instead of failing the whole set.
 
+## Creation memory
+
+For PAR2 slices of 1 MiB or larger, dense creation keeps two input batches in
+flight. Its default processing budget is 512 MiB, with up to 64 MiB of headroom to finish in one pass. When the recovery
+rows exceed that budget, the encoder processes each slice in smaller stripes.
+Callers can set an explicit memory limit. Peak process RSS also includes
+allocations outside the encoder.
+
 ## MD5 backend
 
 MD5 is the slowest single step in verifying, scanning and creating, so the

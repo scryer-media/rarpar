@@ -2,6 +2,8 @@
 
 ## 0.14.0
 
+- Dense creation uses a two-slot input pipeline for slices of 1 MiB or larger and limits its default processing buffers to 512 MiB, allowing up to 64 MiB more to avoid an extra source pass. Kernels with flexible batch widths stage four source slices per slot.
+
 - Dense creation can hash and encode a complete PAR2 slice in one pass when its length falls between SIMD boundaries. Kernel padding stays internal to the encoder.
 
 - Dense creation pipelines file MD5 and slice checksums, writes recovery packets in parallel and avoids a duplicate volume sync. On Apple Silicon, parallel creation with 512 KiB slices and moderate row counts favors the dense encoder. Larger recovery sets on that path can use up to 384 MiB of processing buffers when that permits single-pass creation. Sets that still need multiple passes keep the 128 MiB default. An explicit memory budget still controls stripe sizing.
