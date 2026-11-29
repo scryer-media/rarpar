@@ -650,9 +650,10 @@ pub(crate) fn encode<P: ForwardSourceProvider + ?Sized, S: ForwardRecoverySink>(
 
         #[cfg(test)]
         test_probe::record_pass();
-        // Fewer stripes than workers: the workers share each stripe instead of
-        // leaving all but `live_chunks` of them idle (see `run_band_shared`).
-        let shared = live_chunks < shape.workers;
+        // On Windows, rendezvous between workers cost more than idling a
+        // few lanes when the band can already occupy half the workers.
+        let shared = live_chunks < shape.workers
+            && (!cfg!(windows) || live_chunks < shape.workers.div_ceil(2));
         #[cfg(test)]
         let shared = shared || test_probe::shared_forced();
         #[cfg(test)]

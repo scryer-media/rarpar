@@ -141,6 +141,8 @@ compile_error!(
      or `crypto-rust` (portable)."
 );
 
+#[cfg(feature = "blake3")]
+mod blake3_extension;
 pub mod checksum;
 mod cpu_repair_controller;
 pub mod create;
@@ -168,6 +170,8 @@ pub mod types;
 pub mod verify;
 
 // Re-export key types for convenience.
+#[cfg(feature = "blake3")]
+pub use blake3_extension::{Blake3Pin, Blake3Verifier};
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use create::{
     BlockSizing, CreationBackend, CreationSource, ForwardKernel, Par2CreateOutcome, Par2CreatePlan,

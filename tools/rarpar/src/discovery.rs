@@ -1057,10 +1057,14 @@ fn classify_with_recovery_policy(path: &Path, defer_recovery: bool) -> Discovere
     if looks_like_par2(path, &prefix) {
         let (scanned, settled) = settled_scan(path, || {
             if defer_recovery {
-                par2_rs::packet::scan_metadata_from_path(path)
-            } else {
-                par2_rs::scan_packets_from_path_with_set_ids(path)
+                let packets = par2_rs::packet::scan_metadata_from_path(path)?;
+                if !packets.is_empty() {
+                    return Ok(packets);
+                }
+                // A parity-only volume needs an authenticated packet to establish
+                // set membership. A damaged first header may name a different set.
             }
+            par2_rs::scan_packets_from_path_with_set_ids(path)
         });
         match scanned {
             Ok(packets) if !packets.is_empty() => {
@@ -1072,27 +1076,6 @@ fn classify_with_recovery_policy(path: &Path, defer_recovery: bool) -> Discovere
                     kind: DiscoveredKind::Par2(Par2FileInfo {
                         recovery_set_id: set_id,
                         packet_count: packets.len(),
-                    }),
-                    set_hint: set_hint(path),
-                    diagnostics,
-                    settled,
-                };
-            }
-            Ok(_)
-                if defer_recovery
-                    && let Ok(header) = read_prefix(path, 64)
-                    && let Ok(header) = par2_rs::packet::PacketHeader::parse(&header, 0)
-                    && header.packet_type == par2_rs::packet::PacketType::RecoverySlice
-                    && header.length >= 68
-                    && path.metadata().is_ok_and(|m| header.length <= m.len()) =>
-            {
-                // A parity-only volume has no authenticated metadata. Its header
-                // groups it for a later full scan, and contributes no usable blocks.
-                return DiscoveredFile {
-                    path: path.to_path_buf(),
-                    kind: DiscoveredKind::Par2(Par2FileInfo {
-                        recovery_set_id: Some(header.recovery_set_id.to_string()),
-                        packet_count: 0,
                     }),
                     set_hint: set_hint(path),
                     diagnostics,
@@ -2295,6 +2278,36 @@ mod tests {
         }
         volumes.sort();
         volumes
+    }
+
+    #[test]
+    fn parity_only_volume_uses_an_authenticated_set_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let volumes = par2_set_aged(temp.path(), Duration::ZERO);
+        let mut recovery = Vec::new();
+        for volume in volumes {
+            let bytes = std::fs::read(volume).unwrap();
+            let mut remaining = bytes.as_slice();
+            while !remaining.is_empty() {
+                let header = par2_rs::PacketHeader::parse(remaining, 0).unwrap();
+                let (packet, rest) = remaining.split_at(header.length as usize);
+                if header.packet_type == par2_rs::packet::PacketType::RecoverySlice {
+                    recovery.push(packet.to_vec());
+                }
+                remaining = rest;
+            }
+        }
+        let expected = par2_rs::PacketHeader::parse(&recovery[1], 0)
+            .unwrap()
+            .recovery_set_id;
+        recovery[0][32] ^= 1;
+        let path = temp.path().join("rows.par2");
+        std::fs::write(&path, recovery.concat()).unwrap();
+        let classified = classify_with_recovery_policy(&path, true);
+        let DiscoveredKind::Par2(info) = classified.kind else {
+            panic!("expected PAR2 volume")
+        };
+        assert_eq!(info.recovery_set_id, Some(expected.to_string()));
     }
 
     fn age_file(path: &Path, age: Duration) {

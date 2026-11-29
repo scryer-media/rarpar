@@ -25,6 +25,7 @@ runtime = [
     "dep:tracing",
     "dep:tracing-subscriber",
     "dep:par2-rs",
+    "par2-rs/blake3",
     "dep:par3-rs",
     "dep:unrar-rs",
     "dep:libc",

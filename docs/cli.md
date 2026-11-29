@@ -107,6 +107,28 @@ code of the first step that fails.
 
 ## PAR2
 
+### Experimental BLAKE3 checks
+
+Ordinary PAR2 commands use MD5 and CRC32. Pass `--experimental-blake3` to
+embed additional digests at creation or to try them during verification and
+the initial check before repair.
+
+```sh
+rarpar par create --experimental-blake3 release.par2 part01.rar part02.rar
+rarpar par verify --experimental-blake3 release.par2
+rarpar par repair --experimental-blake3 release.par2
+```
+
+Creation computes BLAKE3 from the same source buffers used for MD5 and the
+recovery buffers about to be written. Legacy readers can use the standard
+PAR2 packets. A missing, invalid, or mismatching digest sends verification
+and repair through their usual MD5 path. Only an explicit `--strict` requests
+whole-file MD5 and full recovery checks on clean sets. The experimental
+format supports CPU creation with recovery rows, flat filenames, up to
+1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.
+
+### Standard PAR2 commands
+
 For a named PAR2 input, volume discovery reuses the seed scan and first reads
 siblings matching `name.*.par2`. Other sibling names, including protected
 files at their recorded length, are deferred. If metadata is missing or

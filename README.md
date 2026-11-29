@@ -22,6 +22,7 @@ RAR5 archive is adding or removing the PAR3 service record of `par3 inside`.
 - Finds RAR, REV, PAR2 and PAR3 sets in a file or folder.
 - Verifies and repairs PAR2 and PAR3 sets before extracting.
 - Creates PAR2 sets (`par create`) and PAR3 sets (`par3 create`).
+- Supports optional [experimental BLAKE3 checks for PAR2](docs/cli.md#experimental-blake3-checks).
 - Rebuilds missing RAR volumes from `.rev` files.
 - Embeds PAR3 recovery inside RAR5 archives and repairs them from it
   (`par3 inside`, experimental).

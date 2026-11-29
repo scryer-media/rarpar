@@ -5,6 +5,10 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.10.0
 
+- On Windows, multi-file PAR2 creation avoids repeated thread synchronization when encoding a band of independent stripes and reads the next source band across files in parallel.
+
+- `par create --experimental-blake3` embeds additional digests in a standard PAR2 set. The same flag on verify or repair tries those digests and falls back to the usual MD5 checks if needed.
+
 - Single-file PAR2 creation overlaps source hashing with dense multipass encoding.
 
 - PAR2 creation uses fewer input buffers for large slices and limits default dense encoding buffers to 512 MiB on those sets, with up to 64 MiB of headroom when a complete slice then fits.

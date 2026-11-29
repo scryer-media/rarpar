@@ -1192,6 +1192,7 @@ impl StagedOutputs {
         slice_size: usize,
         set_id: RecoverySetId,
         cancellation: &CancellationToken,
+        observer: Option<&dyn super::CreateByteObserver>,
     ) -> Result<()> {
         for volume in &mut self.volumes {
             for slot in &mut volume.recovery_slots {
@@ -1212,6 +1213,9 @@ impl StagedOutputs {
                         reason: "recovery packet length overflows".to_string(),
                     })?;
                 let hash = std::mem::replace(&mut slot.hasher, Md5State::new()).finalize();
+                if let Some(observer) = observer {
+                    observer.recovery_header(slot.exponent, hash)?;
+                }
                 let header = encode_header(
                     crate::packet::header::TYPE_RECOVERY,
                     set_id,
@@ -1636,6 +1640,7 @@ pub(crate) fn write_outputs(
     identities: &SourceIdentities,
     options: &Par2CreatorOptions,
     mut backend: SelectedBackend,
+    observer: Option<&dyn super::CreateByteObserver>,
 ) -> Result<Par2CreateOutcome> {
     if options.cancellation.is_cancelled() {
         return Err(Par2Error::Cancelled);
@@ -1676,12 +1681,16 @@ pub(crate) fn write_outputs(
             && sources.len() == 1
             && super::encode::configured_create_threads() > 1
             && feed.is_some_and(|feed| !feed.transform && feed.passes > 1);
+        if let Some(observer) = observer {
+            observer.begin_attempt()?;
+        }
         if !fuse_source_hashing && !hash_during_first_band && !hash_beside_encode && !hydrated {
             super::source::hydrate_source_hashes(
                 &mut sources,
                 identities,
                 plan.slice_size,
                 &options.cancellation,
+                observer,
             )?;
             hydrated = true;
         }
@@ -1697,13 +1706,14 @@ pub(crate) fn write_outputs(
             let mut provider =
                 DiskSourceProvider::open(&sources, identities, slice_size, &options.cancellation)?;
             if hash_during_first_band {
-                provider.hash_during_first_band();
+                provider.hash_during_first_band(observer);
             }
             let attempt = {
                 let mut sink = RecoveryWriter {
                     outputs: &mut staged,
                     cancellation: &options.cancellation,
                     slice_size,
+                    observer,
                 };
                 match &mut backend {
                     SelectedBackend::Cpu => {
@@ -1719,6 +1729,7 @@ pub(crate) fn write_outputs(
                         if fuse_source_hashing {
                             let mut hasher =
                                 super::source::FusedSourceHasher::new(&sources, plan.slice_size)?;
+                            hasher.observe_bytes(observer);
                             let attempt = encoder.encode_attempt(
                                 &mut provider,
                                 &encoder_options,
@@ -1745,6 +1756,7 @@ pub(crate) fn write_outputs(
                                         identities,
                                         plan.slice_size,
                                         &options.cancellation,
+                                        observer.map(|observer| (observer, 0)),
                                     )
                                 });
                                 (attempt?, Some(hashes?.into()))
@@ -1776,6 +1788,9 @@ pub(crate) fn write_outputs(
                      recreating the recovery volumes from the dense encoder"
                 );
                 transform_policy = super::transform::TransformPolicy::Never;
+                if observer.is_some() {
+                    hydrated = false;
+                }
                 continue;
             }
             provider.verify_unchanged()?;
@@ -1791,6 +1806,7 @@ pub(crate) fn write_outputs(
                         identities,
                         plan.slice_size,
                         &options.cancellation,
+                        observer,
                     )?;
                     let critical = build_critical_packets(plan, &sources)?;
                     staged.rewrite_critical_packets(&critical, &options.cancellation)?;
@@ -1810,6 +1826,7 @@ pub(crate) fn write_outputs(
                 slice_size,
                 plan.recovery_set_id,
                 &options.cancellation,
+                observer,
             )?;
         }
         break staged;
@@ -1820,6 +1837,36 @@ pub(crate) fn write_outputs(
         staged.corrupt_first_recovery_payload_byte()?;
     }
     staged.validate(plan, &sources, &options.cancellation)?;
+    if let Some(observer) = observer {
+        check_cancel(&options.cancellation)?;
+        #[cfg(feature = "blake3")]
+        if staged
+            .volumes
+            .iter()
+            .map(|volume| volume.expected.len())
+            .sum::<usize>()
+            >= crate::blake3_extension::MAX_PACKETS
+        {
+            return Err(Par2Error::ResourceLimitExceeded {
+                reason: "experimental BLAKE3 output exceeds one million packets".into(),
+            });
+        }
+        let metadata = build_critical_packets(plan, &sources)?;
+        let packet =
+            observer.finish_attempt(&mut metadata.iter().map(|(_, bytes)| bytes.as_slice()))?;
+        let main = &mut staged.volumes[0];
+        let at = main.file.seek(SeekFrom::End(0))?;
+        main.file.write_all(&packet)?;
+        main.file.sync_all()?;
+        let mut actual = vec![0; packet.len()];
+        crate::repairer::read_exact_file_at(&main.file, &mut actual, at)?;
+        if actual != packet {
+            return Err(validation_error(
+                &main.stage_path,
+                "BLAKE3 extension read-back differed".into(),
+            ));
+        }
+    }
     let bytes_written = staged.bytes_written()?;
     staged.commit(options.overwrite, &options.cancellation)?;
     Ok(Par2CreateOutcome {
@@ -2177,6 +2224,7 @@ struct RecoveryWriter<'a> {
     outputs: &'a mut StagedOutputs,
     cancellation: &'a CancellationToken,
     slice_size: usize,
+    observer: Option<&'a dyn super::CreateByteObserver>,
 }
 
 impl ForwardRecoverySink for RecoveryWriter<'_> {
@@ -2215,6 +2263,9 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
                 path: volume.stage_path.display().to_string(),
                 reason: "recovery slot index is out of range".to_string(),
             })?;
+        if let Some(observer) = self.observer {
+            observer.recovery_bytes(exponent, offset, data)?;
+        }
         store_recovery_chunk(
             slot,
             &volume.file,
@@ -2257,6 +2308,7 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         }
         let slice_size = self.slice_size;
         let cancellation = self.cancellation;
+        let observer = self.observer;
         use rayon::prelude::*;
         // Any one failure stops the band; nothing here is collected, so the
         // pool's threads allocate nothing.
@@ -2278,13 +2330,18 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
                         stage_path,
                         slice_size,
                         cancellation,
-                        chunks,
-                        chunk,
+                        (chunks, chunk),
+                        observer,
                     )
                 })
         })
     }
 }
+
+type RecoveryBand<'a, 'd> = (
+    usize,
+    &'a (dyn Fn(usize, usize) -> (RecoveryExponent, u64, &'d [u8]) + Sync),
+);
 
 /// Every chunk of one slot's band, in order. Cancellation is polled before
 /// each chunk, as the sequential arm's `write_recovery_chunk` polls it, so
@@ -2295,8 +2352,8 @@ fn store_slot_chunks<'d>(
     stage_path: &Path,
     slice_size: usize,
     cancellation: &CancellationToken,
-    chunks: usize,
-    chunk: &(dyn Fn(usize, usize) -> (RecoveryExponent, u64, &'d [u8]) + Sync),
+    (chunks, chunk): RecoveryBand<'_, 'd>,
+    observer: Option<&dyn super::CreateByteObserver>,
 ) -> Result<()> {
     for at in 0..chunks {
         if cancellation.is_cancelled() {
@@ -2304,6 +2361,9 @@ fn store_slot_chunks<'d>(
         }
         let (exponent, offset, data) = chunk(slot.output_index, at);
         check_chunk_bounds(slice_size, offset, data)?;
+        if let Some(observer) = observer {
+            observer.recovery_bytes(exponent, offset, data)?;
+        }
         store_recovery_chunk(slot, file, stage_path, exponent, offset, data)?;
     }
     Ok(())
@@ -2962,8 +3022,8 @@ mod tests {
             &stage_path,
             8 * data.len(),
             &cancellation,
-            8,
-            &chunk,
+            (8, &chunk),
+            None,
         )
         .unwrap_err();
         assert!(matches!(error, Par2Error::Cancelled));
@@ -2998,6 +3058,41 @@ mod tests {
             matches!(error, Par2Error::CreationValidation { .. }),
             "unexpected error: {error:?}"
         );
+        #[cfg(feature = "blake3")]
+        {
+            struct FailedExtension;
+
+            impl super::super::CreateByteObserver for FailedExtension {
+                fn begin_attempt(&self) -> Result<()> {
+                    Ok(())
+                }
+
+                fn source_bytes(&self, _: usize, _: usize, _: &[u8]) -> Result<()> {
+                    Ok(())
+                }
+
+                fn recovery_bytes(&self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+                    Ok(())
+                }
+
+                fn recovery_header(&self, _: u32, _: [u8; 16]) -> Result<()> {
+                    Ok(())
+                }
+
+                fn finish_attempt(&self, _: &mut dyn Iterator<Item = &[u8]>) -> Result<Vec<u8>> {
+                    Err(Par2Error::Io(std::io::Error::other(
+                        "simulated extension failure",
+                    )))
+                }
+            }
+
+            let error = creator
+                .create_inner(&plan, Some(&FailedExtension))
+                .unwrap_err();
+            assert!(
+                matches!(error, Par2Error::Io(error) if error.to_string() == "simulated extension failure")
+            );
+        }
         let leftovers = fs::read_dir(directory.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())

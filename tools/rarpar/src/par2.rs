@@ -8,8 +8,8 @@ use crate::error::{EXIT_DATA_FAILURE, EXIT_SUCCESS, RarparError};
 use crate::report;
 use crate::streams::{Input, input_or_stdin, is_stdio};
 use par2_rs::{
-    BlockSizing, CreationBackend, Par2CreateOutcome, Par2CreatePlan, Par2Creator,
-    Par2CreatorOptions, RecoveryAmount, VolumeScheme,
+    BlockSizing, CreationBackend, Par2CreatePlan, Par2Creator, Par2CreatorOptions, RecoveryAmount,
+    VolumeScheme,
 };
 use rarpar::cli::{
     Cli, ParArgs, ParCommand, ParCreateArgs, ParCreationBackend, ParPlacement, ParVolumeScheme,
@@ -90,6 +90,7 @@ pub fn run_command(cli: &Cli, command: ParCommand) -> Result<u8, RarparError> {
         cli.dry_run,
         cli.quiet || cli.json,
         cli.strict,
+        args.experimental_blake3,
     )?;
     emit_command_outcome(cli, command_name, &outcome)?;
     Ok(if outcome.success {
@@ -185,7 +186,11 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     let creator = Par2Creator::new(options);
     let plan: Par2CreatePlan = creator.plan()?;
     report::emit_par_create_plan(cli, &plan)?;
-    let outcome: Par2CreateOutcome = creator.create(&plan)?;
+    let outcome = if args.experimental_blake3 && !cli.dry_run {
+        creator.create_blake3(&plan)?.0
+    } else {
+        creator.create(&plan)?
+    };
     // The throttled callback never claims a phase is finished (no update is
     // identifiable as final); flush the latched truth once create returns.
     if let Some(latch) = progress_latch {
@@ -342,7 +347,7 @@ pub fn dispatch_par2cmdline_compat(args: &[OsString]) -> Option<u8> {
         }
     };
 
-    match run_flow(&mut resolved, true, false, true, input.strict) {
+    match run_flow(&mut resolved, true, false, true, input.strict, false) {
         Ok(outcome) => {
             emit_par2cmdline_outcome(&outcome);
             Some(if outcome.success {
@@ -538,6 +543,7 @@ pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
         cli.dry_run,
         cli.quiet || cli.json,
         cli.strict,
+        false,
     )
 }
 
@@ -547,6 +553,7 @@ fn run_flow(
     dry_run: bool,
     quiet: bool,
     strict: bool,
+    experimental_blake3: bool,
 ) -> Result<ParOutcome, RarparError> {
     let started = std::time::Instant::now();
     validate_directory_path(&resolved.primary_dir, "working directory")?;
@@ -584,7 +591,24 @@ fn run_flow(
     let mut options = par2_rs::verify::VerifyOptions::default();
     options.fast_verify = !strict;
     let verify_started = std::time::Instant::now();
-    let (mut verification, mut placement_plan) = verify_set(resolved, &par2_set, &options)?;
+    let accelerated = if experimental_blake3 && !strict {
+        match verify_embedded_blake3(resolved, &mut par2_set, &options) {
+            Ok(verified) if !verified.needs_repair() => Some(verified),
+            Ok(_) => None,
+            Err(error) => {
+                safe_eprintln!(
+                    "rarpar: experimental BLAKE3 unavailable ({error}); using standard PAR2 checks"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (mut verification, mut placement_plan) = match accelerated {
+        Some(verified) => (verified, None),
+        None => verify_set(resolved, &par2_set, &options)?,
+    };
     if verification
         .files
         .iter()
@@ -1604,6 +1628,27 @@ fn same_source_metadata(a: &par2_rs::Par2FileSet, b: &par2_rs::Par2FileSet) -> b
         && a.slice_checksums == b.slice_checksums
 }
 
+fn verify_embedded_blake3(
+    resolved: &mut ResolvedPar2Input,
+    set: &mut par2_rs::Par2FileSet,
+    options: &par2_rs::verify::VerifyOptions,
+) -> Result<par2_rs::VerificationResult, RarparError> {
+    if !resolved.search_dirs.is_empty() {
+        return Err(RarparError::Data(
+            "extra search directories require standard placement".into(),
+        ));
+    }
+    let verifier = match par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set) {
+        Ok(verifier) => verifier,
+        // The entry point can be a recovery volume with a deferred index.
+        Err(_) if expand_deferred_volumes(resolved, set, &[])? => {
+            par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(verifier.verify_directory(set, &resolved.primary_dir, options)?)
+}
+
 fn verify_set(
     resolved: &ResolvedPar2Input,
     par2_set: &par2_rs::Par2FileSet,
@@ -2189,7 +2234,7 @@ mod tests {
             scanned,
             deferred_par2,
         };
-        let _ = run_flow(&mut resolved, false, false, true, false).unwrap();
+        let _ = run_flow(&mut resolved, false, false, true, false, false).unwrap();
         assert!(resolved.par2_paths.contains(renamed));
     }
 

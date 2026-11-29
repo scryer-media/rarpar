@@ -302,6 +302,64 @@ fn par_create_json_reports_real_outcome_and_writes_outputs() {
 }
 
 #[test]
+fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("data.bin");
+    let original = b"a short file with a partial final slice";
+    std::fs::write(&source, original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--json",
+        "--experimental-blake3",
+        "-s",
+        "16",
+        "--recovery-count",
+        "2",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "experimental create");
+    let verify = invoke(&[
+        "par",
+        "verify",
+        "--quiet",
+        "--experimental-blake3",
+        "set.par2",
+    ]);
+    assert_success(&verify, "embedded verification");
+    assert!(
+        verify.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    let mut damaged = *original;
+    damaged[3] ^= 1;
+    std::fs::write(&source, damaged).unwrap();
+    let repair = invoke(&[
+        "par",
+        "repair",
+        "--quiet",
+        "--experimental-blake3",
+        "set.par2",
+    ]);
+    assert_success(&repair, "standard repair after a BLAKE3 mismatch");
+    assert!(String::from_utf8_lossy(&repair.stderr).contains("using standard PAR2 checks"));
+    assert_eq!(&std::fs::read(source).unwrap(), original);
+    assert_success(
+        &invoke(&["par", "verify", "--strict", "set.par2"]),
+        "standard verify",
+    );
+}
+
+#[test]
 fn par_create_places_the_set_under_the_global_output_directory() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -971,6 +1029,9 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
             if strict {
                 args.push(OsStr::new("--strict"));
             }
+            let mut experimental = args.clone();
+            experimental.push(OsStr::new("--experimental-blake3"));
+            assert_eq!(run(&experimental).status.success(), !strict);
             assert_eq!(
                 run(&args).status.success(),
                 !strict,

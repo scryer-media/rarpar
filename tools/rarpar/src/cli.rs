@@ -720,6 +720,9 @@ the result after repair. Use --dry-run to report planned repair work only.")]
 
 #[derive(Debug, Clone, Args)]
 pub struct ParArgs {
+    /// Try embedded BLAKE3 digests first, falling back to standard PAR2 checks.
+    #[arg(long)]
+    pub experimental_blake3: bool,
     /// PAR2 file or directory containing a PAR2 set.
     #[arg(value_name = "PAR2_OR_DIR")]
     pub input: PathBuf,
@@ -733,6 +736,9 @@ pub struct ParArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ParCreateArgs {
+    /// Embed experimental BLAKE3 digests alongside standard PAR2 checksums.
+    #[arg(long)]
+    pub experimental_blake3: bool,
     /// Output PAR2 path or stem; recovery volumes use this stem as well.
     #[arg(id = "destination", value_name = "OUTPUT")]
     pub output: PathBuf,

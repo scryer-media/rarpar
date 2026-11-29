@@ -30,6 +30,21 @@ use crate::error::{Par2Error, Result};
 use self::output::write_outputs;
 use self::plan::build_plan_with_cache;
 
+pub(crate) trait CreateByteObserver: Sync {
+    /// Discard any observations from a failed forward-encode attempt.
+    fn begin_attempt(&self) -> Result<()>;
+
+    /// Observe real, unpadded bytes from the standard content hash buffer.
+    fn source_bytes(&self, source: usize, offset: usize, bytes: &[u8]) -> Result<()>;
+
+    /// Observe recovery payload bytes before writing their slot.
+    fn recovery_bytes(&self, exponent: u32, offset: u64, bytes: &[u8]) -> Result<()>;
+
+    fn recovery_header(&self, exponent: u32, md5: [u8; 16]) -> Result<()>;
+
+    fn finish_attempt(&self, metadata_packets: &mut dyn Iterator<Item = &[u8]>) -> Result<Vec<u8>>;
+}
+
 /// High-level PAR2 creator.
 #[derive(Clone)]
 pub struct Par2Creator {
@@ -63,6 +78,36 @@ impl Par2Creator {
 
     /// Create the outputs described by a validated plan.
     pub fn create(&self, plan: &Par2CreatePlan) -> Result<Par2CreateOutcome> {
+        self.create_inner(plan, None)
+    }
+
+    /// Create a CPU recovery set with an experimental BLAKE3 packet.
+    ///
+    /// Use the ordinary creation method for dry runs. The returned pin must
+    /// be delivered to verifiers through a trusted channel.
+    #[cfg(feature = "blake3")]
+    pub fn create_blake3(
+        &self,
+        plan: &Par2CreatePlan,
+    ) -> Result<(Par2CreateOutcome, crate::Blake3Pin)> {
+        use crate::blake3_extension::Capture;
+        if self.options.dry_run || plan.recovery_count == 0 {
+            return Err(Par2Error::InvalidCreationOptions {
+                reason:
+                    "experimental BLAKE3 creation requires a non-dry-run plan with recovery rows"
+                        .into(),
+            });
+        }
+        let capture = Capture::new(plan)?;
+        let outcome = self.create_inner(plan, Some(&capture))?;
+        Ok((outcome, capture.pin()))
+    }
+
+    fn create_inner(
+        &self,
+        plan: &Par2CreatePlan,
+        observer: Option<&dyn CreateByteObserver>,
+    ) -> Result<Par2CreateOutcome> {
         if self.options.cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
@@ -105,6 +150,11 @@ impl Par2Creator {
             self.options.memory_limit,
         )?;
         let selected_backend = metal::selected_policy(&selected);
+        if observer.is_some() && selected_backend != CreationBackend::Cpu {
+            return Err(Par2Error::InvalidCreationOptions {
+                reason: "experimental BLAKE3 creation requires the CPU backend".into(),
+            });
+        }
         if self.options.dry_run {
             return Ok(Par2CreateOutcome {
                 recovery_set_id: plan.recovery_set_id,
@@ -126,6 +176,7 @@ impl Par2Creator {
             &identities,
             &self.options,
             selected,
+            observer,
         )
     }
 }

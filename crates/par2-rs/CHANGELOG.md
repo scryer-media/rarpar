@@ -2,6 +2,10 @@
 
 ## 0.14.0
 
+- On Windows, transform creation assigns whole stripes to workers when a band can occupy at least half of them. Later passes read independent source files concurrently into their existing band buffers.
+
+- The optional `blake3` feature embeds additional digests for verification and repair. Creation computes them from the standard creator's buffers. Library callers can optionally authenticate the extension with an independently supplied pin.
+
 - Parallel dense multipass creation of a single file runs its ordered hash scan alongside encoding. Streaming creation hashes the file and slice MD5 chains together where the backend supports paired updates.
 
 - Dense creation uses a two-slot input pipeline for slices of 1 MiB or larger and limits its default processing buffers to 512 MiB, allowing up to 64 MiB more to avoid an extra source pass. Kernels with flexible batch widths stage four source slices per slot.
