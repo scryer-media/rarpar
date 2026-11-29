@@ -61,7 +61,7 @@ unsafe fn blocks_x86<const BMI: bool>(
     }
     let [mut a1, mut b1, mut c1, mut d1] = *left;
     let [mut a2, mut b2, mut c2, mut d2] = *right;
-    for (x, y) in x.chunks_exact(64).zip(y.chunks_exact(64)) {
+    for (x, y) in x.as_chunks::<64>().0.iter().zip(y.as_chunks::<64>().0) {
         let previous = [a1, b1, c1, d1, a2, b2, c2, d2];
         // SAFETY: only 32-bit loads at offsets 0..=60 of both blocks. Every
         // modified register is an early output or in/out operand, preventing
