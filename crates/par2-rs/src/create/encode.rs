@@ -597,6 +597,7 @@ impl ForwardEncoder {
             self.recovery_exponents.len(),
             provider.source_count(),
             memory_limit,
+            options.memory_limit.is_some(),
             options.kernel,
         )?;
 
@@ -2114,8 +2115,19 @@ fn select_kernel_for_memory(
     output_count: usize,
     source_count: usize,
     memory_limit: usize,
+    explicit_memory_limit: bool,
     requested: ForwardKernel,
 ) -> Result<(ResolvedKernel, BufferPlan)> {
+    // Keep the larger recovery arenas within the previous transform's RSS
+    // envelope. Smaller sets still fit in a single pass with fused hashes.
+    let memory_limit = if !explicit_memory_limit
+        && slice_size.saturating_mul(output_count) > DEFAULT_TRANSFORM_BUDGET_BYTES
+        && transform::prefer_parallel_dense(slice_size, source_count, output_count)
+    {
+        memory_limit.min(128 * 1024 * 1024)
+    } else {
+        memory_limit
+    };
     select_kernel_for_memory_with_capabilities(
         slice_size,
         output_count,
@@ -2284,6 +2296,7 @@ pub(crate) fn forward_feed_shape(
         output_count,
         source_count,
         memory_limit,
+        explicit_memory_limit,
         requested_kernel,
     )?;
     // The arm that will run is the one whose pass count decides whether the
@@ -2361,6 +2374,7 @@ pub(crate) fn estimate_forward_memory(
         output_count,
         source_count,
         memory_limit,
+        explicit_memory_limit,
         requested_kernel,
     )?;
     let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count)?;
@@ -3215,6 +3229,7 @@ mod tests {
             exponents.len(),
             source_count,
             memory_limit,
+            false,
             ForwardKernel::Auto,
         )
         .unwrap();
@@ -3247,6 +3262,7 @@ mod tests {
                 exponents.len(),
                 4_096,
                 limit,
+                explicit,
                 ForwardKernel::Auto,
             )
             .unwrap();
@@ -3321,8 +3337,9 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn large_slices_with_moderate_recovery_use_parallel_dense_on_apple_silicon() {
         if configured_create_threads() >= 8 {
-            let (arm, _) = auto_transform_for(512 * 1024, 2048, 614, MEASURED_HOST_LIMIT);
+            let (arm, dense_bytes) = auto_transform_for(512 * 1024, 2048, 614, MEASURED_HOST_LIMIT);
             assert!(arm.is_none());
+            assert!(dense_bytes <= 128 * 1024 * 1024);
         }
     }
 
@@ -4104,6 +4121,7 @@ mod tests {
             output_count,
             source_count,
             usize::MAX,
+            true,
             ForwardKernel::Portable,
         )
         .unwrap();
@@ -4125,6 +4143,7 @@ mod tests {
                 output_count,
                 source_count,
                 usize::MAX,
+                true,
                 kernel,
             )
             .unwrap();
@@ -4141,6 +4160,7 @@ mod tests {
                         output_count,
                         source_count,
                         memory_limit,
+                        true,
                         kernel,
                     ) {
                         Ok((_, plan))

@@ -184,6 +184,17 @@ const WORKER_STACK_BYTES: usize = 512 * 1024;
 /// with room, and costs the band about one part in thirty.
 const BUDGET_SLACK_SHIFT: u32 = 5;
 
+/// The parallel dense kernel wins across 205 to 1,024 recovery rows on the
+/// 2,048-source Apple Silicon fixture. Keep larger unmeasured slices on the
+/// existing fold-count and memory model.
+pub(super) fn prefer_parallel_dense(slice_size: usize, sources: usize, rows: usize) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && configured_create_threads() >= 8
+        && slice_size == 512 * 1024
+        && sources <= 2_048
+        && rows <= 1_024
+}
+
 /// Whether a create may use the transform arm.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum TransformPolicy {
@@ -401,17 +412,10 @@ pub(crate) fn admit(
     if policy == TransformPolicy::Never || source_count == 0 || exponents.is_empty() {
         return None;
     }
-    // On Apple Silicon the parallel dense kernel wins at large slices and
-    // moderate row counts even when the transform's fold count is lower.
-    // At 2,048 sources and 614 recovery rows it takes 2 s versus 14 s.
     let workers = configured_create_threads().max(1);
-    let prefer_parallel_dense = cfg!(all(target_os = "macos", target_arch = "aarch64"))
-        && workers >= 8
-        && slice_size >= 512 * 1024
-        && source_count <= 2_048
-        && exponents.len() <= 1_024;
     if policy == TransformPolicy::Auto
-        && (source_count < MIN_SOURCE_SLICES || prefer_parallel_dense)
+        && (source_count < MIN_SOURCE_SLICES
+            || prefer_parallel_dense(slice_size, source_count, exponents.len()))
     {
         return None;
     }

@@ -2,7 +2,7 @@
 
 ## 0.14.0
 
-- Dense creation pipelines file MD5 and slice checksums, writes recovery packets in parallel and avoids a duplicate volume sync. Automatic encoder selection favors dense creation on Apple Silicon for moderate row counts and large slices.
+- Dense creation pipelines file MD5 and slice checksums, writes recovery packets in parallel and avoids a duplicate volume sync. On Apple Silicon, parallel creation with 512 KiB slices and moderate row counts favors the dense encoder. Larger recovery sets on that path use bounded stripes by default. An explicit memory budget still controls stripe sizing.
 
 - A metadata-only disk scanner authenticates metadata and omits recovery blocks for source verification. Full scans authenticate neighboring recovery packets in parallel. On Apple Silicon, verification also hashes four equal-sized slices together using a faster MD5 round implementation.
 
