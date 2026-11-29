@@ -152,7 +152,7 @@ rarpar par create ./release/release --block-size 1048576 \
 
 PAR2 verify and repair check matching-length files against their complete slice
 checksum tables by default at every slice size. Slices larger than 4 MiB
-are checked in bounded chunks. Each slice must match both CRC32 and MD5. If the
+are checked in chunks of up to 4 MiB per worker. Each slice must match both CRC32 and MD5. If the
 table is unavailable, verification falls back to the file description hashes.
 Pass `--strict` to also require the 16 KiB prefix and whole-file MD5 during
 verification and after repair. The flag applies to automatic PAR2 repair and
@@ -165,8 +165,9 @@ blocks or starting repair. A clean non-strict stdin verify reports
 is incomplete. Repair fails without rewriting a file when its description
 fails validation and it has zero damaged slices. The par2cmdline-style `r` command reports “All files are correct”
 for this case by default. Before source deletion,
-auto and direct RAR extraction require strict verification of associated PAR2
-sources, including their prefix and whole-file MD5.
+auto strictly verifies associated PAR2 sources, including their prefix and
+whole-file MD5. Explicit `rar extract --delete-sources` checks the archive
+during extraction and deletes its consumed volumes after successful extraction.
 
 PAR3 verification opens each supplied search directory before assessment.
 Smart placement enumerates candidates only when the set needs them.

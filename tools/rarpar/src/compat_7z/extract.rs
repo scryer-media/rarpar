@@ -1680,6 +1680,36 @@ pub(super) fn extract(
 mod tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn extraction_restores_a_pre_unix_epoch_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member");
+        let file = File::create(&path).unwrap();
+        // 1969-12-31 23:59:59 UTC in 7z FILETIME ticks.
+        let item = Item {
+            name: String::from("member"),
+            is_dir: false,
+            has_stream: true,
+            size: 0,
+            crc: None,
+            mtime: Some(116_444_735_990_000_000),
+            attrib: None,
+            symlink: false,
+        };
+        #[cfg(unix)]
+        apply_metadata(&file, &item).unwrap();
+        #[cfg(windows)]
+        {
+            drop(file);
+            set_metadata(&path, &item).unwrap();
+        }
+        let metadata = fs::metadata(path).unwrap();
+        let expected = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(metadata.modified().unwrap(), expected);
+        assert_eq!(metadata.accessed().unwrap(), expected);
+    }
+
     #[test]
     fn a_failed_block_checksum_fails_members_without_their_own_crc() {
         assert!(member_intact(None, 7, false));

@@ -5,7 +5,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.10.0
 
-- Default PAR2 verification checks complete IFSC tables at every slice size and fails on any non-complete file. Native repair fails without rewriting a file whose description fails validation with zero damaged slices. The par2cmdline-style repair command preserves its downloader-facing stdout verdict. Before deleting sources, auto and direct RAR extraction check associated PAR2 sources against their prefix and whole-file MD5.
+- Default PAR2 verification checks complete IFSC tables at every slice size and fails on any non-complete file. Native repair fails without rewriting a file whose description fails validation with zero damaged slices. The par2cmdline-style repair command preserves its downloader-facing stdout verdict. Before deleting sources, auto checks associated PAR2 sources against their prefix and whole-file MD5.
 - Clean default stdin verification reports `null` for the unchecked recovery count in JSON. Experimental BLAKE3 fallback notices respect quiet and JSON output. PAR3 smart placement checks search directories up front and enumerates them only when needed.
 
 - Build with Rust 1.100.1 and refresh CLI dependencies, including sevenz-turbo 0.31.0, zip 9.9.0 and BLAKE3 1.8.8.

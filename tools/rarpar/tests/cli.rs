@@ -366,6 +366,12 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         .unwrap();
     packets[offset + 16] ^= 1;
     std::fs::write(index, packets).unwrap();
+    // With healthy sources, only the damaged manifest can trigger this fallback.
+    std::fs::write(&source, &original).unwrap();
+    let verify = invoke(&["par", "verify", "--experimental-blake3", "set.par2"]);
+    assert_success(&verify, "standard verify with a corrupt manifest");
+    assert!(String::from_utf8_lossy(&verify.stderr).contains("using standard PAR2 checks"));
+    std::fs::write(&source, &damaged).unwrap();
     let repair = invoke(&["par", "repair", "--experimental-blake3", "set.par2"]);
     assert_success(&repair, "standard repair after a BLAKE3 mismatch");
     assert!(String::from_utf8_lossy(&repair.stderr).contains("using standard PAR2 checks"));
@@ -1071,23 +1077,6 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
     ]);
     assert!(!delete.status.success());
     assert_eq!(std::fs::read(root.join("archive.rar")).unwrap(), data);
-    let direct = Command::new(bin())
-        .current_dir(root)
-        .args([
-            "rar",
-            "extract",
-            "archive.rar",
-            "out",
-            "--delete-sources",
-            "--permanent-delete",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !direct.status.success(),
-        "direct extraction deleted a source with a mismatched description"
-    );
-    assert_eq!(std::fs::read(root.join("archive.rar")).unwrap(), data);
     for strict in [false, true] {
         for command in ["verify", "repair"] {
             let mut args = vec![OsStr::new("par"), OsStr::new(command), set.as_os_str()];
@@ -1112,6 +1101,21 @@ fn par_strict_requires_the_description_hash_on_disk_and_stdin() {
             }
         }
     }
+    let direct = Command::new(bin())
+        .current_dir(root)
+        .args([
+            "rar",
+            "extract",
+            "archive.rar",
+            "out",
+            "--delete-sources",
+            "--permanent-delete",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&direct, "explicit RAR extraction");
+    assert!(!root.join("archive.rar").exists());
+    assert!(set.is_file());
 }
 
 #[test]

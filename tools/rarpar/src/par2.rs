@@ -531,30 +531,6 @@ fn emit_par2cmdline_outcome(outcome: &ParOutcome) {
 /// `auto`'s repair of `set`. Under `--dry-run` it verifies the set and
 /// reports what the repair would do, or that it cannot, and writes nothing.
 pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
-    run_discovered_set(cli, set, true)
-}
-
-/// Check nearby PAR2 sets protecting the explicitly selected archive before
-/// extraction with source deletion. This check never repairs a source.
-pub fn verify_before_delete(
-    cli: &Cli,
-    archive: &crate::discovery::RarSet,
-) -> Result<(), RarparError> {
-    let options = crate::discovery::DiscoveryOptions {
-        recursive: false,
-        ..crate::discovery::DiscoveryOptions::from_cli(cli)
-    };
-    let report = crate::discovery::discover(vec![archive.base_dir.clone()], &options)?;
-    for set in crate::discovery::related_par2_sets(archive, &report.par2_sets) {
-        let outcome = run_discovered_set(cli, set, false)?;
-        if !outcome.success {
-            return Err(RarparError::Data(outcome.message));
-        }
-    }
-    Ok(())
-}
-
-fn run_discovered_set(cli: &Cli, set: &Par2Set, repair: bool) -> Result<ParOutcome, RarparError> {
     let mut resolved = ResolvedPar2Input {
         recovery_checked: cli.strict || cli.delete_sources,
         set_id: set.id.clone(),
@@ -570,7 +546,7 @@ fn run_discovered_set(cli: &Cli, set: &Par2Set, repair: bool) -> Result<ParOutco
     };
     run_flow(
         &mut resolved,
-        ParFlow::native(repair),
+        ParFlow::Repair,
         cli.dry_run,
         cli.quiet || cli.json,
         cli.strict || cli.delete_sources,

@@ -1823,7 +1823,7 @@ fn check_slice_span(
     let want = (plan.length - offset).min(count as u64 * slice_size);
     if slice_size > VERIFY_SPAN_TARGET_BYTES as u64 {
         debug_assert_eq!(count, 1);
-        scratch.resize(want.min(VERIFY_SLICE_CHUNK_BYTES as u64) as usize, 0);
+        scratch.resize(want.min(VERIFY_SPAN_TARGET_BYTES as u64) as usize, 0);
         let valid = checksum_file_slice_padded(file_id, offset, want, slice_size, access, scratch)
             .is_ok_and(|(sum, read)| read == want && sum == checksums[start]);
         return vec![valid];
@@ -4077,6 +4077,7 @@ mod tests {
     struct CountingAccess {
         inner: MemoryFileAccess,
         bytes_read: AtomicUsize,
+        range_reads: AtomicUsize,
     }
 
     impl CountingAccess {
@@ -4084,6 +4085,7 @@ mod tests {
             Self {
                 inner,
                 bytes_read: AtomicUsize::new(0),
+                range_reads: AtomicUsize::new(0),
             }
         }
 
@@ -4105,6 +4107,7 @@ mod tests {
             offset: u64,
             dst: &mut [u8],
         ) -> io::Result<usize> {
+            self.range_reads.fetch_add(1, Ordering::Relaxed);
             let read = self.inner.read_file_range_into(file_id, offset, dst)?;
             self.bytes_read.fetch_add(read, Ordering::Relaxed);
             Ok(read)
@@ -4434,7 +4437,7 @@ mod tests {
 
     #[test]
     fn oversized_slices_use_streaming_verification() {
-        let size = VERIFY_SPAN_TARGET_BYTES as u64 + 4;
+        let size = 10 * 1024 * 1024u64;
         let data = deterministic_bytes(size as usize * 2 + 19, 3);
         let (set, memory, id) = setup_test_set_with_full_hash(&data, size, Some([0; 16]));
         let mut access = CountingAccess::new(memory);
@@ -4456,12 +4459,14 @@ mod tests {
                 FileStatus::Damaged(0)
             ));
             access.take_bytes_read();
+            access.range_reads.store(0, Ordering::Relaxed);
             let opts = evidence_opts(HashMap::from([(id, vec![true, false, true])]));
             assert!(matches!(
                 verify(&access, &opts).files[0].status,
                 FileStatus::Complete
             ));
             assert_eq!(access.take_bytes_read(), size as usize);
+            assert_eq!(access.range_reads.load(Ordering::Relaxed), 3);
             access
                 .write_file_range(&id, size + 7, &[data[size as usize + 7] ^ 1])
                 .unwrap();

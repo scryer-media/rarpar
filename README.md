@@ -20,7 +20,7 @@ RAR5 archive is adding or removing the PAR3 service record of `par3 inside`.
 ## What it does
 
 - Finds RAR, REV, PAR2 and PAR3 sets in a file or folder.
-- Verifies and repairs PAR2 and PAR3 sets before extracting. Default PAR2 verification checks complete slice tables at every slice size. Source deletion requires strict verification of associated PAR2 sources.
+- Verifies and repairs PAR2 and PAR3 sets before extracting. Default PAR2 verification checks complete slice tables at every slice size. Auto cleanup requires strict verification of associated PAR2 sources.
 - Creates PAR2 sets (`par create`) and PAR3 sets (`par3 create`).
 - Embeds an optional `BLAKE3v1Manifest` packet for [experimental BLAKE3 checks](docs/cli.md#experimental-blake3-checks).
 - Rebuilds missing RAR volumes from `.rev` files.

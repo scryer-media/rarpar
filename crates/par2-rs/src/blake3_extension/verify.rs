@@ -60,7 +60,8 @@ pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Re
 impl Blake3Verifier {
     /// Verify canonical sources directly beneath the selected directory.
     /// Files must be regular and match their recorded size when present.
-    /// Experimental reads refuse source symlinks.
+    /// Experimental reads refuse source symlinks. Parallel reads and hashing use
+    /// the current Rayon pool and occupy its workers during blocking file I/O.
     pub fn verify_directory(
         &self,
         set: &Par2FileSet,

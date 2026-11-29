@@ -4,7 +4,7 @@
 
 - The minimum supported Rust version is 1.100.1.
 
-- Default verification streams oversized slices in bounded chunks and skips caller-proven slices. Experimental BLAKE3 reads share the active Rayon pool and a 32 MiB buffer budget.
+- Default verification streams oversized slices in chunks of up to 4 MiB per worker and skips caller-proven slices. Experimental BLAKE3 reads share the active Rayon pool and a 32 MiB buffer budget.
 
 - On Windows, transform creation assigns whole stripes to workers when a band can occupy at least half of them. Later passes read independent source files concurrently into their existing band buffers.
 
