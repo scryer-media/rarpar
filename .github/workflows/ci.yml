@@ -2764,7 +2764,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         if: steps.gate.outputs.run == 'true'
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: nightly-2026-11-23
           components: rust-src
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         if: steps.gate.outputs.run == 'true'
@@ -2780,20 +2780,20 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         env:
           RUSTFLAGS: ""
-        run: cargo +nightly-2026-09-01 run --locked -p xtask -- test-corpus hydrate --profile unit --profile par3
+        run: cargo +nightly-2026-11-23 run --locked -p xtask -- test-corpus hydrate --profile unit --profile par3
       - name: Instrument the crate's unsafe-bearing lib tests
         if: steps.gate.outputs.run == 'true'
         run: |
           set -euo pipefail
           read -ra features <<<"$FEATURES"
           if [ "$CRATE" = par2-rs ]; then
-            cargo +nightly-2026-09-01 nextest list -Zbuild-std --target "$TARGET" \
+            cargo +nightly-2026-11-23 nextest list -Zbuild-std --target "$TARGET" \
               --locked -p "$CRATE" ${features[@]+"${features[@]}"} --lib -E "$FILTER" \
               --message-format json > "$RUNNER_TEMP/par2-md5-asan.json"
             python3 .github/scripts/ci/par2-md5-coverage.py --mode rust --strict \
               --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/par2-md5-asan.json"
           fi
-          cargo +nightly-2026-09-01 nextest run -Zbuild-std --target "$TARGET" \
+          cargo +nightly-2026-11-23 nextest run -Zbuild-std --target "$TARGET" \
             --locked --no-fail-fast -p "$CRATE" ${features[@]+"${features[@]}"} --lib -E "$FILTER"
 
   unsafe-miri-plan:
@@ -2811,7 +2811,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: nightly-2026-11-23
           components: miri, rust-src
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
@@ -2829,7 +2829,7 @@ jobs:
             # not call it anyway.
             # The exhaustive copy-matrix sweeps are left to Memcheck and ASan:
             # interpreted, each runs well past ten minutes.
-            cargo +nightly-2026-09-01 miri nextest list --locked -p unrar-rs --lib \
+            cargo +nightly-2026-11-23 miri nextest list --locked -p unrar-rs --lib \
               --no-default-features --features crypto-rust --message-format json \
               -E 'test(/^decompress::(lz::(window|block_reader)|ppm_arena)::tests::/) & !test(/copy_matrix_matches_reference/)' \
               > "$RUNNER_TEMP/miri-unrar.json"
@@ -2839,7 +2839,7 @@ jobs:
             # Only the FFT row banks: every test that reaches the rayon pool
             # stops in crossbeam-epoch's integer-to-pointer casts, which strict
             # provenance refuses, and so does matrix_tiled's own inversion.
-            cargo +nightly-2026-09-01 miri nextest list --locked -p reedsolomon-rs --lib \
+            cargo +nightly-2026-11-23 miri nextest list --locked -p reedsolomon-rs --lib \
               --message-format json \
               -E 'test(/^fft::tests::(row_banks_are_zeroed_aligned_rows|known_zero_steps_at_par3_shapes|transforms_match_direct_polynomial_evaluation_and_round_trip)$/)' \
               > "$RUNNER_TEMP/miri-reedsolomon.json"
@@ -2872,7 +2872,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: nightly-2026-11-23
           components: miri, rust-src
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
@@ -2884,7 +2884,7 @@ jobs:
           if [ "$MIRI_PACKAGE" = unrar-rs ]; then
             features=(--no-default-features --features crypto-rust)
           fi
-          cargo +nightly-2026-09-01 miri nextest run --locked -p "$MIRI_PACKAGE" --lib \
+          cargo +nightly-2026-11-23 miri nextest run --locked -p "$MIRI_PACKAGE" --lib \
             ${features[@]+"${features[@]}"} --no-fail-fast -- --exact "$MIRI_TEST"
 
   # Green iff every memory-safety job that had work succeeded. Miri may be
