@@ -2118,24 +2118,29 @@ fn select_kernel_for_memory(
     explicit_memory_limit: bool,
     requested: ForwardKernel,
 ) -> Result<(ResolvedKernel, BufferPlan)> {
-    // Keep the larger recovery arenas within the previous transform's RSS
-    // envelope. Smaller sets still fit in a single pass with fused hashes.
-    let memory_limit = if !explicit_memory_limit
+    let plan = |limit| {
+        select_kernel_for_memory_with_capabilities(
+            slice_size,
+            output_count,
+            source_count,
+            limit,
+            requested,
+            runtime_kernel_capabilities(),
+        )
+    };
+    if !explicit_memory_limit
         && slice_size.saturating_mul(output_count) > DEFAULT_TRANSFORM_BUDGET_BYTES
         && transform::prefer_parallel_dense(slice_size, source_count, output_count)
     {
-        memory_limit.min(128 * 1024 * 1024)
-    } else {
-        memory_limit
-    };
-    select_kernel_for_memory_with_capabilities(
-        slice_size,
-        output_count,
-        source_count,
-        memory_limit,
-        requested,
-        runtime_kernel_capabilities(),
-    )
+        // Spend the extra memory only when whole slices fit: one pass can
+        // compute both source and file hashes as it feeds the recovery rows.
+        let candidate = plan(memory_limit.min(384 * 1024 * 1024))?;
+        if candidate.1.chunk_len == slice_size {
+            return Ok(candidate);
+        }
+        return plan(memory_limit.min(128 * 1024 * 1024));
+    }
+    plan(memory_limit)
 }
 
 fn select_kernel_for_memory_with_capabilities(
@@ -3339,7 +3344,20 @@ mod tests {
         if configured_create_threads() >= 8 {
             let (arm, dense_bytes) = auto_transform_for(512 * 1024, 2048, 614, MEASURED_HOST_LIMIT);
             assert!(arm.is_none());
-            assert!(dense_bytes <= 128 * 1024 * 1024);
+            assert!(dense_bytes <= 384 * 1024 * 1024);
+            let (_, full) = select_kernel_for_memory(
+                512 * 1024,
+                614,
+                2048,
+                MEASURED_HOST_LIMIT,
+                false,
+                ForwardKernel::Auto,
+            )
+            .unwrap();
+            assert_eq!(full.chunk_len, 512 * 1024);
+            let (_, striped_bytes) =
+                auto_transform_for(512 * 1024, 2048, 1024, MEASURED_HOST_LIMIT);
+            assert!(striped_bytes <= 128 * 1024 * 1024);
         }
     }
 
