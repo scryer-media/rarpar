@@ -3,6 +3,11 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.10.1
+
+- Verify and repair automatically detect the experimental `b3sumIDXv01` packet. A damaged slice stays on the BLAKE3 repair path. Recovery rows are checked before use, and each reconstructed file must match its full-file BLAKE3 digest.
+- Experimental creation records whole-file and first-16-KiB BLAKE3 digests from the same buffers as the slice checksums. Sets created with the older experimental packet use standard PAR2 verification.
+
 ## rarpar 0.10.0
 
 - Default PAR2 verification checks complete IFSC tables at every slice size and fails on any non-complete file. Native repair fails without rewriting a file whose description fails validation with zero damaged slices. The par2cmdline-style repair command preserves its downloader-facing stdout verdict. Before deleting sources, auto checks associated PAR2 sources against their prefix and whole-file MD5.

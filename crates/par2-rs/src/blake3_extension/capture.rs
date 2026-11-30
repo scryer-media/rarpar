@@ -57,7 +57,22 @@ impl Slot {
     }
 }
 
+#[derive(Default)]
+struct FileState {
+    hash: blake3::Hasher,
+    prefix: Option<Digest>,
+    full: Option<Digest>,
+}
+
+struct FileSlot {
+    first_slice: usize,
+    length: u64,
+    state: Mutex<FileState>,
+}
+
 pub(crate) struct Capture {
+    files: Vec<FileSlot>,
+    slice_size: u64,
     sources: Vec<Slot>,
     rows: Vec<Slot>,
     set_id: RecoverySetId,
@@ -71,6 +86,7 @@ impl Capture {
         packet_size(
             plan.source_slice_count as usize,
             plan.recovery_count as usize,
+            plan.sources.len(),
         )?;
         if plan.sources.len() > super::verify::MAX_SOURCE_FILES {
             return Err(unavailable("at most 1024 source files are supported"));
@@ -113,7 +129,23 @@ impl Capture {
             .iter()
             .map(|_| Slot::new(plan.slice_size))
             .collect();
+        let mut first_slice = 0;
+        let files = plan
+            .sources
+            .iter()
+            .map(|source| {
+                let slot = FileSlot {
+                    first_slice,
+                    length: source.file_length,
+                    state: Mutex::default(),
+                };
+                first_slice += source.slice_count() as usize;
+                slot
+            })
+            .collect();
         Ok(Self {
+            files,
+            slice_size: plan.slice_size,
             sources,
             rows,
             set_id: plan.recovery_set_id,
@@ -139,6 +171,9 @@ impl Capture {
 
 impl CreateByteObserver for Capture {
     fn begin_attempt(&self) -> Result<()> {
+        for file in &self.files {
+            *file.state.lock().unwrap() = FileState::default();
+        }
         for slot in self.sources.iter().chain(&self.rows) {
             *slot.state.lock().unwrap() = State::default();
         }
@@ -146,10 +181,62 @@ impl CreateByteObserver for Capture {
     }
 
     fn source_bytes(&self, index: usize, offset: usize, bytes: &[u8]) -> Result<()> {
-        self.sources
+        let slice = self
+            .sources
             .get(index)
-            .ok_or_else(|| unavailable("unexpected source slice"))?
-            .push(offset as u64, bytes, &[])
+            .ok_or_else(|| unavailable("unexpected source slice"))?;
+        let file = &self.files[self.files.partition_point(|file| file.first_slice <= index) - 1];
+        let mut state = file.state.lock().unwrap();
+        let at = (index - file.first_slice) as u64 * self.slice_size + offset as u64;
+        if state.hash.count() != at || bytes.len() as u64 > file.length - at {
+            return Err(unavailable("unexpected file digest offset"));
+        }
+        let end = at + bytes.len() as u64;
+        let prefix_len = file.length.min(16384);
+        let mut tail = bytes;
+        if at < prefix_len && prefix_len <= end {
+            let (head, rest) = bytes.split_at((prefix_len - at) as usize);
+            state.hash.update(head);
+            state.prefix = Some(*state.hash.finalize().as_bytes());
+            tail = rest;
+        }
+        if index != file.first_slice {
+            // Different BLAKE3 messages use different chunk counters. Feed both
+            // from the borrowed window while it is hot; keep small calls local.
+            let hash = &mut state.hash;
+            let update_file = || {
+                hash.update(tail);
+            };
+            let update_slice = || slice.push(offset as u64, bytes, &[]);
+            if bytes.len() >= 256 * 1024 && reedsolomon_rs::threading::parallel_enabled() {
+                rayon::join(update_file, update_slice).1?;
+            } else {
+                let mut update_file = update_file;
+                update_file();
+                update_slice()?;
+            }
+        } else {
+            state.hash.update(tail);
+        }
+        // Prefix, first slice and whole file start at chunk counter zero.
+        // Finalize once at each distinct boundary without refeeding those bytes.
+        let first_slice_done = index == file.first_slice && end == slice.size;
+        if first_slice_done || end == file.length {
+            let digest = if end == prefix_len {
+                state
+                    .prefix
+                    .unwrap_or_else(|| *state.hash.finalize().as_bytes())
+            } else {
+                *state.hash.finalize().as_bytes()
+            };
+            if first_slice_done {
+                slice.state.lock().unwrap().digest = Some(digest);
+            }
+            if end == file.length {
+                state.full = Some(digest);
+            }
+        }
+        Ok(())
     }
 
     fn recovery_bytes(&self, exponent: u32, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -202,7 +289,30 @@ impl CreateByteObserver for Capture {
             digests.insert(*blake3::hash(packet).as_bytes());
         }
         let metadata = metadata_digest(&digests);
+        let files = self
+            .files
+            .iter()
+            .map(|file| {
+                let state = file.state.lock().unwrap();
+                if file.length == 0 {
+                    let empty = *state.hash.finalize().as_bytes();
+                    return Ok(super::FileDigests {
+                        full: empty,
+                        prefix: empty,
+                    });
+                }
+                Ok(super::FileDigests {
+                    full: state
+                        .full
+                        .ok_or_else(|| unavailable("incomplete full-file digest"))?,
+                    prefix: state
+                        .prefix
+                        .ok_or_else(|| unavailable("incomplete prefix digest"))?,
+                })
+            })
+            .collect::<Result<_>>()?;
         let packet = Manifest {
+            files,
             metadata,
             slices,
             rows,

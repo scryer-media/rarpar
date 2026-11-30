@@ -357,18 +357,26 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
             assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
         }
     }
+    let repair = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&repair, "BLAKE3 repair with valid metadata");
+    assert!(
+        repair.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
     // Damage the extension packet in the index while preserving the standard packets.
     let index = temp.path().join("set.par2");
     let mut packets = std::fs::read(&index).unwrap();
     let offset = packets
         .windows(16)
-        .position(|kind| kind == b"BLAKE3v1Manifest")
+        .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
         .unwrap();
     packets[offset + 16] ^= 1;
     std::fs::write(index, packets).unwrap();
     // With healthy sources, only the damaged manifest can trigger this fallback.
     std::fs::write(&source, &original).unwrap();
-    let verify = invoke(&["par", "verify", "--experimental-blake3", "set.par2"]);
+    let verify = invoke(&["par", "verify", "set.par2"]);
     assert_success(&verify, "standard verify with a corrupt manifest");
     assert!(String::from_utf8_lossy(&verify.stderr).contains("using standard PAR2 checks"));
     std::fs::write(&source, &damaged).unwrap();

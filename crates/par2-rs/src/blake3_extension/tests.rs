@@ -118,6 +118,14 @@ fn embedded_verification_and_repair_work_with_short_range_reads_across_files() {
             .find(|desc| &desc.filename == name)
             .unwrap()
             .file_id;
+        let (full, prefix) = verifier.file_hashes(&id).unwrap();
+        assert!(
+            verifier
+                .verify_repaired_file(&id, directory.path(), &options)
+                .unwrap()
+        );
+        assert_eq!(&full, blake3::hash(bytes).as_bytes());
+        assert_eq!(&prefix, blake3::hash(&bytes[..16384]).as_bytes());
         access.0.add_file(id, bytes.clone());
         id
     });
@@ -131,8 +139,7 @@ fn embedded_verification_and_repair_work_with_short_range_reads_across_files() {
     let mut damage = sources[1].2.clone();
     damage[slice_size as usize - 1] ^= 0x80;
     access.0.add_file(ids[1], damage);
-    assert!(verifier.verify(&set, &access, &options).is_err());
-    let mut verdict = verify_all_with_options(&set, &access.0, &options);
+    let mut verdict = verifier.verify(&set, &access, &options).unwrap();
     assert_eq!(verdict.total_missing_blocks, 1);
     assert_eq!(verifier.prepare_repair(&mut set, &mut verdict).unwrap(), 0);
     assert_eq!(set.recovery_block_count(), 1);
@@ -166,6 +173,11 @@ fn pinned_create_verifies_and_repairs_with_only_verified_rows() {
     let mut access = DiskFileAccess::new(directory.path().to_path_buf(), &set);
     assert!(!verify_all_with_options(&set, &access, &strict).needs_repair());
     let verifier = Blake3Verifier::open(&made.output_paths, &set, pin).unwrap();
+    let digest = *blake3::hash(&source).as_bytes();
+    assert_eq!(
+        verifier.file_hashes(&set.recovery_file_ids[0]),
+        Some((digest, digest))
+    );
     assert!(
         verifier
             .verify_directory(&set, directory.path(), &strict)
@@ -201,22 +213,15 @@ fn pinned_create_verifies_and_repairs_with_only_verified_rows() {
         .unwrap();
     assert_eq!(verdict.total_missing_blocks, 1);
     let embedded = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
-    assert!(
-        embedded
-            .verify_directory(&set, directory.path(), &VerifyOptions::default())
-            .is_err()
-    );
-    let rows_before = set.recovery_block_count();
-    let mut embedded_verdict = verdict.clone();
-    assert!(
+    let mut embedded_verdict = embedded
+        .verify_directory(&set, directory.path(), &VerifyOptions::default())
+        .unwrap();
+    assert_eq!(embedded_verdict.total_missing_blocks, 1);
+    assert_eq!(
         embedded
             .prepare_repair(&mut set, &mut embedded_verdict)
-            .is_err()
-    );
-    assert_eq!(set.recovery_block_count(), rows_before);
-    assert_eq!(
-        embedded_verdict.recovery_blocks_available,
-        verdict.recovery_blocks_available
+            .unwrap(),
+        1
     );
     assert_eq!(verifier.prepare_repair(&mut set, &mut verdict).unwrap(), 1);
     assert_eq!(
@@ -227,6 +232,43 @@ fn pinned_create_verifies_and_repairs_with_only_verified_rows() {
     execute_repair(&plan, &set, &mut access).unwrap();
     assert_eq!(fs::read(source_path).unwrap(), source);
     assert!(!verify_all_with_options(&set, &access, &strict).needs_repair());
+}
+
+#[test]
+fn batched_scan_retries_duplicates_and_counts_only_verified_exponents() {
+    let directory = tempfile::tempdir().unwrap();
+    let (made, _, _) = create(directory.path());
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let backup = directory.path().join("backup.par2");
+    fs::copy(&made.volume_paths[0], &backup).unwrap();
+    let mut paths = made.output_paths.clone();
+    paths.push(backup);
+    let mut expected = Vec::new();
+    let clean = Blake3Verifier::open_unpinned(&paths, &set).unwrap();
+    clean
+        .visit_verified_rows(4, |exponent, bytes| {
+            expected.push((exponent, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    drop(clean);
+    for path in &made.volume_paths[..2] {
+        let mut bytes = fs::read(path).unwrap();
+        let (at, _) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
+        bytes[at + HEADER + 4] ^= 1;
+        fs::write(path, bytes).unwrap();
+    }
+    let verifier = Blake3Verifier::open_unpinned(&paths, &set).unwrap();
+    let mut received = Vec::new();
+    let rejected = verifier
+        .visit_verified_rows(3, |exponent, bytes| {
+            received.push((exponent, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    expected.remove(1);
+    assert_eq!(received, expected);
+    assert_eq!(rejected, 2);
 }
 
 #[test]
@@ -246,6 +288,25 @@ fn bad_or_conflicting_pins_and_changed_standard_metadata_are_rejected() {
     bad_md5[ext + HEADER] ^= 1;
     fs::write(&made.main_path, bad_md5).unwrap();
     assert!(Blake3Verifier::open_unpinned(&made.output_paths, &set).is_err());
+
+    // Isolate the whole-file check: all source slice digests still match.
+    let mut wrong_full = original.clone();
+    wrong_full[ext + HEADER + MANIFEST_HEADER] ^= 1;
+    rewrite_md5(&mut wrong_full[ext..]);
+    fs::write(&made.main_path, wrong_full).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let options = VerifyOptions::default();
+    assert!(
+        !verifier
+            .verify_directory(&set, directory.path(), &options)
+            .unwrap()
+            .needs_repair()
+    );
+    assert!(
+        !verifier
+            .verify_repaired_file(&set.recovery_file_ids[0], directory.path(), &options)
+            .unwrap()
+    );
 
     let mut conflicting = original.clone();
     let mut second = original[ext..].to_vec();

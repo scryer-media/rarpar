@@ -109,24 +109,29 @@ code of the first step that fails.
 
 ### Experimental BLAKE3 checks
 
-Ordinary PAR2 commands use MD5 and CRC32. Pass `--experimental-blake3` to
-embed a `BLAKE3v1Manifest` packet at creation or to try them during verification and
-the initial check before repair.
+Pass `--experimental-blake3` at creation to embed a `b3sumIDXv01` packet.
+The `01` in the packet name is the format version. Verify and repair detect it automatically.
 
 ```sh
 rarpar par create --experimental-blake3 release.par2 part01.rar part02.rar
-rarpar par verify --experimental-blake3 release.par2
-rarpar par repair --experimental-blake3 release.par2
+rarpar par verify release.par2
+rarpar par repair release.par2
 ```
 
-Creation computes BLAKE3 from the same source buffers used for MD5 and the
-recovery buffers about to be written. Legacy readers can use the standard
-PAR2 packets. A clean BLAKE3 result replaces the standard MD5 check. The
-embedded digests are as trustworthy as the PAR2 files that carry them.
-Library callers with an independently obtained pin can use `Blake3Verifier::open`.
-A missing, invalid or mismatching digest sends verification and repair through
-their usual MD5 path. The fallback notice is suppressed under `--quiet` and
-`--json`. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
+Creation writes standard PAR2 checksums for legacy readers and computes BLAKE3
+from the same source and recovery buffers. A valid manifest supplies the
+digests for source verification, recovery block selection and post-repair
+verification. Each file has a full-file digest and a digest of its first 16 KiB
+(or its entire contents for shorter files). Repair checks each reconstructed file
+against its full-file digest. Mismatching source slices need reconstruction.
+Recovery copies with mismatching BLAKE3 digests are skipped. The embedded digests are as
+trustworthy as the PAR2 files that carry them. Library callers with an
+independently obtained pin can use `Blake3Verifier::open`.
+
+A set without the extension follows the standard PAR2 path. An invalid
+manifest produces a fallback notice, suppressed under `--quiet` and `--json`.
+Passing `--experimental-blake3` on read also requests a notice for an absent
+manifest. `--strict` explicitly selects standard MD5 verification. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
 The experimental
 format supports CPU creation with recovery rows, flat filenames, up to
 1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.

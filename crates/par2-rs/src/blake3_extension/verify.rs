@@ -2,19 +2,16 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::repairer::read_exact_file_at;
 use crate::types::{ProgressPhase, ProgressStage, ProgressUpdate};
 use crate::{
     FileAccess, FileDescription, FileStatFingerprint, FileStatus, FileVerification, Par2Error,
-    Par2FileSet, Repairability, Result, SliceChecksum, SliceChecksumState, VerificationResult,
-    VerifyOptions,
+    Par2FileSet, Repairability, Result, VerificationResult, VerifyOptions,
 };
 
 use super::hashing::{self, Source};
 use super::{Blake3Verifier, Digest, flat_name, unavailable};
 
 pub(super) const MAX_SOURCE_FILES: usize = 1024;
-const LEGACY_BUFFER_BYTES: usize = 64 * 1024;
 
 struct OpenedSource {
     path: PathBuf,
@@ -58,6 +55,52 @@ pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Re
 }
 
 impl Blake3Verifier {
+    /// Verify a reconstructed file against its canonical whole-file BLAKE3.
+    pub fn verify_repaired_file(
+        &self,
+        id: &crate::FileId,
+        directory: &Path,
+        options: &VerifyOptions,
+    ) -> Result<bool> {
+        check_cancel(options)?;
+        let desc = self
+            .metadata
+            .files
+            .get(id)
+            .ok_or_else(|| unavailable("unknown repaired file"))?;
+        let expected = self
+            .file_hashes(id)
+            .ok_or_else(|| unavailable("missing file digest"))?
+            .0;
+        let path = directory.join(&desc.filename);
+        let mut file = open_regular(&path)?;
+        let before = FileStatFingerprint::from_metadata(&file.metadata()?);
+        let len = before.length();
+        if len != desc.length {
+            return Ok(false);
+        }
+        // Treat the file as a single BLAKE3 message. The existing bounded
+        // positioned reader hashes aligned subtrees on the current worker pool.
+        let actual = if len == 0 {
+            *blake3::hash(&[]).as_bytes()
+        } else if let Ok(size) = usize::try_from(len)
+            && hashing::validate_source_work(size, std::iter::once(len)).is_ok()
+        {
+            hashing::hash_files(
+                &[Source { file: &file, len }],
+                size,
+                options.cancel.as_ref(),
+            )?[0]
+        } else {
+            let mut hash = blake3::Hasher::new();
+            hash.update_reader(&mut file)?;
+            *hash.finalize().as_bytes()
+        };
+        Ok(actual == expected
+            && FileStatFingerprint::capture_path(&path).as_ref() == Some(&before)
+            && FileStatFingerprint::from_metadata(&file.metadata()?) == before)
+    }
+
     /// Verify canonical sources directly beneath the selected directory.
     /// Files must be regular and match their recorded size when present.
     /// Experimental reads refuse source symlinks. Parallel reads and hashing use
@@ -78,16 +121,13 @@ impl Blake3Verifier {
                 let path = directory.join(&desc.filename);
                 let file = match open_regular(&path) {
                     Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound && !self.pinned => {
-                        return Err(unavailable("source file is missing"));
-                    }
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         return Ok(None);
                     }
                     Err(error) => return Err(error.into()),
                 };
                 let before = FileStatFingerprint::from_metadata(&file.metadata()?);
-                if before.length() != desc.length {
+                if before.length() > desc.length {
                     return Err(unavailable(
                         "source length changed or differs from its description",
                     ));
@@ -107,39 +147,20 @@ impl Blake3Verifier {
             hashing::hash_files(&inputs, set.slice_size as usize, options.cancel.as_ref())?;
         let mut actuals = computed.iter();
         let mut files = opened.iter();
-        let mut legacy_buffer = Vec::new();
-        let verdict = self.verify_sources(set, options, |desc, digests, checksums| {
+
+        let verdict = self.verify_sources(set, options, |desc, digests| {
             let Some(opened) = files.next().expect("sources opened in PAR2 order") else {
                 return Ok(file_verification(desc, vec![false; digests.len()], true));
             };
             let mut valid_slices = Vec::with_capacity(digests.len());
-            for (index, expected) in digests.iter().enumerate() {
+            let present = opened.before.length().div_ceil(set.slice_size) as usize;
+            for expected in &digests[..present] {
                 let actual = actuals
                     .next()
                     .ok_or_else(|| unavailable("incomplete source digest sequence"))?;
-                if actual == expected {
-                    valid_slices.push(true);
-                    continue;
-                }
-                if !self.pinned {
-                    return Err(unavailable("source slice differs from its embedded digest"));
-                }
-                check_cancel(options)?;
-                let mut offset = index as u64 * set.slice_size;
-                let mut remaining = (desc.length - offset).min(set.slice_size);
-                let mut legacy = SliceChecksumState::new();
-                legacy_buffer.resize(LEGACY_BUFFER_BYTES, 0);
-                while remaining > 0 {
-                    let len = remaining.min(LEGACY_BUFFER_BYTES as u64) as usize;
-                    let bytes = &mut legacy_buffer[..len];
-                    read_exact_file_at(&opened.file, bytes, offset)?;
-                    legacy.update(bytes);
-                    offset += len as u64;
-                    remaining -= len as u64;
-                }
-                check_legacy_mismatch(legacy, &checksums[index], set.slice_size)?;
-                valid_slices.push(false);
+                valid_slices.push(actual == expected);
             }
+            valid_slices.resize(digests.len(), false);
             if FileStatFingerprint::from_metadata(&opened.file.metadata()?) != opened.before
                 || FileStatFingerprint::capture_path(&opened.path).as_ref() != Some(&opened.before)
             {
@@ -163,21 +184,26 @@ impl Blake3Verifier {
     ) -> Result<VerificationResult> {
         self.check_verification_options(set, options)?;
         let mut buffer = vec![0; self.metadata.slice_size as usize];
-        self.verify_sources(set, options, |desc, digests, checksums| {
+        self.verify_sources(set, options, |desc, digests| {
             if !access.file_exists(&desc.file_id) {
-                if !self.pinned {
-                    return Err(unavailable("source file is missing"));
-                }
                 return Ok(file_verification(desc, vec![false; digests.len()], true));
             }
-            if access.file_length(&desc.file_id) != Some(desc.length) {
+            let length = access
+                .file_length(&desc.file_id)
+                .ok_or_else(|| unavailable("unknown source length"))?;
+            if length > desc.length {
                 return Err(unavailable("source length differs from its description"));
             }
             let mut valid_slices = Vec::with_capacity(digests.len());
             for (index, expected) in digests.iter().enumerate() {
                 check_cancel(options)?;
                 let offset = index as u64 * set.slice_size;
-                let actual = &mut buffer[..(desc.length - offset).min(set.slice_size) as usize];
+                let slice_len = (desc.length - offset).min(set.slice_size);
+                if offset + slice_len > length {
+                    valid_slices.push(false);
+                    continue;
+                }
+                let actual = &mut buffer[..slice_len as usize];
                 let mut consumed = 0;
                 while consumed < actual.len() {
                     let read = access.read_file_range_into(
@@ -191,14 +217,6 @@ impl Blake3Verifier {
                     consumed += read;
                 }
                 let valid = blake3::hash(actual).as_bytes() == expected;
-                if !valid {
-                    if !self.pinned {
-                        return Err(unavailable("source slice differs from its embedded digest"));
-                    }
-                    let mut legacy = SliceChecksumState::new();
-                    legacy.update(actual);
-                    check_legacy_mismatch(legacy, &checksums[index], set.slice_size)?;
-                }
                 valid_slices.push(valid);
             }
             Ok(file_verification(desc, valid_slices, false))
@@ -217,11 +235,7 @@ impl Blake3Verifier {
         &self,
         set: &Par2FileSet,
         options: &VerifyOptions,
-        mut verify_file: impl FnMut(
-            &FileDescription,
-            &[Digest],
-            &[SliceChecksum],
-        ) -> Result<FileVerification>,
+        mut verify_file: impl FnMut(&FileDescription, &[Digest]) -> Result<FileVerification>,
     ) -> Result<VerificationResult> {
         let mut start = 0;
         let mut files = Vec::with_capacity(set.recovery_file_ids.len());
@@ -229,13 +243,8 @@ impl Blake3Verifier {
         for (index, id) in set.recovery_file_ids.iter().enumerate() {
             check_cancel(options)?;
             let desc = &set.files[id];
-            let checksums = set.file_checksums(id).unwrap_or_default();
             let end = start + desc.length.div_ceil(set.slice_size) as usize;
-            files.push(verify_file(
-                desc,
-                &self.manifest.slices[start..end],
-                checksums,
-            )?);
+            files.push(verify_file(desc, &self.manifest.slices[start..end])?);
             start = end;
             bytes_processed += desc.length;
             if let Some(progress) = &options.progress {
@@ -315,20 +324,6 @@ pub(super) fn open_regular(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
-}
-
-fn check_legacy_mismatch(
-    state: SliceChecksumState,
-    legacy: &SliceChecksum,
-    slice_size: u64,
-) -> Result<()> {
-    let (crc32, md5) = state.finalize(Some(slice_size));
-    if legacy.crc32 == crc32 && legacy.md5 == md5 {
-        return Err(unavailable(
-            "source slice matched legacy checksums but disagreed with the pinned digest",
-        ));
-    }
-    Ok(())
 }
 
 fn file_verification(

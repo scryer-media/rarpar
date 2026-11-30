@@ -21,8 +21,11 @@ and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
 extension against a pin obtained through a trusted channel. A standard PAR2
 reader can still verify and repair the set using the standard checksums.
-A clean unpinned BLAKE3 result replaces MD5 verification and trusts the
-embedded digests to the same extent as the PAR2 files themselves.
+BLAKE3 verifies source slices and identifies damage. Verify recovery rows
+with `prepare_repair` before reconstruction, then check the repaired output
+against the full-file BLAKE3 from `file_hashes`. Its second digest covers the
+first 16 KiB (or the entire file when shorter). Embedded digests are trusted to the same extent as
+the PAR2 files themselves.
 
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.

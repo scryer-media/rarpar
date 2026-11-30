@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.1
+
+- Record BLAKE3 file and prefix digests alongside slice and recovery digests in the experimental `b3sumIDXv01` packet. Expose file hashes and whole-file verification for repaired outputs.
+- Report source damage from embedded BLAKE3 digests and scan recovery copies in bounded parallel batches before reconstruction.
+
 ## 0.14.0
 
 - The minimum supported Rust version is 1.100.1.
