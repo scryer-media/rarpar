@@ -3173,7 +3173,7 @@ mod tests {
 
         for round in 0..4096 {
             let mut block = [0u8; 64];
-            for chunk in block.chunks_exact_mut(8) {
+            for chunk in block.as_chunks_mut::<8>().0 {
                 chunk.copy_from_slice(&next().to_le_bytes());
             }
             let mut state = [0u32; 5];
