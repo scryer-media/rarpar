@@ -2491,7 +2491,6 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
     slice_lens: &mut [usize; MAX_INPUT_GROUPING],
 ) -> Result<()> {
     let staging_bytes = staging.as_bytes_mut();
-    staging_bytes.fill(0);
     // The transfer buffer holds the whole batch in its raw, unconverted form,
     // one 64-byte-aligned slot per source, so it can be handed to the source
     // hasher after the batch is staged instead of being hashed on this thread.
@@ -2517,12 +2516,34 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
             "staging buffer is shorter than the batch layout",
         ));
     }
+    // Every lane below rewrites its whole share of the layout, so the staging
+    // buffer needs no clearing first. That holds when the stripe is a whole
+    // number of the kernel's blocks and, for the folded family, when the batch
+    // is a whole number of fold groups; any other shape is cleared as before.
+    let covered = match kernel {
+        ResolvedKernel::Portable | ResolvedKernel::Simd => {
+            layout.interleave == 1 || aligned_len.is_multiple_of(gf_simd::INPUT_BATCH_BLOCK_BYTES)
+        }
+        #[cfg(target_arch = "x86_64")]
+        ResolvedKernel::Folded => {
+            aligned_len.is_multiple_of(gf_simd::SPLIT_BLOCK_BYTES)
+                && contract
+                    .input_grouping
+                    .is_multiple_of(gf_simd::FOLDED_GROUP)
+        }
+        #[cfg(target_arch = "x86_64")]
+        ResolvedKernel::XorJitAvx2 => {
+            aligned_len.is_multiple_of(reedsolomon_rs::xor_jit::JitWidth::Avx2.block_bytes())
+        }
+    };
+    if !covered {
+        staging_bytes.fill(0);
+    }
     let source_count = provider.source_count();
     *slice_lens = [0; MAX_INPUT_GROUPING];
 
     for (lane, slice_len) in slice_lens[..contract.input_grouping].iter_mut().enumerate() {
         let slot_start = lane * slot_stride;
-        transfer_bytes[slot_start..slot_start + aligned_len].fill(0);
         let source_index = source_start + lane;
         if source_index < source_count {
             *slice_len = provider.read_source_chunk(
@@ -2531,6 +2552,10 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
                 &mut transfer_bytes[slot_start..slot_start + actual_len],
             )?;
         }
+        // Only the bytes the read did not supply need zeros: a short final
+        // slice, the alignment tail, or a lane past the last source.
+        let filled = (*slice_len).min(actual_len);
+        transfer_bytes[slot_start + filled..slot_start + aligned_len].fill(0);
 
         match kernel {
             ResolvedKernel::Portable | ResolvedKernel::Simd => {

@@ -668,8 +668,6 @@ impl RecoveryHashWindow {
         if offset >= self.next_window
             && (64 * 1024..=WINDOW as u64 / 2).contains(&length)
             && available >= 2 * length
-            && reedsolomon_rs::threading::parallel_enabled()
-            && rayon::current_num_threads() > 1
         {
             let size = available.min(WINDOW as u64) as usize;
             self.bytes.resize(size, 0);
@@ -700,19 +698,39 @@ impl RecoveryHashWindow {
                     }
                     pos += packet.len();
                 }
-                self.verified = candidates
-                    .into_par_iter()
-                    .filter_map(|(at, packet)| {
-                        let digest = crate::checksum::md5(&packet[32..]);
-                        (digest == packet[16..32]).then(|| {
+                // One multi-buffer pass per group of lanes: neighbouring
+                // recovery packets are the same length, so a group costs
+                // about one packet's worth of block steps.
+                let hash_group = |group: &[(u64, &[u8])]| {
+                    let bodies: Vec<&[u8]> =
+                        group.iter().map(|(_, packet)| &packet[32..]).collect();
+                    let digests = crate::md5_simd::md5_multi(&bodies, None);
+                    group
+                        .iter()
+                        .zip(digests)
+                        .filter(|((_, packet), digest)| digest[..] == packet[16..32])
+                        .map(|((at, packet), _)| {
                             (
-                                at,
-                                packet[..HEADER_SIZE].try_into().unwrap(),
+                                *at,
+                                <[u8; HEADER_SIZE]>::try_from(&packet[..HEADER_SIZE]).unwrap(),
                                 u32::from_le_bytes(packet[64..68].try_into().unwrap()),
                             )
                         })
-                    })
-                    .collect();
+                        .collect::<Vec<_>>()
+                };
+                let lanes = crate::md5_simd::max_lanes().max(2);
+                self.verified = if reedsolomon_rs::threading::parallel_enabled()
+                    && rayon::current_num_threads() > 1
+                    && candidates.len() > lanes
+                {
+                    candidates
+                        .par_chunks(lanes)
+                        .flat_map_iter(hash_group)
+                        .collect::<Vec<_>>()
+                        .into()
+                } else {
+                    candidates.chunks(lanes).flat_map(hash_group).collect()
+                };
                 // At most half a window overlaps the next speculative read,
                 // even if a corrupt header leads the lookahead off course.
                 self.next_window = offset + pos.max(size.div_ceil(2)) as u64;

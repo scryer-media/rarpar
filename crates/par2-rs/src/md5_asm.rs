@@ -121,6 +121,51 @@ impl Md5 {
         other.buffered = rest.len();
     }
 
+    /// Advance two independent chains over two equally long inputs. Chains
+    /// at different block offsets, or inputs of different lengths, take the
+    /// single-stream path.
+    pub(crate) fn update_two(&mut self, other: &mut Self, mut x: &[u8], mut y: &[u8]) {
+        if self.buffered != other.buffered || x.len() != y.len() {
+            self.update(x);
+            other.update(y);
+            return;
+        }
+        self.length = self.length.wrapping_add(x.len() as u64);
+        other.length = other.length.wrapping_add(y.len() as u64);
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(x.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&x[..take]);
+            other.buffer[other.buffered..other.buffered + take].copy_from_slice(&y[..take]);
+            self.buffered += take;
+            other.buffered += take;
+            x = &x[take..];
+            y = &y[take..];
+            if self.buffered < 64 {
+                return;
+            }
+            crate::md5_pair_asm::compress_pair(
+                &mut self.state,
+                &mut other.state,
+                &self.buffer,
+                &other.buffer,
+            );
+            self.buffered = 0;
+            other.buffered = 0;
+        }
+        let whole = x.len() & !63;
+        crate::md5_pair_asm::compress_pair(
+            &mut self.state,
+            &mut other.state,
+            &x[..whole],
+            &y[..whole],
+        );
+        let (x, y) = (&x[whole..], &y[whole..]);
+        self.buffer[..x.len()].copy_from_slice(x);
+        other.buffer[..y.len()].copy_from_slice(y);
+        self.buffered = x.len();
+        other.buffered = y.len();
+    }
+
     pub(crate) fn finalize(mut self) -> [u8; 16] {
         let bits = self.length.wrapping_mul(8);
         let mut tail = [0u8; 128];

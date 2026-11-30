@@ -2305,17 +2305,6 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         // A pinned single thread keeps the caller's own thread, as `validate`
         // does: handing the band to a pool worker would only add that worker's
         // stack and allocator arena to the peak.
-        if !reedsolomon_rs::threading::parallel_enabled()
-            || super::encode::configured_create_threads() == 1
-        {
-            for row in 0..rows {
-                for at in 0..chunks {
-                    let (exponent, offset, data) = chunk(row, at);
-                    self.write_recovery_chunk(row, exponent, offset, data)?;
-                }
-            }
-            return Ok(());
-        }
         if self.outputs.locations.len() != rows {
             return Err(Par2Error::CreationValidation {
                 path: "recovery output".to_string(),
@@ -2325,6 +2314,24 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         let slice_size = self.slice_size;
         let cancellation = self.cancellation;
         let observer = self.observer;
+        if !reedsolomon_rs::threading::parallel_enabled()
+            || super::encode::configured_create_threads() == 1
+        {
+            for volume in &mut self.outputs.volumes {
+                for pair in volume.recovery_slots.chunks_mut(2) {
+                    store_slot_pair_chunks(
+                        pair,
+                        &volume.file,
+                        &volume.stage_path,
+                        slice_size,
+                        cancellation,
+                        (chunks, chunk),
+                        observer,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
         use rayon::prelude::*;
         // Any one failure stops the band; nothing here is collected, so the
         // pool's threads allocate nothing.
@@ -2337,11 +2344,11 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
             } = volume;
             let (file, stage_path) = (&*file, &*stage_path);
             recovery_slots
-                .par_iter_mut()
-                .with_min_len(16)
-                .try_for_each(|slot| {
-                    store_slot_chunks(
-                        slot,
+                .par_chunks_mut(2)
+                .with_min_len(8)
+                .try_for_each(|pair| {
+                    store_slot_pair_chunks(
+                        pair,
                         file,
                         stage_path,
                         slice_size,
@@ -2358,6 +2365,67 @@ type RecoveryBand<'a, 'd> = (
     usize,
     &'a (dyn Fn(usize, usize) -> (RecoveryExponent, u64, &'d [u8]) + Sync),
 );
+
+/// Every chunk of two neighbouring slots' bands, in order, with the two
+/// packet digests advanced together: the slots of a band take equally long
+/// chunks at the same offsets, which is what the paired MD5 kernel needs. A
+/// lone slot at the end of a volume takes the single-stream path.
+fn store_slot_pair_chunks<'d>(
+    pair: &mut [RecoverySlot],
+    file: &File,
+    stage_path: &Path,
+    slice_size: usize,
+    cancellation: &CancellationToken,
+    (chunks, chunk): RecoveryBand<'_, 'd>,
+    observer: Option<&dyn super::CreateByteObserver>,
+) -> Result<()> {
+    let [left, right] = pair else {
+        for slot in pair {
+            store_slot_chunks(
+                slot,
+                file,
+                stage_path,
+                slice_size,
+                cancellation,
+                (chunks, chunk),
+                observer,
+            )?;
+        }
+        return Ok(());
+    };
+    for at in 0..chunks {
+        if cancellation.is_cancelled() {
+            return Err(Par2Error::Cancelled);
+        }
+        let (left_exponent, left_offset, left_data) = chunk(left.output_index, at);
+        let (right_exponent, right_offset, right_data) = chunk(right.output_index, at);
+        check_chunk_bounds(slice_size, left_offset, left_data)?;
+        check_chunk_bounds(slice_size, right_offset, right_data)?;
+        if let Some(observer) = observer {
+            observer.recovery_bytes(left_exponent, left_offset, left_data)?;
+            observer.recovery_bytes(right_exponent, right_offset, right_data)?;
+        }
+        place_recovery_chunk(
+            left,
+            file,
+            stage_path,
+            left_exponent,
+            left_offset,
+            left_data,
+        )?;
+        place_recovery_chunk(
+            right,
+            file,
+            stage_path,
+            right_exponent,
+            right_offset,
+            right_data,
+        )?;
+        left.hasher
+            .update_two(&mut right.hasher, left_data, right_data);
+    }
+    Ok(())
+}
 
 /// Every chunk of one slot's band, in order. Cancellation is polled before
 /// each chunk, as the sequential arm's `write_recovery_chunk` polls it, so
@@ -2410,6 +2478,21 @@ fn store_recovery_chunk(
     offset: u64,
     data: &[u8],
 ) -> Result<()> {
+    place_recovery_chunk(slot, file, stage_path, exponent, offset, data)?;
+    slot.hasher.update(data);
+    Ok(())
+}
+
+/// Write one in-order chunk of a recovery slot in place. The caller folds the
+/// same bytes into the slot's packet digest.
+fn place_recovery_chunk(
+    slot: &mut RecoverySlot,
+    file: &File,
+    stage_path: &Path,
+    exponent: RecoveryExponent,
+    offset: u64,
+    data: &[u8],
+) -> Result<()> {
     if slot.exponent != exponent || slot.bytes_written != offset {
         return Err(Par2Error::CreationValidation {
             path: stage_path.display().to_string(),
@@ -2425,7 +2508,6 @@ fn store_recovery_chunk(
     // Positional: one syscall per chunk instead of a seek and a write, and
     // every later write to this handle seeks explicitly first.
     crate::repairer::write_all_file_at(file, data, write_offset)?;
-    slot.hasher.update(data);
     slot.bytes_written = slot
         .bytes_written
         .checked_add(data.len() as u64)

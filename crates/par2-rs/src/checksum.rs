@@ -104,6 +104,21 @@ impl Md5State {
         }
     }
 
+    /// Advance two independent digests over two inputs, on the paired kernel
+    /// when both are at the same block offset and the inputs are equally long.
+    #[allow(irrefutable_let_patterns)]
+    pub(crate) fn update_two(&mut self, other: &mut Self, x: &[u8], y: &[u8]) {
+        #[cfg(par2_md5_asm)]
+        if let (Md5StateInner::Native(left), Md5StateInner::Native(right)) =
+            (&mut self.inner, &mut other.inner)
+        {
+            left.update_two(right, x, y);
+            return;
+        }
+        self.update(x);
+        other.update(y);
+    }
+
     #[allow(irrefutable_let_patterns)]
     fn update_pair(&mut self, other: &mut Self, data: &[u8]) {
         #[cfg(par2_md5_asm)]
@@ -512,6 +527,37 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn update_two_matches_separate_digests() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 31 + 7) as u8).collect();
+        // Prefixes put the chains mid-block, as a packet header does; chunk
+        // lengths cover a partial block, whole blocks and a ragged tail.
+        for prefix in [0usize, 36, 63, 64] {
+            for chunks in [&[1usize, 27, 64, 500][..], &[1024, 1000, 3]] {
+                let (mut left, mut right) = (Md5State::new(), Md5State::new());
+                left.update(&bytes[..prefix]);
+                right.update(&bytes[..prefix]);
+                let (mut x, mut y) = (bytes[..prefix].to_vec(), bytes[..prefix].to_vec());
+                let mut at = 0;
+                for &len in chunks {
+                    let (a, b) = (&bytes[at..at + len], &bytes[2000 + at..2000 + at + len]);
+                    left.update_two(&mut right, a, b);
+                    x.extend_from_slice(a);
+                    y.extend_from_slice(b);
+                    at += len;
+                }
+                assert_eq!(left.finalize(), md5(&x));
+                assert_eq!(right.finalize(), md5(&y));
+            }
+        }
+        // Chains at different offsets, or unequal inputs, still hash correctly.
+        let (mut left, mut right) = (Md5State::new(), Md5State::new());
+        left.update(&bytes[..5]);
+        left.update_two(&mut right, &bytes[5..300], &bytes[..100]);
+        assert_eq!(left.finalize(), md5(&bytes[..300]));
+        assert_eq!(right.finalize(), md5(&bytes[..100]));
     }
 
     #[cfg(all(par2_md5_rustcrypto, not(par2_md5_asm)))]
