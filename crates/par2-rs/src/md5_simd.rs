@@ -1084,9 +1084,10 @@ fn avx2_available() -> bool {
 }
 
 // Four independent chains let LLVM schedule the scalar and vector operations
-// for Apple Silicon. Use the existing lane plans for final MD5 padding.
-#[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-fn apple_uniform_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) -> bool {
+// together. On AArch64 this is faster than the NEON kernel for four lanes that
+// share a block count. Use the existing lane plans for final MD5 padding.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn uniform_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) -> bool {
     let [a, b, c, d] = plans else { return false };
     let lanes = [a, b, c, d];
     let body = a.tail_start;
@@ -1176,8 +1177,7 @@ fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
-        #[cfg(target_vendor = "apple")]
-        if apple_uniform_batch(plans, out) {
+        if uniform_batch(plans, out) {
             return;
         }
         unsafe { md5_multi_neon(plans, out) };
@@ -1445,6 +1445,34 @@ mod tests {
                     "mismatch count={count} lane={lane} len={}",
                     input.len()
                 );
+            }
+        }
+    }
+
+    /// Four lanes that share a block count, the shape AArch64 hashes as four
+    /// scalar chains: equal lengths, and short lanes padded to a common size
+    /// whose real bytes still reach the final two blocks.
+    #[test]
+    fn four_uniform_lanes_match_reference() {
+        let mut rng = Xorshift(0x0F0F_1234_ABCD_9876);
+        for pad_to in [128u64, 129, 183, 184, 191, 192, 512, 768, 4096 + 37] {
+            let floor = (pad_to + 9).div_ceil(BLOCK as u64).saturating_sub(2) * BLOCK as u64;
+            for short in [floor, floor + 1, (floor + pad_to) / 2, pad_to - 1, pad_to] {
+                let lens = [pad_to, short, pad_to, short.max(floor)];
+                let inputs: Vec<Vec<u8>> =
+                    lens.iter().map(|&len| rng.bytes(len as usize)).collect();
+                let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+                for pad in [Some(pad_to), None] {
+                    let results = md5_multi(&refs, pad);
+                    assert_eq!(results, scalar_md5_multi(&refs, pad));
+                    for (lane, input) in inputs.iter().enumerate() {
+                        let expected = match pad {
+                            Some(pad) => reference_md5_padded(input, pad),
+                            None => reference_md5(input),
+                        };
+                        assert_eq!(results[lane], expected, "pad_to={pad_to} lane={lane}");
+                    }
+                }
             }
         }
     }

@@ -18,7 +18,7 @@
 
 - Dense creation pipelines file MD5 and slice checksums, writes recovery packets in parallel and avoids a duplicate volume sync. On Apple Silicon, parallel creation with 512 KiB slices and moderate row counts favors the dense encoder. Larger recovery sets on that path can use up to 384 MiB of processing buffers when that permits single-pass creation. Sets that still need multiple passes keep the 128 MiB default. An explicit memory budget still controls stripe sizing.
 
-- A metadata-only disk scanner authenticates metadata and omits recovery blocks for source verification. Full scans authenticate neighboring recovery packets in parallel. On Apple Silicon, verification also hashes four equal-sized slices together using a faster MD5 round implementation.
+- A metadata-only disk scanner authenticates metadata and omits recovery blocks for source verification. Full scans authenticate neighboring recovery packets in parallel. On AArch64, verification also hashes four equal-sized slices together using a faster MD5 round implementation.
 
 - Verification defaults to complete IFSC slice checksums. Set `VerifyOptions::fast_verify` to false for whole-file verification. PAR2 tuning and benchmark variables use the `RARPAR_` prefix.
 
