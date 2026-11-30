@@ -4,7 +4,7 @@ description = "PAR2 parity verification and repair"
 readme = "README.md"
 version = "0.14.1"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license = "Apache-2.0"
 repository.workspace = true
 # The par2cmdline_turbo tests are adapted from par2cmdline's GPL tests; they
@@ -56,7 +56,7 @@ metal = ["reedsolomon-rs/metal"]
 wgpu = ["reedsolomon-rs/wgpu"]
 
 [dependencies]
-reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.5.0", default-features = false }
+reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.5.1", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }

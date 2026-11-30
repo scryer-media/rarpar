@@ -2,6 +2,8 @@
 
 ## 0.14.1
 
+- The minimum supported Rust version is 1.94.
+- Raise the internal reedsolomon-rs dependency floor to 0.5.1.
 - Verify a single source of up to 16 KiB directly on the caller, including the whole-file check after repair.
 - The experimental BLAKE3 index is the `b3sumIDXv01` packet: a metadata digest, a full-file and a first-16-KiB digest per file, a digest per source slice, and an MD5 and BLAKE3 digest per recovery row. With a power-of-two slice size of at least 1 KiB, each slice digest is the slice's chaining value in its file's BLAKE3 tree and the full-file digest is the file's standard BLAKE3 hash, merged from the slice digests, so creation hashes each source byte once. Other slice sizes store each slice's own BLAKE3 hash, and a keyed BLAKE3 hash of the slice digest list as the full-file digest. Expose file hashes, per-slice checks (`Blake3Verifier::slice_matches`) and whole-file checks (`Blake3Verifier::verify_file`).
 - Add `Blake3Verifier::verify_repaired_file` and `RepairedFileCheck`: check a repaired file by reading only the slices the repair rewrote, taking the other slices from the verification that planned the repair, and report the bytes read.

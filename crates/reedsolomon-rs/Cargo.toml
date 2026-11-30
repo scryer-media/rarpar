@@ -4,7 +4,7 @@ description = "High-performance Reed-Solomon finite-field kernels for parity and
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license = "Apache-2.0"
 repository.workspace = true
 

@@ -5,6 +5,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.10.1
 
+- Use unrar-rs 0.16.11. The library crates declare lower minimum Rust versions than the CLI: 1.94 for par2-rs and reedsolomon-rs, 1.97.1 for unrar-rs.
 - Verify and repair automatically detect the experimental `b3sumIDXv01` packet. A damaged slice stays on the BLAKE3 repair path. Recovery rows are checked before use. After repair, only the slices the repair rewrote are read back and checked against their digests, together with the file's length; with `--search-dir` the whole repaired file is checked against its full-file digest.
 - Experimental creation records whole-file and first-16-KiB BLAKE3 digests from the same buffers as the slice checksums. With a power-of-two slice size of at least 1 KiB, the full-file digest is the standard BLAKE3 hash of the file, merged from the slice digests, so each source byte is hashed once. Sets created with the experimental packet of 0.10.0 use standard PAR2 verification.
 - Experimental creation writes the `b3sumIDXv01` packet to the index file and every recovery volume. Verify and repair use any intact copy, so a damaged or absent index file keeps the BLAKE3 path; they fall back to MD5 only when no usable copy remains or the standard packets cannot be authenticated. Damaged, truncated or unreadable parity files also keep the BLAKE3 path.

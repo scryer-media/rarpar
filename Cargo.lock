@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "reedsolomon-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "criterion",
  "memmap2",
@@ -2974,7 +2974,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unrar-rs"
-version = "0.16.10"
+version = "0.16.11"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -4070,7 +4070,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "clap",

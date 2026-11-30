@@ -1125,6 +1125,8 @@ impl RarArchive {
         attributes & !WINDOWS_FILE_ATTRIBUTE_READONLY
     }
 
+    // The `std::fs` path timestamp setters are not in the minimum supported Rust.
+    #[allow(deprecated)]
     #[cfg(windows)]
     fn restore_windows_host_metadata(
         out_path: &std::path::Path,
@@ -1135,11 +1137,11 @@ impl RarArchive {
         };
 
         if let Some(mtime) = metadata.mtime {
-            std::fs::set_times(out_path, std::fs::FileTimes::new().set_modified(mtime))
+            filetime::set_file_mtime(out_path, filetime::FileTime::from_system_time(mtime))
                 .map_err(RarError::from)?;
         }
         if let Some(atime) = metadata.atime {
-            std::fs::set_times(out_path, std::fs::FileTimes::new().set_accessed(atime))
+            filetime::set_file_atime(out_path, filetime::FileTime::from_system_time(atime))
                 .map_err(RarError::from)?;
         }
         Self::apply_creation_time(metadata.ctime, out_path)?;
@@ -3407,6 +3409,8 @@ impl RarArchive {
         }
     }
 
+    // The `std::fs` path timestamp setters are not in the minimum supported Rust.
+    #[allow(deprecated)]
     #[cfg(unix)]
     fn apply_symlink_times(fh: &FileHeader, out_path: &std::path::Path) -> RarResult<()> {
         if let Some((atime, mtime)) =
@@ -3414,12 +3418,7 @@ impl RarArchive {
         {
             // Unix support here is Darwin and Linux; filetime maps both to
             // the platform no-follow symlink timestamp APIs.
-            if let Err(error) = std::fs::set_times_nofollow(
-                out_path,
-                std::fs::FileTimes::new()
-                    .set_accessed(atime.into())
-                    .set_modified(mtime.into()),
-            ) {
+            if let Err(error) = filetime::set_symlink_file_times(out_path, atime, mtime) {
                 debug!(
                     path = %out_path.display(),
                     ?error,
@@ -3504,17 +3503,14 @@ impl RarArchive {
         Ok(())
     }
 
+    // The `std::fs` path timestamp setters are not in the minimum supported Rust.
+    #[allow(deprecated)]
     fn apply_output_times(fh: &FileHeader, out_path: &std::path::Path) -> RarResult<()> {
         #[cfg(unix)]
         {
             if let Some((atime, mtime)) =
                 Self::unix_regular_file_times(fh.mtime, fh.atime, std::time::SystemTime::now())
-                && let Err(error) = std::fs::set_times(
-                    out_path,
-                    std::fs::FileTimes::new()
-                        .set_accessed(atime.into())
-                        .set_modified(mtime.into()),
-                )
+                && let Err(error) = filetime::set_file_times(out_path, atime, mtime)
             {
                 debug!(
                     path = %out_path.display(),
@@ -3527,19 +3523,18 @@ impl RarArchive {
         #[cfg(windows)]
         {
             let result = match (fh.mtime, fh.atime) {
-                (Some(mtime), Some(atime)) => std::fs::set_times(
+                (Some(mtime), Some(atime)) => filetime::set_file_times(
                     out_path,
-                    std::fs::FileTimes::new()
-                        .set_accessed(atime)
-                        .set_modified(mtime),
+                    filetime::FileTime::from_system_time(atime),
+                    filetime::FileTime::from_system_time(mtime),
                 )
                 .map_err(RarError::from),
                 (Some(mtime), None) => {
-                    std::fs::set_times(out_path, std::fs::FileTimes::new().set_modified(mtime))
+                    filetime::set_file_mtime(out_path, filetime::FileTime::from_system_time(mtime))
                         .map_err(RarError::from)
                 }
                 (None, Some(atime)) => {
-                    std::fs::set_times(out_path, std::fs::FileTimes::new().set_accessed(atime))
+                    filetime::set_file_atime(out_path, filetime::FileTime::from_system_time(atime))
                         .map_err(RarError::from)
                 }
                 (None, None) => Ok(()),

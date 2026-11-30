@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+- The minimum supported Rust version is 1.94.
+
 ## 0.5.0
 
 - The minimum supported Rust version is 1.100.1.

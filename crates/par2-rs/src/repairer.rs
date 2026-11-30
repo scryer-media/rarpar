@@ -5167,9 +5167,11 @@ impl OrderedScanMatchBudget {
         }
     }
 
+    // `try_update`, its newer name, is not in the minimum supported Rust.
+    #[allow(deprecated)]
     fn charge(&self, bytes: usize) -> bool {
         self.remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(bytes)
             })
             .is_ok()
