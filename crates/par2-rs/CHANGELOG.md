@@ -2,6 +2,7 @@
 
 ## 0.14.1
 
+- Verify a single source of up to 16 KiB directly on the caller, including the whole-file check after repair.
 - Record BLAKE3 file and prefix digests alongside slice and recovery digests in the experimental `b3sumIDXv01` packet. Expose file hashes and whole-file verification for repaired outputs.
 - Report source damage from embedded BLAKE3 digests and scan recovery copies in bounded parallel batches before reconstruction.
 

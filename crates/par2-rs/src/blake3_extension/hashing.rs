@@ -196,6 +196,19 @@ pub(super) fn hash_files(
     slice_size: usize,
     cancel: Option<&CancellationToken>,
 ) -> Result<Vec<Digest>> {
+    if let [source] = inputs
+        && source.len <= 16 * 1024
+    {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Par2Error::Cancelled);
+        }
+        let mut bytes = vec![0; source.len as usize];
+        read_exact_file_at(source.file, &mut bytes, 0)?;
+        return Ok(bytes
+            .chunks(slice_size)
+            .map(|slice| *blake3::hash(slice).as_bytes())
+            .collect());
+    }
     let tasks = read_tasks(inputs, slice_size)?;
     let values = calculate_values(&tasks, inputs, slice_size, cancel)?;
     if slice_size > SPAN_BYTES {
@@ -210,6 +223,26 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn small_file_readback_preserves_slice_boundaries() {
+        let bytes: Vec<_> = (0..16385).map(|i| (i % 251) as u8).collect();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&bytes).unwrap();
+        for len in [0, 1, 16383, 16384, 16385] {
+            for slice_size in [4092, 16384, 32768] {
+                let expected: Vec<_> = bytes[..len]
+                    .chunks(slice_size)
+                    .map(|slice| *blake3::hash(slice).as_bytes())
+                    .collect();
+                let source = Source {
+                    file: &file,
+                    len: len as u64,
+                };
+                assert_eq!(hash_files(&[source], slice_size, None).unwrap(), expected);
+            }
+        }
+    }
 
     #[test]
     fn hashing_uses_the_installed_rayon_pool_width() {
