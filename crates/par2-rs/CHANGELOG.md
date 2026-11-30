@@ -3,9 +3,10 @@
 ## 0.14.1
 
 - Verify a single source of up to 16 KiB directly on the caller, including the whole-file check after repair.
-- Record BLAKE3 file and prefix digests alongside slice and recovery digests in the experimental `b3sumIDXv01` packet. Expose file hashes and whole-file verification for repaired outputs.
+- The experimental BLAKE3 index is the `b3sumIDXv01` packet: a metadata digest, a full-file and a first-16-KiB digest per file, a digest per source slice, and an MD5 and BLAKE3 digest per recovery row. With a power-of-two slice size of at least 1 KiB, each slice digest is the slice's chaining value in its file's BLAKE3 tree and the full-file digest is the file's standard BLAKE3 hash, merged from the slice digests, so creation hashes each source byte once. Other slice sizes store each slice's own BLAKE3 hash, and a keyed BLAKE3 hash of the slice digest list as the full-file digest. Expose file hashes, per-slice checks (`Blake3Verifier::slice_matches`) and whole-file checks (`Blake3Verifier::verify_file`).
+- Add `Blake3Verifier::verify_repaired_file` and `RepairedFileCheck`: check a repaired file by reading only the slices the repair rewrote, taking the other slices from the verification that planned the repair, and report the bytes read.
 - Report source damage from embedded BLAKE3 digests and scan recovery copies in bounded parallel batches before reconstruction.
-- `Blake3Verifier::open`, `open_unpinned` and `manifest_present` resync past damaged packets, ignore other sets' packets and unusable parity files, and drop recovery rows whose header disagrees with the manifest.
+- `Blake3Verifier::open` and `open_unpinned` resync past damaged packets, ignore other sets' packets and unusable parity files, and drop recovery rows whose header disagrees with the index.
 - `create_blake3` writes the same extension packet to the index file and every recovery volume, before the existing staged validation. Opening uses any intact copy: damaged, truncated or undecodable copies are skipped, identical copies are not decoded twice, and a pinned open skips copies that do not match the pin. Two different valid copies are rejected.
 - Add `Blake3Verifier::PACKET_TYPE`, `Par2FileSetScanner::saw_packet_type` and the defaulted `PacketSink::note_unknown`, so a standard scan reports extension packets it meets without another pass.
 - BLAKE3 verification reports missing, symlinked, non-regular, oversized, short-read and changing sources as damage rather than errors. An oversized source is verified over its described length.

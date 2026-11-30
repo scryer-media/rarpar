@@ -1,4 +1,12 @@
 //! Experimental embedded PAR2 digest extension using the zero-padded `b3sumIDXv01` packet type.
+//!
+//! When the slice size is a power of two of at least 1024 bytes, each slice
+//! digest is that slice's node in its file's BLAKE3 tree (the root hash when
+//! the slice is the whole file), and the full-file digest is the canonical
+//! BLAKE3 of the file, merged from the slice nodes. For other slice sizes each
+//! slice digest is the BLAKE3 of the slice alone and the full-file digest is a
+//! keyed BLAKE3 of the file's slice digests in order. Either way creation hashes
+//! every source byte once.
 
 mod capture;
 mod hashing;
@@ -8,6 +16,7 @@ mod scan;
 mod tests;
 mod verify;
 pub(crate) use capture::Capture;
+pub use verify::RepairedFileCheck;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -28,7 +37,7 @@ use scan::{HeaderScan, Step};
 
 const PACKET_TYPE: [u8; 16] = *b"b3sumIDXv01\0\0\0\0\0";
 const HEADER: usize = 64;
-const MANIFEST_HEADER: usize = 44;
+const INDEX_HEADER: usize = 44;
 const ROW: usize = 52;
 const MAX_SLICE: u64 = 16 * 1024 * 1024;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
@@ -102,16 +111,65 @@ struct FileDigests {
     prefix: Digest,
 }
 
-struct Manifest {
+struct Index {
     files: Vec<FileDigests>,
     metadata: Digest,
     slices: Vec<Digest>,
     rows: BTreeMap<u32, RowDigest>,
 }
 
+/// Whether every slice of every file is a node of that file's BLAKE3 tree:
+/// a power-of-two number of 1024-byte chunks, so a slice starting at a
+/// multiple of the slice size is a complete left-heavy subtree, and a file's
+/// last, shorter slice is the partial subtree on the tree's right edge.
+pub(crate) fn tree_layout(slice_size: u64) -> bool {
+    slice_size.is_power_of_two() && slice_size >= 1024
+}
+
+/// The digest of one slice at `start` in a file described as `file_length`
+/// bytes. In the tree layout this is the slice's chaining value in the file's
+/// BLAKE3 tree, or the file's root hash when the slice is the whole file;
+/// otherwise it is the BLAKE3 of the slice alone.
+fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> Digest {
+    use blake3::hazmat::HasherExt;
+
+    if !tree_layout(slice_size) || file_length <= slice_size {
+        return *blake3::hash(bytes).as_bytes();
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.set_input_offset(start).update(bytes);
+    hasher.finalize_non_root()
+}
+
+/// Full-file digest of a slice size outside the tree layout: a keyed digest
+/// of the file's slice digests in order.
+fn list_digest(slices: &[Digest]) -> Digest {
+    let mut hasher = blake3::Hasher::new_derive_key("PAR2 BLAKE3 v1 slice list");
+    for slice in slices {
+        hasher.update(slice);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// A file's full-file digest from its slice digests: the root of its BLAKE3
+/// tree in the tree layout, otherwise the digest of the slice list.
+fn full_digest(file_length: u64, slice_size: u64, slices: &[Digest]) -> Digest {
+    use blake3::hazmat::{Mode, merge_subtrees_root};
+
+    match slices {
+        _ if file_length == 0 => *blake3::hash(&[]).as_bytes(),
+        _ if !tree_layout(slice_size) => list_digest(slices),
+        [only] => *only,
+        _ => {
+            let (left, right) = hashing::children(slices);
+            *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
+        }
+    }
+}
+
 fn packet_size(slices: usize, rows: usize, files: usize) -> Result<usize> {
     let length = HEADER as u64
-        + MANIFEST_HEADER as u64
+        + INDEX_HEADER as u64
         + files as u64 * 64
         + slices as u64 * 32
         + rows as u64 * ROW as u64;
@@ -121,7 +179,7 @@ fn packet_size(slices: usize, rows: usize, files: usize) -> Result<usize> {
         .ok_or_else(|| unavailable("extension packet exceeds the 8 MiB limit"))
 }
 
-impl Manifest {
+impl Index {
     fn encode(&self, set_id: RecoverySetId) -> Result<Vec<u8>> {
         let size = packet_size(self.slices.len(), self.rows.len(), self.files.len())?;
         let mut packet = Vec::with_capacity(size);
@@ -154,7 +212,7 @@ impl Manifest {
     fn decode(packet: &[u8]) -> Result<Self> {
         let body = packet
             .get(HEADER..)
-            .filter(|body| body.len() >= MANIFEST_HEADER)
+            .filter(|body| body.len() >= INDEX_HEADER)
             .ok_or_else(|| unavailable("incomplete extension packet"))?;
         let source_count = u32::from_le_bytes(body[32..36].try_into().unwrap()) as usize;
         let row_count = u32::from_le_bytes(body[36..40].try_into().unwrap()) as usize;
@@ -165,8 +223,8 @@ impl Manifest {
         {
             return Err(unavailable("extension counts do not match the packet"));
         }
-        let slice_offset = MANIFEST_HEADER + file_count * 64;
-        let files = body[MANIFEST_HEADER..slice_offset]
+        let slice_offset = INDEX_HEADER + file_count * 64;
+        let files = body[INDEX_HEADER..slice_offset]
             .as_chunks::<64>()
             .0
             .iter()
@@ -213,7 +271,7 @@ struct RowLocation {
 /// Experimental digest extension bound to the current set's standard metadata.
 pub struct Blake3Verifier {
     metadata: Par2FileSet,
-    manifest: Manifest,
+    index: Index,
     volumes: Vec<File>,
     rows: BTreeMap<u32, Vec<RowLocation>>,
 }
@@ -223,46 +281,19 @@ impl Blake3Verifier {
     /// [`crate::par2_set::Par2FileSetScanner::saw_packet_type`].
     pub const PACKET_TYPE: [u8; 16] = PACKET_TYPE;
 
-    /// Inspect packet headers for the extension without hashing any payloads.
-    /// This is only a discovery hint; opening the manifest validates it.
+    /// Digests of the full file and of its first 16 KiB, respectively.
     ///
-    /// An unparsable header is skipped by searching for the next packet magic.
-    /// A parity input that is not a readable regular file is skipped, and a
-    /// read failure ends the walk of that file. The walk stops with `false`
-    /// after one million packet headers.
-    pub fn manifest_present(paths: &[PathBuf], set_id: RecoverySetId) -> Result<bool> {
-        let mut budget = MAX_PACKETS;
-        for path in paths {
-            let Some(mut scan) = HeaderScan::open(path) else {
-                continue;
-            };
-            loop {
-                let candidate = match scan.next(&mut budget) {
-                    Ok(Step::Packet(candidate)) => candidate,
-                    Ok(Step::Exhausted) => return Ok(false),
-                    Ok(Step::End) | Err(_) => break,
-                };
-                if candidate.header.packet_type == PacketType::Unknown(PACKET_TYPE)
-                    && candidate.header.recovery_set_id == set_id
-                {
-                    return Ok(true);
-                }
-                if scan.seek(candidate.end()).is_err() {
-                    break;
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// Canonical BLAKE3 digests of the full file and its first 16 KiB, respectively.
+    /// The prefix digest is always the canonical BLAKE3 of those bytes. The
+    /// full digest is the canonical BLAKE3 of the file when the slice size is
+    /// a power of two of at least 1024 bytes; for other slice sizes it is a
+    /// keyed BLAKE3 of the file's slice digests.
     pub fn file_hashes(&self, id: &crate::FileId) -> Option<([u8; 32], [u8; 32])> {
         let index = self
             .metadata
             .recovery_file_ids
             .iter()
             .position(|file| file == id)?;
-        let hashes = self.manifest.files[index];
+        let hashes = self.index.files[index];
         Some((hashes.full, hashes.prefix))
     }
 
@@ -274,11 +305,28 @@ impl Blake3Verifier {
                 .length
                 .div_ceil(self.metadata.slice_size) as usize;
             if file_id == id {
-                return Some(&self.manifest.slices[offset..offset + count]);
+                return Some(&self.index.slices[offset..offset + count]);
             }
             offset += count;
         }
         None
+    }
+
+    /// Whether `bytes`, read as slice `index` of file `id`, match the
+    /// embedded digest for that slice. `false` for an unknown file or slice.
+    pub fn slice_matches(&self, id: &crate::FileId, index: usize, bytes: &[u8]) -> bool {
+        let (Some(desc), Some(digests)) = (self.metadata.files.get(id), self.file_digests(id))
+        else {
+            return false;
+        };
+        let Some(expected) = digests.get(index) else {
+            return false;
+        };
+        let slice_size = self.metadata.slice_size;
+        if bytes.is_empty() || bytes.len() as u64 > slice_size {
+            return false;
+        }
+        &slice_value(desc.length, slice_size, index as u64 * slice_size, bytes) == expected
     }
 
     /// Open a pinned extension using the supplied parity files and source metadata.
@@ -325,7 +373,7 @@ impl Blake3Verifier {
         let mut critical_digests = BTreeSet::new();
         let mut critical = Vec::new();
         // The accepted extension copy: its header hash and length, decoded.
-        let mut chosen: Option<([u8; 16], u64, Manifest)> = None;
+        let mut chosen: Option<([u8; 16], u64, Index)> = None;
         let (mut unpinned_copy, mut undecodable_copy) = (false, false);
         let mut rows: BTreeMap<u32, Vec<RowLocation>> = BTreeMap::new();
         let mut volumes = Vec::new();
@@ -376,13 +424,13 @@ impl Blake3Verifier {
                             // is damage another copy may replace.
                             if pin.is_some_and(|pin| blake3::hash(&packet) != pin.0) {
                                 unpinned_copy = true;
-                            } else if let Ok(manifest) = Manifest::decode(&packet) {
+                            } else if let Ok(decoded) = Index::decode(&packet) {
                                 // Same bytes would have been skipped above,
                                 // so a second valid copy differs.
                                 if chosen.is_some() {
                                     return Err(unavailable("conflicting extension packets"));
                                 }
-                                chosen = Some((header.packet_hash, header.length, manifest));
+                                chosen = Some((header.packet_hash, header.length, decoded));
                             } else {
                                 undecodable_copy = true;
                             }
@@ -424,7 +472,7 @@ impl Blake3Verifier {
             }
             volumes.push(scan.into_file());
         }
-        let Some((_, _, manifest)) = chosen else {
+        let Some((_, _, decoded)) = chosen else {
             return Err(unavailable(if unpinned_copy {
                 "extension differs from its trusted pin"
             } else if undecodable_copy {
@@ -433,7 +481,7 @@ impl Blake3Verifier {
                 "extension packet absent"
             }));
         };
-        if manifest.metadata != metadata_digest(&critical_digests) {
+        if decoded.metadata != metadata_digest(&critical_digests) {
             return Err(unavailable(
                 "legacy critical packets differ from the extension",
             ));
@@ -447,19 +495,19 @@ impl Blake3Verifier {
         // Only a copy whose header names the extension's packet hash can be
         // the recovery packet the extension describes.
         rows.retain(|exponent, locations| {
-            let Some((md5, _)) = manifest.rows.get(exponent) else {
+            let Some((md5, _)) = decoded.rows.get(exponent) else {
                 return false;
             };
             locations.retain(|location| &location.md5 == md5);
             !locations.is_empty()
         });
-        if manifest.files.len() != set.recovery_file_ids.len() {
+        if decoded.files.len() != set.recovery_file_ids.len() {
             return Err(unavailable("file digest count differs from Main"));
         }
-        verify::validate_sources(set, manifest.slices.len())?;
+        verify::validate_sources(set, decoded.slices.len())?;
         Ok(Self {
             metadata,
-            manifest,
+            index: decoded,
             volumes,
             rows,
         })
@@ -627,7 +675,7 @@ impl Blake3Verifier {
 
             let verify = |(index, slot): (usize, &mut [u8])| -> (Option<usize>, u32) {
                 let (&exponent, copies) = batch[index];
-                let expected = self.manifest.rows[&exponent].1;
+                let expected = self.index.rows[&exponent].1;
                 let prefix = recovery_prefix(self.metadata.recovery_set_id, exponent);
                 let bytes = &mut slot[..size];
                 for (i, copy) in copies.iter().enumerate() {

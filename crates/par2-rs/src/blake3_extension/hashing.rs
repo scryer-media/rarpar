@@ -9,13 +9,28 @@ use crate::{CancellationToken, Par2Error, Result};
 
 use super::{Digest, unavailable};
 
-const SPAN_BYTES: usize = 1024 * 1024;
+pub(super) const SPAN_BYTES: usize = 1024 * 1024;
 const BUFFER_BUDGET: usize = 32 * SPAN_BYTES;
 const MAX_WORK_ITEMS: usize = 512 * 1024;
 
 pub(super) struct Source<'a> {
     pub file: &'a File,
     pub len: u64,
+    /// `None`: each slice is its own BLAKE3 message. `Some(root)`: tree
+    /// layout, where each slice is its node in the file's tree, and `root`
+    /// says the file is described as one slice, which is then the root.
+    pub tree_root: Option<bool>,
+}
+
+/// One slice's digest at file offset `start` for `source`'s layout.
+fn slice_hash(source: &Source<'_>, start: u64, bytes: &[u8]) -> Digest {
+    if source.tree_root == Some(false) {
+        let mut hasher = blake3::Hasher::new();
+        hasher.set_input_offset(start).update(bytes);
+        hasher.finalize_non_root()
+    } else {
+        *blake3::hash(bytes).as_bytes()
+    }
 }
 
 struct ReadTask {
@@ -65,7 +80,10 @@ fn read_tasks(inputs: &[Source<'_>], slice_size: usize) -> Result<Vec<ReadTask>>
                         offset: offset + span_offset as u64,
                         len: SPAN_BYTES.min(bytes - span_offset),
                         value_count: 1,
-                        subtree_offset: Some(span_offset as u64),
+                        // Tree-layout spans sit at their file offset.
+                        subtree_offset: Some(
+                            span_offset as u64 + if file.tree_root.is_some() { offset } else { 0 },
+                        ),
                     });
                 }
             } else {
@@ -135,8 +153,11 @@ fn calculate_values(
                     .update(data)
                     .finalize_non_root();
             } else {
-                for (out, slice) in target.iter_mut().zip(data.chunks(slice_size)) {
-                    *out = *blake3::hash(slice).as_bytes();
+                let source = &inputs[task.input];
+                for (index, (out, slice)) in
+                    target.iter_mut().zip(data.chunks(slice_size)).enumerate()
+                {
+                    *out = slice_hash(source, task.offset + (index * slice_size) as u64, slice);
                 }
             }
         }
@@ -154,12 +175,12 @@ fn calculate_values(
 // Every non-final span is a power-of-two count of BLAKE3 chunks aligned
 // within its source slice. At each subtree, the largest complete power-of-two
 // prefix that leaves a nonempty right side is the canonical left branch.
-fn children(parts: &[Digest]) -> (Digest, Digest) {
+pub(super) fn children(parts: &[Digest]) -> (Digest, Digest) {
     let mid = parts.len().next_power_of_two() / 2;
     (subtree_cv(&parts[..mid]), subtree_cv(&parts[mid..]))
 }
 
-fn subtree_cv(parts: &[Digest]) -> Digest {
+pub(super) fn subtree_cv(parts: &[Digest]) -> Digest {
     if let [only] = parts {
         *only
     } else {
@@ -178,6 +199,8 @@ fn assemble_slices(inputs: &[Source<'_>], slice_size: usize, values: &[Digest]) 
             let spans = len.div_ceil(SPAN_BYTES);
             let hash = if spans == 1 {
                 values[offset]
+            } else if input.tree_root == Some(false) {
+                subtree_cv(&values[offset..offset + spans])
             } else {
                 let (left, right) = children(&values[offset..offset + spans]);
                 *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
@@ -206,7 +229,8 @@ pub(super) fn hash_files(
         read_exact_file_at(source.file, &mut bytes, 0)?;
         return Ok(bytes
             .chunks(slice_size)
-            .map(|slice| *blake3::hash(slice).as_bytes())
+            .enumerate()
+            .map(|(index, slice)| slice_hash(source, (index * slice_size) as u64, slice))
             .collect());
     }
     let tasks = read_tasks(inputs, slice_size)?;
@@ -238,6 +262,7 @@ mod tests {
                 let source = Source {
                     file: &file,
                     len: len as u64,
+                    tree_root: None,
                 };
                 assert_eq!(hash_files(&[source], slice_size, None).unwrap(), expected);
             }
@@ -282,10 +307,12 @@ mod tests {
                 Source {
                     file: &a,
                     len: left as u64,
+                    tree_root: None,
                 },
                 Source {
                     file: &b,
                     len: right as u64,
+                    tree_root: None,
                 },
             ];
             let expected = [&payload[..left], &payload[..right]]

@@ -24,7 +24,7 @@ reader can still verify and repair the set using the standard checksums.
 Creation writes the same extension packet to the index file and every recovery
 volume. Opening uses any intact copy and skips damaged or foreign packets,
 unreadable parity files and recovery rows whose header disagrees with the
-manifest; with a pin, copies that do not match it are skipped. It fails only
+index; with a pin, copies that do not match it are skipped. It fails only
 when no usable copy remains, two valid copies differ, or the set's standard
 packets cannot be authenticated against it. `Par2FileSetScanner::saw_packet_type`
 reports whether a standard scan met a given packet type, such as
@@ -35,11 +35,23 @@ verified over its described length and reported damaged. `scan_placement` and
 `verify_placement` find renamed sources by their BLAKE3 digests. Before
 reconstruction, `select_repair_rows` verifies only the rows a repair needs and
 returns a `VerifiedRecovery` whose `access` wrapper reads them from the parity
-files in place; `prepare_repair` instead copies them into memory. Check the
-repaired output against the full-file BLAKE3 with `verify_repaired_file`,
-after truncating any source longer than described. Its second digest covers
+files in place; `prepare_repair` instead copies them into memory. After
+truncating any source longer than described, `verify_repaired_file` checks a
+repaired file by reading only the slices the repair rewrote, given the file's
+entry from the verification that planned the repair; `verify_file` reads a
+whole file and checks it against its full-file digest. Its second digest covers
 the first 16 KiB (or the entire file when shorter). Embedded digests are
 trusted to the same extent as the PAR2 files themselves.
+
+The extension is the BLAKE3 index, the `b3sumIDXv01` packet. When the slice
+size is a power of two of at least 1 KiB, each slice digest is the slice's
+chaining value in its file's BLAKE3 tree (the file's BLAKE3 hash when the file
+is a single slice), and the full-file digest is the file's standard BLAKE3
+hash, merged from the slice digests, so creation hashes each source byte once.
+For other slice sizes each slice digest is the slice's own BLAKE3 hash and the
+full-file digest is a BLAKE3 hash, keyed by the context string
+`PAR2 BLAKE3 v1 slice list`, of the file's slice digests in order.
+`Blake3Verifier::slice_matches` checks one slice's bytes against its digest.
 
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.

@@ -109,8 +109,9 @@ code of the first step that fails.
 
 ### Experimental BLAKE3 checks
 
-Pass `--experimental-blake3` at creation to embed a `b3sumIDXv01` packet.
-The `01` in the packet name is the format version. Verify and repair detect it automatically.
+Pass `--experimental-blake3` at creation to embed a BLAKE3 index, the
+`b3sumIDXv01` packet. The `01` in the packet name is the format version.
+Verify and repair detect it automatically.
 
 ```sh
 rarpar par create --experimental-blake3 release.par2 part01.rar part02.rar
@@ -119,11 +120,22 @@ rarpar par repair release.par2
 ```
 
 Creation writes standard PAR2 checksums for legacy readers and computes BLAKE3
-from the same source and recovery buffers. A valid manifest supplies the
-digests for source verification, recovery block selection and post-repair
-verification. Each file has a full-file digest and a digest of its first 16 KiB
-(or its entire contents for shorter files). Repair checks each reconstructed file
-against its full-file digest. Mismatching source slices need reconstruction.
+from the same source and recovery buffers, hashing each source byte once. A
+valid index supplies the digests for source verification, recovery block
+selection and post-repair verification. Each file has a full-file digest and a
+digest of its first 16 KiB (or its entire contents for shorter files).
+
+When the slice size is a power of two of at least 1 KiB, each slice digest is
+that slice's chaining value in the file's BLAKE3 tree (the BLAKE3 hash of the
+file when the file is a single slice), and the full-file digest is the standard
+BLAKE3 hash of the file, as `b3sum` prints it. For other slice sizes each slice
+digest is the BLAKE3 hash of the slice alone, and the full-file digest is a
+BLAKE3 hash, keyed by the context string `PAR2 BLAKE3 v1 slice list`, of the
+file's slice digests in order. Mismatching source slices need reconstruction.
+After repair, each repaired file must have its described length, and only the
+slices the repair rewrote are read back and checked against their digests;
+slices that matched before the repair are not read again. With `--search-dir`
+the whole repaired file is read and checked against its full-file digest.
 Recovery copies with mismatching BLAKE3 digests are skipped, and repair
 verifies only the rows it needs and reads them from the parity files in place.
 Smart placement matches renamed files by their BLAKE3 digests. A source longer
@@ -134,17 +146,14 @@ them. Library callers with an independently obtained pin can use
 `Blake3Verifier::open`.
 
 The same packet is written to the index file and to every recovery volume, so
-any one of them carries the manifest. Verify and repair use any intact copy and
+any one of them carries the BLAKE3 index. Verify and repair use any intact copy and
 skip damaged ones; the index file may be damaged or absent. Damaged, truncated
 or unreadable parity files and damaged source files keep the BLAKE3 path. A set
 without the extension follows the standard PAR2 path. When no usable copy
 remains, or the standard packets cannot be authenticated against it, a fallback
-notice is printed, suppressed under `--quiet` and `--json`. Sets made by
-earlier versions carry the manifest in the index file only; given a recovery
-volume alone, they use the standard PAR2 path unless `--experimental-blake3`
-is passed.
+notice is printed, suppressed under `--quiet` and `--json`.
 Passing `--experimental-blake3` on read also requests a notice for an absent
-manifest. `--strict` explicitly selects standard MD5 verification. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
+index. `--strict` explicitly selects standard MD5 verification. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
 The experimental
 format supports CPU creation with recovery rows, flat filenames, up to
 1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.

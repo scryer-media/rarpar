@@ -1,12 +1,17 @@
 use std::sync::Mutex;
 
+use blake3::hazmat::{HasherExt, Mode, merge_subtrees_root};
+
 use crate::create::CreateByteObserver;
 use crate::{Par2CreatePlan, RecoverySetId, Result};
 
+use super::hashing::{SPAN_BYTES, children, subtree_cv};
 use super::{
-    Blake3Pin, Digest, Manifest, flat_name, metadata_digest, packet_size, recovery_prefix,
-    supported_slice_size, unavailable,
+    Blake3Pin, Digest, Index, flat_name, full_digest, metadata_digest, packet_size,
+    recovery_prefix, supported_slice_size, tree_layout, unavailable,
 };
+
+const PREFIX_BYTES: u64 = 16 * 1024;
 
 #[derive(Default)]
 struct State {
@@ -29,6 +34,7 @@ impl Slot {
         }
     }
 
+    /// Recovery rows: the BLAKE3 of `prefix` and the row payload.
     fn push(&self, offset: u64, bytes: &[u8], prefix: &[u8]) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         let end = offset
@@ -39,29 +45,67 @@ impl Slot {
             return Err(unavailable("digest bytes are out of order or duplicated"));
         }
         state.consumed = end;
-        if offset == 0 && end == self.size && prefix.is_empty() {
-            state.digest = Some(*blake3::hash(bytes).as_bytes());
-        } else {
-            let hasher = state.hasher.get_or_insert_with(|| {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(prefix);
-                Box::new(hasher)
-            });
-            hasher.update(bytes);
-            if end == self.size {
-                state.digest = Some(*hasher.finalize().as_bytes());
-                state.hasher = None;
-            }
+        let hasher = state.hasher.get_or_insert_with(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(prefix);
+            Box::new(hasher)
+        });
+        hasher.update(bytes);
+        if end == self.size {
+            state.digest = Some(*hasher.finalize().as_bytes());
+            state.hasher = None;
         }
         Ok(())
     }
 }
 
+/// Chaining values of `bytes` in `SPAN_BYTES` spans, the first at file offset
+/// `base`. `base` is zero or a multiple of a slice size of more than one
+/// span, so each span is an aligned subtree.
+fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
+    use rayon::prelude::*;
+
+    let hash = |(index, span): (usize, &[u8])| {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .set_input_offset(base + (index * SPAN_BYTES) as u64)
+            .update(span);
+        hasher.finalize_non_root()
+    };
+    if reedsolomon_rs::threading::parallel_enabled() {
+        bytes.par_chunks(SPAN_BYTES).enumerate().map(hash).collect()
+    } else {
+        bytes.chunks(SPAN_BYTES).enumerate().map(hash).collect()
+    }
+}
+
+/// One whole slice's digest: its chaining value at file offset `position`,
+/// or with `None` the BLAKE3 of the slice as its own message. Slices larger
+/// than one span hash their spans on the pool.
+fn whole_slice(bytes: &[u8], position: Option<u64>) -> Digest {
+    if bytes.len() <= SPAN_BYTES {
+        return match position {
+            Some(start) => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.set_input_offset(start).update(bytes);
+                hasher.finalize_non_root()
+            }
+            None => *blake3::hash(bytes).as_bytes(),
+        };
+    }
+    let cvs = span_cvs(bytes, position.unwrap_or(0));
+    if position.is_some() {
+        subtree_cv(&cvs)
+    } else {
+        let (left, right) = children(&cvs);
+        *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
+    }
+}
+
 #[derive(Default)]
 struct FileState {
-    hash: blake3::Hasher,
+    prefix_hash: blake3::Hasher,
     prefix: Option<Digest>,
-    full: Option<Digest>,
 }
 
 struct FileSlot {
@@ -73,6 +117,8 @@ struct FileSlot {
 pub(crate) struct Capture {
     files: Vec<FileSlot>,
     slice_size: u64,
+    /// See [`tree_layout`].
+    tree: bool,
     sources: Vec<Slot>,
     rows: Vec<Slot>,
     set_id: RecoverySetId,
@@ -146,6 +192,7 @@ impl Capture {
         Ok(Self {
             files,
             slice_size: plan.slice_size,
+            tree: tree_layout(plan.slice_size),
             sources,
             rows,
             set_id: plan.recovery_set_id,
@@ -159,6 +206,22 @@ impl Capture {
             .lock()
             .unwrap()
             .expect("a committed experimental set has a pin")
+    }
+
+    /// The file's full-file digest from its slice digests.
+    fn full(&self, file: &FileSlot) -> Result<Digest> {
+        let count = file.length.div_ceil(self.slice_size) as usize;
+        let values = self.sources[file.first_slice..file.first_slice + count]
+            .iter()
+            .map(|slot| {
+                slot.state
+                    .lock()
+                    .unwrap()
+                    .digest
+                    .ok_or_else(|| unavailable("incomplete full-file digest"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(full_digest(file.length, self.slice_size, &values))
     }
 
     fn row(&self, exponent: u32) -> Result<&Slot> {
@@ -180,61 +243,59 @@ impl CreateByteObserver for Capture {
         Ok(())
     }
 
+    /// Every slice is hashed once, independently of the others; only the
+    /// 16 KiB prefix digest is a stream in file order.
     fn source_bytes(&self, index: usize, offset: usize, bytes: &[u8]) -> Result<()> {
         let slice = self
             .sources
             .get(index)
             .ok_or_else(|| unavailable("unexpected source slice"))?;
         let file = &self.files[self.files.partition_point(|file| file.first_slice <= index) - 1];
-        let mut state = file.state.lock().unwrap();
-        let at = (index - file.first_slice) as u64 * self.slice_size + offset as u64;
-        if state.hash.count() != at || bytes.len() as u64 > file.length - at {
-            return Err(unavailable("unexpected file digest offset"));
+        let start = (index - file.first_slice) as u64 * self.slice_size;
+        let offset = offset as u64;
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= slice.size)
+            .ok_or_else(|| unavailable("digest bytes exceed their slot"))?;
+        let at = start + offset;
+        let prefix_len = file.length.min(PREFIX_BYTES);
+        if at < prefix_len {
+            let mut state = file.state.lock().unwrap();
+            if state.prefix_hash.count() != at {
+                return Err(unavailable("unexpected file digest offset"));
+            }
+            let take = (prefix_len.min(start + end) - at) as usize;
+            state.prefix_hash.update(&bytes[..take]);
+            if at + take as u64 == prefix_len {
+                state.prefix = Some(*state.prefix_hash.finalize().as_bytes());
+            }
         }
-        let end = at + bytes.len() as u64;
-        let prefix_len = file.length.min(16384);
-        let mut tail = bytes;
-        if at < prefix_len && prefix_len <= end {
-            let (head, rest) = bytes.split_at((prefix_len - at) as usize);
-            state.hash.update(head);
-            state.prefix = Some(*state.hash.finalize().as_bytes());
-            tail = rest;
+        // A slice that is the whole file is the root of its tree.
+        let position = (self.tree && slice.size != file.length).then_some(start);
+        let mut state = slice.state.lock().unwrap();
+        if state.consumed != offset || state.digest.is_some() {
+            return Err(unavailable("digest bytes are out of order or duplicated"));
         }
-        if index != file.first_slice {
-            // Different BLAKE3 messages use different chunk counters. Feed both
-            // from the borrowed window while it is hot; keep small calls local.
-            let hash = &mut state.hash;
-            let update_file = || {
-                hash.update(tail);
-            };
-            let update_slice = || slice.push(offset as u64, bytes, &[]);
-            if bytes.len() >= 256 * 1024 && reedsolomon_rs::threading::parallel_enabled() {
-                rayon::join(update_file, update_slice).1?;
+        state.consumed = end;
+        if offset == 0 && end == slice.size {
+            state.digest = Some(whole_slice(bytes, position));
+            return Ok(());
+        }
+        let hasher = state.hasher.get_or_insert_with(|| {
+            let mut hasher = blake3::Hasher::new();
+            if let Some(start) = position {
+                hasher.set_input_offset(start);
+            }
+            Box::new(hasher)
+        });
+        hasher.update(bytes);
+        if end == slice.size {
+            state.digest = Some(if position.is_some() {
+                hasher.finalize_non_root()
             } else {
-                let mut update_file = update_file;
-                update_file();
-                update_slice()?;
-            }
-        } else {
-            state.hash.update(tail);
-        }
-        // Prefix, first slice and whole file start at chunk counter zero.
-        // Finalize once at each distinct boundary without refeeding those bytes.
-        let first_slice_done = index == file.first_slice && end == slice.size;
-        if first_slice_done || end == file.length {
-            let digest = if end == prefix_len {
-                state
-                    .prefix
-                    .unwrap_or_else(|| *state.hash.finalize().as_bytes())
-            } else {
-                *state.hash.finalize().as_bytes()
-            };
-            if first_slice_done {
-                slice.state.lock().unwrap().digest = Some(digest);
-            }
-            if end == file.length {
-                state.full = Some(digest);
-            }
+                *hasher.finalize().as_bytes()
+            });
+            state.hasher = None;
         }
         Ok(())
     }
@@ -293,25 +354,18 @@ impl CreateByteObserver for Capture {
             .files
             .iter()
             .map(|file| {
-                let state = file.state.lock().unwrap();
-                if file.length == 0 {
-                    let empty = *state.hash.finalize().as_bytes();
-                    return Ok(super::FileDigests {
-                        full: empty,
-                        prefix: empty,
-                    });
-                }
+                let prefix = if file.length == 0 {
+                    Some(*blake3::hash(&[]).as_bytes())
+                } else {
+                    file.state.lock().unwrap().prefix
+                };
                 Ok(super::FileDigests {
-                    full: state
-                        .full
-                        .ok_or_else(|| unavailable("incomplete full-file digest"))?,
-                    prefix: state
-                        .prefix
-                        .ok_or_else(|| unavailable("incomplete prefix digest"))?,
+                    full: self.full(file)?,
+                    prefix: prefix.ok_or_else(|| unavailable("incomplete prefix digest"))?,
                 })
             })
             .collect::<Result<_>>()?;
-        let packet = Manifest {
+        let packet = Index {
             files,
             metadata,
             slices,

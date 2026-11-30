@@ -382,10 +382,10 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         packets[offset + 16] ^= 1;
         std::fs::write(path, packets).unwrap();
     }
-    // With healthy sources, only the damaged manifest can trigger this fallback.
+    // With healthy sources, only the damaged BLAKE3 index can trigger this fallback.
     std::fs::write(&source, &original).unwrap();
     let verify = invoke(&["par", "verify", "set.par2"]);
-    assert_success(&verify, "standard verify with a corrupt manifest");
+    assert_success(&verify, "standard verify with a corrupt BLAKE3 index");
     assert!(String::from_utf8_lossy(&verify.stderr).contains("using standard PAR2 checks"));
     std::fs::write(&source, &damaged).unwrap();
     let repair = invoke(&["par", "repair", "--experimental-blake3", "set.par2"]);
@@ -509,7 +509,7 @@ fn experimental_blake3_cli_keeps_blake3_through_parity_and_source_damage() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
     assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
 
-    // Given a recovery volume, the manifest is found in the deferred index.
+    // Verify and repair named by a recovery volume stay on the BLAKE3 path.
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let original = experimental_blake3_set(dir);

@@ -3,9 +3,9 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    BlockSizing, DiskFileAccess, FileAccess, FileId, FileStatus, MemoryFileAccess,
-    Par2CreateOutcome, Par2Creator, Par2CreatorOptions, RecoveryAmount, VerifyOptions,
-    execute_repair, plan_repair, verify_all_with_options,
+    BlockSizing, DiskFileAccess, FileAccess, FileId, FileStatus, FileVerification,
+    MemoryFileAccess, Par2CreateOutcome, Par2Creator, Par2CreatorOptions, RecoveryAmount,
+    VerifyOptions, execute_repair, plan_repair, verify_all_with_options,
 };
 
 use super::*;
@@ -121,10 +121,16 @@ fn embedded_verification_and_repair_work_with_short_range_reads_across_files() {
         let (full, prefix) = verifier.file_hashes(&id).unwrap();
         assert!(
             verifier
-                .verify_repaired_file(&id, directory.path(), &options)
+                .verify_file(&id, directory.path(), &options)
                 .unwrap()
         );
-        assert_eq!(&full, blake3::hash(bytes).as_bytes());
+        // 1 MiB + 4 is outside the tree layout: the full digest covers the
+        // slice digests.
+        assert_eq!(full, expected_full(bytes, slice_size as u64));
+        assert_eq!(
+            full,
+            list_digest(&expected_slices(bytes, slice_size as u64))
+        );
         assert_eq!(&prefix, blake3::hash(&bytes[..16384]).as_bytes());
         access.0.add_file(id, bytes.clone());
         id
@@ -157,6 +163,238 @@ fn embedded_verification_and_repair_work_with_short_range_reads_across_files() {
             .unwrap()
             .needs_repair()
     );
+}
+
+#[test]
+fn create_writes_layout_file_and_slice_digests() {
+    let cases: &[(u64, &[usize])] = &[
+        (1024, &[1000, 1024, 5 * 1024 + 5, 20_000]),
+        (4096, &[4096, 4 * 4096, 4 * 4096 + 1, 7 * 4096 - 3]),
+        (65536, &[65536 * 3 + 777, 16384, 65536 * 8]),
+        (
+            2 << 20,
+            &[(2 << 20) * 2 + 700_000, (2 << 20) + 5, 1_500_000],
+        ),
+        // Outside the tree layout.
+        (1000, &[999, 1000, 20_001]),
+        (3_000_000, &[3_000_000 * 2 + 5, 20_000]),
+    ];
+    for &(slice_size, lengths) in cases {
+        let directory = tempfile::tempdir().unwrap();
+        let files: Vec<_> = lengths
+            .iter()
+            .enumerate()
+            .map(|(index, &len)| {
+                let bytes: Vec<u8> = (0..len as u32)
+                    .map(|value| {
+                        (value ^ index as u32)
+                            .wrapping_mul(2_654_435_761)
+                            .to_le_bytes()[2]
+                    })
+                    .collect();
+                let path = directory.path().join(format!("f{index}.bin"));
+                fs::write(&path, &bytes).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let (outcome, _) = create_set(
+            directory.path(),
+            files.iter().map(|(path, _)| path.clone()).collect(),
+            slice_size,
+            3,
+        );
+        let set = Par2FileSet::from_paths(&outcome.output_paths).unwrap();
+        let verifier = Blake3Verifier::open_unpinned(&outcome.output_paths, &set).unwrap();
+        let options = VerifyOptions::default();
+        for (path, bytes) in &files {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let id = set
+                .files
+                .values()
+                .find(|desc| desc.filename == name)
+                .unwrap()
+                .file_id;
+            let (full, prefix) = verifier.file_hashes(&id).unwrap();
+            assert_eq!(
+                full,
+                expected_full(bytes, slice_size),
+                "{slice_size} {name}"
+            );
+            assert!(
+                verifier
+                    .verify_file(&id, directory.path(), &options)
+                    .unwrap()
+            );
+            let head = &bytes[..bytes.len().min(16384)];
+            assert_eq!(
+                &prefix,
+                blake3::hash(head).as_bytes(),
+                "{slice_size} {name}"
+            );
+            let expected = expected_slices(bytes, slice_size);
+            assert_eq!(
+                verifier.file_digests(&id).unwrap(),
+                expected,
+                "{slice_size} {name}"
+            );
+        }
+        // Placement settles misnamed files by their full digests.
+        for (index, (path, _)) in files.iter().enumerate() {
+            fs::rename(path, directory.path().join(format!("moved{index}"))).unwrap();
+        }
+        let plan = verifier
+            .scan_placement(&set, directory.path(), &options)
+            .unwrap();
+        assert_eq!(plan.renames.len(), files.len(), "{slice_size}");
+        for (index, (path, _)) in files.iter().enumerate() {
+            fs::rename(directory.path().join(format!("moved{index}")), path).unwrap();
+        }
+        assert!(
+            !verifier
+                .verify_directory(&set, directory.path(), &options)
+                .unwrap()
+                .needs_repair()
+        );
+        // One damaged byte in each file's last slice flags exactly that slice,
+        // on the positioned reader and through `FileAccess`.
+        let mut access = MemoryFileAccess::default();
+        for (path, bytes) in &files {
+            let mut damaged = bytes.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            fs::write(path, &damaged).unwrap();
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let id = set
+                .files
+                .values()
+                .find(|d| d.filename == name)
+                .unwrap()
+                .file_id;
+            access.add_file(id, damaged);
+        }
+        for verdict in [
+            verifier
+                .verify_directory(&set, directory.path(), &options)
+                .unwrap(),
+            verifier.verify(&set, &access, &options).unwrap(),
+        ] {
+            for file in &verdict.files {
+                let last = file.valid_slices.len() - 1;
+                for (index, &valid) in file.valid_slices.iter().enumerate() {
+                    assert_eq!(valid, index != last, "{slice_size} {}", file.filename);
+                }
+            }
+        }
+    }
+}
+
+/// What the extension stores for each slice of `bytes`.
+fn expected_slices(bytes: &[u8], slice_size: u64) -> Vec<Digest> {
+    bytes
+        .chunks(slice_size as usize)
+        .enumerate()
+        .map(|(index, slice)| {
+            if tree_layout(slice_size) {
+                slice_value(
+                    bytes.len() as u64,
+                    slice_size,
+                    index as u64 * slice_size,
+                    slice,
+                )
+            } else {
+                *blake3::hash(slice).as_bytes()
+            }
+        })
+        .collect()
+}
+
+/// What the extension stores as the full-file digest of `bytes`.
+fn expected_full(bytes: &[u8], slice_size: u64) -> Digest {
+    if bytes.is_empty() || tree_layout(slice_size) {
+        *blake3::hash(bytes).as_bytes()
+    } else {
+        list_digest(&expected_slices(bytes, slice_size))
+    }
+}
+
+#[test]
+fn capture_accepts_whole_and_split_slice_feeds_alike() {
+    for slice_size in [4u64 << 20, 3_000_004] {
+        capture_feeds_alike(slice_size);
+    }
+}
+
+fn capture_feeds_alike(slice_size: u64) {
+    use crate::create::CreateByteObserver;
+
+    let directory = tempfile::tempdir().unwrap();
+    let lengths = [
+        slice_size as usize * 2 + 1_234_567,
+        9_000,
+        slice_size as usize,
+    ];
+    let files: Vec<_> = lengths
+        .iter()
+        .enumerate()
+        .map(|(index, &len)| {
+            let bytes: Vec<u8> = (0..len as u32)
+                .map(|value| {
+                    (value ^ index as u32)
+                        .wrapping_mul(2_654_435_761)
+                        .to_le_bytes()[3]
+                })
+                .collect();
+            let path = directory.path().join(format!("f{index}.bin"));
+            fs::write(&path, &bytes).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let mut options = Par2CreatorOptions::with_output(
+        directory.path().join("set.par2"),
+        Some(directory.path().to_path_buf()),
+        files.iter().map(|(path, _)| path.clone()).collect(),
+    );
+    options.block_sizing = BlockSizing::Bytes(slice_size);
+    options.recovery_amount = RecoveryAmount::Count(0);
+    let plan = Par2Creator::new(options).plan().unwrap();
+    let mut packets = Vec::new();
+    for piece in [usize::MAX, 1 << 20, 5000] {
+        let capture = Capture::new(&plan).unwrap();
+        capture.begin_attempt().unwrap();
+        let mut index = 0;
+        for source in &plan.sources {
+            let (_, bytes) = files
+                .iter()
+                .find(|(path, _)| path.file_name().unwrap().to_str() == Some(&source.par2_name))
+                .unwrap();
+            for slice in bytes.chunks(slice_size as usize) {
+                let mut offset = 0;
+                for part in slice.chunks(piece.min(slice.len())) {
+                    capture.source_bytes(index, offset, part).unwrap();
+                    offset += part.len();
+                }
+                index += 1;
+            }
+        }
+        packets.push(capture.finish_attempt(&mut std::iter::empty()).unwrap());
+    }
+    assert_eq!(packets[0], packets[1]);
+    assert_eq!(packets[0], packets[2]);
+    let decoded = Index::decode(&packets[0]).unwrap();
+    let mut slices = decoded.slices.iter();
+    for (source, digests) in plan.sources.iter().zip(&decoded.files) {
+        let (_, bytes) = files
+            .iter()
+            .find(|(path, _)| path.file_name().unwrap().to_str() == Some(&source.par2_name))
+            .unwrap();
+        assert_eq!(digests.full, expected_full(bytes, slice_size));
+        assert_eq!(
+            &digests.prefix,
+            blake3::hash(&bytes[..bytes.len().min(16384)]).as_bytes()
+        );
+        for expected in expected_slices(bytes, slice_size) {
+            assert_eq!(slices.next().unwrap(), &expected);
+        }
+    }
 }
 
 #[test]
@@ -314,21 +552,25 @@ fn bad_or_conflicting_pins_and_changed_standard_metadata_are_rejected() {
 
     // Isolate the whole-file check: all source slice digests still match.
     edit_every_copy(&|packet| {
-        packet[HEADER + MANIFEST_HEADER] ^= 1;
+        packet[HEADER + INDEX_HEADER] ^= 1;
         rewrite_md5(packet);
     });
     let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
     let options = VerifyOptions::default();
+    let verdict = verifier
+        .verify_directory(&set, directory.path(), &options)
+        .unwrap();
+    assert!(!verdict.needs_repair());
     assert!(
         !verifier
-            .verify_directory(&set, directory.path(), &options)
+            .verify_file(&set.recovery_file_ids[0], directory.path(), &options)
             .unwrap()
-            .needs_repair()
     );
     assert!(
         !verifier
-            .verify_repaired_file(&set.recovery_file_ids[0], directory.path(), &options)
+            .verify_repaired_file(&verdict.files[0], directory.path(), &options)
             .unwrap()
+            .matches
     );
     assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_err());
     restore();
@@ -434,7 +676,6 @@ fn pinned_open_skips_a_damaged_or_foreign_copy_for_a_matching_one() {
     assert!(Blake3Verifier::open(&paths[..1], &set, pin).is_err());
     // A copy is found even when the index file is not given at all.
     assert!(Blake3Verifier::open(&paths[1..], &set, pin).is_ok());
-    assert!(Blake3Verifier::manifest_present(&paths[1..], set.recovery_set_id).unwrap());
 }
 
 #[cfg(unix)]
@@ -506,7 +747,7 @@ fn damaged_parity_files_keep_the_blake3_path() {
             bytes[at + HEADER + 20] ^= 1;
             fs::write(path, bytes).unwrap();
         }),
-        ("recovery header differing from the manifest", |made, _| {
+        ("recovery header differing from the index", |made, _| {
             let path = &made.volume_paths[0];
             let mut bytes = fs::read(path).unwrap();
             let (at, _) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
@@ -537,10 +778,6 @@ fn damaged_parity_files_keep_the_blake3_path() {
         damage(&made, &foreign_packet);
 
         assert!(
-            Blake3Verifier::manifest_present(&made.output_paths, set.recovery_set_id).unwrap(),
-            "{name}"
-        );
-        assert!(
             Blake3Verifier::open(&made.output_paths, &set, pin).is_ok(),
             "{name}"
         );
@@ -558,7 +795,7 @@ fn damaged_parity_files_keep_the_blake3_path() {
         assert_eq!(fs::read(&source_path).unwrap(), source, "{name}");
         assert!(
             verifier
-                .verify_repaired_file(
+                .verify_file(
                     &set.recovery_file_ids[0],
                     directory.path(),
                     &VerifyOptions::default()
@@ -609,6 +846,102 @@ fn repair_selection_verifies_only_the_rows_it_needs_and_skips_bad_copies() {
 }
 
 #[test]
+fn repaired_file_check_reads_only_rewritten_slices() {
+    // A tree-layout slice size and one outside it; five whole slices and a
+    // shorter last one.
+    for slice_size in [65536u64, 65540] {
+        let length = slice_size as usize * 5 + 1234;
+        let directory = tempfile::tempdir().unwrap();
+        let source: Vec<u8> = (0..length as u32)
+            .map(|value| value.wrapping_mul(2_654_435_761).to_le_bytes()[3])
+            .collect();
+        let source_path = directory.path().join("source.bin");
+        fs::write(&source_path, &source).unwrap();
+        let (made, _) = create_set(directory.path(), vec![source_path.clone()], slice_size, 8);
+        let options = VerifyOptions::default();
+
+        // Repairs `damaged` and returns the verification that planned it.
+        let repair = |damaged: &[u8]| {
+            fs::write(&source_path, damaged).unwrap();
+            let mut set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+            let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+            let mut verdict = verifier
+                .verify_directory(&set, directory.path(), &options)
+                .unwrap();
+            let (rows, _) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
+            let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+            let plan = plan_repair(&set, &verdict).unwrap();
+            execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
+            drop(disk);
+            assert_eq!(fs::read(&source_path).unwrap(), source, "{slice_size}");
+            verdict.files.remove(0)
+        };
+        let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+        let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+        let check = |verified: &FileVerification| {
+            verifier
+                .verify_repaired_file(verified, directory.path(), &options)
+                .unwrap()
+        };
+
+        // One damaged slice: only that slice is read.
+        let mut damaged = source.clone();
+        damaged[slice_size as usize * 2 + 7] ^= 1;
+        let verified = repair(&damaged);
+        assert_eq!(
+            verified.valid_slices,
+            [true, true, false, true, true, true],
+            "{slice_size}"
+        );
+        let passed = check(&verified);
+        assert!(passed.matches, "{slice_size}");
+        assert_eq!(passed.bytes_read, slice_size, "{slice_size}");
+
+        // Wrong bytes in the rewritten slice fail.
+        let mut wrong = source.clone();
+        wrong[slice_size as usize * 2 + 100] ^= 1;
+        fs::write(&source_path, &wrong).unwrap();
+        assert!(!check(&verified).matches, "{slice_size}");
+        // A slice the check does not read is not checked.
+        let mut untouched = source.clone();
+        untouched[3] ^= 1;
+        fs::write(&source_path, &untouched).unwrap();
+        assert!(check(&verified).matches, "{slice_size}");
+        // A file of another length fails without reading.
+        fs::write(&source_path, &source[..length - 1]).unwrap();
+        let short = check(&verified);
+        assert!(!short.matches, "{slice_size}");
+        assert_eq!(short.bytes_read, 0, "{slice_size}");
+
+        // A truncated file: the missing tail slices are read.
+        let verified = repair(&source[..slice_size as usize * 4]);
+        let passed = check(&verified);
+        assert!(passed.matches, "{slice_size}");
+        assert_eq!(passed.bytes_read, slice_size + 1234, "{slice_size}");
+
+        // A missing file is read in full.
+        fs::remove_file(&source_path).unwrap();
+        let mut set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+        let mut verdict = verifier
+            .verify_directory(&set, directory.path(), &options)
+            .unwrap();
+        assert_eq!(verdict.files[0].valid_slices, [false; 6], "{slice_size}");
+        let (rows, _) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
+        let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+        let plan = plan_repair(&set, &verdict).unwrap();
+        execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
+        drop(disk);
+        let passed = check(&verdict.files[0]);
+        assert!(passed.matches, "{slice_size}");
+        assert_eq!(passed.bytes_read, length as u64, "{slice_size}");
+        let mut wrong = source.clone();
+        wrong[length - 1] ^= 1;
+        fs::write(&source_path, &wrong).unwrap();
+        assert!(!check(&verdict.files[0]).matches, "{slice_size}");
+    }
+}
+
+#[test]
 fn oversized_and_unreadable_sources_are_damage_not_errors() {
     let directory = tempfile::tempdir().unwrap();
     let (made, _, source) = create(directory.path());
@@ -645,9 +978,14 @@ fn oversized_and_unreadable_sources_are_damage_not_errors() {
     let id = set.recovery_file_ids[0];
     assert!(
         !verifier
-            .verify_repaired_file(&id, directory.path(), &options)
+            .verify_file(&id, directory.path(), &options)
             .unwrap()
     );
+    let check = verifier
+        .verify_repaired_file(&verdict.files[0], directory.path(), &options)
+        .unwrap();
+    assert!(!check.matches);
+    assert_eq!(check.bytes_read, 0);
     fs::OpenOptions::new()
         .write(true)
         .open(&source_path)
@@ -657,9 +995,14 @@ fn oversized_and_unreadable_sources_are_damage_not_errors() {
     assert_eq!(fs::read(&source_path).unwrap(), source);
     assert!(
         verifier
-            .verify_repaired_file(&id, directory.path(), &options)
+            .verify_file(&id, directory.path(), &options)
             .unwrap()
     );
+    let check = verifier
+        .verify_repaired_file(&verdict.files[0], directory.path(), &options)
+        .unwrap();
+    assert!(check.matches);
+    assert_eq!(check.bytes_read, 8192);
 
     // Through an accessor: an unknown length and a short read are damage.
     struct Odd(Vec<u8>, Option<u64>);

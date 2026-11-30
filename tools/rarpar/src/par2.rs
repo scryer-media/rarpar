@@ -900,9 +900,19 @@ fn run_flow(
                 if matches!(file.status, par2_rs::FileStatus::Complete) {
                     continue;
                 }
-                if !verifier.verify_repaired_file(&file.file_id, &resolved.primary_dir, &options)? {
+                // With search directories a file may have been verified
+                // outside the primary directory, so its valid slices there
+                // say nothing about the primary file: read all of it.
+                let matches = if resolved.search_dirs.is_empty() {
+                    verifier
+                        .verify_repaired_file(file, &resolved.primary_dir, &options)?
+                        .matches
+                } else {
+                    verifier.verify_file(&file.file_id, &resolved.primary_dir, &options)?
+                };
+                if !matches {
                     return Err(RarparError::Data(format!(
-                        "repaired file {} failed its full-file BLAKE3 check",
+                        "repaired file {} failed its BLAKE3 check",
                         file.filename
                     )));
                 }
@@ -1228,10 +1238,10 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
             if let Some(hash) = &mut whole_file {
                 hash.update(&buffer[..within]);
             }
-            if let Some(digests) = digests {
+            if let (Some(verifier), Some(_)) = (&verifier, digests) {
                 let index = (received / slice_size) as usize;
                 if within as u64 == (expected - received).min(slice_size)
-                    && blake3::hash(&buffer[..within]).as_bytes() != &digests[index]
+                    && !verifier.slice_matches(&file_id, index, &buffer[..within])
                 {
                     blake3_damaged.push(index);
                 }
@@ -1883,7 +1893,7 @@ fn verify_blake3(
 
 /// Truncate each damaged regular file in `dir` that is longer than its
 /// description. The BLAKE3 path verifies and repairs a file over its described
-/// length, and its post-repair check hashes the whole file.
+/// length, and its post-repair check requires the described length.
 fn truncate_to_described(
     dir: &Path,
     set: &par2_rs::Par2FileSet,

@@ -720,7 +720,7 @@ the result after repair. Use --dry-run to report planned repair work only.")]
 
 #[derive(Debug, Clone, Args)]
 pub struct ParArgs {
-    /// Report a missing BLAKE3 manifest. Valid manifests are used automatically unless --strict is set.
+    /// Report a missing BLAKE3 index. A valid index is used automatically unless --strict is set.
     #[arg(long)]
     pub experimental_blake3: bool,
     /// PAR2 file or directory containing a PAR2 set.

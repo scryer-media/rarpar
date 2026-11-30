@@ -7,7 +7,7 @@ use crate::placement::classify_matches;
 use crate::repairer::read_exact_file_at;
 use crate::{FileId, Par2FileSet, PlacementPlan, Result, VerifyOptions};
 
-use super::verify::{check_cancel, open_source, whole_file_digest};
+use super::verify::{check_cancel, file_digest, open_source};
 use super::{Blake3Verifier, Digest, unavailable};
 
 const PREFIX_BYTES: u64 = 16 * 1024;
@@ -25,7 +25,7 @@ impl Blake3Verifier {
     /// the one name it could have, with no other file competing for that
     /// description, is accepted without further reading: verification reads
     /// it in full anyway. Every other candidate is confirmed by its
-    /// whole-file BLAKE3. Two files confirmed for one description are a
+    /// full-file digest. Two files confirmed for one description are a
     /// conflict.
     pub fn scan_placement(
         &self,
@@ -100,7 +100,7 @@ impl Blake3Verifier {
                     Some((*id, *correct))
                 }
                 _ => {
-                    let full = whole_file_digest(&mut file, len, options)?;
+                    let full = file_digest(&mut file, len, set.slice_size, options)?;
                     targets
                         .iter()
                         .find(|(_, _, digest)| *digest == full)
