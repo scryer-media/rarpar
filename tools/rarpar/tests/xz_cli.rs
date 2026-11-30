@@ -571,24 +571,22 @@ fn outputs_keep_the_input_permissions_and_modification_time() {
     )
     .unwrap();
     let stamp = filetime::FileTime::from_unix_time(1_500_000_000, 0);
-    filetime::set_file_mtime(root.join("data.bin"), stamp).unwrap();
+    std::fs::set_times(
+        root.join("data.bin"),
+        std::fs::FileTimes::new().set_modified(stamp.into()),
+    )
+    .unwrap();
 
     ok(&rarpar(root, &["xz", "compress", "data.bin"]));
     let meta = std::fs::metadata(root.join("data.bin.xz")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o640);
-    assert_eq!(
-        filetime::FileTime::from_last_modification_time(&meta),
-        stamp
-    );
+    assert_eq!(meta.modified().unwrap(), std::time::SystemTime::from(stamp));
 
     std::fs::remove_file(root.join("data.bin")).unwrap();
     ok(&rarpar(root, &["xz", "decompress", "data.bin.xz"]));
     let meta = std::fs::metadata(root.join("data.bin")).unwrap();
     assert_eq!(meta.permissions().mode() & 0o777, 0o640);
-    assert_eq!(
-        filetime::FileTime::from_last_modification_time(&meta),
-        stamp
-    );
+    assert_eq!(meta.modified().unwrap(), std::time::SystemTime::from(stamp));
 }
 
 #[test]

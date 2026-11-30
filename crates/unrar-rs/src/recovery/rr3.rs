@@ -242,8 +242,10 @@ impl Record {
             patches,
         } = out;
         let slices = acc
-            .chunks_exact_mut(SECTOR)
-            .zip(parity.chunks_exact(SECTOR));
+            .as_chunks_mut::<SECTOR>()
+            .0
+            .iter_mut()
+            .zip(parity.as_chunks::<SECTOR>().0.iter());
         for (slot, (state, (acc, parity))) in state.iter().zip(slices).enumerate() {
             match state {
                 Slot::Clean if acc != parity => {
@@ -263,7 +265,7 @@ impl Record {
                         continue;
                     }
                     assessment.damaged_units.push(*index);
-                    if sector_checksum((&*acc).try_into().expect("a sector")) != *stored {
+                    if sector_checksum(acc) != *stored {
                         assessment.unrepairable_units.push(*index);
                     } else if rebuild {
                         let range = self.sector_range(*index);
@@ -320,8 +322,12 @@ impl SectorReader {
             data[have..].fill(0);
             let sums = &mut self.sums[..2 * count as usize];
             read_exact_at(volume, record.checksum_at(index), sums)?;
-            for (sector, sum) in data.chunks_exact(SECTOR).zip(sums.chunks_exact(2)) {
-                let sector = sector.try_into().expect("a sector");
+            for (sector, sum) in data
+                .as_chunks::<SECTOR>()
+                .0
+                .iter()
+                .zip(sums.as_chunks::<2>().0.iter())
+            {
                 visit(index, sector, u16::from_le_bytes([sum[0], sum[1]]));
                 index += 1;
             }

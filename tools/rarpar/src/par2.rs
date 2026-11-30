@@ -8,8 +8,8 @@ use crate::error::{EXIT_DATA_FAILURE, EXIT_SUCCESS, RarparError};
 use crate::report;
 use crate::streams::{Input, input_or_stdin, is_stdio};
 use par2_rs::{
-    BlockSizing, CreationBackend, Par2CreateOutcome, Par2CreatePlan, Par2Creator,
-    Par2CreatorOptions, RecoveryAmount, VolumeScheme,
+    BlockSizing, CreationBackend, Par2CreatePlan, Par2Creator, Par2CreatorOptions, RecoveryAmount,
+    VolumeScheme,
 };
 use rarpar::cli::{
     Cli, ParArgs, ParCommand, ParCreateArgs, ParCreationBackend, ParPlacement, ParVolumeScheme,
@@ -54,6 +54,7 @@ impl ParOutcome {
 }
 
 struct ResolvedPar2Input {
+    recovery_checked: bool,
     set_id: String,
     par2_paths: Vec<PathBuf>,
     primary_dir: PathBuf,
@@ -83,7 +84,14 @@ pub fn run_command(cli: &Cli, command: ParCommand) -> Result<u8, RarparError> {
         return verify_stream(cli, &args, name);
     }
     let mut resolved = resolve_input(cli, &args)?;
-    let outcome = run_flow(&mut resolved, repair, cli.dry_run, cli.quiet || cli.json)?;
+    let outcome = run_flow(
+        &mut resolved,
+        ParFlow::native(repair),
+        cli.dry_run,
+        cli.quiet || cli.json,
+        cli.strict,
+        args.experimental_blake3,
+    )?;
     emit_command_outcome(cli, command_name, &outcome)?;
     Ok(if outcome.success {
         EXIT_SUCCESS
@@ -178,7 +186,11 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     let creator = Par2Creator::new(options);
     let plan: Par2CreatePlan = creator.plan()?;
     report::emit_par_create_plan(cli, &plan)?;
-    let outcome: Par2CreateOutcome = creator.create(&plan)?;
+    let outcome = if args.experimental_blake3 && !cli.dry_run {
+        creator.create_blake3(&plan)?.0
+    } else {
+        creator.create(&plan)?
+    };
     // The throttled callback never claims a phase is finished (no update is
     // identifiable as final); flush the latched truth once create returns.
     if let Some(latch) = progress_latch {
@@ -321,8 +333,12 @@ pub fn dispatch_par2cmdline_compat(args: &[OsString]) -> Option<u8> {
         return Some(PAR2CMDLINE_INVALID_COMMAND_LINE);
     }
     let input = parse_par2cmdline_repair_input(args)?;
-    let mut resolved = match resolve_compat_input(&input.par2_path, input.base_dir, input.wildcard)
-    {
+    let mut resolved = match resolve_compat_input(
+        &input.par2_path,
+        input.base_dir,
+        input.wildcard,
+        input.strict,
+    ) {
         Ok(resolved) => resolved,
         Err(error) => {
             safe_eprintln!("rarpar: {error}");
@@ -331,7 +347,14 @@ pub fn dispatch_par2cmdline_compat(args: &[OsString]) -> Option<u8> {
         }
     };
 
-    match run_flow(&mut resolved, true, false, true) {
+    match run_flow(
+        &mut resolved,
+        ParFlow::CompatRepair,
+        false,
+        true,
+        input.strict,
+        false,
+    ) {
         Ok(outcome) => {
             emit_par2cmdline_outcome(&outcome);
             Some(if outcome.success {
@@ -406,6 +429,7 @@ struct Par2cmdlineRepairInput {
     par2_path: PathBuf,
     base_dir: Option<PathBuf>,
     wildcard: Option<PathBuf>,
+    strict: bool,
 }
 
 fn parse_par2cmdline_repair_input(args: &[OsString]) -> Option<Par2cmdlineRepairInput> {
@@ -416,13 +440,16 @@ fn parse_par2cmdline_repair_input(args: &[OsString]) -> Option<Par2cmdlineRepair
         return None;
     }
 
+    let mut strict = false;
     let mut base_dir = None;
     let mut par2_path = None;
     let mut wildcard = None;
     let mut iter = args.iter().skip(1).peekable();
     while let Some(arg) = iter.next() {
         let text = arg.to_string_lossy();
-        if text == "-B" {
+        if text == "--strict" {
+            strict = true;
+        } else if text == "-B" {
             base_dir = iter.next().map(PathBuf::from);
         } else if let Some(path) = text.strip_prefix("-B").filter(|path| !path.is_empty()) {
             base_dir = Some(PathBuf::from(path));
@@ -443,6 +470,7 @@ fn parse_par2cmdline_repair_input(args: &[OsString]) -> Option<Par2cmdlineRepair
         par2_path,
         base_dir,
         wildcard,
+        strict,
     })
 }
 
@@ -450,14 +478,15 @@ fn resolve_compat_input(
     input: &Path,
     base_dir: Option<PathBuf>,
     wildcard: Option<PathBuf>,
+    strict: bool,
 ) -> Result<ResolvedPar2Input, RarparError> {
     if !input.exists() {
         return Err(RarparError::MissingInput(input.to_path_buf()));
     }
 
-    let (par2_paths, mut seed) = discover_compat_par2_paths(input, wildcard.as_deref())?;
+    let (par2_paths, mut seed) = discover_compat_par2_paths(input, wildcard.as_deref(), strict)?;
     let deferred_par2 = take_deferred_paths(&mut seed);
-    let scanned = scan_discovered_set(&par2_paths, seed);
+    let scanned = scan_discovered_set(&par2_paths, seed, strict);
     let set_id = scanned.as_ref().map_or_else(
         || format!("par2:{}", input.display()),
         |set| set.recovery_set_id.to_string(),
@@ -471,6 +500,7 @@ fn resolve_compat_input(
     });
 
     Ok(ResolvedPar2Input {
+        recovery_checked: strict,
         set_id,
         par2_paths,
         primary_dir,
@@ -502,6 +532,7 @@ fn emit_par2cmdline_outcome(outcome: &ParOutcome) {
 /// reports what the repair would do, or that it cannot, and writes nothing.
 pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
     let mut resolved = ResolvedPar2Input {
+        recovery_checked: cli.strict || cli.delete_sources,
         set_id: set.id.clone(),
         par2_paths: set.paths.clone(),
         primary_dir: cli
@@ -513,16 +544,40 @@ pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
         scanned: set.reusable_packets(),
         deferred_par2: Vec::new(),
     };
-    run_flow(&mut resolved, true, cli.dry_run, cli.quiet || cli.json)
+    run_flow(
+        &mut resolved,
+        ParFlow::Repair,
+        cli.dry_run,
+        cli.quiet || cli.json,
+        cli.strict || cli.delete_sources,
+        false,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ParFlow {
+    Verify,
+    Repair,
+    // Downloader clients depend on the par2cmdline stdout verdict for zero bad slices.
+    CompatRepair,
+}
+
+impl ParFlow {
+    fn native(repair: bool) -> Self {
+        if repair { Self::Repair } else { Self::Verify }
+    }
 }
 
 fn run_flow(
     resolved: &mut ResolvedPar2Input,
-    repair: bool,
+    flow: ParFlow,
     dry_run: bool,
     quiet: bool,
+    strict: bool,
+    experimental_blake3: bool,
 ) -> Result<ParOutcome, RarparError> {
     let started = std::time::Instant::now();
+    let repair = flow != ParFlow::Verify;
     validate_directory_path(&resolved.primary_dir, "working directory")?;
     for dir in &resolved.search_dirs {
         validate_directory_path(dir, "search directory")?;
@@ -536,31 +591,47 @@ fn run_flow(
     let load_started = std::time::Instant::now();
     let mut par2_set = match resolved.scanned.take() {
         Some(set) => set,
-        None => par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?,
+        None => scan_paths(&resolved.par2_paths, resolved.recovery_checked)
+            .or_else(|_| par2_rs::Par2FileSet::from_paths(&resolved.par2_paths))?,
     };
     // Metadata can itself be split across obfuscated volumes. Recover it
     // before interpreting absent descriptions/checksums as damaged data.
-    if par2_set.recovery_file_ids.iter().any(|id| {
-        par2_set
-            .file_description(id)
-            .is_none_or(|desc| desc.length > 0 && par2_set.file_checksums(id).is_none())
-    }) {
+    if strict
+        || par2_set.recovery_file_ids.iter().any(|id| {
+            par2_set
+                .file_description(id)
+                .is_none_or(|desc| desc.length > 0 && par2_set.file_checksums(id).is_none())
+        })
+    {
         expand_deferred_volumes(resolved, &mut par2_set, &[])?;
+        recover_missing_descriptions(resolved, &mut par2_set)?;
     }
     info!(
         elapsed_ms = load_started.elapsed().as_secs_f64() * 1_000.0,
         "PAR2 set loaded"
     );
-    if !quiet {
-        print_context(
-            if repair { "repair" } else { "verify" },
-            resolved,
-            &par2_set,
-        );
-    }
-
+    let mut options = par2_rs::verify::VerifyOptions::default();
+    options.fast_verify = !strict;
     let verify_started = std::time::Instant::now();
-    let (mut verification, mut placement_plan) = verify_set(resolved, &par2_set)?;
+    let accelerated = if experimental_blake3 && !strict {
+        match verify_embedded_blake3(resolved, &mut par2_set, &options) {
+            Ok(verified) if !verified.needs_repair() => Some(verified),
+            Ok(_) => None,
+            Err(error) if !quiet => {
+                safe_eprintln!(
+                    "rarpar: experimental BLAKE3 unavailable ({error}); using standard PAR2 checks"
+                );
+                None
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let (mut verification, mut placement_plan) = match accelerated {
+        Some(verified) => (verified, None),
+        None => verify_set(resolved, &par2_set, &options)?,
+    };
     if verification
         .files
         .iter()
@@ -572,8 +643,21 @@ fn run_flow(
             .filter(|file| matches!(file.status, par2_rs::FileStatus::Complete))
             .map(|file| file.file_id)
             .collect();
-        if expand_deferred_volumes(resolved, &mut par2_set, &complete)? {
-            (verification, placement_plan) = verify_set(resolved, &par2_set)?;
+        let was_checked = resolved.recovery_checked;
+        resolved.recovery_checked = true;
+        let expanded = expand_deferred_volumes(resolved, &mut par2_set, &complete)?;
+        let mut verify_again = expanded;
+        if !was_checked && !expanded {
+            let checked = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+            verify_again = !same_source_metadata(&par2_set, &checked);
+            par2_set = checked;
+            if !verify_again {
+                verification.recovery_blocks_available = par2_set.recovery_block_count();
+                verification.refresh_repairability();
+            }
+        }
+        if verify_again {
+            (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
         }
     }
     info!(
@@ -581,9 +665,35 @@ fn run_flow(
         "initial PAR2 verification complete"
     );
     if !quiet {
-        print_verification_report(&verification, placement_plan.as_ref(), &par2_set);
+        print_context(
+            if repair { "repair" } else { "verify" },
+            resolved,
+            &par2_set,
+        );
+        print_verification_report(
+            &verification,
+            placement_plan.as_ref(),
+            &par2_set,
+            resolved.recovery_checked,
+        );
     }
 
+    if (strict || flow == ParFlow::Repair)
+        && !matches!(
+            &verification.repairable,
+            par2_rs::Repairability::ResourceLimited { .. }
+                | par2_rs::Repairability::IncompleteMetadata { .. }
+        )
+        && let Some(file) = verification
+            .files
+            .iter()
+            .find(|file| matches!(file.status, par2_rs::FileStatus::Damaged(0)))
+    {
+        return Err(RarparError::Data(format!(
+            "{} failed PAR2 file-description validation but has no damaged slices to repair",
+            file.filename
+        )));
+    }
     if !repair {
         if let par2_rs::Repairability::IncompleteMetadata { file_ids } = &verification.repairable {
             return Err(par2_rs::Par2Error::InsufficientCriticalData {
@@ -596,7 +706,7 @@ fn run_flow(
         if let par2_rs::Repairability::ResourceLimited { reason } = &verification.repairable {
             return Err(RarparError::Resource(reason.clone()));
         }
-        let success = verification.total_missing_blocks == 0;
+        let success = !verification.needs_repair();
         return Ok(ParOutcome {
             set_id: resolved.set_id.clone(),
             success,
@@ -710,26 +820,32 @@ fn run_flow(
         );
     }
 
-    let options = par2_rs::RepairOptions::default();
+    let repair_options = par2_rs::RepairOptions::default();
     let mut repair_access: Box<dyn par2_rs::FileAccess> =
         build_repair_access(resolved, &par2_set, placement_plan.as_ref());
     let execute_started = std::time::Instant::now();
-    par2_rs::execute_repair_with_options(&repair_plan, &par2_set, &mut *repair_access, &options)?;
+    par2_rs::execute_repair_with_options(
+        &repair_plan,
+        &par2_set,
+        &mut *repair_access,
+        &repair_options,
+    )?;
     info!(
         elapsed_ms = execute_started.elapsed().as_secs_f64() * 1_000.0,
         "PAR2 repair execution complete"
     );
 
     let post_verify_started = std::time::Instant::now();
-    let final_verification = verify_after_repair(resolved, &par2_set, &verification, &repair_plan)?;
+    let final_verification =
+        verify_after_repair(resolved, &par2_set, &verification, &repair_plan, &options)?;
     info!(
         elapsed_ms = post_verify_started.elapsed().as_secs_f64() * 1_000.0,
         "post-repair PAR2 verification complete"
     );
     if !quiet {
-        print_verification_report(&final_verification, None, &par2_set);
+        print_verification_report(&final_verification, None, &par2_set, true);
     }
-    let success = final_verification.total_missing_blocks == 0;
+    let success = !final_verification.needs_repair();
     Ok(ParOutcome {
         set_id: resolved.set_id.clone(),
         success,
@@ -752,11 +868,11 @@ fn resolve_input(cli: &Cli, args: &ParArgs) -> Result<ResolvedPar2Input, RarparE
     let (par2_paths, mut seed) = if args.input.is_dir() {
         (collect_par2_paths_from_dir(&args.input)?, None)
     } else {
-        let (paths, seed) = discover_matching_par2_paths(&args.input)?;
+        let (paths, seed) = discover_matching_par2_paths(&args.input, cli.strict)?;
         (paths, Some(seed))
     };
     let deferred_par2 = take_deferred_paths(&mut seed);
-    let scanned = scan_discovered_set(&par2_paths, seed);
+    let scanned = scan_discovered_set(&par2_paths, seed, cli.strict);
     let set_id = scanned.as_ref().map_or_else(
         || format!("par2:{}", args.input.display()),
         |set| set.recovery_set_id.to_string(),
@@ -779,6 +895,7 @@ fn resolve_input(cli: &Cli, args: &ParArgs) -> Result<ResolvedPar2Input, RarparE
     search_dirs.dedup();
 
     Ok(ResolvedPar2Input {
+        recovery_checked: cli.strict,
         set_id,
         par2_paths,
         primary_dir,
@@ -882,6 +999,22 @@ fn feed_slice(
     }
 }
 
+fn recover_missing_descriptions(
+    resolved: &mut ResolvedPar2Input,
+    set: &mut par2_rs::Par2FileSet,
+) -> Result<(), RarparError> {
+    if !resolved.recovery_checked
+        && set
+            .recovery_file_ids
+            .iter()
+            .any(|id| set.file_description(id).is_none())
+    {
+        *set = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+        resolved.recovery_checked = true;
+    }
+    Ok(())
+}
+
 /// Verifies the protected file `name` from standard input in one forward
 /// pass: each slice is checked as soon as its bytes have arrived, and only
 /// one slice is held at a time.
@@ -894,11 +1027,13 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     let mut resolved = resolve_input(cli, args)?;
     let mut set = match resolved.scanned.take() {
         Some(set) => set,
-        None => par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?,
+        None => scan_paths(&resolved.par2_paths, resolved.recovery_checked)
+            .or_else(|_| par2_rs::Par2FileSet::from_paths(&resolved.par2_paths))?,
     };
     // The stream cannot be reread if deferred metadata changes its checksums.
     // Load all volumes before choosing its file and counting recovery blocks.
     expand_deferred_volumes(&mut resolved, &mut set, &[])?;
+    recover_missing_descriptions(&mut resolved, &mut set)?;
     // Names that differ only in `\` and `/` read as one file name, and a
     // malformed set can repeat a name, so every file answering to NAME counts.
     let mut matches: Vec<par2_rs::FileId> = set
@@ -961,11 +1096,11 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     // A set may describe the file without slice checksums (no IFSC packet,
     // as in a truncated set). The disk verifier then checks the file by its
     // length and whole-file MD5, and so does the stream.
-    let mut whole_file = session
-        .par2_set()
-        .is_none_or(|par2| par2.file_checksums(&file_id).is_none())
-        .then(par2_rs::FileHashState::new);
-    let by_md5 = whole_file.is_some();
+    let by_md5 = set
+        .file_checksums(&file_id)
+        .is_none_or(|sums| sums.len() as u64 != expected.div_ceil(slice_size.max(1)));
+    let mut whole_file = (by_md5 || cli.strict).then(par2_rs::FileHashState::new);
+    let mut prefix_hash = cli.strict.then(par2_rs::FileHashState::new);
 
     let mut source = Input::open(&input)?.into_reader();
     let mut buffer = Vec::new();
@@ -994,9 +1129,13 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
         let within = expected.saturating_sub(received).min(filled as u64) as usize;
         trailing += (filled - within) as u64;
         if within > 0 {
-            if let Some(hash) = whole_file.as_mut() {
+            if let Some(prefix) = &mut prefix_hash {
+                prefix.update(&buffer[..within.min(16384u64.saturating_sub(received) as usize)]);
+            }
+            if let Some(hash) = &mut whole_file {
                 hash.update(&buffer[..within]);
-            } else {
+            }
+            if !by_md5 {
                 feed_slice(
                     &mut session,
                     &file_id,
@@ -1013,53 +1152,65 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
         }
     }
 
-    let available = session
-        .par2_set()
-        .map_or(0, |par2| par2.recovery_block_count() as usize);
     // The slices a repair would rebuild: the damaged and missing ones, or,
     // with no slice checksums to narrow a mismatch, all of them.
-    let (slices, damaged, missing, verified, needed) = match whole_file {
-        Some(hash) => {
-            let digest = hash.finalize();
-            let matched = received == expected
-                && set
-                    .file_description(&file_id)
-                    .is_some_and(|desc| desc.hash_full == digest);
-            let slices = set.slice_count_for_file(expected) as usize;
-            let needed = if matched { 0 } else { slices };
-            (slices, Vec::new(), 0, matched, needed)
-        }
-        None => {
-            let verification = session
-                .verification_result()
-                .ok_or_else(|| RarparError::Data("the PAR2 set has no usable metadata".into()))?;
-            let file = verification
-                .files
-                .iter()
-                .find(|file| file.file_id == file_id)
-                .ok_or_else(|| RarparError::Data(format!("the set has no slices for {name}")))?;
-            // Slices the stream delivered whole; one it ended inside counts
-            // as missing.
-            let fed_slices = if received >= expected {
-                file.valid_slices.len()
-            } else {
-                (received / slice_size.max(1)) as usize
-            };
-            let damaged: Vec<usize> = file
-                .valid_slices
-                .iter()
-                .enumerate()
-                .take(fed_slices)
-                .filter(|(_, valid)| !**valid)
-                .map(|(index, _)| index)
-                .collect();
-            let missing = file.valid_slices.len().saturating_sub(fed_slices);
-            let bad = damaged.len() + missing;
-            (file.valid_slices.len(), damaged, missing, bad == 0, bad)
-        }
+    let desc = set
+        .file_description(&file_id)
+        .expect("selected description");
+    let full_matches = whole_file.is_none_or(|hash| hash.finalize() == desc.hash_full);
+    let prefix_matches = prefix_hash.is_none_or(|hash| hash.finalize() == desc.hash_16k);
+    let (slices, damaged, missing, verified, needed) = if by_md5 {
+        let matched = received == expected && full_matches;
+        let slices = set.slice_count_for_file(expected) as usize;
+        let needed = if matched { 0 } else { slices };
+        (slices, Vec::new(), 0, matched, needed)
+    } else {
+        let verification = session
+            .verification_result()
+            .ok_or_else(|| RarparError::Data("the PAR2 set has no usable metadata".into()))?;
+        let file = verification
+            .files
+            .iter()
+            .find(|file| file.file_id == file_id)
+            .ok_or_else(|| RarparError::Data(format!("the set has no slices for {name}")))?;
+        // Slices the stream delivered whole; one it ended inside counts
+        // as missing.
+        let fed_slices = if received >= expected {
+            file.valid_slices.len()
+        } else {
+            (received / slice_size.max(1)) as usize
+        };
+        let damaged: Vec<usize> = file
+            .valid_slices
+            .iter()
+            .enumerate()
+            .take(fed_slices)
+            .filter(|(_, valid)| !**valid)
+            .map(|(index, _)| index)
+            .collect();
+        let missing = file.valid_slices.len().saturating_sub(fed_slices);
+        let bad = damaged.len() + missing;
+        (file.valid_slices.len(), damaged, missing, bad == 0, bad)
     };
-    let success = verified && trailing == 0;
-    let message = if success && by_md5 {
+    let strict_match = full_matches && prefix_matches;
+    let success = verified && trailing == 0 && strict_match;
+    let available = if cli.strict {
+        Some(set.recovery_block_count() as usize)
+    } else if !success {
+        let checked = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+        if !same_source_metadata(&set, &checked) {
+            return Err(RarparError::Data(
+                "PAR2 source metadata changed during stream verification".into(),
+            ));
+        }
+        Some(checked.recovery_block_count() as usize)
+    } else {
+        None
+    };
+    let available_text = available.map_or_else(|| "unchecked".into(), |n| n.to_string());
+    let message = if verified && !strict_match {
+        format!("{name}: file description MD5 mismatch")
+    } else if success && by_md5 {
         format!(
             "{name}: verified from standard input by its whole-file MD5 (the set has no slice checksums)"
         )
@@ -1069,11 +1220,11 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
         format!("{name}: matches its whole-file MD5 but runs {trailing} byte(s) past its length")
     } else if by_md5 {
         format!(
-            "{name}: does not match its whole-file MD5 ({received} of {expected} bytes, {trailing} byte(s) past its length); with no slice checksums in the set, all {slices} slice(s) count as damaged; {available} recovery block(s) available"
+            "{name}: does not match its whole-file MD5 ({received} of {expected} bytes, {trailing} byte(s) past its length); with no slice checksums in the set, all {slices} slice(s) count as damaged; {available_text} recovery block(s) available"
         )
     } else {
         format!(
-            "{name}: {} damaged slice(s), {missing} missing, {trailing} byte(s) past its length; {available} recovery block(s) available",
+            "{name}: {} damaged slice(s), {missing} missing, {trailing} byte(s) past its length; {available_text} recovery block(s) available",
             damaged.len()
         )
     };
@@ -1084,7 +1235,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
                 "slice_size":slice_size,"slices":slices,"slice_checksums":!by_md5,
                 "damaged_slices":damaged,"missing_slices":missing,"trailing_bytes":trailing,
                 "recovery_blocks_available":available,
-                "repairable":needed <= available && trailing == 0}});
+                "repairable":(needed == 0 || available.is_some_and(|n| needed <= n)) && trailing == 0}});
         println!("{}", serde_json::to_string(&report)?);
     } else if !cli.quiet {
         safe_println!("rarpar par verify (standard input as {name})");
@@ -1162,9 +1313,10 @@ type DiscoveredPar2Paths = (Vec<PathBuf>, Option<SeedParse>);
 fn discover_compat_par2_paths(
     input: &Path,
     wildcard: Option<&Path>,
+    strict: bool,
 ) -> Result<DiscoveredPar2Paths, RarparError> {
     let Some(wildcard) = wildcard else {
-        let (paths, seed) = discover_matching_par2_paths(input)?;
+        let (paths, seed) = discover_matching_par2_paths(input, strict)?;
         return Ok((paths, Some(seed)));
     };
     let parent = wildcard
@@ -1187,7 +1339,7 @@ fn discover_compat_par2_paths(
         .collect::<Vec<_>>();
     par2_paths.sort();
     if par2_paths.is_empty() {
-        let (paths, seed) = discover_matching_par2_paths(input)?;
+        let (paths, seed) = discover_matching_par2_paths(input, strict)?;
         return Ok((paths, Some(seed)));
     }
     Ok((par2_paths, None))
@@ -1195,20 +1347,51 @@ fn discover_compat_par2_paths(
 
 /// Finish discovery's unfinished seed scan with the other volumes. One
 /// builder and budget see every packet; the named input is never rescanned.
-fn scan_discovered_set(paths: &[PathBuf], seed: Option<SeedParse>) -> Option<par2_rs::Par2FileSet> {
+fn scan_discovered_set(
+    paths: &[PathBuf],
+    seed: Option<SeedParse>,
+    authenticate: bool,
+) -> Option<par2_rs::Par2FileSet> {
     if let Some((Some(seed_path), mut scan, _)) = seed {
         for path in paths.iter().filter(|path| **path != seed_path) {
             scan.scan_path(path).ok()?;
         }
         return scan.finish().ok();
     }
-    par2_rs::Par2FileSet::from_paths(paths).ok()
+    scan_paths(paths, authenticate).ok()
 }
 
-fn discover_matching_par2_paths(input: &Path) -> Result<(Vec<PathBuf>, SeedParse), RarparError> {
-    let mut seed_scan =
-        par2_rs::par2_set::Par2FileSetScanner::new(par2_rs::PacketScanLimits::default());
+fn scanner(authenticate: bool) -> par2_rs::par2_set::Par2FileSetScanner {
+    use par2_rs::par2_set::Par2FileSetScanner;
+    if authenticate {
+        Par2FileSetScanner::new(Default::default())
+    } else {
+        Par2FileSetScanner::metadata_only(Default::default())
+    }
+}
+
+pub(crate) fn scan_paths(
+    paths: &[PathBuf],
+    authenticate: bool,
+) -> par2_rs::Result<par2_rs::Par2FileSet> {
+    let mut scan = scanner(authenticate);
+    for path in paths {
+        scan.scan_path(path)?;
+    }
+    scan.finish()
+}
+
+fn discover_matching_par2_paths(
+    input: &Path,
+    authenticate: bool,
+) -> Result<(Vec<PathBuf>, SeedParse), RarparError> {
+    let mut seed_scan = scanner(authenticate);
     seed_scan.scan_path(input)?;
+    if !authenticate && seed_scan.recovery_set_id().is_none() {
+        // A damaged recovery header can cover a valid metadata packet.
+        seed_scan = scanner(true);
+        seed_scan.scan_path(input)?;
+    }
     let set_id = seed_scan
         .recovery_set_id()
         .ok_or(par2_rs::Par2Error::NoMainPacket)?;
@@ -1432,7 +1615,7 @@ fn expand_deferred_volumes(
     if added {
         resolved.par2_paths.sort();
         resolved.par2_paths.dedup();
-        *set = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+        *set = scan_paths(&resolved.par2_paths, resolved.recovery_checked)?;
     }
     Ok(added)
 }
@@ -1457,9 +1640,42 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pattern.ends_with('*') || remainder.is_empty()
 }
 
+// A full scan can discover metadata behind a damaged recovery header, or a
+// volume may have changed. Reuse a source check only against the same inputs.
+fn same_source_metadata(a: &par2_rs::Par2FileSet, b: &par2_rs::Par2FileSet) -> bool {
+    a.recovery_set_id == b.recovery_set_id
+        && a.slice_size == b.slice_size
+        && a.recovery_file_ids == b.recovery_file_ids
+        && a.non_recovery_file_ids == b.non_recovery_file_ids
+        && a.files == b.files
+        && a.slice_checksums == b.slice_checksums
+}
+
+fn verify_embedded_blake3(
+    resolved: &mut ResolvedPar2Input,
+    set: &mut par2_rs::Par2FileSet,
+    options: &par2_rs::verify::VerifyOptions,
+) -> Result<par2_rs::VerificationResult, RarparError> {
+    if !resolved.search_dirs.is_empty() {
+        return Err(RarparError::Data(
+            "extra search directories require standard placement".into(),
+        ));
+    }
+    let verifier = match par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set) {
+        Ok(verifier) => verifier,
+        // The entry point can be a recovery volume with a deferred index.
+        Err(_) if expand_deferred_volumes(resolved, set, &[])? => {
+            par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(verifier.verify_directory(set, &resolved.primary_dir, options)?)
+}
+
 fn verify_set(
     resolved: &ResolvedPar2Input,
     par2_set: &par2_rs::Par2FileSet,
+    options: &par2_rs::verify::VerifyOptions,
 ) -> Result<(par2_rs::VerificationResult, Option<par2_rs::PlacementPlan>), RarparError> {
     if resolved.placement == ParPlacement::Smart && resolved.search_dirs.is_empty() {
         let placement_plan = par2_rs::scan_placement(&resolved.primary_dir, par2_set)?;
@@ -1476,10 +1692,11 @@ fn verify_set(
         );
         // Initial discovery verification is independent per expected file. Use the
         // library's equivalent file-parallel verifier; repair stays content-grounded.
-        let verification = par2_rs::verify::verify_selected_file_ids_parallel(
+        let verification = par2_rs::verify::verify_selected_file_ids_parallel_with_options(
             par2_set,
             &access,
             &par2_set.recovery_file_ids,
+            options,
         );
         Ok((verification, Some(placement_plan)))
     } else {
@@ -1489,10 +1706,11 @@ fn verify_set(
             par2_set,
         );
         // Canonical placement has the same independent-file verification shape.
-        let verification = par2_rs::verify::verify_selected_file_ids_parallel(
+        let verification = par2_rs::verify::verify_selected_file_ids_parallel_with_options(
             par2_set,
             &access,
             &par2_set.recovery_file_ids,
+            options,
         );
         Ok((verification, None))
     }
@@ -1503,6 +1721,7 @@ fn verify_after_repair(
     par2_set: &par2_rs::Par2FileSet,
     initial: &par2_rs::VerificationResult,
     repair_plan: &par2_rs::RepairPlan,
+    options: &par2_rs::verify::VerifyOptions,
 ) -> Result<par2_rs::VerificationResult, RarparError> {
     let repaired: std::collections::HashSet<_> = repair_plan
         .missing_slices
@@ -1517,10 +1736,11 @@ fn verify_after_repair(
         .collect();
     if resolved.search_dirs.is_empty() {
         let access = par2_rs::DiskFileAccess::new(resolved.primary_dir.clone(), par2_set);
-        let updated = par2_rs::verify::verify_repaired_file_ids_parallel(
+        let updated = par2_rs::verify::verify_selected_file_ids_parallel_with_options(
             par2_set,
             &access,
             &repaired_file_ids,
+            options,
         );
         Ok(par2_rs::verify::merge_verification_results(
             par2_set, initial, updated,
@@ -1531,10 +1751,11 @@ fn verify_after_repair(
             resolved.search_dirs.clone(),
             par2_set,
         );
-        let updated = par2_rs::verify::verify_repaired_file_ids_parallel(
+        let updated = par2_rs::verify::verify_selected_file_ids_parallel_with_options(
             par2_set,
             &access,
             &repaired_file_ids,
+            options,
         );
         Ok(par2_rs::verify::merge_verification_results(
             par2_set, initial, updated,
@@ -1582,7 +1803,11 @@ fn print_context(action: &str, resolved: &ResolvedPar2Input, par2_set: &par2_rs:
         "par2 set: files={}, slice_size={}, recovery_blocks={}",
         par2_set.files.len(),
         par2_set.slice_size,
-        par2_set.recovery_block_count()
+        if resolved.recovery_checked {
+            par2_set.recovery_block_count().to_string()
+        } else {
+            "unchecked".into()
+        }
     );
 }
 
@@ -1590,6 +1815,7 @@ fn print_verification_report(
     verification: &par2_rs::VerificationResult,
     placement_plan: Option<&par2_rs::PlacementPlan>,
     par2_set: &par2_rs::Par2FileSet,
+    recovery_checked: bool,
 ) {
     if let Some(plan) = placement_plan {
         safe_println!(
@@ -1635,7 +1861,11 @@ fn print_verification_report(
     safe_println!(
         "missing blocks: {}, recovery blocks available: {}",
         verification.total_missing_blocks,
-        verification.recovery_blocks_available
+        if recovery_checked {
+            verification.recovery_blocks_available.to_string()
+        } else {
+            "unchecked".into()
+        }
     );
     match &verification.repairable {
         par2_rs::Repairability::NotNeeded => safe_println!("repairability: not needed"),
@@ -1807,7 +2037,7 @@ mod tests {
         for volume in &outcome.volume_paths {
             std::fs::remove_file(volume).unwrap();
         }
-        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path).unwrap();
+        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
         assert_eq!(paths, std::slice::from_ref(&outcome.main_path));
         let reference = par2_rs::Par2FileSet::from_paths(&paths).unwrap();
 
@@ -1816,7 +2046,8 @@ mod tests {
         if std::fs::File::open(&outcome.main_path).is_ok() {
             return;
         }
-        let set = scan_discovered_set(&paths, Some(seed)).expect("built without the named file");
+        let set =
+            scan_discovered_set(&paths, Some(seed), true).expect("built without the named file");
         assert_eq!(set.recovery_set_id, reference.recovery_set_id);
         assert_eq!(set.slice_checksums.len(), reference.slice_checksums.len());
     }
@@ -1825,10 +2056,10 @@ mod tests {
     fn named_par2_with_siblings_is_not_reopened() {
         let temp = tempfile::tempdir().unwrap();
         let (_, outcome) = create_small_set(temp.path());
-        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path).unwrap();
+        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
         let expected = par2_rs::Par2FileSet::from_paths(&paths).unwrap();
         std::fs::remove_file(&outcome.main_path).unwrap();
-        let actual = scan_discovered_set(&paths, Some(seed)).expect("seed already scanned");
+        let actual = scan_discovered_set(&paths, Some(seed), true).expect("seed already scanned");
         assert_eq!(actual.recovery_set_id, expected.recovery_set_id);
         assert_eq!(actual.slice_checksums, expected.slice_checksums);
         assert_eq!(actual.recovery_slices.len(), expected.recovery_slices.len());
@@ -1875,9 +2106,9 @@ mod tests {
         std::fs::write(&outcome.main_path, index).unwrap();
         std::fs::write(kept, volume).unwrap();
 
-        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path).unwrap();
+        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
         assert_eq!(paths.len(), 2, "{paths:?}");
-        let set = scan_discovered_set(&paths, Some(seed)).unwrap();
+        let set = scan_discovered_set(&paths, Some(seed), true).unwrap();
         assert_eq!(set.files.len(), 3);
         assert_eq!(set.slice_checksums.len(), 3);
         assert!(!set.recovery_slices.is_empty());
@@ -1904,8 +2135,8 @@ mod tests {
         }
         std::fs::write(&outcome.main_path, index).unwrap();
         std::fs::write(kept, volume).unwrap();
-        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path).unwrap();
-        let actual = scan_discovered_set(&paths, Some(seed)).unwrap();
+        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
+        let actual = scan_discovered_set(&paths, Some(seed), true).unwrap();
         assert_eq!(actual.files.len(), 3);
         assert_eq!(actual.slice_checksums.len(), 3);
         assert!(!actual.recovery_slices.is_empty());
@@ -2007,7 +2238,7 @@ mod tests {
         bytes.resize(3000, 0);
         std::fs::remove_file(volume).unwrap();
         std::fs::write(renamed, bytes).unwrap();
-        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path).unwrap();
+        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
         assert!(!paths.contains(renamed));
         let mut seed = Some(seed);
         let deferred_par2 = take_deferred_paths(&mut seed);
@@ -2015,8 +2246,9 @@ mod tests {
             deferred_par2.contains(renamed),
             "renamed={renamed:?}, deferred={deferred_par2:?}"
         );
-        let scanned = scan_discovered_set(&paths, seed);
+        let scanned = scan_discovered_set(&paths, seed, true);
         let mut resolved = ResolvedPar2Input {
+            recovery_checked: true,
             set_id: "test".into(),
             par2_paths: paths,
             primary_dir: temp.path().into(),
@@ -2025,7 +2257,7 @@ mod tests {
             scanned,
             deferred_par2,
         };
-        let _ = run_flow(&mut resolved, false, false, true).unwrap();
+        let _ = run_flow(&mut resolved, ParFlow::Verify, false, true, false, false).unwrap();
         assert!(resolved.par2_paths.contains(renamed));
     }
 
@@ -2062,7 +2294,7 @@ mod tests {
         for path in sources.iter().chain([&unrelated]) {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         }
-        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path)
+        let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true)
             .expect("fast discovery opens no source or unrelated sibling");
         assert_eq!(paths.len(), outcome.output_paths.len());
         assert_eq!(seed.2.len(), sources.len() + 1);

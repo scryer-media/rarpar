@@ -474,19 +474,31 @@ impl Field for Gf16 {
             }
             _ if dst.len() >= Self::TABLE_THRESHOLD => {
                 let (low, high) = self.split_tables(factor);
-                for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+                for (d, s) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0.iter())
+                {
                     let value = word(s);
                     if value != 0 {
                         let product =
                             high[usize::from(value >> 8)] ^ low[usize::from(value & 0xff)];
-                        put_word(d, word(d) ^ product);
+                        let value = word(d) ^ product;
+                        put_word(d, value);
                     }
                 }
             }
             _ => {
-                for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+                for (d, s) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0.iter())
+                {
                     let product = self.mul(factor, word(s));
-                    put_word(d, word(d) ^ product);
+                    let value = word(d) ^ product;
+                    put_word(d, value);
                 }
             }
         }
@@ -499,7 +511,12 @@ impl Field for Gf16 {
             1 => dst.copy_from_slice(src),
             _ if dst.len() >= Self::TABLE_THRESHOLD => {
                 let (low, high) = self.split_tables(factor);
-                for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+                for (d, s) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0.iter())
+                {
                     let value = word(s);
                     let product = if value == 0 {
                         0
@@ -510,7 +527,12 @@ impl Field for Gf16 {
                 }
             }
             _ => {
-                for (d, s) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+                for (d, s) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<2>().0.iter())
+                {
                     put_word(d, self.mul(factor, word(s)));
                 }
             }

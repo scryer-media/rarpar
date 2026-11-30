@@ -9,7 +9,7 @@ repair recovery blocks.
 
 ```toml
 [dependencies]
-reedsolomon-rs = "0.4"
+reedsolomon-rs = "0.5"
 ```
 
 This crate does the math only. To verify or repair files, use

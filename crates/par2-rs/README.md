@@ -8,10 +8,25 @@ and no `par2` program needed.
 
 ```toml
 [dependencies]
-par2-rs = "0.12"
+par2-rs = "0.14"
 ```
 
+Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `VerifyOptions::fast_verify` to false for whole-file MD5 verification.
+
 ## Usage
+
+The optional Cargo feature `blake3` enables the experimental
+`Par2Creator::create_blake3` API. It returns the ordinary creation outcome
+and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
+against the embedded digests, or `Blake3Verifier::open` to also check the
+extension against a pin obtained through a trusted channel. A standard PAR2
+reader can still verify and repair the set using the standard checksums.
+A clean unpinned BLAKE3 result replaces MD5 verification and trusts the
+embedded digests to the same extent as the PAR2 files themselves.
+
+Default verification uses complete IFSC tables at every slice size. Large
+slices stream through bounded buffers, including on post-repair readback.
+Caller-proven slices can be skipped on this path.
 
 ```rust
 use par2_rs::{DiskFileAccess, Par2FileSet, Repairability, scan_packets_from_path, verify_all};
@@ -71,6 +86,14 @@ arrive in a later volume. Propagate scan errors; a failed scanner cannot finish.
 - Finds renamed and moved files by their content.
 - Skips malformed or truncated packets instead of failing the whole set.
 
+## Creation memory
+
+For PAR2 slices of 1 MiB or larger, dense creation keeps two input batches in
+flight. Its default processing budget is 512 MiB, with up to 64 MiB of headroom to finish in one pass. When the recovery
+rows exceed that budget, the encoder processes each slice in smaller stripes.
+Callers can set an explicit memory limit. Peak process RSS also includes
+allocations outside the encoder.
+
 ## MD5 backend
 
 MD5 is the slowest single step in verifying, scanning and creating, so the
@@ -83,7 +106,7 @@ default backend is fast assembly:
   the results are the same.
 
 ```toml
-par2-rs = { version = "0.11", default-features = false, features = ["crypto-rust"] }
+par2-rs = { version = "0.14", default-features = false, features = ["crypto-rust"] }
 ```
 
 Strict single-read verification interleaves the independent file and slice

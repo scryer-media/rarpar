@@ -26,9 +26,9 @@ const TILED_ELIMINATION_THRESHOLD: usize = PARALLEL_ELIMINATION_THRESHOLD;
 
 /// Whether the rank-k tiled inverter is enabled. Read per solve (solve
 /// granularity is not hot, so this avoids a `OnceLock` and lets tests/benches
-/// toggle it in-process). Enabled unless `WEAVER_MATRIX_TILED` is set to `0`.
+/// toggle it in-process). Enabled unless `RARPAR_MATRIX_TILED` is set to `0`.
 fn tiled_env_enabled() -> bool {
-    std::env::var_os("WEAVER_MATRIX_TILED").is_none_or(|v| v != "0")
+    std::env::var_os("RARPAR_MATRIX_TILED").is_none_or(|v| v != "0")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

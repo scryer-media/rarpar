@@ -112,7 +112,7 @@ fn adjust(counter: &AtomicU64, delta: i64) {
     if delta == 0 {
         return;
     }
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(if delta >= 0 {
             current.saturating_add(delta as u64)
         } else {
@@ -122,7 +122,7 @@ fn adjust(counter: &AtomicU64, delta: i64) {
 }
 
 fn add(counter: &AtomicU64, value: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
         Some(n.saturating_add(value))
     });
 }

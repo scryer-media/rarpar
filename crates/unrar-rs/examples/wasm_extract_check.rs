@@ -294,7 +294,7 @@ fn lane_label() -> &'static str {
 
 /// Timing-mode iteration count; `0` (the default) means PASS/FAIL mode.
 fn bench_iters() -> usize {
-    std::env::var("WEAVER_WASM_BENCH")
+    std::env::var("RARPAR_WASM_BENCH")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0)

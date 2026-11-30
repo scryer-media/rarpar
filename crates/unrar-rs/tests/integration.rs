@@ -2892,8 +2892,8 @@ fn unrar_command(unrar_bin: &str) -> std::process::Command {
 #[test]
 fn test_rar4_long_password_fixture_is_accepted_by_local_unrar_when_configured() {
     let Ok(unrar_bin) = std::env::var("UNRAR_BIN") else {
-        if std::env::var("WEAVER_REQUIRE_UNRAR_ORACLE").is_ok_and(|v| v == "1" || v == "true") {
-            panic!("WEAVER_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing");
+        if std::env::var("RARPAR_REQUIRE_UNRAR_ORACLE").is_ok_and(|v| v == "1" || v == "true") {
+            panic!("RARPAR_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing");
         }
         eprintln!("skipping local unrar oracle check; set UNRAR_BIN to enable it");
         return;
@@ -3074,7 +3074,7 @@ fn test_old_rar_lz_fixtures_extract_expected_bytes() {
 
 #[test]
 fn test_old_rar_oracle_fixtures_match_unrar_when_available() {
-    let required = std::env::var("WEAVER_REQUIRE_UNRAR_ORACLE")
+    let required = std::env::var("RARPAR_REQUIRE_UNRAR_ORACLE")
         .is_ok_and(|value| value == "1" || value == "true");
     let fixture_dir =
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar4");
@@ -3101,7 +3101,7 @@ fn test_old_rar_oracle_fixtures_match_unrar_when_available() {
     if !missing.is_empty() {
         if required {
             panic!(
-                "WEAVER_REQUIRE_UNRAR_ORACLE is set but old RAR oracle fixtures are missing from {}: {}",
+                "RARPAR_REQUIRE_UNRAR_ORACLE is set but old RAR oracle fixtures are missing from {}: {}",
                 fixture_dir.display(),
                 missing.join(", ")
             );
@@ -3118,7 +3118,7 @@ fn test_old_rar_oracle_fixtures_match_unrar_when_available() {
     let Ok(unrar_bin) = std::env::var("UNRAR_BIN") else {
         if required {
             panic!(
-                "WEAVER_REQUIRE_UNRAR_ORACLE is set and old RAR oracle fixtures are present, \
+                "RARPAR_REQUIRE_UNRAR_ORACLE is set and old RAR oracle fixtures are present, \
                  but UNRAR_BIN is missing"
             );
         }
@@ -6096,11 +6096,11 @@ fn test_rar4_solid_extracts_all_members_sequentially() {
     let mut archive = unrar_rs::RarArchive::open(std::fs::File::open(&fixture).unwrap()).unwrap();
     let metadata = archive.metadata().clone();
 
-    for member_index in 0..metadata.members.len() {
+    for (member_index, member) in metadata.members.iter().enumerate() {
         let extracted = archive
             .extract_member(member_index, &options, None)
             .unwrap();
-        let expected_size = metadata.members[member_index].unpacked_size.unwrap_or(0);
+        let expected_size = member.unpacked_size.unwrap_or(0);
         assert_eq!(
             extracted.len() as u64,
             expected_size,

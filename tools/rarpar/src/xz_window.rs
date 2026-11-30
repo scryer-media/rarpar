@@ -51,7 +51,7 @@ impl WindowAllocator for ScratchFiles {
         let bytes = len as u64;
         let taken = self
             .left
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
                 left.checked_sub(bytes)
             });
         if taken.is_err() {

@@ -597,7 +597,12 @@ fn parse_chunk(chunk: &[u8]) -> Option<Chunk> {
         },
         row,
         slice: slice_offset / SLICE,
-        slice_crcs: crcs.chunks_exact(8).map(|crc| u64_at(crc, 0)).collect(),
+        slice_crcs: crcs
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|crc| u64_at(crc, 0))
+            .collect(),
     })
 }
 

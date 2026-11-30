@@ -2,8 +2,9 @@
 name = "unrar-rs"
 description = "RAR archive reading, decompression, streaming extraction, and repair from recovery volumes and recovery records; no writer"
 readme = "README.md"
-version = "0.16.9"
+version = "0.16.10"
 edition.workspace = true
+rust-version.workspace = true
 license-file = "LICENSE"
 repository.workspace = true
 # `fuzz_corpus_regressions.rs` reads the seed corpus with `include_bytes!`, so
@@ -50,7 +51,7 @@ unstable-internals = []
 
 [dependencies]
 ppmd-turbo = "0.2.2"
-reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.4.12", default-features = false }
+reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.5.0", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 crc-turbo = { workspace = true }

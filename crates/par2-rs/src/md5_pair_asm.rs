@@ -61,7 +61,7 @@ unsafe fn blocks_x86<const BMI: bool>(
     }
     let [mut a1, mut b1, mut c1, mut d1] = *left;
     let [mut a2, mut b2, mut c2, mut d2] = *right;
-    for (x, y) in x.chunks_exact(64).zip(y.chunks_exact(64)) {
+    for (x, y) in x.as_chunks::<64>().0.iter().zip(y.as_chunks::<64>().0) {
         let previous = [a1, b1, c1, d1, a2, b2, c2, d2];
         // SAFETY: only 32-bit loads at offsets 0..=60 of both blocks. Every
         // modified register is an early output or in/out operand, preventing
@@ -105,7 +105,12 @@ unsafe fn blocks_aarch64(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y:
     }
     let [mut a1, mut b1, mut c1, mut d1] = *left;
     let [mut a2, mut b2, mut c2, mut d2] = *right;
-    for (x, y) in x.chunks_exact(64).zip(y.chunks_exact(64)) {
+    for (x, y) in x
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<64>().0.iter())
+    {
         let previous = [a1, b1, c1, d1, a2, b2, c2, d2];
         // SAFETY: only ordinary-memory 32-bit loads at offsets 0..=60. All
         // clobbers are declared; early outputs cannot overlap input pointers.

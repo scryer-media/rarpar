@@ -526,7 +526,7 @@ impl RarArchive {
 
     fn decode_raw_utf16le_comment(payload: &[u8]) -> String {
         let mut units = Vec::with_capacity(payload.len() / 2);
-        for chunk in payload.chunks_exact(2) {
+        for chunk in payload.as_chunks::<2>().0 {
             let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
             if unit == 0 {
                 break;
@@ -1135,11 +1135,11 @@ impl RarArchive {
         };
 
         if let Some(mtime) = metadata.mtime {
-            filetime::set_file_mtime(out_path, filetime::FileTime::from_system_time(mtime))
+            std::fs::set_times(out_path, std::fs::FileTimes::new().set_modified(mtime))
                 .map_err(RarError::from)?;
         }
         if let Some(atime) = metadata.atime {
-            filetime::set_file_atime(out_path, filetime::FileTime::from_system_time(atime))
+            std::fs::set_times(out_path, std::fs::FileTimes::new().set_accessed(atime))
                 .map_err(RarError::from)?;
         }
         Self::apply_creation_time(metadata.ctime, out_path)?;
@@ -3414,7 +3414,12 @@ impl RarArchive {
         {
             // Unix support here is Darwin and Linux; filetime maps both to
             // the platform no-follow symlink timestamp APIs.
-            if let Err(error) = filetime::set_symlink_file_times(out_path, atime, mtime) {
+            if let Err(error) = std::fs::set_times_nofollow(
+                out_path,
+                std::fs::FileTimes::new()
+                    .set_accessed(atime.into())
+                    .set_modified(mtime.into()),
+            ) {
                 debug!(
                     path = %out_path.display(),
                     ?error,
@@ -3504,7 +3509,12 @@ impl RarArchive {
         {
             if let Some((atime, mtime)) =
                 Self::unix_regular_file_times(fh.mtime, fh.atime, std::time::SystemTime::now())
-                && let Err(error) = filetime::set_file_times(out_path, atime, mtime)
+                && let Err(error) = std::fs::set_times(
+                    out_path,
+                    std::fs::FileTimes::new()
+                        .set_accessed(atime.into())
+                        .set_modified(mtime.into()),
+                )
             {
                 debug!(
                     path = %out_path.display(),
@@ -3517,18 +3527,19 @@ impl RarArchive {
         #[cfg(windows)]
         {
             let result = match (fh.mtime, fh.atime) {
-                (Some(mtime), Some(atime)) => filetime::set_file_times(
+                (Some(mtime), Some(atime)) => std::fs::set_times(
                     out_path,
-                    filetime::FileTime::from_system_time(atime),
-                    filetime::FileTime::from_system_time(mtime),
+                    std::fs::FileTimes::new()
+                        .set_accessed(atime)
+                        .set_modified(mtime),
                 )
                 .map_err(RarError::from),
                 (Some(mtime), None) => {
-                    filetime::set_file_mtime(out_path, filetime::FileTime::from_system_time(mtime))
+                    std::fs::set_times(out_path, std::fs::FileTimes::new().set_modified(mtime))
                         .map_err(RarError::from)
                 }
                 (None, Some(atime)) => {
-                    filetime::set_file_atime(out_path, filetime::FileTime::from_system_time(atime))
+                    std::fs::set_times(out_path, std::fs::FileTimes::new().set_accessed(atime))
                         .map_err(RarError::from)
                 }
                 (None, None) => Ok(()),
@@ -4008,7 +4019,11 @@ impl RarArchive {
         }
         if let Some((atime, mtime)) =
             Self::unix_regular_file_times(fh.mtime, fh.atime, std::time::SystemTime::now())
-            && let Err(error) = filetime::set_file_handle_times(file, Some(atime), Some(mtime))
+            && let Err(error) = file.set_times(
+                std::fs::FileTimes::new()
+                    .set_accessed(atime.into())
+                    .set_modified(mtime.into()),
+            )
         {
             debug!(
                 path = %out_path.display(),
@@ -12499,18 +12514,19 @@ mod tests {
         data: Vec<u8>,
         pos: usize,
         step: usize,
-        fail_at: Option<usize>,
+        fail_at: usize,
     }
 
     impl Read for ScriptedStoreReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.fail_at.is_some_and(|at| self.pos >= at) {
+            if self.pos >= self.fail_at {
                 return Err(std::io::Error::other("scripted read failure"));
             }
-            let mut end = self.data.len().min(self.pos + self.step.min(buf.len()));
-            if let Some(at) = self.fail_at {
-                end = end.min(at);
-            }
+            let end = self
+                .data
+                .len()
+                .min(self.fail_at)
+                .min(self.pos + self.step.min(buf.len()));
             let read = end - self.pos;
             buf[..read].copy_from_slice(&self.data[self.pos..end]);
             self.pos = end;
@@ -12524,7 +12540,7 @@ mod tests {
             data: data.to_vec(),
             pos: 0,
             step: 300_001,
-            fail_at,
+            fail_at: fail_at.unwrap_or(usize::MAX),
         }
     }
 

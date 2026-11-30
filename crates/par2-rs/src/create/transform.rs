@@ -184,6 +184,17 @@ const WORKER_STACK_BYTES: usize = 512 * 1024;
 /// with room, and costs the band about one part in thirty.
 const BUDGET_SLACK_SHIFT: u32 = 5;
 
+/// The parallel dense kernel wins across 205 to 1,024 recovery rows on the
+/// 2,048-source Apple Silicon fixture. Keep larger unmeasured slices on the
+/// existing fold-count and memory model.
+pub(super) fn prefer_parallel_dense(slice_size: usize, sources: usize, rows: usize) -> bool {
+    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+        && configured_create_threads() >= 8
+        && slice_size == 512 * 1024
+        && sources <= 2_048
+        && rows <= 1_024
+}
+
 /// Whether a create may use the transform arm.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum TransformPolicy {
@@ -401,7 +412,11 @@ pub(crate) fn admit(
     if policy == TransformPolicy::Never || source_count == 0 || exponents.is_empty() {
         return None;
     }
-    if policy == TransformPolicy::Auto && source_count < MIN_SOURCE_SLICES {
+    let workers = configured_create_threads().max(1);
+    if policy == TransformPolicy::Auto
+        && (source_count < MIN_SOURCE_SLICES
+            || prefer_parallel_dense(slice_size, source_count, exponents.len()))
+    {
         return None;
     }
     // The arm's bands run on spawned workers. A target that cannot spawn
@@ -420,7 +435,6 @@ pub(crate) fn admit(
         .map(gf::log)
         .collect();
 
-    let workers = configured_create_threads().max(1);
     let mut best: Option<(usize, TransformShape)> = None;
     // Every worker count from the configured one down to 1, halving: the
     // widest that fits is not always the best (see [`better`]).
@@ -636,9 +650,10 @@ pub(crate) fn encode<P: ForwardSourceProvider + ?Sized, S: ForwardRecoverySink>(
 
         #[cfg(test)]
         test_probe::record_pass();
-        // Fewer stripes than workers: the workers share each stripe instead of
-        // leaving all but `live_chunks` of them idle (see `run_band_shared`).
-        let shared = live_chunks < shape.workers;
+        // On Windows, rendezvous between workers cost more than idling a
+        // few lanes when the band can already occupy half the workers.
+        let shared = live_chunks < shape.workers
+            && (!cfg!(windows) || live_chunks < shape.workers.div_ceil(2));
         #[cfg(test)]
         let shared = shared || test_probe::shared_forced();
         #[cfg(test)]

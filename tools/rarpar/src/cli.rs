@@ -73,6 +73,10 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub working_dir: Option<PathBuf>,
 
+    /// Check PAR2 prefix, whole-file and recovery packet MD5 hashes even for clean sources.
+    #[arg(long, global = true)]
+    pub strict: bool,
+
     /// Additional directory to search for parity-protected data files.
     #[arg(long, global = true, value_name = "DIR")]
     pub search_dir: Vec<PathBuf>,
@@ -97,7 +101,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub overwrite: bool,
 
-    /// Delete consumed source files only after verified successful extraction.
+    /// Delete consumed sources after verified successful extraction. Auto also strictly verifies associated PAR2 sets.
     #[arg(long, global = true)]
     pub delete_sources: bool,
 
@@ -526,7 +530,7 @@ pub struct Par3CreateArgs {
     /// Number of global recovery packets (defaults to one); an interleaved set rounds up to whole rows.
     #[arg(short = 'c', long, conflicts_with = "recovery_percent")]
     pub recovery_count: Option<u64>,
-    /// Recovery percentage of logical blocks after deduplication, rounded up to whole rows when interleaved; planning requires a second source pass.
+    /// Recovery percentage of logical blocks after deduplication, rounded up to whole rows when interleaved.
     #[arg(short = 'r', long, conflicts_with = "recovery_count")]
     pub recovery_percent: Option<u32>,
     #[arg(long, value_enum, default_value_t = Par3Codec::Cauchy)]
@@ -716,6 +720,9 @@ the result after repair. Use --dry-run to report planned repair work only.")]
 
 #[derive(Debug, Clone, Args)]
 pub struct ParArgs {
+    /// Try embedded BLAKE3 digests first, falling back to standard PAR2 checks.
+    #[arg(long)]
+    pub experimental_blake3: bool,
     /// PAR2 file or directory containing a PAR2 set.
     #[arg(value_name = "PAR2_OR_DIR")]
     pub input: PathBuf,
@@ -729,6 +736,9 @@ pub struct ParArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ParCreateArgs {
+    /// Embed experimental BLAKE3 digests alongside standard PAR2 checksums.
+    #[arg(long)]
+    pub experimental_blake3: bool,
     /// Output PAR2 path or stem; recovery volumes use this stem as well.
     #[arg(id = "destination", value_name = "OUTPUT")]
     pub output: PathBuf,

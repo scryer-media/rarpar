@@ -224,7 +224,7 @@ def check_binary(binary, target):
 
 def build_script_output(target_dir, target, crate):
     pattern = os.path.join(glob.escape(str(target_dir)), target, "release", "build",
-                           f"{crate}-*", "output")
+                           crate, "*", "run", "stdout")
     outputs = sorted(glob.glob(pattern))
     if len(outputs) != 1:
         raise SystemExit(f"::error::expected one {crate} build output at {pattern}, "

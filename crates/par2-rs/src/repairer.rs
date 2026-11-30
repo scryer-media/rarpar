@@ -56,8 +56,8 @@ const SCANNER_MMAP_FALLBACK_SLICE_BYTES: usize = 8 * 1024 * 1024;
 /// compare per step.
 const SCANNER_CANCEL_CHECK_BYTES: usize = 1024 * 1024;
 const SCANNER_PARALLEL_SEGMENT_TARGET_BYTES: usize = 8 * 1024 * 1024;
-const ORDERED_SCAN_SERIAL_ENV: &str = "WEAVER_PAR2_SERIAL_SCAN";
-const ORDERED_SCAN_PARALLEL_ENV: &str = "WEAVER_PAR2_PARALLEL_SCAN";
+const ORDERED_SCAN_SERIAL_ENV: &str = "RARPAR_PAR2_SERIAL_SCAN";
+const ORDERED_SCAN_PARALLEL_ENV: &str = "RARPAR_PAR2_PARALLEL_SCAN";
 const CANONICAL_COMPLETE_HASH_SKIP_BYTES: u64 = 1024 * 1024;
 const ORDERED_SCAN_DEFAULT_SKIP_LEEWAY: u64 = 64;
 const SCANNER_SLOW_WARN_STEPS: u64 = 5_000_000;
@@ -510,8 +510,8 @@ impl ScanCarry {
             let first_block = state.files[file_index].first_block;
             let block_count = state.files[file_index].block_count;
             let safe_path = state.files[file_index].safe_path.clone();
-            for local in 0..block_count {
-                if !attestation.valid_slices[local] {
+            for (local, &valid) in attestation.valid_slices[..block_count].iter().enumerate() {
+                if !valid {
                     continue;
                 }
                 let block_index = first_block + local;
@@ -5169,7 +5169,7 @@ impl OrderedScanMatchBudget {
 
     fn charge(&self, bytes: usize) -> bool {
         self.remaining
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(bytes)
             })
             .is_ok()
@@ -7216,8 +7216,8 @@ fn ordered_scan_force_serial() -> bool {
 /// at 40x the memory and was made opt-in; the rework onto bounded buffered
 /// reads and single-shot MD5 then passed the recorded gate on the x86 box
 /// (damaged 2 GB verify: parallel 5.44 s / 81 MB max RSS vs serial 7.10 s /
-/// 53 MB), flipping the default here. `WEAVER_PAR2_PARALLEL_SCAN=0`
-/// disables it; `WEAVER_PAR2_SERIAL_SCAN=1` remains the hard force.
+/// 53 MB), flipping the default here. `RARPAR_PAR2_PARALLEL_SCAN=0`
+/// disables it; `RARPAR_PAR2_SERIAL_SCAN=1` remains the hard force.
 fn ordered_scan_parallel_enabled() -> bool {
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         !std::env::var(ORDERED_SCAN_PARALLEL_ENV)

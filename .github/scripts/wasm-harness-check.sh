@@ -8,7 +8,7 @@
 # `crates/unrar-rs/examples/wasm_extract_check.rs`) already exit non-zero
 # when a case fails. That alone is a weak CI gate: a harness that silently ran
 # *zero* cases — wrong fixture root, unhydrated LFS pointers, a case list
-# accidentally filtered by `WEAVER_WASM_CASES`, a lane that never got built —
+# accidentally filtered by `RARPAR_WASM_CASES`, a lane that never got built —
 # also exits zero. So this script asserts the *presence* of every specific case
 # row by its literal label, and asserts the properties that make each row
 # load-bearing:

@@ -369,7 +369,12 @@ impl SlidingCrc {
         let mut index = 0;
         // The carried state advances four bytes per dependent step; the three
         // positions between are side branches which only feed the test.
-        for (input, old) in incoming.chunks_exact(4).zip(outgoing.chunks_exact(4)) {
+        for (input, old) in incoming
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(outgoing.as_chunks::<4>().0.iter())
+        {
             let (o0, o1, o2, o3) = (
                 old[0] as usize,
                 old[1] as usize,

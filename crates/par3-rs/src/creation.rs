@@ -250,7 +250,20 @@ impl CreationPlan {
         sources: &[CreationSource],
         options: CreationOptions,
     ) -> EngineResult<Self> {
-        Self::build_ordered(access, sources, options, true)
+        Self::build_ordered(access, sources, options, true, None)
+    }
+
+    /// Size recovery as a percentage of the blocks left after deduplication and
+    /// tail packing, rounded up to complete cohort rows. This replaces the
+    /// recovery count in the options without scanning the sources again.
+    pub fn build_with_recovery_percent(
+        access: Arc<dyn SourceAccess>,
+        sources: &[CreationSource],
+        mut options: CreationOptions,
+        percent: u32,
+    ) -> EngineResult<Self> {
+        options.recovery_count = 0;
+        Self::build_ordered(access, sources, options, true, Some(percent))
     }
 
     /// Plan the sources in the order given. An embedded carrier lays its body
@@ -260,14 +273,15 @@ impl CreationPlan {
         sources: &[CreationSource],
         options: CreationOptions,
     ) -> EngineResult<Self> {
-        Self::build_ordered(access, sources, options, false)
+        Self::build_ordered(access, sources, options, false, None)
     }
 
     fn build_ordered(
         access: Arc<dyn SourceAccess>,
         sources: &[CreationSource],
-        options: CreationOptions,
+        mut options: CreationOptions,
         reference_order: bool,
+        recovery_percent: Option<u32>,
     ) -> EngineResult<Self> {
         let _progress = options.execution.stage(crate::runtime::Stage::Create)?;
         if options.block_size == 0 {
@@ -284,9 +298,8 @@ impl CreationPlan {
             .execution
             .memory
             .reserve_as(MemoryCategory::Caches, entry_bytes)?;
-        let mut estimate = usize::try_from(options.recovery_count)
-            .ok()
-            .and_then(|n| n.checked_mul(128))
+        let recovery_plan_bytes = |count: u64| usize::try_from(count).ok()?.checked_mul(128);
+        let mut estimate = recovery_plan_bytes(options.recovery_count)
             .and_then(|n| n.checked_add(options.creator.len().checked_mul(4)?))
             .and_then(|n| n.checked_add(4096))
             .ok_or(EngineError::resource_limit("creation plan"))?;
@@ -324,7 +337,7 @@ impl CreationPlan {
                 options.execution.retained_bytes,
             ));
         }
-        let reservation = options
+        let mut reservation = options
             .execution
             .memory
             .reserve_as(MemoryCategory::Caches, estimate)?;
@@ -375,7 +388,7 @@ impl CreationPlan {
         let pool = pool.filter(|_| !ahead_buffers.is_empty());
         // Taken after the planning buffers, so keeping the sources never
         // narrows the hash pass.
-        let resident = match usize::try_from(source_bytes).ok().filter(|&bytes| {
+        let mut resident = match usize::try_from(source_bytes).ok().filter(|&bytes| {
             bytes != 0
                 && estimate
                     .checked_add(bytes)
@@ -598,6 +611,36 @@ impl CreationPlan {
                 .checked_add(1)
                 .ok_or(EngineError::InvalidState("creation cohort overflow"))?,
         };
+        if let Some(percent) = recovery_percent {
+            options.recovery_count = (blocks.len() as u64)
+                .checked_mul(u64::from(percent))
+                .and_then(|n| n.div_ceil(100).div_ceil(cohorts).checked_mul(cohorts))
+                .ok_or(EngineError::resource_limit("recovery percentage overflow"))?;
+            let extra = recovery_plan_bytes(options.recovery_count)
+                .ok_or(EngineError::resource_limit("creation plan"))?;
+            let retained = estimate
+                .checked_add(extra)
+                .ok_or(EngineError::resource_limit("creation plan"))?;
+            if retained > options.execution.retained_bytes {
+                return Err(EngineError::budget_limit(
+                    "retained creation plan",
+                    retained,
+                    options.execution.retained_bytes,
+                    options.execution.retained_bytes,
+                ));
+            }
+            // Release temporary scan allocations before admitting the recovery
+            // metadata. Cached sources are optional when the final count grows.
+            drop((pool, ahead_buffers, _ahead_memory, buffer, _scratch));
+            if resident.as_ref().is_some_and(|r| {
+                r.bytes() > options.execution.retained_bytes - retained
+                    || extra > options.execution.memory.available()
+            }) {
+                kept.clear();
+                drop(resident.take());
+            }
+            reservation.grow_by(extra)?;
+        }
         let last = options
             .first_recovery
             .checked_add(options.recovery_count)

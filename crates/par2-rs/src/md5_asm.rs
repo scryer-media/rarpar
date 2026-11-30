@@ -130,7 +130,7 @@ impl Md5 {
         tail[len - 8..len].copy_from_slice(&bits.to_le_bytes());
         blocks(&mut self.state, &tail[..len]);
         let mut out = [0u8; 16];
-        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+        for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
             chunk.copy_from_slice(&word.to_le_bytes());
         }
         out

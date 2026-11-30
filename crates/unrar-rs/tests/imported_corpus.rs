@@ -78,7 +78,7 @@ enum FsSnapshotEntry {
 }
 
 fn oracle_required() -> bool {
-    std::env::var("WEAVER_REQUIRE_UNRAR_ORACLE").is_ok_and(|value| value == "1" || value == "true")
+    std::env::var("RARPAR_REQUIRE_UNRAR_ORACLE").is_ok_and(|value| value == "1" || value == "true")
 }
 
 fn fixture_root() -> PathBuf {
@@ -1242,7 +1242,7 @@ fn imported_bare_listing_matches_unrar_when_available() {
     let Ok(unrar_bin) = std::env::var("UNRAR_BIN") else {
         if oracle_required() {
             panic!(
-                "WEAVER_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing for imported fixture bare-list oracle"
+                "RARPAR_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing for imported fixture bare-list oracle"
             );
         }
         eprintln!(
@@ -1316,7 +1316,7 @@ fn imported_technical_listing_types_match_unrar_when_available() {
     let Ok(unrar_bin) = std::env::var("UNRAR_BIN") else {
         if oracle_required() {
             panic!(
-                "WEAVER_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing for imported fixture technical-list oracle"
+                "RARPAR_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing for imported fixture technical-list oracle"
             );
         }
         eprintln!(
@@ -1423,7 +1423,7 @@ fn imported_filesystem_outputs_match_unrar_when_available() {
     let Ok(unrar_bin) = std::env::var("UNRAR_BIN") else {
         if oracle_required() {
             panic!(
-                "WEAVER_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing for imported fixture filesystem oracle"
+                "RARPAR_REQUIRE_UNRAR_ORACLE is set but UNRAR_BIN is missing for imported fixture filesystem oracle"
             );
         }
         eprintln!(

@@ -370,6 +370,7 @@ fn restore_recovery_volumes(set: &RarSet) -> Result<RarSet, CompatFailure> {
             max_files: 20_000,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         },
     )
@@ -517,7 +518,7 @@ fn set_needs_scratch_tree(archive: &unrar_rs::RarArchive) -> bool {
     archive
         .indexed_member_infos()
         .iter()
-        .any(|member| member.info.is_symlink || member.info.is_hardlink || member.info.is_file_copy)
+        .any(|member| crate::rar::needs_scratch_tree(&member.info))
 }
 
 /// Test everything whose volumes are present by decoding each file into a
@@ -687,6 +688,7 @@ fn resolve_sets(specs: &[PathBuf]) -> Result<Vec<RarSet>, CompatFailure> {
         max_files: 20_000,
         par3_memory_mib: 256,
         par3_workers: None,
+        defer_recovery: false,
         par3_max_lost_blocks: 4096,
     };
     for path in paths {

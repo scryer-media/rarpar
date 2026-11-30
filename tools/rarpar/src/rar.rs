@@ -273,18 +273,32 @@ pub fn open_set_with_password(
     Ok(archive)
 }
 
+pub(crate) fn needs_scratch_tree(member: &unrar_rs::MemberInfo) -> bool {
+    member.is_symlink || member.is_hardlink || member.is_file_copy
+}
+
 pub fn test_set(set: &RarSet, passwords: &mut PasswordResolver) -> Result<RarOutcome, RarparError> {
     let started = std::time::Instant::now();
     with_password_retry(set, passwords, |mut archive| {
-        let tempdir = tempfile::tempdir()?;
-        let members = archive.metadata().members;
-        for (index, member) in members.iter().enumerate() {
-            let out_path = tempdir.path().join(&member.name);
-            if member.is_directory {
-                std::fs::create_dir_all(&out_path)?;
-                continue;
+        let members = archive.indexed_member_infos();
+        let scratch = members
+            .iter()
+            .any(|m| needs_scratch_tree(&m.info))
+            .then(tempfile::tempdir)
+            .transpose()?;
+        for member in members {
+            if let Some(scratch) = &scratch {
+                let out = scratch.path().join(&member.info.name);
+                if member.info.is_directory {
+                    std::fs::create_dir_all(out)?;
+                } else {
+                    archive.by_index(member.index)?.unpack_to(&out)?;
+                }
+            } else if !member.info.is_directory {
+                archive
+                    .by_index(member.index)?
+                    .copy_to(&mut std::io::sink())?;
             }
-            archive.by_index(index)?.unpack_to(&out_path)?;
         }
         Ok(())
     })?;

@@ -368,7 +368,7 @@ pub(crate) fn collect_sources(
     // is the single-threaded-wasm path (no worker pool, matching the crate's
     // other guards; `wasm32-wasip1-threads` probes `true` and hashes in
     // parallel like native)
-    // and the WEAVER_PAR2_CREATE_THREADS=1 pre-banding escape hatch.
+    // and the RARPAR_PAR2_CREATE_THREADS=1 pre-banding escape hatch.
     let width = concurrent_hash_reads(active_inputs.len());
     let scanned: Vec<(CreationSource, SourceFingerprint)> =
         if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
@@ -512,7 +512,10 @@ pub(crate) struct DiskSourceProvider<'a> {
     hash_first_band: bool,
     /// What that sweep produced, once it has run.
     content_hashes: Option<FusedSourceHashes>,
+    observer: Option<&'a dyn super::CreateByteObserver>,
 }
+
+type FileBand<'a> = (usize, &'a mut [u8], &'a mut [usize]);
 
 impl<'a> DiskSourceProvider<'a> {
     /// Opens every source for the encoder. Each is checked through the
@@ -559,6 +562,7 @@ impl<'a> DiskSourceProvider<'a> {
             cancellation,
             hash_first_band: false,
             content_hashes: None,
+            observer: None,
         })
     }
 
@@ -572,8 +576,12 @@ impl<'a> DiskSourceProvider<'a> {
     /// first read also feeds the transform's first band. The
     /// sweep keeps the hashing fallback's own per-task staging (see
     /// [`create_hash_window_bytes`]) and its per-file parallel split.
-    pub(crate) fn hash_during_first_band(&mut self) {
+    pub(crate) fn hash_during_first_band(
+        &mut self,
+        observer: Option<&'a dyn super::CreateByteObserver>,
+    ) {
         self.hash_first_band = true;
+        self.observer = observer;
     }
 
     /// The content hashes the first-band sweep produced, when it ran.
@@ -581,23 +589,16 @@ impl<'a> DiskSourceProvider<'a> {
         self.content_hashes.take()
     }
 
-    fn sweep_first_band(
-        &mut self,
-        arena: &mut [u8],
-        band_lens: &mut [usize],
+    fn file_bands<'b>(
+        &self,
+        arena: &'b mut [u8],
+        band_lens: &'b mut [usize],
         band: usize,
-        band_len: usize,
-    ) -> Result<()> {
-        #[cfg(test)]
-        test_probe::record_sweep();
-        let sources = self.sources;
-        let files = &self.files;
-        let cancellation = self.cancellation;
-        let block_size = self.slice_size;
-        let mut tasks = Vec::with_capacity(sources.len());
+    ) -> Result<Vec<FileBand<'b>>> {
+        let mut tasks = Vec::with_capacity(self.sources.len());
         let mut arena_rest = arena;
         let mut lens_rest = band_lens;
-        for (file_index, source) in sources.iter().enumerate() {
+        for (file_index, source) in self.sources.iter().enumerate() {
             let count = source.slice_checksums.len();
             let slot_bytes = count
                 .checked_mul(band)
@@ -611,6 +612,25 @@ impl<'a> DiskSourceProvider<'a> {
             lens_rest = rest;
             tasks.push((file_index, slots, lens));
         }
+        Ok(tasks)
+    }
+
+    fn sweep_first_band(
+        &mut self,
+        arena: &mut [u8],
+        band_lens: &mut [usize],
+        band: usize,
+        band_len: usize,
+    ) -> Result<()> {
+        #[cfg(test)]
+        test_probe::record_sweep();
+        let sources = self.sources;
+        let files = &self.files;
+        let slice_starts = &self.slice_starts;
+        let observer = self.observer;
+        let cancellation = self.cancellation;
+        let block_size = self.slice_size;
+        let tasks = self.file_bands(arena, band_lens, band)?;
         let sweep_one = |(file_index, slots, lens): (usize, &mut [u8], &mut [usize])| {
             let source = &sources[file_index];
             let mut remaining = source.file_length;
@@ -627,11 +647,15 @@ impl<'a> DiskSourceProvider<'a> {
                 lens.len(),
                 cancellation,
                 |slice, at, bytes| {
+                    if let Some(observer) = observer {
+                        observer.source_bytes(slice_starts[file_index] + slice, at, bytes)?;
+                    }
                     if at < band_len {
                         let take = bytes.len().min(band_len - at);
                         let start = slice * band + at;
                         slots[start..start + take].copy_from_slice(&bytes[..take]);
                     }
+                    Ok(())
                 },
             )?;
             for (slot, &len) in slots.chunks_mut(band).zip(lens.iter()) {
@@ -677,6 +701,37 @@ impl<'a> DiskSourceProvider<'a> {
             }
         }
         Ok(())
+    }
+
+    fn read_chunk_at(
+        &self,
+        source_index: usize,
+        offset: usize,
+        destination: &mut [u8],
+    ) -> Result<usize> {
+        if self.cancellation.is_cancelled() {
+            return Err(Par2Error::Cancelled);
+        }
+        let (file_index, local_index) = self.source_location(source_index)?;
+        let slice_len = self.source_slice_len(source_index)?;
+        let start = offset.min(slice_len);
+        let take = destination.len().min(slice_len.saturating_sub(start));
+        if take == 0 {
+            return Ok(0);
+        }
+        let slice_offset = (local_index as u64)
+            .checked_mul(self.slice_size as u64)
+            .and_then(|value| value.checked_add(start as u64))
+            .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+                reason: "source read offset overflows".to_string(),
+            })?;
+        read_exact_at_or_changed(
+            &self.files[file_index],
+            &mut destination[..take],
+            slice_offset,
+            &self.sources[file_index].path,
+        )?;
+        Ok(take)
     }
 
     fn source_location(&self, source_index: usize) -> Result<(usize, usize)> {
@@ -733,29 +788,7 @@ impl ForwardSourceProvider for DiskSourceProvider<'_> {
         offset: usize,
         destination: &mut [u8],
     ) -> Result<usize> {
-        if self.cancellation.is_cancelled() {
-            return Err(Par2Error::Cancelled);
-        }
-        let (file_index, local_index) = self.source_location(source_index)?;
-        let slice_len = self.source_slice_len(source_index)?;
-        let start = offset.min(slice_len);
-        let take = destination.len().min(slice_len.saturating_sub(start));
-        if take == 0 {
-            return Ok(0);
-        }
-        let slice_offset = (local_index as u64)
-            .checked_mul(self.slice_size as u64)
-            .and_then(|value| value.checked_add(start as u64))
-            .ok_or_else(|| Par2Error::ResourceLimitExceeded {
-                reason: "source read offset overflows".to_string(),
-            })?;
-        read_exact_at_or_changed(
-            &self.files[file_index],
-            &mut destination[..take],
-            slice_offset,
-            &self.sources[file_index].path,
-        )?;
-        Ok(take)
+        self.read_chunk_at(source_index, offset, destination)
     }
 
     fn fill_band(
@@ -770,7 +803,24 @@ impl ForwardSourceProvider for DiskSourceProvider<'_> {
             if self.cancellation.is_cancelled() {
                 return Err(Par2Error::Cancelled);
             }
-            return self.sweep_first_band(arena, band_lens, band, band_len);
+            self.sweep_first_band(arena, band_lens, band, band_len)?;
+            return Ok(());
+        }
+        if cfg!(windows)
+            && reedsolomon_rs::threading::parallel_enabled()
+            && concurrent_hash_reads(self.sources.len()) > 1
+        {
+            let tasks = self.file_bands(arena, band_lens, band)?;
+            let width = concurrent_hash_reads(tasks.len());
+            let reads = map_bounded(tasks, width, |(file_index, slots, lens)| {
+                let first = self.slice_starts[file_index];
+                for (i, (slot, len)) in slots.chunks_exact_mut(band).zip(lens).enumerate() {
+                    *len = self.read_chunk_at(first + i, offset, &mut slot[..band_len])?;
+                    slot[*len..].fill(0);
+                }
+                Ok(())
+            });
+            return reads.into_iter().collect();
         }
         super::encode::fill_band_by_chunks(self, arena, band_lens, band, offset, band_len)
     }
@@ -1015,11 +1065,9 @@ pub(crate) struct SourceContentHashes {
 /// hashes, handing every byte range read to `on_bytes(slice, offset_in_slice,
 /// bytes)` as it goes.
 ///
-/// Two callers: [`hydrate_source_hashes`], the fallback for a feed that cannot
-/// serve the hashes at all (a non-CPU backend, a pass with no recovery blocks,
-/// or a dense stripe schedule that visits a file's bytes out of file order),
-/// and the first pass of a transform, where [`DiskSourceProvider`] uses
-/// `on_bytes` to fill the pass's band from this same read.
+/// A separate source scan uses this when the encoder cannot supply hashes in
+/// file order. The transform also uses it to fill its first band from the
+/// same read through `on_bytes`.
 fn hash_source_contents(
     file: &File,
     input: &Path,
@@ -1027,7 +1075,7 @@ fn hash_source_contents(
     block_size: u64,
     slice_count: usize,
     cancellation: &CancellationToken,
-    mut on_bytes: impl FnMut(usize, usize, &[u8]),
+    mut on_bytes: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<SourceContentHashes> {
     let block_size_usize =
         usize::try_from(block_size).map_err(|_| Par2Error::ResourceLimitExceeded {
@@ -1105,7 +1153,7 @@ fn hash_source_contents(
                     absorb_file_stream(&mut full_hash, &mut first_hash, &mut first_bytes, slice);
                     crcs[lane] = checksum::crc32_padded(slice, block_size);
                     lens[lane] = actual_len;
-                    on_bytes(slice_index + at, 0, slice);
+                    on_bytes(slice_index + at, 0, slice)?;
                 }
 
                 let inputs = (0..batch_slices)
@@ -1145,9 +1193,9 @@ fn hash_source_contents(
                 let take = (actual_len - done).min(buffer.len());
                 read_exact_at_or_changed(file, &mut buffer[..take], file_offset, input)?;
                 let chunk = &buffer[..take];
-                slice_hash.update(chunk);
-                absorb_file_stream(&mut full_hash, &mut first_hash, &mut first_bytes, chunk);
-                on_bytes(slice_index, done, chunk);
+                slice_hash.update_with_file_hash(&mut full_hash, chunk);
+                absorb_prefix(&mut first_hash, &mut first_bytes, chunk);
+                on_bytes(slice_index, done, chunk)?;
                 done += take;
                 file_offset += take as u64;
             }
@@ -1252,6 +1300,41 @@ fn map_bounded<T: Send, R: Send>(
         .collect()
 }
 
+pub(super) fn hash_identified_source(
+    source: &CreationSource,
+    identities: &SourceIdentities,
+    block_size: u64,
+    cancellation: &CancellationToken,
+    observer: Option<(&dyn super::CreateByteObserver, usize)>,
+) -> Result<SourceContentHashes> {
+    if cancellation.is_cancelled() {
+        return Err(Par2Error::Cancelled);
+    }
+    let file = File::open(&source.path).map_err(Par2Error::Io)?;
+    let metadata = file.metadata().map_err(Par2Error::Io)?;
+    identities.check(source, &metadata)?;
+    let hashes = hash_source_contents(
+        &file,
+        &source.path,
+        source.file_length,
+        block_size,
+        source.slice_checksums.len(),
+        cancellation,
+        |slice, offset, bytes| {
+            if let Some((observer, first)) = observer {
+                observer.source_bytes(first + slice, offset, bytes)?;
+            }
+            Ok(())
+        },
+    )?;
+    if hashes.hash_16k != source.hash_16k {
+        return Err(Par2Error::CreationSourceChanged {
+            path: source.path.display().to_string(),
+        });
+    }
+    Ok(hashes)
+}
+
 /// Reads every source for its content hashes, checking each through the
 /// handle just opened against the identity scan's fingerprint.
 pub(crate) fn hydrate_source_hashes(
@@ -1259,30 +1342,18 @@ pub(crate) fn hydrate_source_hashes(
     identities: &SourceIdentities,
     block_size: u64,
     cancellation: &CancellationToken,
+    observer: Option<&dyn super::CreateByteObserver>,
 ) -> Result<()> {
     #[cfg(test)]
     test_probe::record_hydrate();
-    let hash_one = |source: &mut CreationSource| -> Result<()> {
-        if cancellation.is_cancelled() {
-            return Err(Par2Error::Cancelled);
-        }
-        let file = File::open(&source.path).map_err(Par2Error::Io)?;
-        let metadata = file.metadata().map_err(Par2Error::Io)?;
-        identities.check(source, &metadata)?;
-        let hashes = hash_source_contents(
-            &file,
-            &source.path,
-            source.file_length,
+    let hash_one = |(source, first): (&mut CreationSource, usize)| -> Result<()> {
+        let hashes = hash_identified_source(
+            source,
+            identities,
             block_size,
-            source.slice_checksums.len(),
             cancellation,
-            |_, _, _| {},
+            observer.map(|observer| (observer, first)),
         )?;
-        if hashes.hash_16k != source.hash_16k {
-            return Err(Par2Error::CreationSourceChanged {
-                path: source.path.display().to_string(),
-            });
-        }
         source.hash_full = hashes.hash_full;
         source.slice_checksums = hashes.slice_checksums;
         Ok(())
@@ -1290,13 +1361,18 @@ pub(crate) fn hydrate_source_hashes(
     // Same split, and the same first-error-by-input-order rule, as the
     // identity scan above.
     let width = concurrent_hash_reads(sources.len());
+    let tasks = sources.iter_mut().scan(0, |first, source| {
+        let start = *first;
+        *first += source.slice_checksums.len();
+        Some((source, start))
+    });
     if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
-        map_bounded(sources.iter_mut().collect(), width, hash_one)
+        map_bounded(tasks.collect(), width, hash_one)
             .into_iter()
             .collect::<Result<Vec<()>>>()?;
     } else {
-        for source in sources.iter_mut() {
-            hash_one(source)?;
+        for task in tasks {
+            hash_one(task)?;
         }
     }
     Ok(())
@@ -1400,6 +1476,15 @@ pub(crate) struct FusedSourceHashes {
     slice_checksums: Vec<Vec<SliceChecksum>>,
 }
 
+impl From<SourceContentHashes> for FusedSourceHashes {
+    fn from(source: SourceContentHashes) -> Self {
+        Self {
+            hash_full: vec![source.hash_full],
+            slice_checksums: vec![source.slice_checksums],
+        }
+    }
+}
+
 impl FusedSourceHashes {
     /// Move the hashes onto the sources they were computed from.
     pub(crate) fn apply(self, sources: &mut [CreationSource]) -> Result<()> {
@@ -1437,18 +1522,30 @@ impl FusedSourceHashes {
 /// built on, so a source that changed between planning and creation is
 /// rejected instead of silently written into a packet.
 pub(crate) struct FusedSourceHasher<'a> {
+    files: FileStreamHasher<'a>,
+    slices: InputSliceHasher<'a>,
+}
+
+struct FileStreamHasher<'a> {
     sources: &'a [CreationSource],
     /// Exclusive end of each file's slice range in encoder source order.
     slice_ends: Vec<usize>,
-    block_size: u64,
     next_source_index: usize,
     file_index: usize,
     full_hash: FileHashState,
     first_hash: Md5State,
     first_bytes: u64,
     hash_full: Vec<[u8; 16]>,
+}
+
+struct InputSliceHasher<'a> {
+    sources: &'a [CreationSource],
+    block_size: u64,
+    file_index: usize,
+    next_source_index: usize,
     slice_checksums: Vec<Vec<SliceChecksum>>,
     digests: Vec<[u8; 16]>,
+    observer: Option<&'a dyn super::CreateByteObserver>,
 }
 
 impl<'a> FusedSourceHasher<'a> {
@@ -1469,23 +1566,62 @@ impl<'a> FusedSourceHasher<'a> {
             slice_ends.push(end);
         }
         Ok(Self {
-            sources,
-            slice_ends,
-            block_size,
-            next_source_index: 0,
-            file_index: 0,
-            full_hash: FileHashState::new(),
-            first_hash: Md5State::new(),
-            first_bytes: 0,
-            hash_full: Vec::with_capacity(sources.len()),
-            slice_checksums: sources
-                .iter()
-                .map(|source| Vec::with_capacity(source.slice_checksums.len()))
-                .collect(),
-            digests: Vec::new(),
+            files: FileStreamHasher {
+                sources,
+                slice_ends,
+                next_source_index: 0,
+                file_index: 0,
+                full_hash: FileHashState::new(),
+                first_hash: Md5State::new(),
+                first_bytes: 0,
+                hash_full: Vec::with_capacity(sources.len()),
+            },
+            slices: InputSliceHasher {
+                sources,
+                block_size,
+                file_index: 0,
+                next_source_index: 0,
+                slice_checksums: sources
+                    .iter()
+                    .map(|source| Vec::with_capacity(source.slice_checksums.len()))
+                    .collect(),
+                digests: Vec::new(),
+                observer: None,
+            },
         })
     }
 
+    pub(super) fn observe_bytes(&mut self, observer: Option<&'a dyn super::CreateByteObserver>) {
+        self.slices.observer = observer;
+    }
+
+    /// Each half consumes the same ordered feed and owns its digest state.
+    pub(super) fn split(
+        &mut self,
+    ) -> (
+        &mut dyn ForwardSourceObserver,
+        &mut dyn ForwardSourceObserver,
+    ) {
+        (&mut self.files, &mut self.slices)
+    }
+
+    pub(crate) fn finish(mut self) -> Result<FusedSourceHashes> {
+        while self.files.file_index < self.files.sources.len() {
+            self.files.finish_file()?;
+        }
+        if self.files.next_source_index != self.files.slice_ends.last().copied().unwrap_or(0) {
+            return Err(Par2Error::InvalidCreationOptions {
+                reason: "fused source hashing did not see every source slice".to_string(),
+            });
+        }
+        Ok(FusedSourceHashes {
+            hash_full: self.files.hash_full,
+            slice_checksums: self.slices.slice_checksums,
+        })
+    }
+}
+
+impl FileStreamHasher<'_> {
     fn finish_file(&mut self) -> Result<()> {
         let source =
             self.sources
@@ -1510,42 +1646,22 @@ impl<'a> FusedSourceHasher<'a> {
         self.file_index += 1;
         Ok(())
     }
-
-    /// Finalize every file and hand back the hashes.
-    pub(crate) fn finish(mut self) -> Result<FusedSourceHashes> {
-        while self.file_index < self.sources.len() {
-            self.finish_file()?;
-        }
-        if self.next_source_index != self.slice_ends.last().copied().unwrap_or(0) {
-            return Err(Par2Error::InvalidCreationOptions {
-                reason: "fused source hashing did not see every source slice".to_string(),
-            });
-        }
-        Ok(FusedSourceHashes {
-            hash_full: self.hash_full,
-            slice_checksums: self.slice_checksums,
-        })
-    }
 }
 
 impl ForwardSourceObserver for FusedSourceHasher<'_> {
+    fn observe_slices(&mut self, first: usize, slices: &[&[u8]]) -> Result<()> {
+        self.files.observe_slices(first, slices)?;
+        self.slices.observe_slices(first, slices)
+    }
+}
+
+impl ForwardSourceObserver for FileStreamHasher<'_> {
     fn observe_slices(&mut self, first_source_index: usize, slices: &[&[u8]]) -> Result<()> {
         if first_source_index != self.next_source_index {
             return Err(Par2Error::InvalidCreationOptions {
                 reason: "fused source hashing needs the feed in source order".to_string(),
             });
         }
-        if slices.len() > self.digests.len() {
-            self.digests.resize(slices.len(), [0u8; 16]);
-        }
-        // The whole run is one multi-buffer pass: consecutive slices are
-        // independent, zero-padded messages, which is exactly what the kernel
-        // lanes. The whole-file stream below cannot be laned and stays serial.
-        md5_simd::md5_multi_into(
-            slices,
-            Some(self.block_size),
-            &mut self.digests[..slices.len()],
-        );
         for (offset, bytes) in slices.iter().enumerate() {
             let index = first_source_index + offset;
             while self
@@ -1566,24 +1682,50 @@ impl ForwardSourceObserver for FusedSourceHasher<'_> {
                 &mut self.first_bytes,
                 bytes,
             );
-            let crc32 = checksum::crc32_padded(bytes, self.block_size);
-            self.slice_checksums[self.file_index].push(SliceChecksum {
-                crc32,
-                md5: self.digests[offset],
-            });
         }
         self.next_source_index = first_source_index + slices.len();
         Ok(())
     }
 }
 
-/// Feed one contiguous, in-file-order run of source bytes to the two
-/// whole-file digests.
-///
-/// Both are single serial MD5 streams over the entire file, so neither can be
-/// laned: multi-buffer widens a batch of independent messages, not one message.
-/// They stay scalar (the `md5_asm` backend when built with `crypto-native`) while
-/// the per-slice digests beside them go through the SIMD kernel.
+impl ForwardSourceObserver for InputSliceHasher<'_> {
+    fn observe_slices(&mut self, first: usize, slices: &[&[u8]]) -> Result<()> {
+        if first != self.next_source_index {
+            return Err(Par2Error::InvalidCreationOptions {
+                reason: "slice hashing needs the feed in source order".to_string(),
+            });
+        }
+        self.digests.resize(slices.len(), [0; 16]);
+        md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        if let Some(observer) = self.observer {
+            for (index, bytes) in slices.iter().enumerate() {
+                observer.source_bytes(first + index, 0, bytes)?;
+            }
+        }
+        for (bytes, &md5) in slices.iter().zip(&self.digests) {
+            while let Some(source) = self.sources.get(self.file_index) {
+                if self.slice_checksums[self.file_index].len() < source.slice_checksums.len() {
+                    break;
+                }
+                self.file_index += 1;
+            }
+            let output = self
+                .slice_checksums
+                .get_mut(self.file_index)
+                .ok_or_else(|| Par2Error::InvalidCreationOptions {
+                    reason: "slice hashing ran past the recovery set".to_string(),
+                })?;
+            output.push(SliceChecksum {
+                md5,
+                crc32: checksum::crc32_padded(bytes, self.block_size),
+            });
+        }
+        self.next_source_index += slices.len();
+        Ok(())
+    }
+}
+
+/// Advance the serial whole-file MD5 and the MD5 of the first 16 KiB.
 fn absorb_file_stream(
     full_hash: &mut FileHashState,
     first_hash: &mut Md5State,
@@ -1591,6 +1733,10 @@ fn absorb_file_stream(
     chunk: &[u8],
 ) {
     full_hash.update(chunk);
+    absorb_prefix(first_hash, first_bytes, chunk);
+}
+
+fn absorb_prefix(first_hash: &mut Md5State, first_bytes: &mut u64, chunk: &[u8]) {
     if *first_bytes < FIRST_HASH_BYTES {
         let take = (FIRST_HASH_BYTES - *first_bytes).min(chunk.len() as u64) as usize;
         first_hash.update(&chunk[..take]);
@@ -1720,6 +1866,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn independent_hash_feeds_keep_partial_slices_with_their_files() {
+        let a = b"123456789";
+        let b = b"second";
+        let sources = [planned_source("a", 9, 8, a), planned_source("b", 6, 8, b)];
+        let mut hasher = FusedSourceHasher::new(&sources, 8).unwrap();
+        let (files, slices) = hasher.split();
+        assert!(slices.observe_slices(1, &[b]).is_err());
+        slices.observe_slices(0, &[&a[..8], &a[8..], b]).unwrap();
+        files.observe_slices(0, &[&a[..8]]).unwrap();
+        files.observe_slices(1, &[&a[8..], b]).unwrap();
+        let hashes = hasher.finish().unwrap();
+        assert_eq!(hashes.hash_full, [checksum::md5(a), checksum::md5(b)]);
+        for (checksums, payload) in hashes.slice_checksums.iter().zip([&a[..], &b[..]]) {
+            assert_eq!(checksums.len(), payload.len().div_ceil(8));
+            for (slice, sum) in payload.chunks(8).zip(checksums) {
+                let mut padded = [0; 8];
+                padded[..slice.len()].copy_from_slice(slice);
+                assert_eq!(sum.md5, checksum::md5(&padded));
+                assert_eq!(sum.crc32, checksum::crc32_padded(slice, 8));
+            }
+        }
+    }
+
     /// A source swapped after the identity scan for another file of the same
     /// length, and even the same bytes, is refused by both reopens: the
     /// provider that feeds the encoder and the hydrate read. The handle's own
@@ -1747,7 +1917,7 @@ mod tests {
 
         // Unswapped, both reopens accept the source.
         assert!(DiskSourceProvider::open(&sources, &identities, 16, &cancellation).is_ok());
-        hydrate_source_hashes(&mut sources.clone(), &identities, 16, &cancellation).unwrap();
+        hydrate_source_hashes(&mut sources.clone(), &identities, 16, &cancellation, None).unwrap();
 
         let swapped = dir.path().join("swap.bin");
         fs::write(&swapped, &payload).unwrap();
@@ -1758,7 +1928,7 @@ mod tests {
             Err(Par2Error::CreationSourceChanged { .. })
         ));
         assert!(matches!(
-            hydrate_source_hashes(&mut sources, &identities, 16, &cancellation),
+            hydrate_source_hashes(&mut sources, &identities, 16, &cancellation, None),
             Err(Par2Error::CreationSourceChanged { .. })
         ));
     }

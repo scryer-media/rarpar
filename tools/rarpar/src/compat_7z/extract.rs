@@ -749,7 +749,11 @@ fn apply_metadata(file: &File, item: &Item) -> Result<(), MetadataError> {
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
-        if let Err(error) = filetime::set_file_handle_times(file, Some(time), Some(time)) {
+        if let Err(error) = file.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(time.into())
+                .set_modified(time.into()),
+        ) {
             first = Some((CANNOT_SET_TIME, error));
         }
     }
@@ -831,7 +835,11 @@ fn set_metadata(path: &Path, item: &Item) -> Result<(), MetadataError> {
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
-        if let Err(error) = filetime::set_file_handle_times(&file, Some(time), Some(time)) {
+        if let Err(error) = file.set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(time.into())
+                .set_modified(time.into()),
+        ) {
             first = Some((CANNOT_SET_TIME, error));
         }
     }
@@ -858,7 +866,12 @@ fn set_metadata(path: &Path, item: &Item) -> Result<(), MetadataError> {
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
-        if let Err(error) = filetime::set_symlink_file_times(path, time, time) {
+        if let Err(error) = std::fs::set_times_nofollow(
+            path,
+            std::fs::FileTimes::new()
+                .set_accessed(time.into())
+                .set_modified(time.into()),
+        ) {
             first = Some((CANNOT_SET_TIME, error));
         }
     }
@@ -1445,6 +1458,60 @@ pub(super) fn selection(files: &[ArchiveEntry], censor: &Censor) -> Vec<bool> {
         .collect()
 }
 
+/// Test a full selection using the decoder's parallel folder scheduler. Publish
+/// counts only after success. On a decode failure the normal member walk emits
+/// the same per-file errors and continues with later blocks.
+fn parallel_test(
+    opened: &Opened,
+    setup: &Setup,
+    session: &Session,
+    stats: &mut Stats,
+    selected: &[bool],
+) -> bool {
+    if !setup.test
+        || setup.threads < 2
+        || opened.archive.blocks.len() < 2
+        || session.log_level > 0
+        || stats.hash.is_some()
+        || !selected.iter().all(|&s| s)
+        || (session.password.is_none() && opened.archive.blocks.iter().any(block_is_encrypted))
+    {
+        return false;
+    }
+    let Ok(source) = opened.reader.test_source() else {
+        return false;
+    };
+    // Limit simultaneous decoder allocations. A larger single decoder still
+    // works through the ordinary serial path.
+    let limits = sevenz_turbo::ArchiveLimits {
+        memory_limit_bytes: 256 << 20,
+        ..Default::default()
+    };
+    let source = std::sync::Arc::new(source);
+    let Ok(mut reader) = ArchiveReader::from_archive_with_limits(
+        opened.archive.clone(),
+        sevenz_turbo::ReadAtCursor::new(source.clone()),
+        Password::from(session.password.as_deref().unwrap_or("")),
+        limits,
+    ) else {
+        return false;
+    };
+    reader.set_positional_source(source);
+    reader.set_thread_count(setup.threads);
+    if reader.for_each_entries_unordered(|_| Ok(true)).is_err() {
+        return false;
+    }
+    for entry in &opened.archive.files {
+        if entry.is_directory {
+            stats.folders += 1;
+        } else {
+            stats.files += 1;
+            stats.size += entry.size;
+        }
+    }
+    true
+}
+
 /// Extract (or test) the selected items of an opened archive.
 pub(super) fn extract(
     session: &mut Session,
@@ -1453,6 +1520,12 @@ pub(super) fn extract(
     opened: Opened,
     selected: Vec<bool>,
 ) -> Ending {
+    if parallel_test(&opened, setup, session, stats, &selected) {
+        return Ending::Done {
+            errors: 0,
+            written: 0,
+        };
+    }
     let Opened {
         archive, reader, ..
     } = opened;
@@ -1606,6 +1679,36 @@ pub(super) fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn extraction_restores_a_pre_unix_epoch_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("member");
+        let file = File::create(&path).unwrap();
+        // 1969-12-31 23:59:59 UTC in 7z FILETIME ticks.
+        let item = Item {
+            name: String::from("member"),
+            is_dir: false,
+            has_stream: true,
+            size: 0,
+            crc: None,
+            mtime: Some(116_444_735_990_000_000),
+            attrib: None,
+            symlink: false,
+        };
+        #[cfg(unix)]
+        apply_metadata(&file, &item).unwrap();
+        #[cfg(windows)]
+        {
+            drop(file);
+            set_metadata(&path, &item).unwrap();
+        }
+        let metadata = fs::metadata(path).unwrap();
+        let expected = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(metadata.modified().unwrap(), expected);
+        assert_eq!(metadata.accessed().unwrap(), expected);
+    }
 
     #[test]
     fn a_failed_block_checksum_fails_members_without_their_own_crc() {

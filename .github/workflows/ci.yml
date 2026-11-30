@@ -16,7 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: 1.97.1
+  RUST_TOOLCHAIN: 1.100.1
   WASM_CACHE_VERSION: v2
   # Pinned: the wasm harness lanes are only comparable with each other if they
   # all executed on the same runtime. Bump deliberately, not incidentally.
@@ -896,10 +896,10 @@ jobs:
 
           {
             echo "UNRAR_BIN=$unrar_bin"
-            # WEAVER_REQUIRE_UNRAR_ORACLE must be set wherever UNRAR_BIN is, so
+            # RARPAR_REQUIRE_UNRAR_ORACLE must be set wherever UNRAR_BIN is, so
             # that a missing binary fails the job instead of silently skipping
             # every oracle comparison.
-            echo "WEAVER_REQUIRE_UNRAR_ORACLE=1"
+            echo "RARPAR_REQUIRE_UNRAR_ORACLE=1"
           } >> "$GITHUB_ENV"
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
@@ -2745,6 +2745,8 @@ jobs:
       FEATURES: ${{ matrix.features }}
       FILTER: ${{ matrix.sanitizer == 'thread' && matrix.thread || matrix.address }}
       TARGET: ${{ matrix.target }}
+      # The November ARM64 sanitizer runtimes crash during test discovery.
+      SANITIZER_TOOLCHAIN: ${{ matrix.platform == 'linux-aarch64' && 'nightly-2026-10-01' || 'nightly-2026-11-23' }}
       RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
       TSAN_OPTIONS: halt_on_error=1
@@ -2764,7 +2766,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         if: steps.gate.outputs.run == 'true'
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: ${{ env.SANITIZER_TOOLCHAIN }}
           components: rust-src
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         if: steps.gate.outputs.run == 'true'
@@ -2780,20 +2782,20 @@ jobs:
         if: steps.gate.outputs.run == 'true'
         env:
           RUSTFLAGS: ""
-        run: cargo +nightly-2026-09-01 run --locked -p xtask -- test-corpus hydrate --profile unit --profile par3
+        run: cargo "+$SANITIZER_TOOLCHAIN" run --locked -p xtask -- test-corpus hydrate --profile unit --profile par3
       - name: Instrument the crate's unsafe-bearing lib tests
         if: steps.gate.outputs.run == 'true'
         run: |
           set -euo pipefail
           read -ra features <<<"$FEATURES"
           if [ "$CRATE" = par2-rs ]; then
-            cargo +nightly-2026-09-01 nextest list -Zbuild-std --target "$TARGET" \
+            cargo "+$SANITIZER_TOOLCHAIN" nextest list -Zbuild-std --target "$TARGET" \
               --locked -p "$CRATE" ${features[@]+"${features[@]}"} --lib -E "$FILTER" \
               --message-format json > "$RUNNER_TEMP/par2-md5-asan.json"
             python3 .github/scripts/ci/par2-md5-coverage.py --mode rust --strict \
               --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/par2-md5-asan.json"
           fi
-          cargo +nightly-2026-09-01 nextest run -Zbuild-std --target "$TARGET" \
+          cargo "+$SANITIZER_TOOLCHAIN" nextest run -Zbuild-std --target "$TARGET" \
             --locked --no-fail-fast -p "$CRATE" ${features[@]+"${features[@]}"} --lib -E "$FILTER"
 
   unsafe-miri-plan:
@@ -2811,7 +2813,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: nightly-2026-11-23
           components: miri, rust-src
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
@@ -2829,7 +2831,7 @@ jobs:
             # not call it anyway.
             # The exhaustive copy-matrix sweeps are left to Memcheck and ASan:
             # interpreted, each runs well past ten minutes.
-            cargo +nightly-2026-09-01 miri nextest list --locked -p unrar-rs --lib \
+            cargo +nightly-2026-11-23 miri nextest list --locked -p unrar-rs --lib \
               --no-default-features --features crypto-rust --message-format json \
               -E 'test(/^decompress::(lz::(window|block_reader)|ppm_arena)::tests::/) & !test(/copy_matrix_matches_reference/)' \
               > "$RUNNER_TEMP/miri-unrar.json"
@@ -2839,7 +2841,7 @@ jobs:
             # Only the FFT row banks: every test that reaches the rayon pool
             # stops in crossbeam-epoch's integer-to-pointer casts, which strict
             # provenance refuses, and so does matrix_tiled's own inversion.
-            cargo +nightly-2026-09-01 miri nextest list --locked -p reedsolomon-rs --lib \
+            cargo +nightly-2026-11-23 miri nextest list --locked -p reedsolomon-rs --lib \
               --message-format json \
               -E 'test(/^fft::tests::(row_banks_are_zeroed_aligned_rows|known_zero_steps_at_par3_shapes|transforms_match_direct_polynomial_evaluation_and_round_trip)$/)' \
               > "$RUNNER_TEMP/miri-reedsolomon.json"
@@ -2872,7 +2874,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: nightly-2026-11-23
           components: miri, rust-src
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
@@ -2884,7 +2886,7 @@ jobs:
           if [ "$MIRI_PACKAGE" = unrar-rs ]; then
             features=(--no-default-features --features crypto-rust)
           fi
-          cargo +nightly-2026-09-01 miri nextest run --locked -p "$MIRI_PACKAGE" --lib \
+          cargo +nightly-2026-11-23 miri nextest run --locked -p "$MIRI_PACKAGE" --lib \
             ${features[@]+"${features[@]}"} --no-fail-fast -- --exact "$MIRI_TEST"
 
   # Green iff every memory-safety job that had work succeeded. Miri may be

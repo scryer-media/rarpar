@@ -165,7 +165,7 @@ impl Report {
 }
 
 fn required() -> bool {
-    env::var("WEAVER_REQUIRE_PPMD_PERF")
+    env::var("RARPAR_REQUIRE_PPMD_PERF")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
@@ -179,7 +179,7 @@ fn configured_binary(name: &str) -> Result<Option<PathBuf>, Box<dyn Error>> {
                 Err(format!("{name} does not name a file: {}", path.display()).into())
             }
         }
-        None if required() => Err(format!("{name} is required by WEAVER_REQUIRE_PPMD_PERF").into()),
+        None if required() => Err(format!("{name} is required by RARPAR_REQUIRE_PPMD_PERF").into()),
         None => Ok(None),
     }
 }

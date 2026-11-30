@@ -710,7 +710,7 @@ impl ConvolutionPlan {
         // segment pair sum `s`, reversed so the correlation reads the
         // convolution at v = 2 * BLOCK - 2 - t.
         let mut kernel = vec![0u16; segments * CONV];
-        for (s, spectrum) in kernel.chunks_exact_mut(CONV).enumerate() {
+        for (s, spectrum) in kernel.as_chunks_mut::<CONV>().0.iter_mut().enumerate() {
             for w in 0..CONV {
                 let at = s * BLOCK + 2 * BLOCK - 1 - w;
                 let coefficient = if at < locator.len() { locator[at] } else { 0 };
@@ -1046,7 +1046,7 @@ mod tests {
     /// the differential harness in `tests/`.
     fn syndromes(values: &[u16], logs: &[u16], first_exponent: u32, rows: usize) -> Vec<u8> {
         let mut out = vec![0u8; rows * 2];
-        for (r, word) in out.chunks_exact_mut(2).enumerate() {
+        for (r, word) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let mut acc = 0u16;
             for (&x, &log) in values.iter().zip(logs) {
                 acc ^= gf::mul(x, gf::pow_from_log(log, first_exponent + r as u32));
@@ -1068,7 +1068,9 @@ mod tests {
         let mut scratch = vec![0u8; plan.scratch_bytes(2)];
         plan.solve_stripe(&mut rows, 2, &mut scratch, &|| false)
             .unwrap();
-        rows.chunks_exact(2)
+        rows.as_chunks::<2>()
+            .0
+            .iter()
             .map(|w| u16::from_le_bytes([w[0], w[1]]))
             .collect()
     }

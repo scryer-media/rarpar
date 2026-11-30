@@ -236,7 +236,9 @@ mod tests {
             .map(|c| pseudo_random(len, 101 + c as u64))
             .collect::<Vec<_>>();
         let mut matrix = pseudo_random(rows * columns * 2, 3)
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect::<Vec<_>>();
         for (index, value) in matrix.iter_mut().enumerate() {

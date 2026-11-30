@@ -581,16 +581,119 @@ fn parse_recovery_packet_from_reader(
     // fingerprint lets that revalidation skip the read while it has not.
     // When the volume's fingerprint settled, the budget holds it and the
     // authentication is recorded only if the sink keeps this packet.
+    Ok(authenticated_recovery(
+        path,
+        header,
+        payload_offset,
+        exponent,
+    ))
+}
+
+fn authenticated_recovery(
+    path: &Arc<Path>,
+    header: &PacketHeader,
+    payload_offset: u64,
+    exponent: u32,
+) -> Packet {
     let data = RecoverySliceData::file_backed_shared(
         Arc::clone(path),
         payload_offset,
-        payload_len,
+        (header.body_length() - 4) as usize,
         Some(header.packet_hash),
     );
-    Ok(Packet::RecoverySlice(RecoverySlicePacket {
-        exponent,
-        data,
-    }))
+    Packet::RecoverySlice(RecoverySlicePacket { exponent, data })
+}
+
+/// Hash neighboring recovery packets together. Only the ordinary scanner
+/// accepts boundaries, charges the budget and delivers packets to the sink.
+/// A miss (including a bad hash) follows its usual streaming/resync path.
+#[derive(Default)]
+struct RecoveryHashWindow {
+    bytes: Vec<u8>,
+    verified: std::collections::VecDeque<(u64, [u8; HEADER_SIZE], u32)>,
+    next_window: u64,
+}
+
+impl RecoveryHashWindow {
+    fn lookup(
+        &mut self,
+        reader: &mut BufReader<File>,
+        offset: u64,
+        file_len: u64,
+        header: &[u8; HEADER_SIZE],
+        budget: &PacketScanBudget,
+    ) -> Result<Option<u32>> {
+        use rayon::prelude::*;
+        const WINDOW: usize = 8 * 1024 * 1024;
+        let length = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let available = file_len - offset;
+        if offset >= self.next_window
+            && (64 * 1024..=WINDOW as u64 / 2).contains(&length)
+            && available >= 2 * length
+            && reedsolomon_rs::threading::parallel_enabled()
+            && rayon::current_num_threads() > 1
+        {
+            let size = available.min(WINDOW as u64) as usize;
+            self.bytes.resize(size, 0);
+            self.bytes[..HEADER_SIZE].copy_from_slice(header);
+            let read = read_exact_cancellable(reader, &mut self.bytes[HEADER_SIZE..], budget);
+            reader.seek(SeekFrom::Start(offset + HEADER_SIZE as u64))?;
+            self.next_window = offset + size as u64;
+            self.verified.clear();
+            // An optional read ahead can cross a short read or I/O error in a
+            // later packet. Let the scanner encounter it at its actual position.
+            if matches!(read, Err(Par2Error::Cancelled)) {
+                return Err(Par2Error::Cancelled);
+            }
+            if read.is_ok() {
+                let mut candidates = Vec::new();
+                let mut pos = 0;
+                for _ in 0..128 {
+                    let data = &self.bytes[pos..];
+                    let Ok(h) = PacketHeader::parse(data, offset + pos as u64) else {
+                        break;
+                    };
+                    let Some(packet) = usize::try_from(h.length).ok().and_then(|n| data.get(..n))
+                    else {
+                        break;
+                    };
+                    if h.packet_type == PacketType::RecoverySlice && h.body_length() > 4 {
+                        candidates.push((offset + pos as u64, packet));
+                    }
+                    pos += packet.len();
+                }
+                self.verified = candidates
+                    .into_par_iter()
+                    .filter_map(|(at, packet)| {
+                        let digest = crate::checksum::md5(&packet[32..]);
+                        (digest == packet[16..32]).then(|| {
+                            (
+                                at,
+                                packet[..HEADER_SIZE].try_into().unwrap(),
+                                u32::from_le_bytes(packet[64..68].try_into().unwrap()),
+                            )
+                        })
+                    })
+                    .collect();
+                // At most half a window overlaps the next speculative read,
+                // even if a corrupt header leads the lookahead off course.
+                self.next_window = offset + pos.max(size.div_ceil(2)) as u64;
+            }
+        }
+        while self.verified.front().is_some_and(|(at, _, _)| *at < offset) {
+            self.verified.pop_front();
+        }
+        if self
+            .verified
+            .front()
+            .is_some_and(|(at, bytes, _)| *at == offset && bytes == header)
+        {
+            let (_, _, exponent) = self.verified.pop_front().unwrap();
+            reader.seek(SeekFrom::Start(offset + length))?;
+            return Ok(Some(exponent));
+        }
+        Ok(None)
+    }
 }
 
 /// How long a volume's mtime must have stood still before a scan may vouch
@@ -640,7 +743,7 @@ pub fn scan_packets_from_path_with_set_ids_limited(
     limits: PacketScanLimits,
 ) -> Result<Vec<ScannedPacket>> {
     let budget = PacketScanBudget::new(limits);
-    collect_packets_from_path(path, &budget)
+    collect_packets_from_path(path, &budget, true)
 }
 
 pub(crate) fn scan_packets_from_path_with_set_ids_cancellable(
@@ -649,20 +752,34 @@ pub(crate) fn scan_packets_from_path_with_set_ids_cancellable(
     cancellation: &CancellationToken,
 ) -> Result<Vec<ScannedPacket>> {
     let budget = PacketScanBudget::with_cancellation(limits, Some(cancellation.clone()));
-    collect_packets_from_path(path, &budget)
+    collect_packets_from_path(path, &budget, true)
 }
 
-fn collect_packets_from_path(path: &Path, budget: &PacketScanBudget) -> Result<Vec<ScannedPacket>> {
+/// Read authenticated metadata packets for discovery without reading recovery payloads.
+pub fn scan_metadata_from_path(path: &Path) -> Result<Vec<ScannedPacket>> {
+    collect_packets_from_path(
+        path,
+        &PacketScanBudget::new(PacketScanLimits::default()),
+        false,
+    )
+}
+
+fn collect_packets_from_path(
+    path: &Path,
+    budget: &PacketScanBudget,
+    authenticate_recovery: bool,
+) -> Result<Vec<ScannedPacket>> {
     let mut sink = CollectingSink::new(budget);
-    scan_packets_from_path_bounded(path, budget, &mut sink)?;
+    scan_path_packets(path, budget, &mut sink, authenticate_recovery)?;
     Ok(sink.packets)
 }
 
 /// Stream the packets of an on-disk PAR2 file into `sink` under `budget`.
 ///
-/// The scanner holds one packet at a time. Recovery payloads are authenticated
-/// with a fixed-size streaming buffer, then recorded as file-backed spans into
-/// `path`. All of them share a single interned `Arc<Path>` so a file holding tens of
+/// Recovery payloads are authenticated in a bounded lookahead window (up to
+/// 8 MiB per active volume scan) or with a smaller serial streaming buffer.
+/// They are recorded as file-backed spans into `path` and share a single
+/// interned `Arc<Path>` so a file holding tens of
 /// thousands of recovery packets costs one path allocation rather than one per
 /// packet. Oversized known packets and unknown packets are hash-validated and
 /// discarded without being buffered.
@@ -670,6 +787,15 @@ pub fn scan_packets_from_path_bounded(
     path: &Path,
     budget: &PacketScanBudget,
     sink: &mut dyn PacketSink,
+) -> Result<()> {
+    scan_path_packets(path, budget, sink, true)
+}
+
+pub(crate) fn scan_path_packets(
+    path: &Path,
+    budget: &PacketScanBudget,
+    sink: &mut dyn PacketSink,
+    authenticate_recovery: bool,
 ) -> Result<()> {
     // Fingerprinted before the open (see `settled_scan_fingerprint`), so the
     // fingerprint can only describe the bytes this scan reads or a state from
@@ -682,11 +808,19 @@ pub fn scan_packets_from_path_bounded(
     let authenticated_at =
         settled_scan_fingerprint(fingerprint_before_open, &metadata, scan_started);
     crate::file_cache::advise_sequential(&file, path, file_len);
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut reader = BufReader::with_capacity(
+        if authenticate_recovery {
+            256 * 1024
+        } else {
+            8192
+        },
+        file,
+    );
     let shared_path: Arc<Path> = Arc::from(path);
     if let Some(fingerprint) = authenticated_at {
         budget.note_scan_fingerprint(&shared_path, fingerprint);
     }
+    let mut recovery_hashes = RecoveryHashWindow::default();
     let mut interned_path_charged = false;
     let mut offset = 0u64;
     let mut rejected = budget::RejectedHashMeter::new(file_len);
@@ -723,21 +857,44 @@ pub fn scan_packets_from_path_bounded(
             continue;
         }
 
+        if !authenticate_recovery && header.packet_type == PacketType::RecoverySlice {
+            budget.charge_examined()?;
+            offset = packet_offset + header.length;
+            reader.seek(SeekFrom::Start(offset))?;
+            continue;
+        }
         if matches!(header.packet_type, PacketType::RecoverySlice) && !interned_path_charged {
             budget.charge_bytes(budget::interned_path_bytes(path))?;
             interned_path_charged = true;
         }
 
         let packet = match header.packet_type {
-            PacketType::RecoverySlice => parse_recovery_packet_from_reader(
-                &mut reader,
-                &header,
-                &header_bytes,
-                packet_offset,
-                &shared_path,
-                budget,
-            )
-            .map(Some),
+            PacketType::RecoverySlice => {
+                if let Some(exponent) = recovery_hashes.lookup(
+                    &mut reader,
+                    packet_offset,
+                    file_len,
+                    &header_bytes,
+                    budget,
+                )? {
+                    Ok(Some(authenticated_recovery(
+                        &shared_path,
+                        &header,
+                        packet_offset + HEADER_SIZE as u64 + 4,
+                        exponent,
+                    )))
+                } else {
+                    parse_recovery_packet_from_reader(
+                        &mut reader,
+                        &header,
+                        &header_bytes,
+                        packet_offset,
+                        &shared_path,
+                        budget,
+                    )
+                    .map(Some)
+                }
+            }
             _ => parse_non_recovery_packet_from_reader(
                 &mut reader,
                 &header,
@@ -843,6 +1000,38 @@ mod tests {
             Err(Par2Error::Cancelled)
         ));
         assert_eq!(reader.reads, 1);
+    }
+
+    #[test]
+    fn batched_recovery_scan_keeps_valid_packets_on_both_sides_of_damage() {
+        let rsid = [0x5a; 16];
+        let size = 128 * 1024;
+        let mut stream = make_main_packet_bytes(size as u64, rsid);
+        for exponent in 0..70 {
+            let mut bytes = make_recovery_packet(exponent, &vec![exponent as u8; size], rsid);
+            if matches!(exponent, 3 | 65) {
+                *bytes.last_mut().unwrap() ^= 1;
+            }
+            stream.extend_from_slice(&bytes);
+        }
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), stream).unwrap();
+        let expected: Vec<_> = (0..70).filter(|n| !matches!(n, 3 | 65)).collect();
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let exponents: Vec<_> = pool
+                .install(|| scan_packets_from_path(file.path()).unwrap())
+                .into_iter()
+                .filter_map(|(packet, _)| match packet {
+                    Packet::RecoverySlice(slice) => Some(slice.exponent),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(exponents, expected);
+        }
     }
 
     #[test]

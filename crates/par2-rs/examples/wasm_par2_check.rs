@@ -41,7 +41,7 @@
 //!   4. CREATE: build a fresh PAR2 set over fixture inputs and report a digest
 //!      of the produced `.par2` bytes. The digest is the byte-identity gate:
 //!      creation is specified to be invariant across worker counts and across
-//!      native/wasm, so every lane and every `WEAVER_PAR2_CREATE_THREADS`
+//!      native/wasm, so every lane and every `RARPAR_PAR2_CREATE_THREADS`
 //!      setting must print the same value.
 //!   5. I/O CONTRACT: read a whole protected file back through `DiskFileAccess`
 //!      in one `read_file_range_into` call and require an exact fill. Every
@@ -69,7 +69,7 @@
 //! On `wasm32-wasip1-threads`, add the runtime's threading flags and state the
 //! host width (the guest cannot read it: wasi's `available_parallelism` is 1):
 //!   wasmtime run -W threads=y,shared-memory=y \
-//!     --env WEAVER_PAR2_CREATE_THREADS=4 ...
+//!     --env RARPAR_PAR2_CREATE_THREADS=4 ...
 //! NOTE: as of wasmtime 47 this `wasm32-wasip1-threads` invocation fails to
 //! instantiate ("unknown import: `env::memory` has not been defined"): 47
 //! removed wasi-threads/wasi-common outright, and this target's modules still
@@ -82,14 +82,14 @@
 //!     crates/par2-rs/tests/fixtures <scratch>
 //!
 //! Environment knobs (all optional):
-//!   * `WEAVER_WASM_BENCH=N` — timing mode: run each phase N times and report
+//!   * `RARPAR_WASM_BENCH=N` — timing mode: run each phase N times and report
 //!     the minimum, instead of PASS/FAIL.
-//!   * `WEAVER_WASM_MEM_LIMIT=M` — repairer/creator memory budget in MiB
+//!   * `RARPAR_WASM_MEM_LIMIT=M` — repairer/creator memory budget in MiB
 //!     (default 256). Lowering it forces the chunked repair strategy.
-//!   * `WEAVER_WASM_RECOVERY=P` — creation recovery percentage (default 5).
+//!   * `RARPAR_WASM_RECOVERY=P` — creation recovery percentage (default 5).
 //!     Raising it makes creation compute-bound, which is where worker threads
 //!     have something to divide.
-//!   * `WEAVER_WASM_CASES=a,b` — run only the named case prefixes.
+//!   * `RARPAR_WASM_CASES=a,b` — run only the named case prefixes.
 
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -155,7 +155,7 @@ fn digest_files(paths: &[PathBuf]) -> io::Result<u64> {
 
 /// Repairer/creator memory budget, in bytes.
 fn memory_limit() -> usize {
-    std::env::var("WEAVER_WASM_MEM_LIMIT")
+    std::env::var("RARPAR_WASM_MEM_LIMIT")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&m| m != 0)
@@ -166,7 +166,7 @@ fn memory_limit() -> usize {
 
 /// Recovery percentage for the create workload (default 5).
 fn recovery_percent() -> u32 {
-    std::env::var("WEAVER_WASM_RECOVERY")
+    std::env::var("RARPAR_WASM_RECOVERY")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|&p| p != 0)
@@ -175,7 +175,7 @@ fn recovery_percent() -> u32 {
 
 /// Timing-mode iteration count; `0` (the default) means PASS/FAIL mode.
 fn bench_iters() -> usize {
-    std::env::var("WEAVER_WASM_BENCH")
+    std::env::var("RARPAR_WASM_BENCH")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0)
@@ -183,7 +183,7 @@ fn bench_iters() -> usize {
 
 /// Optional comma-separated case-prefix filter.
 fn case_filter() -> Option<Vec<String>> {
-    std::env::var("WEAVER_WASM_CASES").ok().map(|v| {
+    std::env::var("RARPAR_WASM_CASES").ok().map(|v| {
         v.split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
@@ -884,9 +884,9 @@ fn main() {
     // host has — which is exactly why the env var exists.
     let _ = writeln!(
         stdout,
-        "lane={} | WEAVER_PAR2_CREATE_THREADS={} | available_parallelism={:?} | mem_limit={}MiB",
+        "lane={} | RARPAR_PAR2_CREATE_THREADS={} | available_parallelism={:?} | mem_limit={}MiB",
         lane_label(),
-        std::env::var("WEAVER_PAR2_CREATE_THREADS").unwrap_or_else(|_| "<unset>".to_string()),
+        std::env::var("RARPAR_PAR2_CREATE_THREADS").unwrap_or_else(|_| "<unset>".to_string()),
         std::thread::available_parallelism().map(|n| n.get()),
         memory_limit() / (1024 * 1024),
     );

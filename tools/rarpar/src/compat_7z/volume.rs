@@ -37,6 +37,22 @@ impl Volumes {
         })
     }
 
+    /// Independent cursor over the same opened volumes, including split archives.
+    /// Never reopen a sibling by name after it has been checked.
+    pub fn test_source(&self) -> io::Result<impl sevenz_turbo::ReadAt + 'static> {
+        let files = self
+            .files
+            .iter()
+            .map(File::try_clone)
+            .collect::<io::Result<_>>()?;
+        Ok(sevenz_turbo::SerialReadAt::new(Self {
+            files,
+            starts: self.starts.clone(),
+            len: self.len,
+            pos: 0,
+        }))
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }

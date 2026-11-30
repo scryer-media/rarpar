@@ -237,7 +237,7 @@ func TestParseStraceSummary(t *testing.T) {
 }
 
 func TestParseKernelVariant(t *testing.T) {
-	variant, err := ParseKernelVariant("gfni-off:WEAVER_GF8_GFNI=0,RARPAR_X=1")
+	variant, err := ParseKernelVariant("gfni-off:RARPAR_GF8_GFNI=0,RARPAR_X=1")
 	if err != nil {
 		t.Fatal(err)
 	}

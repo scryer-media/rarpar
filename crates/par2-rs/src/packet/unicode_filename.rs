@@ -54,7 +54,9 @@ impl UnicodeFilenamePacket {
             _ => (raw, true),
         };
         let units: Vec<u16> = raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| {
                 let pair = [pair[0], pair[1]];
                 if little_endian {

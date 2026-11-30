@@ -495,7 +495,12 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
     let mut b = [left[1], right[1]];
     let mut c = [left[2], right[2]];
     let mut d = [left[3], right[3]];
-    for (x, y) in x.chunks_exact(BLOCK).zip(y.chunks_exact(BLOCK)) {
+    for (x, y) in x
+        .as_chunks::<BLOCK>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<BLOCK>().0.iter())
+    {
         let mut m = [[0u32; 2]; 16];
         for (i, word) in m.iter_mut().enumerate() {
             *word = [
@@ -519,7 +524,7 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
 pub(crate) fn compress_scalar_state(state: &mut [u32; 4], data: &[u8]) {
     assert_eq!(data.len() % BLOCK, 0);
     let [mut a, mut b, mut c, mut d] = *state;
-    for block in data.chunks_exact(BLOCK) {
+    for block in data.as_chunks::<BLOCK>().0.iter() {
         let m: [u32; 16] = std::array::from_fn(|i| {
             u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap())
         });
@@ -1078,6 +1083,65 @@ fn avx2_available() -> bool {
     *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
 }
 
+// Four independent chains let LLVM schedule the scalar and vector operations
+// together. On AArch64 this is faster than the NEON kernel for four lanes that
+// share a block count. Use the existing lane plans for final MD5 padding.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn uniform_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) -> bool {
+    let [a, b, c, d] = plans else { return false };
+    let lanes = [a, b, c, d];
+    let body = a.tail_start;
+    if body == 0
+        || lanes.iter().any(|p| {
+            p.tail_start != body || p.data_full_blocks < body || p.total_blocks != a.total_blocks
+        })
+    {
+        return false;
+    }
+
+    macro_rules! lane_op {
+        (splat, $k:expr) => {
+            [$k; 4]
+        };
+        (splat_i, $k:expr) => {
+            [$k; 4]
+        };
+        (add, $x:expr, $y:expr) => {
+            std::array::from_fn::<u32, 4, _>(|i| scalar_op!(add, $x[i], $y[i]))
+        };
+        (rotl, $x:expr, $s:literal, $rs:literal) => {
+            std::array::from_fn::<u32, 4, _>(|i| scalar_op!(rotl, $x[i], $s, $rs))
+        };
+        ($round:ident, $a:expr, $b:expr, $c:expr, $d:expr) => {
+            std::array::from_fn::<u32, 4, _>(|i| scalar_op!($round, $a[i], $b[i], $c[i], $d[i]))
+        };
+    }
+
+    let mut state = [[MD5_A0; 4], [MD5_B0; 4], [MD5_C0; 4], [MD5_D0; 4]];
+    for (sources, count) in [
+        (lanes.map(|p| p.data), body),
+        (lanes.map(|p| p.tail.as_slice()), a.total_blocks - body),
+    ] {
+        for index in 0..count as usize {
+            let blocks = sources.map(|source| &source[index * BLOCK..][..BLOCK]);
+            let words: [[u32; 4]; 16] = std::array::from_fn(|j| {
+                blocks.map(|block| u32::from_le_bytes(block[4 * j..4 * j + 4].try_into().unwrap()))
+            });
+            let [mut a, mut b, mut c, mut d] = state;
+            md5_block_rounds!(lane_op, a, b, c, d, words);
+            for (prev, next) in state.iter_mut().zip([a, b, c, d]) {
+                *prev = lane_op!(add, prev, next);
+            }
+        }
+    }
+    for (lane, digest) in out.iter_mut().take(4).enumerate() {
+        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
+            chunk.copy_from_slice(&word[lane].to_le_bytes());
+        }
+    }
+    true
+}
+
 /// Hash one batch of at most [`max_lanes`] messages.
 fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
     #[cfg(all(
@@ -1113,6 +1177,9 @@ fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
+        if uniform_batch(plans, out) {
+            return;
+        }
         unsafe { md5_multi_neon(plans, out) };
         return;
     }
@@ -1378,6 +1445,34 @@ mod tests {
                     "mismatch count={count} lane={lane} len={}",
                     input.len()
                 );
+            }
+        }
+    }
+
+    /// Four lanes that share a block count, the shape AArch64 hashes as four
+    /// scalar chains: equal lengths, and short lanes padded to a common size
+    /// whose real bytes still reach the final two blocks.
+    #[test]
+    fn four_uniform_lanes_match_reference() {
+        let mut rng = Xorshift(0x0F0F_1234_ABCD_9876);
+        for pad_to in [128u64, 129, 183, 184, 191, 192, 512, 768, 4096 + 37] {
+            let floor = (pad_to + 9).div_ceil(BLOCK as u64).saturating_sub(2) * BLOCK as u64;
+            for short in [floor, floor + 1, (floor + pad_to) / 2, pad_to - 1, pad_to] {
+                let lens = [pad_to, short, pad_to, short.max(floor)];
+                let inputs: Vec<Vec<u8>> =
+                    lens.iter().map(|&len| rng.bytes(len as usize)).collect();
+                let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+                for pad in [Some(pad_to), None] {
+                    let results = md5_multi(&refs, pad);
+                    assert_eq!(results, scalar_md5_multi(&refs, pad));
+                    for (lane, input) in inputs.iter().enumerate() {
+                        let expected = match pad {
+                            Some(pad) => reference_md5_padded(input, pad),
+                            None => reference_md5(input),
+                        };
+                        assert_eq!(results[lane], expected, "pad_to={pad_to} lane={lane}");
+                    }
+                }
             }
         }
     }

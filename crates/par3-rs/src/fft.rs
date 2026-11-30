@@ -1179,7 +1179,7 @@ fn unpack(unit: usize, bytes: &[u8], out: &mut [u16]) {
             *to = *from as u16;
         }
     } else {
-        for (to, from) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        for (to, from) in out.iter_mut().zip(bytes.as_chunks::<2>().0.iter()) {
             *to = u16::from_le_bytes([from[0], from[1]]);
         }
     }
@@ -1190,7 +1190,7 @@ fn pack(unit: usize, symbols: &[u16], out: &mut [u8]) {
             *to = *from as u8;
         }
     } else {
-        for (to, from) in out.chunks_exact_mut(2).zip(symbols) {
+        for (to, from) in out.as_chunks_mut::<2>().0.iter_mut().zip(symbols) {
             to.copy_from_slice(&from.to_le_bytes());
         }
     }

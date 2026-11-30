@@ -107,6 +107,32 @@ code of the first step that fails.
 
 ## PAR2
 
+### Experimental BLAKE3 checks
+
+Ordinary PAR2 commands use MD5 and CRC32. Pass `--experimental-blake3` to
+embed a `BLAKE3v1Manifest` packet at creation or to try them during verification and
+the initial check before repair.
+
+```sh
+rarpar par create --experimental-blake3 release.par2 part01.rar part02.rar
+rarpar par verify --experimental-blake3 release.par2
+rarpar par repair --experimental-blake3 release.par2
+```
+
+Creation computes BLAKE3 from the same source buffers used for MD5 and the
+recovery buffers about to be written. Legacy readers can use the standard
+PAR2 packets. A clean BLAKE3 result replaces the standard MD5 check. The
+embedded digests are as trustworthy as the PAR2 files that carry them.
+Library callers with an independently obtained pin can use `Blake3Verifier::open`.
+A missing, invalid or mismatching digest sends verification and repair through
+their usual MD5 path. The fallback notice is suppressed under `--quiet` and
+`--json`. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
+The experimental
+format supports CPU creation with recovery rows, flat filenames, up to
+1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.
+
+### Standard PAR2 commands
+
 For a named PAR2 input, volume discovery reuses the seed scan and first reads
 siblings matching `name.*.par2`. Other sibling names, including protected
 files at their recorded length, are deferred. If metadata is missing or
@@ -123,6 +149,32 @@ rarpar par repair release.par2
 rarpar par create ./release/release --block-size 1048576 \
   --recovery-percent 5 part01.rar part02.rar
 ```
+
+PAR2 verify and repair check matching-length files against their complete slice
+checksum tables by default at every slice size. Slices larger than 4 MiB
+are checked in chunks of up to 4 MiB per worker. Each slice must match both CRC32 and MD5. If the
+table is unavailable, verification falls back to the file description hashes.
+Pass `--strict` to also require the 16 KiB prefix and whole-file MD5 during
+verification and after repair. The flag applies to automatic PAR2 repair and
+verification from standard input as well. Clean default verification skips
+recovery payload hashes and reports their availability as unchecked. Strict
+verification authenticates recovery packets even for clean sources. When damage
+is found, both modes authenticate recovery packets before reporting usable
+blocks or starting repair. A clean non-strict stdin verify reports
+`stream.recovery_blocks_available: null` in JSON. Verify fails if any file
+is incomplete. Repair fails without rewriting a file when its description
+fails validation and it has zero damaged slices. The par2cmdline-style `r` command reports “All files are correct”
+for this case by default. Before source deletion,
+auto strictly verifies associated PAR2 sources, including their prefix and
+whole-file MD5. Explicit `rar extract --delete-sources` checks the archive
+during extraction and deletes its consumed volumes after successful extraction.
+
+PAR3 verification opens each supplied search directory before assessment.
+Smart placement enumerates candidates only when the set needs them.
+
+For existing installations, change the prefix on kernel and benchmark
+environment overrides to `RARPAR_`. For PAR2 verification, select the policy
+with `--strict` or use the default slice checks.
 
 `par create` takes one OUTPUT path or stem followed by one or more explicit
 FILE inputs. Directories, recursion, and file-list expansion are rejected. If omitted,
@@ -203,8 +255,8 @@ and power-of-two recovery volumes. Opt into `--dedup aligned|sliding`,
 selects the first recovery index. An interleaved set is cut and named by row —
 one recovery index in each cohort — so `--first-recovery` takes a multiple of
 the cohort count and a recovery count or percentage is completed to the whole
-rows that hold it. Percentage sizing uses the block count after deduplication
-and requires a second planning pass over sources.
+rows that hold it. Percentage sizing uses the logical block count after deduplication
+and tail packing, computed during the source planning pass.
 
 `par3 create OUTPUT -` (or an absent FILE when standard input is not a terminal)
 makes a set for one file read from standard input:

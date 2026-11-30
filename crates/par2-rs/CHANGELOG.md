@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.14.0
+
+- The minimum supported Rust version is 1.100.1.
+
+- Default verification streams oversized slices in chunks of up to 4 MiB per worker and skips caller-proven slices. Experimental BLAKE3 reads share the active Rayon pool and a 32 MiB buffer budget.
+
+- On Windows, transform creation assigns whole stripes to workers when a band can occupy at least half of them. Later passes read independent source files concurrently into their existing band buffers.
+
+- The optional `blake3` feature embeds additional digests for verification and repair. Creation computes them from the standard creator's buffers. Library callers can optionally authenticate the extension with an independently supplied pin.
+
+- Parallel dense multipass creation of a single file runs its ordered hash scan alongside encoding. Streaming creation hashes the file and slice MD5 chains together where the backend supports paired updates.
+
+- Dense creation uses a two-slot input pipeline for slices of 1 MiB or larger and limits its default processing buffers to 512 MiB, allowing up to 64 MiB more to avoid an extra source pass. Kernels with flexible batch widths stage four source slices per slot.
+
+- Dense creation can hash and encode a complete PAR2 slice in one pass when its length falls between SIMD boundaries. Kernel padding stays internal to the encoder.
+
+- Dense creation pipelines file MD5 and slice checksums, writes recovery packets in parallel and avoids a duplicate volume sync. On Apple Silicon, parallel creation with 512 KiB slices and moderate row counts favors the dense encoder. Larger recovery sets on that path can use up to 384 MiB of processing buffers when that permits single-pass creation. Sets that still need multiple passes keep the 128 MiB default. An explicit memory budget still controls stripe sizing.
+
+- A metadata-only disk scanner authenticates metadata and omits recovery blocks for source verification. Full scans authenticate neighboring recovery packets in parallel. On AArch64, verification also hashes four equal-sized slices together using a faster MD5 round implementation.
+
+- Verification defaults to complete IFSC slice checksums. Set `VerifyOptions::fast_verify` to false for whole-file verification. PAR2 tuning and benchmark variables use the `RARPAR_` prefix.
+
 ## 0.13.2
 
 ### Fixed

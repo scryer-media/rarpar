@@ -941,7 +941,7 @@ impl Rar20Decryptor {
             subst,
             crc_tab,
         };
-        for chunk in padded.chunks_exact_mut(AES_BLOCK) {
+        for chunk in padded.as_chunks_mut::<AES_BLOCK>().0 {
             decryptor.encrypt_block(chunk);
         }
         padded.zeroize();
@@ -956,7 +956,7 @@ impl Rar20Decryptor {
     }
 
     fn update_keys(&mut self, data: &[u8; AES_BLOCK]) {
-        for chunk in data.chunks_exact(4) {
+        for chunk in data.as_chunks::<4>().0 {
             self.key[0] ^= self.crc_tab[chunk[0] as usize];
             self.key[1] ^= self.crc_tab[chunk[1] as usize];
             self.key[2] ^= self.crc_tab[chunk[2] as usize];
@@ -1038,7 +1038,7 @@ impl Drop for Rar20Decryptor {
 pub(crate) fn encrypt_rar20_for_test(password: &str, data: &mut [u8]) {
     assert_eq!(data.len() % AES_BLOCK, 0, "RAR 2.0 encrypts whole blocks");
     let mut cipher = Rar20Decryptor::new(password);
-    for block in data.chunks_exact_mut(AES_BLOCK) {
+    for block in data.as_chunks_mut::<AES_BLOCK>().0 {
         cipher.encrypt_block(block);
     }
 }
@@ -1175,7 +1175,12 @@ impl Rar29Sha1 {
 
             while i + 63 < data.len() {
                 let workspace = self.transform_block((&data[i..i + 64]).try_into().unwrap());
-                for (chunk, word) in data[i..i + 64].chunks_exact_mut(4).zip(workspace) {
+                for (chunk, word) in data[i..i + 64]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(workspace)
+                {
                     chunk.copy_from_slice(&word.to_le_bytes());
                 }
                 i += 64;
@@ -1264,8 +1269,8 @@ impl Rar29Sha1 {
     /// to constant offsets.
     fn transform_block_scalar(&mut self, block: &[u8; 64]) -> [u32; 16] {
         let mut w = [0u32; 16];
-        for (word, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+            *word = u32::from_be_bytes(*chunk);
         }
 
         let [mut a, mut b, mut c, mut d, mut e] = self.state;
@@ -1426,8 +1431,8 @@ impl Rar29Sha1 {
     #[cfg(test)]
     fn transform_block_scalar_reference(&mut self, block: &[u8; 64]) -> [u32; 16] {
         let mut workspace = [0u32; 16];
-        for (word, chunk) in workspace.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes(chunk.try_into().unwrap());
+        for (word, chunk) in workspace.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
+            *word = u32::from_be_bytes(*chunk);
         }
 
         let [mut a, mut b, mut c, mut d, mut e] = self.state;
@@ -2844,7 +2849,7 @@ impl CbcDecryptorAny {
             Self::Rar15(d) => d.decrypt(data),
             Self::Rar20(d) => {
                 debug_assert!(data.len().is_multiple_of(AES_BLOCK));
-                for block in data.chunks_exact_mut(AES_BLOCK) {
+                for block in data.as_chunks_mut::<AES_BLOCK>().0 {
                     d.decrypt_block(block);
                 }
             }
@@ -3113,7 +3118,7 @@ mod tests {
 
         for round in 0..4096 {
             let mut block = [0u8; 64];
-            for chunk in block.chunks_exact_mut(8) {
+            for chunk in block.as_chunks_mut::<8>().0 {
                 chunk.copy_from_slice(&next().to_le_bytes());
             }
             let mut state = [0u32; 5];
@@ -3168,7 +3173,7 @@ mod tests {
 
         for round in 0..4096 {
             let mut block = [0u8; 64];
-            for chunk in block.chunks_exact_mut(8) {
+            for chunk in block.as_chunks_mut::<8>().0 {
                 chunk.copy_from_slice(&next().to_le_bytes());
             }
             let mut state = [0u32; 5];
@@ -3306,7 +3311,7 @@ mod tests {
 
         for round in 0..4096 {
             let mut block = [0u8; 64];
-            for chunk in block.chunks_exact_mut(8) {
+            for chunk in block.as_chunks_mut::<8>().0 {
                 chunk.copy_from_slice(&next().to_le_bytes());
             }
             let mut state = [0u32; 5];

@@ -18,7 +18,7 @@ use par2_rs::{
 use tempfile::tempdir;
 
 fn bench_filter() -> Vec<String> {
-    std::env::var("WEAVER_PAR2_BENCH_SCENARIOS")
+    std::env::var("RARPAR_PAR2_BENCH_SCENARIOS")
         .ok()
         .map(|value| {
             value
@@ -55,7 +55,7 @@ fn init_tracing() {
     });
 }
 
-/// Repair memory budget override, in bytes, from `WEAVER_PAR2_BENCH_MEMORY_LIMIT`.
+/// Repair memory budget override, in bytes, from `RARPAR_PAR2_BENCH_MEMORY_LIMIT`.
 ///
 /// Exists to make GPU-vs-CPU workflow A/Bs honest. `select_repair_execution_mode`
 /// takes the in-memory path when the estimate fits the budget, and the GPU arm
@@ -64,7 +64,7 @@ fn init_tracing() {
 /// with compute tier), or skip the GPU entirely and read as "no benefit".
 /// Pinning a small budget forces BOTH arms down the same streaming path.
 fn bench_memory_limit() -> Option<usize> {
-    std::env::var("WEAVER_PAR2_BENCH_MEMORY_LIMIT")
+    std::env::var("RARPAR_PAR2_BENCH_MEMORY_LIMIT")
         .ok()
         .and_then(|value| value.trim().parse().ok())
 }
@@ -421,7 +421,7 @@ fn bench_gf_kernel(c: &mut Criterion) {
         });
     });
 
-    // Exercises the aarch64 >3-input CLMUL selection (WEAVER_GF16_CLMUL_BATCH=0
+    // Exercises the aarch64 >3-input CLMUL selection (RARPAR_GF16_CLMUL_BATCH=0
     // pins the VTBL shuffle path for an A/B without a rebuild).
     let batch_srcs: Vec<Vec<u8>> = (0..8)
         .map(|salt: usize| {
@@ -479,7 +479,7 @@ fn bench_md5_hotloop(c: &mut Criterion) {
 /// many-slice shape (avail = 2n), the shape that most stresses the elimination.
 /// Both paths run the identical Vandermonde construction, so the delta is the
 /// elimination strategy. Toggled via the explicit `use_tiled` A/B hook, not the
-/// `WEAVER_MATRIX_TILED` env gate, so the comparison is deterministic.
+/// `RARPAR_MATRIX_TILED` env gate, so the comparison is deterministic.
 fn bench_matrix_solve(c: &mut Criterion) {
     use par2_rs::matrix::build_repair_matrix_ab;
 

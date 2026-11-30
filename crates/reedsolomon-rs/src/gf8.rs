@@ -1528,8 +1528,8 @@ unsafe fn xor_avx2(source: &[u8], destination: &mut [u8]) -> usize {
 
 /// The kernel family the one-source and grouped GF(2⁸) multiply-accumulate
 /// take on this x86_64 host, widest first. Two variables pin a lower tier so
-/// one host can A/B every form without a rebuild: `WEAVER_GF8_GFNI=0` drops
-/// the GFNI affine forms for the nibble shuffles, and `WEAVER_GF8_AVX512=0`
+/// one host can A/B every form without a rebuild: `RARPAR_GF8_GFNI=0` drops
+/// the GFNI affine forms for the nibble shuffles, and `RARPAR_GF8_AVX512=0`
 /// drops the 512-bit forms for the 256-bit ones. Both are read once, and
 /// neither ever enables a kernel whose features are absent.
 #[cfg(target_arch = "x86_64")]
@@ -1555,9 +1555,9 @@ fn x86_tier() -> X86Tier {
         let pinned = |name: &str| std::env::var_os(name).is_some_and(|v| v == "0");
         let avx2 = std::arch::is_x86_feature_detected!("avx2");
         let gfni =
-            avx2 && !pinned("WEAVER_GF8_GFNI") && std::arch::is_x86_feature_detected!("gfni");
+            avx2 && !pinned("RARPAR_GF8_GFNI") && std::arch::is_x86_feature_detected!("gfni");
         let wide = avx2
-            && !pinned("WEAVER_GF8_AVX512")
+            && !pinned("RARPAR_GF8_AVX512")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("avx512vl");
         match (gfni, wide) {
@@ -1572,7 +1572,7 @@ fn x86_tier() -> X86Tier {
 }
 
 /// The kernel family [`MulPlan::accumulate`] and [`mul_acc_input_batch`] run
-/// on this host, after the `WEAVER_GF8_*` pins: a diagnostic for benches and
+/// on this host, after the `RARPAR_GF8_*` pins: a diagnostic for benches and
 /// logs, not a stable identifier.
 #[must_use]
 pub fn kernel_name() -> &'static str {
@@ -1619,14 +1619,14 @@ const BATCH_GROUP: usize = 8;
 /// the group a host kernel folds per pass over the destination, or 1 where
 /// no grouped kernel exists (the call then folds source by source through
 /// [`MulPlan::accumulate`]), so a caller whose grouping costs anything can
-/// skip it there. Setting `WEAVER_GF8_BATCH=0` reports 1 on every host, so a
+/// skip it there. Setting `RARPAR_GF8_BATCH=0` reports 1 on every host, so a
 /// caller's one-source walk can be A/B'd against the grouped kernel without
 /// a rebuild.
 #[must_use]
 pub fn input_batch_width() -> usize {
     static WIDTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *WIDTH.get_or_init(|| {
-        if std::env::var_os("WEAVER_GF8_BATCH").is_some_and(|v| v == "0") {
+        if std::env::var_os("RARPAR_GF8_BATCH").is_some_and(|v| v == "0") {
             return 1;
         }
         #[cfg(target_arch = "x86_64")]
@@ -1858,12 +1858,12 @@ unsafe fn batch_gfni_avx512<const PREFETCH: usize>(destination: &mut [u8], input
 }
 
 /// Whether the 512-bit grouped kernel prefetches each source two strips
-/// ahead of its loads. Setting `WEAVER_GF8_PF=0` pins the plain loop so a
+/// ahead of its loads. Setting `RARPAR_GF8_PF=0` pins the plain loop so a
 /// host can A/B the hint without a rebuild.
 #[cfg(target_arch = "x86_64")]
 fn gf8_prefetch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| !std::env::var_os("WEAVER_GF8_PF").is_some_and(|v| v == "0"))
+    *ENABLED.get_or_init(|| !std::env::var_os("RARPAR_GF8_PF").is_some_and(|v| v == "0"))
 }
 
 /// Bytes ahead of its loads the 512-bit grouped kernel prefetches each

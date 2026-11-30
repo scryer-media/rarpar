@@ -21,6 +21,7 @@ const RAR14_SIGNATURE: &[u8] = &[0x52, 0x45, 0x7E, 0x5E];
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryOptions {
+    pub defer_recovery: bool,
     pub working_dir: Option<PathBuf>,
     pub recursive: bool,
     pub max_depth: usize,
@@ -33,6 +34,7 @@ pub struct DiscoveryOptions {
 impl DiscoveryOptions {
     pub fn from_cli(cli: &Cli) -> Self {
         Self {
+            defer_recovery: false,
             recursive: !cli.no_recursive,
             working_dir: cli.working_dir.clone(),
             max_depth: cli.max_depth,
@@ -434,7 +436,7 @@ fn discover_with(
                 .push("no authenticated PAR3 packets found".into());
         }
     }
-    let par2_sets = build_par2_sets(&files, reuse);
+    let par2_sets = build_par2_sets(&files, reuse, options.defer_recovery);
     let rar_sets = build_rar_sets(&files);
     let sets = summarize_sets(&rar_sets, &par2_sets);
     let mut planned_actions: Vec<_> = par3_sets.iter().filter(|set| selected_par3_set(set, &roots)).map(|set| PlannedAction { set_id: set.id.clone(), action: "par3_verify_repair".into(), reason: "verify protected data and repair with authenticated PAR3 recovery before extraction".into() }).collect();
@@ -531,39 +533,37 @@ fn discover_named_rar_family(
     options: &DiscoveryOptions,
 ) -> Result<Vec<DiscoveredFile>, RarparError> {
     let root = parent_directory(archive);
-    let mut entries = std::fs::read_dir(root)?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.path());
-
-    // The labels of the other sets in the directory that are longer than
-    // this one. A `.rev` whose name also continues one of them is that
-    // set's, as it is when the whole directory is grouped: `a901.rev`
-    // beside `a.rar` and `a9.rar` belongs to `a9`. A label in another case
-    // owns it only where the filesystem holds the two spellings as one name.
-    // Only a file can be a volume, so a directory named like one owns nothing.
-    let longer_labels = entries
-        .iter()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|entry| entry.path())
-        .filter(|path| !is_ext(path, "rev") && looks_rarish_by_name(path))
-        .filter_map(|path| set_hint(&path))
-        .filter(|other| other.len() > label.len())
-        .collect::<BTreeSet<_>>();
-
     let mut archive_identity = ArchiveIdentity::new(archive);
-    let mut files = Vec::new();
-    for entry in entries {
-        let file_type = entry.file_type()?;
-        if !file_type.is_file() {
+    let mut candidates = Vec::new();
+    let mut longer_labels = BTreeSet::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
             continue;
         }
-
         let path = entry.path();
+        // A longer archive label may own a .rev whose prefix also matches
+        // this family. Resolve that ambiguity after visiting all siblings.
+        if looks_rarish_by_name(&path)
+            && let Some(other) = set_hint(&path)
+            && other.len() > label.len()
+        {
+            longer_labels.insert(other);
+        }
         let is_archive = archive_identity.is(&path);
-        let is_family_candidate = in_named_family(&path, label)
-            && !longer_labels
+        if is_archive || in_named_family(&path, label) {
+            candidates.push((path, is_archive));
+        }
+    }
+    candidates.sort_unstable();
+    let mut files = Vec::new();
+    for (path, is_archive) in candidates {
+        if !is_archive
+            && is_ext(&path, "rev")
+            && longer_labels
                 .iter()
-                .any(|other| is_ext(&path, "rev") && in_named_family(&path, other));
-        if !is_archive && !is_family_candidate {
+                .any(|other| in_named_family(&path, other))
+        {
             continue;
         }
         if files.len() >= options.max_files {
@@ -896,7 +896,11 @@ fn collect_path(
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.is_file() {
         *scan_count += 1;
-        files.push(reuse.file(path).unwrap_or_else(|| classify_path(path)));
+        files.push(
+            reuse
+                .file(path)
+                .unwrap_or_else(|| classify_with_recovery_policy(path, options.defer_recovery)),
+        );
         return Ok(());
     }
 
@@ -929,11 +933,9 @@ fn collect_path(
                     options.max_files
                 )));
             }
-            files.push(
-                reuse
-                    .file(&entry_path)
-                    .unwrap_or_else(|| classify_path(&entry_path)),
-            );
+            files.push(reuse.file(&entry_path).unwrap_or_else(|| {
+                classify_with_recovery_policy(&entry_path, options.defer_recovery)
+            }));
         } else if options.recursive && file_type.is_dir() {
             collect_path(
                 &entry_path,
@@ -1035,6 +1037,10 @@ fn listed_entries(
 }
 
 fn classify_path(path: &Path) -> DiscoveredFile {
+    classify_with_recovery_policy(path, false)
+}
+
+fn classify_with_recovery_policy(path: &Path, defer_recovery: bool) -> DiscoveredFile {
     let mut diagnostics = Vec::new();
     let prefix = read_prefix(path, 16).unwrap_or_default();
 
@@ -1049,8 +1055,17 @@ fn classify_path(path: &Path) -> DiscoveredFile {
     }
 
     if looks_like_par2(path, &prefix) {
-        let (scanned, settled) =
-            settled_scan(path, || par2_rs::scan_packets_from_path_with_set_ids(path));
+        let (scanned, settled) = settled_scan(path, || {
+            if defer_recovery {
+                let packets = par2_rs::packet::scan_metadata_from_path(path)?;
+                if !packets.is_empty() {
+                    return Ok(packets);
+                }
+                // A parity-only volume needs an authenticated packet to establish
+                // set membership. A damaged first header may name a different set.
+            }
+            par2_rs::scan_packets_from_path_with_set_ids(path)
+        });
         match scanned {
             Ok(packets) if !packets.is_empty() => {
                 let set_id = packets
@@ -1153,7 +1168,11 @@ fn classify_path(path: &Path) -> DiscoveredFile {
     }
 }
 
-fn build_par2_sets(files: &[DiscoveredFile], reuse: &Par2Reuse) -> Vec<Par2Set> {
+fn build_par2_sets(
+    files: &[DiscoveredFile],
+    reuse: &Par2Reuse,
+    defer_recovery: bool,
+) -> Vec<Par2Set> {
     let mut groups: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for file in files {
         let DiscoveredKind::Par2(info) = &file.kind else {
@@ -1181,8 +1200,9 @@ fn build_par2_sets(files: &[DiscoveredFile], reuse: &Par2Reuse) -> Vec<Par2Set> 
                     loaded: previous.loaded.clone(),
                 };
             }
-            let (set, settled) =
-                settled_scan_all(&paths, || par2_rs::Par2FileSet::from_paths(&paths).ok());
+            let (set, settled) = settled_scan_all(&paths, || {
+                crate::par2::scan_paths(&paths, !defer_recovery).ok()
+            });
             let protected_files = set
                 .as_ref()
                 .map(|set| {
@@ -1691,6 +1711,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         };
         let family = |first: &str, label: &str| {
@@ -1732,6 +1753,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         };
         let takes_the_rev = |first: &str, label: &str| {
@@ -1770,6 +1792,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         };
         let names = |files: &[DiscoveredFile]| {
@@ -2166,6 +2189,7 @@ mod tests {
                 working_dir: None,
                 par3_memory_mib: 256,
                 par3_workers: None,
+                defer_recovery: false,
                 par3_max_lost_blocks: 4096,
             },
         )
@@ -2212,6 +2236,7 @@ mod tests {
                 working_dir: None,
                 par3_memory_mib: 256,
                 par3_workers: None,
+                defer_recovery: false,
                 par3_max_lost_blocks: 4096,
             },
         )
@@ -2255,6 +2280,36 @@ mod tests {
         volumes
     }
 
+    #[test]
+    fn parity_only_volume_uses_an_authenticated_set_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let volumes = par2_set_aged(temp.path(), Duration::ZERO);
+        let mut recovery = Vec::new();
+        for volume in volumes {
+            let bytes = std::fs::read(volume).unwrap();
+            let mut remaining = bytes.as_slice();
+            while !remaining.is_empty() {
+                let header = par2_rs::PacketHeader::parse(remaining, 0).unwrap();
+                let (packet, rest) = remaining.split_at(header.length as usize);
+                if header.packet_type == par2_rs::packet::PacketType::RecoverySlice {
+                    recovery.push(packet.to_vec());
+                }
+                remaining = rest;
+            }
+        }
+        let expected = par2_rs::PacketHeader::parse(&recovery[1], 0)
+            .unwrap()
+            .recovery_set_id;
+        recovery[0][32] ^= 1;
+        let path = temp.path().join("rows.par2");
+        std::fs::write(&path, recovery.concat()).unwrap();
+        let classified = classify_with_recovery_policy(&path, true);
+        let DiscoveredKind::Par2(info) = classified.kind else {
+            panic!("expected PAR2 volume")
+        };
+        assert_eq!(info.recovery_set_id, Some(expected.to_string()));
+    }
+
     fn age_file(path: &Path, age: Duration) {
         std::fs::File::options()
             .write(true)
@@ -2272,6 +2327,7 @@ mod tests {
             max_files: 100,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         }
     }
@@ -2371,6 +2427,7 @@ mod tests {
             working_dir: None,
             par3_memory_mib: 256,
             par3_workers: None,
+            defer_recovery: false,
             par3_max_lost_blocks: 4096,
         }
     }
