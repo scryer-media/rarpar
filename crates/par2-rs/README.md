@@ -119,11 +119,26 @@ arrive in a later volume. Propagate scan errors; a failed scanner cannot finish.
 
 ## Creation memory
 
-For PAR2 slices of 1 MiB or larger, dense creation keeps two input batches in
-flight. Its default processing budget is 512 MiB, with up to 64 MiB of headroom to finish in one pass. When the recovery
-rows exceed that budget, the encoder processes each slice in smaller stripes.
-Callers can set an explicit memory limit. Peak process RSS also includes
-allocations outside the encoder.
+Dense creation encodes each slice in stripes. By default
+(`StripePolicy::CacheSized`) a stripe is sized so that its recovery rows and
+staged sources fit about two thirds of the processor's last-level cache, as
+the host reports it (8 MiB when it does not). This uses the least processor
+time and memory. The sources are read once in file order to hash them, then
+once more in pieces: each stripe reads its part of every slice with a short
+positioned read.
+
+`StripePolicy::SinglePass` (`rarpar par create --single-pass`) takes the
+longest stripe the memory budget allows, whole slices when they fit. The
+sources are then read once, in order, in slice-sized reads, and hashed from the
+same bytes; worker threads divide each stripe by byte range. Prefer it when the
+sources are on storage where extra or scattered reads are slow. Its default
+processing budget is 512 MiB, with up to 64 MiB of headroom to finish in one
+pass, and for slices of 1 MiB or larger it keeps two input batches in flight.
+When the recovery rows exceed the budget, each slice is encoded in several
+stripes.
+
+Both policies write the same bytes. Callers can set an explicit memory limit
+under either. Peak process RSS also includes allocations outside the encoder.
 
 ## MD5 backend
 

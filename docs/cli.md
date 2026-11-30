@@ -220,6 +220,13 @@ variable scheme by default and can be selected as `uniform` with
 `--volume-scheme`, then split with `--volume-count`. `--memory-mib` sets the
 creator's bounded planning/working budget.
 
+Creation encodes each slice in stripes sized to the processor's cache and
+reads the sources twice: once in file order to hash them, then in short
+positioned reads, one per slice per stripe. `--single-pass` reads them once, in
+order, in slice-sized reads, and uses more memory and processor time; use it
+when the sources are on storage where extra or scattered reads are slow. Both
+write the same bytes.
+
 With the global `-o DIR`, a relative OUTPUT is written under DIR (an absolute
 OUTPUT wins), but `--base-path` still defaults to the parent of OUTPUT as typed,
 so the inputs are found where they were and an explicit `--base-path` is used

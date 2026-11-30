@@ -824,6 +824,14 @@ pub struct ParCreateArgs {
     )]
     pub memory_mib: Option<usize>,
 
+    /// Read the sources once, in order, in slice-sized reads. By default
+    /// creation encodes a cache-sized part of every slice at a time, which
+    /// uses less processor time and memory but reads the sources a second
+    /// time in many short positioned reads; choose this when the sources are
+    /// on storage where that is slow.
+    #[arg(long)]
+    pub single_pass: bool,
+
     /// Recovery creation backend: cpu or auto. GPU backends are disabled in
     /// this build, so both resolve to the CPU/SIMD creation path.
     #[arg(long, value_enum, default_value_t = ParCreationBackend::Cpu)]
@@ -906,8 +914,11 @@ mod tests {
             "3",
             "--memory-mib",
             "128",
+            "--single-pass",
         ]);
 
+        assert!(args.single_pass);
+        assert!(!create_args(&["set", "a.bin"]).single_pass);
         assert_eq!(args.block_size, Some(4096));
         assert_eq!(args.recovery_percent, Some(5));
         assert_eq!(args.first_exponent, 7);

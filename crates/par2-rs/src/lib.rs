@@ -150,6 +150,7 @@ pub mod disk;
 pub mod error;
 pub mod evidence;
 mod file_cache;
+mod host_cache;
 pub mod matrix;
 #[cfg(par2_md5_asm)]
 mod md5_asm;
@@ -179,7 +180,7 @@ pub use checksum::{FileHashState, SliceChecksumState};
 pub use create::{
     BlockSizing, CreationBackend, CreationSource, ForwardKernel, Par2CreateOutcome, Par2CreatePlan,
     Par2Creator, Par2CreatorOptions, Par2MemoryPlan, RecoveryAmount, RecoveryVolumePlan,
-    VolumeScheme,
+    StripePolicy, VolumeScheme,
 };
 pub use disk::{DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess};
 pub use error::{Par2Error, Result};

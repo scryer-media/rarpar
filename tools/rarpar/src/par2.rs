@@ -9,7 +9,7 @@ use crate::report;
 use crate::streams::{Input, input_or_stdin, is_stdio};
 use par2_rs::{
     BlockSizing, CreationBackend, Par2CreatePlan, Par2Creator, Par2CreatorOptions, RecoveryAmount,
-    VolumeScheme,
+    StripePolicy, VolumeScheme,
 };
 use rarpar::cli::{
     Cli, ParArgs, ParCommand, ParCreateArgs, ParCreationBackend, ParPlacement, ParVolumeScheme,
@@ -172,6 +172,9 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     };
     options.volume_count = args.volume_count;
     options.memory_limit = memory_limit;
+    if args.single_pass {
+        options.stripe = StripePolicy::SinglePass;
+    }
     options.backend = match args.backend {
         ParCreationBackend::Cpu => CreationBackend::Cpu,
         ParCreationBackend::Auto => CreationBackend::Auto,

@@ -5,10 +5,16 @@
 //! through two staging areas, so the arithmetic path can accumulate a complete
 //! output stripe without requiring a source-sized working allocation.
 //!
-//! Accumulation and output finishing split the recovery outputs into
-//! contiguous bands, one rayon task per band.  Bands write disjoint
-//! output-major regions and never share mutable state, so the produced
-//! recovery bytes are identical at every band count.
+//! How long a stripe is follows [`StripePolicy`]: by default the stripe's
+//! recovery rows and staged batch fit the host's last-level cache, and the
+//! sources are read once per stripe; the single-pass policy takes the longest
+//! stripe the memory budget allows, whole slices when they fit.
+//!
+//! Accumulation and output finishing split each stripe between worker
+//! threads: into contiguous bands of recovery rows, or, under the single-pass
+//! policy, into byte ranges of every row.  Workers write disjoint regions and
+//! never share mutable state, so the produced recovery bytes are identical at
+//! every worker count and under either policy.
 
 use std::mem::size_of;
 
@@ -295,6 +301,28 @@ pub enum ForwardKernel {
     XorJitAvx2,
 }
 
+/// How dense creation walks each source slice.
+///
+/// Every recovery row is updated once per batch of source slices, so the rows
+/// and the staged batch are the working set of the encode. The two policies
+/// trade processor time against how the sources are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StripePolicy {
+    /// Encode a cache-sized part of every slice at a time, so the recovery
+    /// rows being updated stay in the processor's last-level cache. This uses
+    /// the least processor time and memory. The sources are read once in file
+    /// order to hash them and once more in pieces: each stripe reads its part
+    /// of every slice, so a set is read with many short positioned reads.
+    #[default]
+    CacheSized,
+    /// Encode as much of every slice at a time as the memory budget allows,
+    /// whole slices when they fit. The sources are then read once, in order,
+    /// in slice-sized reads, and hashed from the same bytes. Worker threads
+    /// divide each stripe by byte range. Prefer this when the sources are on
+    /// storage where extra or scattered reads are expensive.
+    SinglePass,
+}
+
 /// Options controlling one forward encoding pass.
 pub struct ForwardEncoderOptions {
     /// Maximum bytes retained by the stripe controller and active arithmetic
@@ -307,6 +335,8 @@ pub struct ForwardEncoderOptions {
     pub progress: Option<ProgressCallback>,
     /// Arithmetic path to use.
     pub kernel: ForwardKernel,
+    /// How each slice is divided into stripes.
+    pub stripe: StripePolicy,
     /// Whether this pass may take the transform arm (see
     /// [`super::transform`]). Creation resolves it from the environment once
     /// per process; tests set it directly so they never race a global.
@@ -320,6 +350,7 @@ impl Default for ForwardEncoderOptions {
             cancel: None,
             progress: None,
             kernel: ForwardKernel::Auto,
+            stripe: StripePolicy::default(),
             transform: TransformPolicy::default(),
         }
     }
@@ -615,6 +646,7 @@ impl ForwardEncoder {
             memory_limit,
             options.memory_limit.is_some(),
             options.kernel,
+            options.stripe,
         )?;
 
         if let Some(arm) = admit_transform(
@@ -665,8 +697,10 @@ impl ForwardEncoder {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = band_count;
         #[cfg(target_arch = "x86_64")]
-        let mut jit_workspaces: Vec<reedsolomon_rs::xor_jit::packed::PackedJitWorkspace> =
-            (0..band_count).map(|_| Default::default()).collect();
+        let mut jit_workspaces: Vec<reedsolomon_rs::xor_jit::packed::PackedJitWorkspace> = (0
+            ..band_count.max(buffers.columns.map_or(0, |columns| columns.count)))
+            .map(|_| Default::default())
+            .collect();
         #[cfg(target_arch = "x86_64")]
         let jit_code_budget = buffers.jit_build_limit_bytes;
 
@@ -693,7 +727,9 @@ impl ForwardEncoder {
         let batch_starts: Vec<usize> = (0..provider.source_count())
             .step_by(contract.input_grouping)
             .collect();
-        let banded = band_size < self.recovery_exponents.len();
+        // A stripe divided by byte range is worked in parallel whatever the
+        // row count, so a single recovery row is banded there too.
+        let banded = band_size < self.recovery_exponents.len() || buffers.columns.is_some();
 
         let mut stripe_offset = 0usize;
         let mut stripe_index = 0usize;
@@ -720,6 +756,7 @@ impl ForwardEncoder {
                         output_stride: buffers.row_stride,
                     },
                     band_size,
+                    buffers.columns,
                     #[cfg(target_arch = "x86_64")]
                     &mut jit_workspaces,
                     #[cfg(target_arch = "x86_64")]
@@ -822,13 +859,21 @@ impl ForwardEncoder {
             }
 
             // The buffer plan checked row_count * row_stride at allocation.
-            // Each row's packet can be hashed and written independently.
-            sink.write_recovery_band(self.recovery_exponents.len(), 1, &|row, _| {
-                let start = row * buffers.row_stride;
+            // Each row's packet can be hashed and written independently. A
+            // stripe divided by byte range hands each row over as one chunk
+            // per column, in offset order.
+            let rows = self.recovery_exponents.len();
+            let (column_len, column_count) = match buffers.columns {
+                Some(columns) if banded => (columns.len, actual_len.div_ceil(columns.len)),
+                _ => (actual_len, 1),
+            };
+            sink.write_recovery_band(rows, column_count, &|row, column| {
+                let at = column * column_len;
+                let start = (column * rows + row) * buffers.row_stride;
                 (
                     self.recovery_exponents[row],
-                    stripe_offset as u64,
-                    &output.as_bytes()[start..start + actual_len],
+                    (stripe_offset + at) as u64,
+                    &output.as_bytes()[start..start + column_len.min(actual_len - at)],
                 )
             })?;
 
@@ -1077,20 +1122,67 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
     batch_starts: &[usize],
     geometry: StripeGeometry,
     band_size: usize,
+    columns: Option<ColumnPlan>,
     #[cfg(target_arch = "x86_64")]
     jit_workspaces: &mut [reedsolomon_rs::xor_jit::packed::PackedJitWorkspace],
     #[cfg(target_arch = "x86_64")] jit_code_budget: usize,
     observer: Option<&mut FusedSourceHasher<'_>>,
 ) -> Result<()> {
-    debug_assert_eq!(output.len(), exponents.len() * geometry.output_stride);
-    let band_bytes = checked_mul(
-        band_size,
-        geometry.output_stride,
-        "band byte range overflow",
-    )?;
-    let band_count = exponents.len().div_ceil(band_size);
+    debug_assert_eq!(
+        output.len(),
+        exponents.len() * geometry.output_stride * columns.map_or(1, |columns| columns.count)
+    );
+    // The workers partition the output either way, so they never share
+    // mutable state: by row (each a contiguous run of whole rows) or, when the
+    // plan divides the stripe, by byte range (each one column of every row).
+    // A byte-range worker reads only its own range of the staged batch, where
+    // a row worker reads all of it.
+    let bands: Vec<(&mut [u8], &[RecoveryExponent], ByteWindow)> = match columns {
+        Some(columns) => {
+            let column_bytes = checked_mul(
+                exponents.len(),
+                geometry.output_stride,
+                "column byte range overflow",
+            )?;
+            output
+                .chunks_mut(column_bytes)
+                .take(geometry.aligned_len.div_ceil(columns.len))
+                .enumerate()
+                .map(|(column, column_output)| {
+                    let start = column * columns.len;
+                    (
+                        column_output,
+                        exponents,
+                        ByteWindow {
+                            start,
+                            len: columns.len.min(geometry.aligned_len - start),
+                        },
+                    )
+                })
+                .collect()
+        }
+        None => {
+            let band_bytes = checked_mul(
+                band_size,
+                geometry.output_stride,
+                "band byte range overflow",
+            )?;
+            output
+                .chunks_mut(band_bytes)
+                .zip(exponents.chunks(band_size))
+                .map(|(band_output, band_exponents)| {
+                    (
+                        band_output,
+                        band_exponents,
+                        ByteWindow::whole(geometry.aligned_len),
+                    )
+                })
+                .collect()
+        }
+    };
+    let band_count = bands.len();
     #[cfg(target_arch = "x86_64")]
-    debug_assert_eq!(jit_workspaces.len(), band_count);
+    debug_assert!(jit_workspaces.len() >= band_count);
     let batch_count = batch_starts.len();
     let feed = StripeFeed::new(band_count, staging.len());
     let feed = &feed;
@@ -1107,16 +1199,14 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
 
     let produced = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(band_count);
-        let bands = output
-            .chunks_mut(band_bytes)
-            .zip(exponents.chunks(band_size));
+        let bands = bands.into_iter();
         #[cfg(target_arch = "x86_64")]
         let bands = bands.zip(jit_workspaces.iter_mut());
         for (band_index, band) in bands.enumerate() {
             #[cfg(target_arch = "x86_64")]
-            let ((band_output, band_exponents), jit_workspace) = band;
+            let ((band_output, band_exponents, window), jit_workspace) = band;
             #[cfg(not(target_arch = "x86_64"))]
-            let (band_output, band_exponents) = band;
+            let (band_output, band_exponents, window) = band;
             handles.push(scope.spawn(move || {
                 accumulate_band_stream(
                     feed,
@@ -1126,6 +1216,7 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
                     factors,
                     contract,
                     geometry,
+                    window,
                     batch_count,
                     #[cfg(target_arch = "x86_64")]
                     jit_workspace,
@@ -1248,7 +1339,8 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
 
 /// One band worker: zero its own output rows, accumulate every input batch of
 /// the stripe from the feed, hash the batches this band owns, then finish its
-/// rows.
+/// rows. A band is either a run of whole rows (`window` is the stripe) or one
+/// byte range of every row (see [`ColumnPlan`]).
 #[allow(clippy::too_many_arguments)]
 fn accumulate_band_stream(
     feed: &StripeFeed,
@@ -1258,6 +1350,7 @@ fn accumulate_band_stream(
     factors: &FactorSource,
     contract: KernelContract,
     geometry: StripeGeometry,
+    window: ByteWindow,
     batch_count: usize,
     #[cfg(target_arch = "x86_64")]
     jit_workspace: &mut reedsolomon_rs::xor_jit::packed::PackedJitWorkspace,
@@ -1281,6 +1374,7 @@ fn accumulate_band_stream(
             ticket.source_start,
             ticket.live_inputs,
             geometry.aligned_len,
+            window,
             geometry.output_stride,
             contract,
             #[cfg(target_arch = "x86_64")]
@@ -1313,7 +1407,7 @@ fn accumulate_band_stream(
         kernel,
         band_output,
         geometry.output_stride,
-        geometry.aligned_len,
+        window.len,
         band_exponents.len(),
     )
     .inspect_err(|_| feed.fail())
@@ -1898,38 +1992,6 @@ fn jit_workspace_bytes(kernel: ResolvedKernel, output_count: usize) -> Result<(u
     Ok((0, 0))
 }
 
-/// Optional cache-oriented cap on one stripe's working set, in MiB, from
-/// `RARPAR_PAR2_CREATE_STRIPE_MIB`. Unset or `0` keeps the shipped behavior:
-/// [`BufferPlan`] takes the largest chunk the caller's memory budget allows.
-///
-/// Why the hatch exists, and why it is not the default. The recovery-output
-/// stripe (`output_count * aligned_chunk_len`) is read and written once per
-/// *input batch*, so a stripe larger than the last-level cache makes every
-/// batch re-stream all of it from memory; capping the stripe is what decouples
-/// the chunk from `physical_memory / 8`. Measured both ways, same corpus
-/// (128 MiB over 2048 input slices, 410 recovery slices, 64 KiB slice),
-/// shipped default vs this cap at 8 MiB:
-///
-/// - 12th-gen mobile x86 (12 MB L3, GFNI-folded path): 3.96 -> 3.31 CPU-s and
-///   0.52 -> 0.42 s wall. The cache effect is real and large.
-/// - Apple-silicon aarch64 (18 threads, NEON/CLMUL path): 3.03 -> 4.19 CPU-s.
-///   The chunk size itself costs nothing there — with banding off
-///   (`RARPAR_PAR2_CREATE_THREADS=1`) the two budgets are indistinguishable
-///   (2.12 vs 2.14 user-s, 0.05 vs 0.06 sys-s). The whole regression is the
-///   per-`(stripe, batch)` rayon dispatch, which the smaller chunk multiplies
-///   by the stripe count.
-///
-/// So the win is gated behind an implementation artifact, not a hardware
-/// property: while the parallel dispatch happens once per (stripe, batch)
-/// rather than once per stripe, shrinking the stripe trades memory traffic for
-/// thread wakeups, and which side wins is a property of the host's cache and
-/// its thread-park cost. Making a smaller stripe unconditionally right needs
-/// the staging area to hold the stripe for *all* sources so each band can walk
-/// the batches itself; that is a separate change, and this hatch is here so
-/// the cap can be re-measured on any host without a rebuild until then.
-///
-/// Process-stable, and read through the same function by both the encoder and
-/// [`estimate_forward_memory`], so a plan and the pass it admits always agree.
 /// Parse a `RARPAR_PAR2_CREATE_KERNEL` value. Split out from the env reader
 /// so the mapping is unit-testable without process-global state.
 fn parse_kernel_override(value: &str) -> Result<ForwardKernel> {
@@ -1968,15 +2030,100 @@ fn configured_kernel_override() -> Result<Option<ForwardKernel>> {
         .transpose()
 }
 
-fn configured_stripe_cap_bytes() -> Option<usize> {
-    static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *CONFIGURED.get_or_init(|| {
-        std::env::var("RARPAR_PAR2_CREATE_STRIPE_MIB")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|&mib| mib != 0)
-            .and_then(|mib| mib.checked_mul(1024 * 1024))
+/// The stripe working set used when the last-level cache size is unknown.
+const CACHE_STRIPE_FALLBACK_BYTES: usize = 8 * 1024 * 1024;
+/// Bounds on the cache-sized stripe working set, whatever the host reports.
+const CACHE_STRIPE_MIN_BYTES: usize = 2 * 1024 * 1024;
+const CACHE_STRIPE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The shortest chunk the cache-sized policy cuts a slice into while the
+/// memory budget allows a longer one. With many recovery rows the working set
+/// cannot fit the cache at any useful chunk length; below this the extra read
+/// passes cost more than the cache saves.
+const CACHE_STRIPE_MIN_CHUNK_BYTES: usize = 16 * 1024;
+
+/// The working set [`StripePolicy::CacheSized`] aims for: two thirds of the
+/// host's last-level cache.
+///
+/// The recovery rows of a stripe are read and written once per input batch,
+/// and the staged batch once per group of rows. Larger than the last-level
+/// cache, both are re-streamed from memory for every batch. Measured on a
+/// 12 MiB L3 (2 GiB of sources, 1 MiB slices, 205 recovery rows, GFNI): the
+/// whole-slice stripe took 104.5G cycles and 267 MB, a 12 MiB working set
+/// 71.3G, 8 MiB 70.4G and 43 MB, 4 MiB 69.9G, and 24 MiB 87.8G.
+fn cache_stripe_bytes() -> usize {
+    crate::host_cache::last_level_cache_bytes().map_or(CACHE_STRIPE_FALLBACK_BYTES, |cache| {
+        (cache / 3 * 2).clamp(CACHE_STRIPE_MIN_BYTES, CACHE_STRIPE_MAX_BYTES)
     })
+}
+
+/// `RARPAR_PAR2_CREATE_STRIPE_MIB`: a stripe working set in MiB that replaces
+/// the caller's [`StripePolicy`], so either shape can be measured on any host
+/// without a rebuild. `0` is [`StripePolicy::SinglePass`]; unset or unparsable
+/// leaves the caller's policy in charge. Process-stable.
+fn configured_stripe_override() -> Option<Option<usize>> {
+    static CONFIGURED: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        let mib = std::env::var("RARPAR_PAR2_CREATE_STRIPE_MIB")
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()?;
+        Some((mib != 0).then(|| mib.saturating_mul(1024 * 1024)))
+    })
+}
+
+/// The stripe working-set cap for `policy`, or `None` for no cap beyond the
+/// memory budget. Resolved once per plan, and by the same function for the
+/// encoder, [`estimate_forward_memory`] and [`forward_feed_shape`], so a plan
+/// and the pass it admits always agree.
+fn stripe_cap_bytes(policy: StripePolicy) -> Option<usize> {
+    match configured_stripe_override() {
+        Some(configured) => configured,
+        None => match policy {
+            StripePolicy::CacheSized => Some(cache_stripe_bytes()),
+            StripePolicy::SinglePass => None,
+        },
+    }
+}
+
+/// One stripe divided by byte range: `count` columns of `len` bytes (the last
+/// may be shorter), each holding every output row `stride` bytes apart.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ColumnPlan {
+    len: usize,
+    stride: usize,
+    count: usize,
+}
+
+impl ColumnPlan {
+    /// The column shape for a stripe of `aligned_len` bytes, or `None` when
+    /// the stripe is not divided: one worker, a kernel that takes the stripe
+    /// whole, or a stripe of a single tile.
+    ///
+    /// Columns start on the kernel's own tile grid, so the tiles a column
+    /// worker walks are exactly the tiles the undivided loop walks.
+    fn for_stripe(contract: KernelContract, aligned_len: usize) -> Option<Self> {
+        let workers = configured_create_threads();
+        let tile = contract.tile_bytes;
+        if workers <= 1
+            || tile == UNTILED
+            || tile == 0
+            || !tile.is_multiple_of(contract.stride)
+            || !tile.is_multiple_of(64)
+        {
+            return None;
+        }
+        let len = aligned_len
+            .div_ceil(workers)
+            .div_ceil(tile)
+            .checked_mul(tile)?;
+        let count = aligned_len.div_ceil(len.max(1));
+        (count > 1).then(|| Self {
+            len,
+            stride: len + stripe_skew_bytes(len),
+            count,
+        })
+    }
 }
 
 struct BufferPlan {
@@ -1989,6 +2136,10 @@ struct BufferPlan {
     /// `aligned_chunk_len` plus the stripe skew (see [`SKEW_PERIOD_BYTES`]).
     /// Every row still holds exactly `aligned_chunk_len` payload bytes.
     row_stride: usize,
+    /// Set when the stripe is divided by byte range rather than into row
+    /// bands: the output buffer then holds `count` columns, each with every
+    /// row `row_stride` (the column's stride) apart.
+    columns: Option<ColumnPlan>,
     staging_bytes: usize,
     output_bytes: usize,
     /// One staged source group, held once (the producer is a single thread).
@@ -2010,6 +2161,7 @@ impl BufferPlan {
         factor_workspace_bytes: usize,
         jit_workspace_bytes: usize,
         jit_build_limit_bytes: usize,
+        stripe_cap: Option<usize>,
     ) -> Result<Self> {
         if memory_limit == 0 {
             return Err(resource_limit("forward memory limit is zero"));
@@ -2024,14 +2176,18 @@ impl BufferPlan {
                 "forward persistent allocations need {reserved_bytes} bytes, limit is {memory_limit}"
             ))
         })?;
-        // Unset by default, in which case this is exactly `stripe_memory_limit`
-        // and nothing below changes; see `configured_stripe_cap_bytes`. A
-        // tighter caller budget always still wins, and the cap is never allowed
-        // to reject a shape the caller's budget admits: the loop below falls
-        // back to `stripe_memory_limit` once the chunk cannot shrink further.
-        let chosen_stripe_limit = match configured_stripe_cap_bytes() {
+        // A tighter caller budget always wins, and the cap never rejects a
+        // shape that budget admits: at the chunk floor the loop below stops
+        // honouring the cap and plans against the budget alone.
+        let chosen_stripe_limit = match stripe_cap {
             Some(cap) => stripe_memory_limit.min(cap),
             None => stripe_memory_limit,
+        };
+        let capped = chosen_stripe_limit < stripe_memory_limit;
+        let chunk_floor = if capped {
+            round_up(CACHE_STRIPE_MIN_CHUNK_BYTES, contract.stride)?
+        } else {
+            2
         };
         // A full slice need not be SIMD-aligned. The staging and output arenas
         // already account for padding; only the logical bytes go to the sink.
@@ -2045,13 +2201,24 @@ impl BufferPlan {
             // shape per stripe length instead of one per family.
             let skew = stripe_skew_bytes(aligned_chunk_len);
             let lane_alloc = checked_add(aligned_chunk_len, skew, "staging lane overflow")?;
-            let row_stride = lane_alloc;
+            // Only the uncapped plan divides its stripe by byte range: a
+            // cache-sized stripe is already the whole working set.
+            let columns = if stripe_cap.is_none() {
+                ColumnPlan::for_stripe(contract, aligned_chunk_len)
+            } else {
+                None
+            };
+            let row_stride = columns.map_or(lane_alloc, |columns| columns.stride);
             let staging_bytes = checked_mul(
                 contract.input_grouping,
                 lane_alloc,
                 "staging allocation overflow",
             )?;
-            let output_bytes = checked_mul(output_count, row_stride, "output allocation overflow")?;
+            let output_bytes = checked_mul(
+                checked_mul(output_count, row_stride, "output allocation overflow")?,
+                columns.map_or(1, |columns| columns.count),
+                "output allocation overflow",
+            )?;
             let aligned_allocation_bytes = checked_mul(
                 aligned_chunk_len.div_ceil(64),
                 64,
@@ -2081,11 +2248,14 @@ impl BufferPlan {
                     "staging allocation overflow",
                 )?,
                 checked_add(
-                    checked_mul(
-                        output_count,
-                        skewed_allocation_bytes,
-                        "output allocation overflow",
-                    )?,
+                    match columns {
+                        Some(_) => output_bytes,
+                        None => checked_mul(
+                            output_count,
+                            skewed_allocation_bytes,
+                            "output allocation overflow",
+                        )?,
+                    },
                     checked_mul(
                         configured_staging_areas(slice_size),
                         transfer_bytes,
@@ -2095,13 +2265,17 @@ impl BufferPlan {
                 )?,
                 "forward buffer allocation overflow",
             )?;
-            if data_bytes <= chosen_stripe_limit
-                || (chunk_len <= 2 && data_bytes <= stripe_memory_limit)
-            {
+            let limit = if aligned_chunk_len <= chunk_floor {
+                stripe_memory_limit
+            } else {
+                chosen_stripe_limit
+            };
+            if data_bytes <= limit {
                 return Ok(Self {
                     chunk_len: chunk_len.min(slice_size),
                     aligned_chunk_len,
                     row_stride,
+                    columns,
                     staging_bytes,
                     output_bytes,
                     transfer_bytes,
@@ -2122,9 +2296,14 @@ impl BufferPlan {
             }
             let bytes_per_aligned_byte = data_bytes / aligned_chunk_len;
             let max_aligned_len =
-                (chosen_stripe_limit / bytes_per_aligned_byte) / contract.stride * contract.stride;
+                (limit / bytes_per_aligned_byte) / contract.stride * contract.stride;
             let smaller_chunk_len = aligned_chunk_len.saturating_sub(contract.stride).max(2);
-            chunk_len = max_aligned_len.max(2).min(smaller_chunk_len);
+            let lower = if aligned_chunk_len > chunk_floor {
+                chunk_floor
+            } else {
+                2
+            };
+            chunk_len = max_aligned_len.max(lower).min(smaller_chunk_len);
         }
     }
 }
@@ -2136,15 +2315,18 @@ fn select_kernel_for_memory(
     memory_limit: usize,
     explicit_memory_limit: bool,
     requested: ForwardKernel,
+    stripe: StripePolicy,
 ) -> Result<(ResolvedKernel, BufferPlan)> {
+    let stripe_cap = stripe_cap_bytes(stripe);
     let plan = |limit| {
-        select_kernel_for_memory_with_capabilities(
+        select_kernel_with_stripe_cap(
             slice_size,
             output_count,
             source_count,
             limit,
             requested,
             runtime_kernel_capabilities(),
+            stripe_cap,
         )
     };
     if !explicit_memory_limit
@@ -2172,6 +2354,12 @@ fn select_kernel_for_memory(
     plan(memory_limit)
 }
 
+/// A stripe cap that never binds: the plan takes the largest chunk the memory
+/// budget allows and keeps row bands, the shape the plan tests reason about.
+#[cfg(test)]
+const ROW_BANDS: Option<usize> = Some(usize::MAX);
+
+#[cfg(test)]
 fn select_kernel_for_memory_with_capabilities(
     slice_size: usize,
     output_count: usize,
@@ -2179,6 +2367,26 @@ fn select_kernel_for_memory_with_capabilities(
     memory_limit: usize,
     requested: ForwardKernel,
     capabilities: KernelCapabilities,
+) -> Result<(ResolvedKernel, BufferPlan)> {
+    select_kernel_with_stripe_cap(
+        slice_size,
+        output_count,
+        source_count,
+        memory_limit,
+        requested,
+        capabilities,
+        ROW_BANDS,
+    )
+}
+
+fn select_kernel_with_stripe_cap(
+    slice_size: usize,
+    output_count: usize,
+    source_count: usize,
+    memory_limit: usize,
+    requested: ForwardKernel,
+    capabilities: KernelCapabilities,
+    stripe_cap: Option<usize>,
 ) -> Result<(ResolvedKernel, BufferPlan)> {
     let requested = match configured_kernel_override()? {
         Some(forced) => forced,
@@ -2204,6 +2412,7 @@ fn select_kernel_for_memory_with_capabilities(
             factor_bytes,
             jit_bytes,
             jit_arena_bytes,
+            stripe_cap,
         ) {
             Ok(buffers) => return Ok((kernel, buffers)),
             Err(error) => last_error = Some(error),
@@ -2314,6 +2523,7 @@ pub(crate) fn forward_feed_shape(
     memory_limit: usize,
     explicit_memory_limit: bool,
     requested_kernel: ForwardKernel,
+    stripe: StripePolicy,
     transform_policy: TransformPolicy,
 ) -> Result<ForwardFeedShape> {
     let output_count = exponents.len();
@@ -2332,6 +2542,7 @@ pub(crate) fn forward_feed_shape(
         memory_limit,
         explicit_memory_limit,
         requested_kernel,
+        stripe,
     )?;
     // The arm that will run is the one whose pass count decides whether the
     // feed is in file order, so the transform's admission is resolved with the
@@ -2391,6 +2602,7 @@ pub(crate) fn estimate_forward_memory(
     memory_limit: usize,
     explicit_memory_limit: bool,
     requested_kernel: ForwardKernel,
+    stripe: StripePolicy,
 ) -> Result<ForwardMemoryEstimate> {
     let output_count = exponents.len();
     if output_count == 0 {
@@ -2410,6 +2622,7 @@ pub(crate) fn estimate_forward_memory(
         memory_limit,
         explicit_memory_limit,
         requested_kernel,
+        stripe,
     )?;
     let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count, slice_size)?;
     let (jit_workspace_bytes, _) = jit_workspace_bytes(kernel, output_count)?;
@@ -2698,6 +2911,7 @@ fn accumulate_batch(
             source_start,
             live_inputs,
             aligned_len,
+            ByteWindow::whole(aligned_len),
             output_stride,
             contract,
             #[cfg(target_arch = "x86_64")]
@@ -2732,6 +2946,7 @@ fn accumulate_batch(
             source_start,
             live_inputs,
             aligned_len,
+            ByteWindow::whole(aligned_len),
             output_stride,
             contract,
             #[cfg(target_arch = "x86_64")]
@@ -2743,6 +2958,28 @@ fn accumulate_batch(
     Ok(())
 }
 
+/// The part of a stripe one call accumulates: `len` bytes of every output row
+/// starting `start` bytes into the stripe. `output` holds those bytes only, at
+/// the start of each row; the staged sources are addressed by stripe offset.
+#[derive(Clone, Copy)]
+struct ByteWindow {
+    start: usize,
+    len: usize,
+}
+
+impl ByteWindow {
+    fn whole(aligned_len: usize) -> Self {
+        Self {
+            start: 0,
+            len: aligned_len,
+        }
+    }
+}
+
+/// Accumulate one input batch into `output`'s rows over `window`.
+///
+/// `aligned_len` is the stripe's length and fixes the staging layout; it is
+/// the window's length only when the window is the whole stripe.
 #[allow(clippy::too_many_arguments)]
 fn accumulate_band(
     kernel: ResolvedKernel,
@@ -2753,6 +2990,7 @@ fn accumulate_band(
     source_start: usize,
     live_inputs: usize,
     aligned_len: usize,
+    window: ByteWindow,
     output_stride: usize,
     contract: KernelContract,
     #[cfg(target_arch = "x86_64")]
@@ -2777,9 +3015,10 @@ fn accumulate_band(
                     row_factors.fill_row(exponent, slot);
                 }
                 let first_output = chunk_index * COEFF_ROWS;
-                for (tile_start, tile_len) in stripe_tiles(aligned_len, contract.tile_bytes) {
+                for (tile_at, tile_len) in stripe_tiles(window.len, contract.tile_bytes) {
+                    let tile_start = window.start + tile_at;
                     for (offset, row) in rows[..chunk.len()].iter().enumerate() {
-                        let dst_start = (first_output + offset) * output_stride + tile_start;
+                        let dst_start = (first_output + offset) * output_stride + tile_at;
                         scalar_accumulate(
                             &mut output[dst_start..dst_start + tile_len],
                             &staging_bytes[tile_start..],
@@ -2809,9 +3048,10 @@ fn accumulate_band(
                     );
                 }
                 let first_output = chunk_index * COEFF_ROWS;
-                for (tile_start, tile_len) in stripe_tiles(aligned_len, contract.tile_bytes) {
+                for (tile_at, tile_len) in stripe_tiles(window.len, contract.tile_bytes) {
+                    let tile_start = window.start + tile_at;
                     for offset in 0..chunk.len() {
-                        let dst_start = (first_output + offset) * output_stride + tile_start;
+                        let dst_start = (first_output + offset) * output_stride + tile_at;
                         let row_base = offset * live_inputs;
                         if layout.interleave == 1 {
                             // Stack-resident: `live_inputs <=
@@ -2899,7 +3139,8 @@ fn accumulate_band(
                     }
                 }
                 let first_output = chunk_index * COEFF_ROWS;
-                for (tile_start, tile_len) in stripe_tiles(aligned_len, contract.tile_bytes) {
+                for (tile_at, tile_len) in stripe_tiles(window.len, contract.tile_bytes) {
+                    let tile_start = window.start + tile_at;
                     staging_views.clear();
                     staging_views.extend((0..groups).map(|group| {
                         // Within a group the six lanes are interleaved by
@@ -2911,7 +3152,7 @@ fn accumulate_band(
                         &staging_bytes[start..start + gf_simd::FOLDED_GROUP * tile_len]
                     }));
                     for offset in 0..chunk.len() {
-                        let dst_start = (first_output + offset) * output_stride + tile_start;
+                        let dst_start = (first_output + offset) * output_stride + tile_at;
                         let row_base = offset * live_inputs;
                         if uses_gfni {
                             // Stack-resident for the same reason as the SIMD
@@ -3292,6 +3533,7 @@ mod tests {
             memory_limit,
             false,
             ForwardKernel::Auto,
+            StripePolicy::default(),
         )
         .unwrap();
         let arm = admit_transform(
@@ -3325,6 +3567,7 @@ mod tests {
                 limit,
                 explicit,
                 ForwardKernel::Auto,
+                StripePolicy::default(),
             )
             .unwrap();
             let estimate = estimate_forward_memory(
@@ -3334,6 +3577,7 @@ mod tests {
                 limit,
                 explicit,
                 ForwardKernel::Auto,
+                StripePolicy::default(),
             )
             .unwrap();
             assert!(estimate.processing_peak_bytes >= dense.memory_bytes);
@@ -3366,6 +3610,7 @@ mod tests {
                 limit,
                 explicit,
                 ForwardKernel::Portable,
+                StripePolicy::default(),
             )
             .unwrap();
             assert!(estimate.processing_peak_bytes < transform_budget(limit, explicit) / 2);
@@ -3408,6 +3653,7 @@ mod tests {
                 MEASURED_HOST_LIMIT,
                 false,
                 ForwardKernel::Auto,
+                StripePolicy::SinglePass,
             )
             .unwrap();
             assert_eq!(full.chunk_len, 512 * 1024);
@@ -4197,6 +4443,7 @@ mod tests {
             usize::MAX,
             true,
             ForwardKernel::Portable,
+            StripePolicy::default(),
         )
         .unwrap();
         assert_eq!(reference_plan.chunk_len, slice_size);
@@ -4219,6 +4466,7 @@ mod tests {
                 usize::MAX,
                 true,
                 kernel,
+                StripePolicy::default(),
             )
             .unwrap();
             let (tight_limit, tight_plan) = if full_plan.chunk_len < slice_size {
@@ -4236,6 +4484,7 @@ mod tests {
                         memory_limit,
                         true,
                         kernel,
+                        StripePolicy::default(),
                     ) {
                         Ok((_, plan))
                             if plan.chunk_len < slice_size
@@ -4271,6 +4520,126 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, reference, "kernel {kernel:?} differs from portable");
         }
+    }
+
+    #[test]
+    fn single_pass_and_cache_sized_stripes_agree_for_every_available_kernel() {
+        // Long enough for several tiles of every family, and not a multiple
+        // of any SIMD stride, so the last byte range is short and padded.
+        let slice_size = 70_004usize;
+        let source_count = 27;
+        let sources = (0..source_count)
+            .map(|source| {
+                (0..slice_size)
+                    .map(|index| (index.wrapping_mul(31) ^ (source * 113) ^ (index >> 7)) as u8)
+                    .collect()
+            })
+            .collect::<Vec<Vec<u8>>>();
+        let refs = sources.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        for exponents in [vec![3u32], vec![0, 5, 6, 40, 41, 300, 2000]] {
+            let encoder = ForwardEncoder::new(slice_size, exponents).unwrap();
+            let reference = encoder
+                .encode(
+                    &refs,
+                    &ForwardEncoderOptions {
+                        kernel: ForwardKernel::Portable,
+                        stripe: StripePolicy::CacheSized,
+                        ..ForwardEncoderOptions::default()
+                    },
+                )
+                .unwrap();
+            for kernel in ForwardEncoder::available_kernels() {
+                for stripe in [StripePolicy::SinglePass, StripePolicy::CacheSized] {
+                    let actual = encoder
+                        .encode(
+                            &refs,
+                            &ForwardEncoderOptions {
+                                kernel,
+                                stripe,
+                                ..ForwardEncoderOptions::default()
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(actual, reference, "kernel {kernel:?}, {stripe:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_plan_covers_the_stripe_on_the_tile_grid() {
+        let contract = KernelContract {
+            stride: 64,
+            input_grouping: DEFAULT_INPUT_GROUPING,
+            tile_bytes: 4096,
+            skewed_lanes: true,
+            interleave_lanes: 1,
+        };
+        for aligned_len in [64usize, 4096, 4160, 70_016, 1 << 20, (1 << 22) + 128] {
+            let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
+                // One worker, or a stripe of a single tile.
+                assert!(configured_create_threads() == 1 || aligned_len <= 4096);
+                continue;
+            };
+            assert!(columns.len.is_multiple_of(4096));
+            assert!(columns.stride >= columns.len && columns.stride.is_multiple_of(64));
+            assert!(columns.count > 1 && columns.count <= configured_create_threads());
+            assert!(columns.count * columns.len >= aligned_len);
+            assert!((columns.count - 1) * columns.len < aligned_len);
+        }
+        assert_eq!(
+            ColumnPlan::for_stripe(
+                KernelContract {
+                    tile_bytes: UNTILED,
+                    ..contract
+                },
+                1 << 20
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_stripe_cap_shrinks_the_chunk_to_the_floor_and_no_further() {
+        let contract = KernelContract {
+            stride: 64,
+            input_grouping: DEFAULT_INPUT_GROUPING,
+            tile_bytes: 4096,
+            skewed_lanes: true,
+            interleave_lanes: 1,
+        };
+        let plan = |rows, cap| {
+            BufferPlan::new_with_reserved(1 << 20, rows, contract, usize::MAX, 0, 0, 0, cap)
+                .unwrap()
+        };
+        // 205 rows under an 8 MiB cap: the working set fits the cap.
+        let capped = plan(205, Some(8 << 20));
+        assert!(capped.chunk_len < 1 << 20 && capped.chunk_len >= CACHE_STRIPE_MIN_CHUNK_BYTES);
+        assert!(capped.data_bytes <= 8 << 20);
+        assert_eq!(capped.columns, None);
+        // 4000 rows cannot fit the cap at any useful length: the floor holds.
+        let floored = plan(4000, Some(8 << 20));
+        assert_eq!(floored.chunk_len, CACHE_STRIPE_MIN_CHUNK_BYTES);
+        assert!(floored.data_bytes > 8 << 20);
+        // A slice shorter than the floor is never cut by the cap.
+        let short =
+            BufferPlan::new_with_reserved(8192, 4000, contract, usize::MAX, 0, 0, 0, Some(1 << 20))
+                .unwrap();
+        assert_eq!(short.chunk_len, 8192);
+        // The memory budget still wins below the floor.
+        let tight = BufferPlan::new_with_reserved(
+            1 << 20,
+            4000,
+            contract,
+            floored.data_bytes / 2,
+            0,
+            0,
+            0,
+            Some(8 << 20),
+        )
+        .unwrap();
+        assert!(tight.chunk_len < CACHE_STRIPE_MIN_CHUNK_BYTES);
+        assert!(tight.data_bytes <= floored.data_bytes / 2);
     }
 
     #[test]
@@ -4347,6 +4716,7 @@ mod tests {
             0,
             0,
             0,
+            None,
         );
         assert!(matches!(
             result,
@@ -4363,6 +4733,7 @@ mod tests {
             3 * 1024 * 1024,
             true,
             ForwardKernel::Portable,
+            StripePolicy::default(),
         )
         .unwrap();
         let many = estimate_forward_memory(
@@ -4372,6 +4743,7 @@ mod tests {
             3 * 1024 * 1024,
             true,
             ForwardKernel::Portable,
+            StripePolicy::default(),
         )
         .unwrap();
         assert_eq!(one.factor_workspace_bytes, many.factor_workspace_bytes);
@@ -4388,6 +4760,7 @@ mod tests {
             64 * 1024,
             true,
             ForwardKernel::Portable,
+            StripePolicy::default(),
         );
         assert!(matches!(
             result,
@@ -4518,7 +4891,8 @@ mod tests {
             interleave_lanes: 1,
         };
         let plan =
-            BufferPlan::new_with_reserved(65_536, 820, contract, usize::MAX, 0, 0, 0).unwrap();
+            BufferPlan::new_with_reserved(65_536, 820, contract, usize::MAX, 0, 0, 0, ROW_BANDS)
+                .unwrap();
         assert_eq!(plan.aligned_chunk_len, 65_536);
         assert_eq!(plan.row_stride, 65_536 + 1024);
         assert_eq!(plan.staging_bytes, DEFAULT_INPUT_GROUPING * (65_536 + 1024));
@@ -4547,6 +4921,7 @@ mod tests {
                 usize::MAX,
                 explicit,
                 ForwardKernel::Portable,
+                StripePolicy::SinglePass,
             )
             .unwrap()
             .1
@@ -4571,6 +4946,7 @@ mod tests {
                 usize::MAX,
                 explicit,
                 ForwardKernel::Portable,
+                StripePolicy::SinglePass,
             )
             .unwrap()
             .1
@@ -4578,7 +4954,7 @@ mod tests {
         let automatic = plan(false);
         assert!(automatic.memory_bytes <= LARGE_SLICE_BUFFER_LIMIT);
         assert!(automatic.chunk_len < slice);
-        if configured_stripe_cap_bytes().is_none() {
+        if configured_stripe_override().is_none() {
             assert_eq!(plan(true).chunk_len, slice);
         }
     }

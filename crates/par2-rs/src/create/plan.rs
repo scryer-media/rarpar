@@ -378,6 +378,7 @@ pub struct Par2CreatePlan {
     /// Memory accounting for this plan.
     pub memory: Par2MemoryPlan,
     pub(crate) explicit_memory_limit: bool,
+    pub(crate) stripe: super::StripePolicy,
     /// Whether the caller requested a write-free operation.
     pub dry_run: bool,
     /// Inputs excluded from the set because they are zero-length, in input
@@ -461,6 +462,7 @@ impl Par2CreatePlan {
             self.memory.processing_buffer_limit_bytes,
             self.explicit_memory_limit,
             self.forward_kernel,
+            self.stripe,
         )?;
         let forward_memory = estimate_processing_memory(
             self.backend,
@@ -873,6 +875,7 @@ pub(crate) fn build_plan_with_identities(
         forward_memory_limit,
         options.memory_limit.is_some(),
         options.forward_kernel,
+        options.stripe,
     )?;
     let forward_memory = estimate_processing_memory(
         options.backend,
@@ -949,6 +952,7 @@ pub(crate) fn build_plan_with_identities(
         backend: options.backend,
         memory,
         explicit_memory_limit: options.memory_limit.is_some(),
+        stripe: options.stripe,
         dry_run: options.dry_run,
         skipped_empty,
     };

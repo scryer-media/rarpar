@@ -12,13 +12,13 @@ mod output;
 mod plan;
 mod transform;
 
-pub use encode::ForwardKernel;
 /// The process-stable worker width, under a name that says why the repairer
 /// wants it: sizing rayon's global pool on wasm (see
 /// [`reedsolomon_rs::threading::ensure_pool`]). Repair has no width knob of its
 /// own, and this value is already the crate's single embedder-supplied answer
 /// to "how wide is the host", so both sides agree by construction.
 pub(crate) use encode::configured_create_threads as configured_create_threads_for_pool;
+pub use encode::{ForwardKernel, StripePolicy};
 pub use options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryAmount, VolumeScheme};
 pub use output::Par2CreateOutcome;
 pub use plan::{Par2CreatePlan, Par2MemoryPlan};

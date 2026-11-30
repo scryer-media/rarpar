@@ -1678,6 +1678,7 @@ pub(crate) fn write_outputs(
                     .unwrap_or_else(super::plan::default_memory_limit),
                 options.memory_limit.is_some(),
                 options.forward_kernel,
+                options.stripe,
                 transform_policy,
             )?)
         } else {
@@ -1734,6 +1735,7 @@ pub(crate) fn write_outputs(
                             cancel: Some(options.cancellation.clone()),
                             progress: options.progress.clone(),
                             kernel: options.forward_kernel,
+                            stripe: options.stripe,
                             transform: transform_policy,
                         };
                         if fuse_source_hashing {
