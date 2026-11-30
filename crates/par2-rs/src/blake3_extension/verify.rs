@@ -1,11 +1,13 @@
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::types::{ProgressPhase, ProgressStage, ProgressUpdate};
 use crate::{
-    FileAccess, FileDescription, FileStatFingerprint, FileStatus, FileVerification, Par2Error,
-    Par2FileSet, Repairability, Result, VerificationResult, VerifyOptions,
+    FileAccess, FileDescription, FileId, FileStatFingerprint, FileStatus, FileVerification,
+    Par2Error, Par2FileSet, PlacementPlan, Repairability, Result, VerificationResult,
+    VerifyOptions,
 };
 
 use super::hashing::{self, Source};
@@ -17,6 +19,8 @@ struct OpenedSource {
     path: PathBuf,
     file: File,
     before: FileStatFingerprint,
+    /// Bytes hashed: the on-disk length, at most the described length.
+    len: u64,
 }
 
 pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Result<()> {
@@ -75,40 +79,62 @@ impl Blake3Verifier {
         let path = directory.join(&desc.filename);
         let mut file = open_regular(&path)?;
         let before = FileStatFingerprint::from_metadata(&file.metadata()?);
-        let len = before.length();
-        if len != desc.length {
+        if before.length() != desc.length {
             return Ok(false);
         }
-        // Treat the file as a single BLAKE3 message. The existing bounded
-        // positioned reader hashes aligned subtrees on the current worker pool.
-        let actual = if len == 0 {
-            *blake3::hash(&[]).as_bytes()
-        } else if let Ok(size) = usize::try_from(len)
-            && hashing::validate_source_work(size, std::iter::once(len)).is_ok()
-        {
-            hashing::hash_files(
-                &[Source { file: &file, len }],
-                size,
-                options.cancel.as_ref(),
-            )?[0]
-        } else {
-            let mut hash = blake3::Hasher::new();
-            hash.update_reader(&mut file)?;
-            *hash.finalize().as_bytes()
-        };
+        let actual = whole_file_digest(&mut file, before.length(), options)?;
         Ok(actual == expected
             && FileStatFingerprint::capture_path(&path).as_ref() == Some(&before)
             && FileStatFingerprint::from_metadata(&file.metadata()?) == before)
     }
 
     /// Verify canonical sources directly beneath the selected directory.
-    /// Files must be regular and match their recorded size when present.
-    /// Experimental reads refuse source symlinks. Parallel reads and hashing use
-    /// the current Rayon pool and occupy its workers during blocking file I/O.
+    ///
+    /// Experimental reads refuse source symlinks: a source that is a symlink
+    /// or not a regular file is not read and is reported missing, so a repair
+    /// writes a regular file in its place. A source longer than its
+    /// description is verified over the described length and reported
+    /// damaged even when every slice matches, as standard verification does.
+    /// A source that changes while it is read is reported with every slice
+    /// damaged. Read failures other than an absent file are errors. Parallel
+    /// reads and hashing use the current Rayon pool and occupy its workers
+    /// during blocking file I/O.
     pub fn verify_directory(
         &self,
         set: &Par2FileSet,
         directory: &Path,
+        options: &VerifyOptions,
+    ) -> Result<VerificationResult> {
+        self.verify_located(set, directory, &HashMap::new(), options)
+    }
+
+    /// [`Self::verify_directory`] with each source read from where `plan`,
+    /// from [`Self::scan_placement`], found it under `directory`. Files the
+    /// plan renames or swaps are read at their current names; every other
+    /// file is read at its described name.
+    pub fn verify_placement(
+        &self,
+        set: &Par2FileSet,
+        directory: &Path,
+        plan: &PlacementPlan,
+        options: &VerifyOptions,
+    ) -> Result<VerificationResult> {
+        let mut names = HashMap::new();
+        for entry in plan.renames.iter().chain(
+            plan.swaps
+                .iter()
+                .flat_map(|(first, second)| [first, second]),
+        ) {
+            names.insert(entry.file_id, entry.current_name.as_str());
+        }
+        self.verify_located(set, directory, &names, options)
+    }
+
+    fn verify_located(
+        &self,
+        set: &Par2FileSet,
+        directory: &Path,
+        names: &HashMap<FileId, &str>,
         options: &VerifyOptions,
     ) -> Result<VerificationResult> {
         self.check_verification_options(set, options)?;
@@ -118,21 +144,19 @@ impl Blake3Verifier {
             .map(|id| {
                 check_cancel(options)?;
                 let desc = &set.files[id];
-                let path = directory.join(&desc.filename);
-                let file = match open_regular(&path) {
-                    Ok(file) => file,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error.into()),
+                let name = names.get(id).copied().unwrap_or(&desc.filename);
+                let path = directory.join(name);
+                let Some(file) = open_source(&path)? else {
+                    return Ok(None);
                 };
                 let before = FileStatFingerprint::from_metadata(&file.metadata()?);
-                if before.length() > desc.length {
-                    return Err(unavailable(
-                        "source length changed or differs from its description",
-                    ));
-                }
-                Ok(Some(OpenedSource { path, file, before }))
+                Ok(Some(OpenedSource {
+                    // Bytes past the description belong to no slice.
+                    len: before.length().min(desc.length),
+                    path,
+                    file,
+                    before,
+                }))
             })
             .collect::<Result<Vec<_>>>()?;
         let inputs: Vec<_> = opened
@@ -140,7 +164,7 @@ impl Blake3Verifier {
             .flatten()
             .map(|source| Source {
                 file: &source.file,
-                len: source.before.length(),
+                len: source.len,
             })
             .collect();
         let computed =
@@ -153,7 +177,7 @@ impl Blake3Verifier {
                 return Ok(file_verification(desc, vec![false; digests.len()], true));
             };
             let mut valid_slices = Vec::with_capacity(digests.len());
-            let present = opened.before.length().div_ceil(set.slice_size) as usize;
+            let present = opened.len.div_ceil(set.slice_size) as usize;
             for expected in &digests[..present] {
                 let actual = actuals
                     .next()
@@ -164,9 +188,11 @@ impl Blake3Verifier {
             if FileStatFingerprint::from_metadata(&opened.file.metadata()?) != opened.before
                 || FileStatFingerprint::capture_path(&opened.path).as_ref() != Some(&opened.before)
             {
-                return Err(unavailable("source changed while being verified"));
+                // The digests may mix two versions of the file.
+                valid_slices.fill(false);
             }
-            Ok(file_verification(desc, valid_slices, false))
+            let oversized = opened.before.length() > desc.length;
+            Ok(file_verification_with_length(desc, valid_slices, oversized))
         })?;
         if actuals.next().is_some() {
             return Err(unavailable("excess source digests after verification"));
@@ -176,6 +202,12 @@ impl Blake3Verifier {
 
     /// Verify sources through a caller-supplied accessor. The accessor controls
     /// how logical file names resolve, so it must enforce its own path policy.
+    ///
+    /// A source whose length the accessor cannot give is reported with every
+    /// slice damaged. A source longer than its description is verified over
+    /// the described length and reported damaged, and a slice whose read ends
+    /// early is reported damaged, as in [`Self::verify_directory`]. Read
+    /// errors are returned.
     pub fn verify(
         &self,
         set: &Par2FileSet,
@@ -188,12 +220,10 @@ impl Blake3Verifier {
             if !access.file_exists(&desc.file_id) {
                 return Ok(file_verification(desc, vec![false; digests.len()], true));
             }
-            let length = access
-                .file_length(&desc.file_id)
-                .ok_or_else(|| unavailable("unknown source length"))?;
-            if length > desc.length {
-                return Err(unavailable("source length differs from its description"));
-            }
+            let Some(length) = access.file_length(&desc.file_id) else {
+                let valid = vec![false; digests.len()];
+                return Ok(file_verification_with_length(desc, valid, true));
+            };
             let mut valid_slices = Vec::with_capacity(digests.len());
             for (index, expected) in digests.iter().enumerate() {
                 check_cancel(options)?;
@@ -211,19 +241,30 @@ impl Blake3Verifier {
                         offset + consumed as u64,
                         &mut actual[consumed..],
                     )?;
-                    if read == 0 || read > actual.len() - consumed {
-                        return Err(unavailable("incomplete source read"));
+                    if read > actual.len() - consumed {
+                        return Err(unavailable("source read exceeded its buffer"));
+                    }
+                    if read == 0 {
+                        break;
                     }
                     consumed += read;
                 }
-                let valid = blake3::hash(actual).as_bytes() == expected;
-                valid_slices.push(valid);
+                valid_slices
+                    .push(consumed == actual.len() && blake3::hash(actual).as_bytes() == expected);
             }
-            Ok(file_verification(desc, valid_slices, false))
+            Ok(file_verification_with_length(
+                desc,
+                valid_slices,
+                length > desc.length,
+            ))
         })
     }
 
-    fn check_verification_options(&self, set: &Par2FileSet, options: &VerifyOptions) -> Result<()> {
+    pub(super) fn check_verification_options(
+        &self,
+        set: &Par2FileSet,
+        options: &VerifyOptions,
+    ) -> Result<()> {
         check_cancel(options)?;
         if !options.fast_verify {
             return Err(unavailable("strict mode requires legacy MD5"));
@@ -269,7 +310,7 @@ impl Blake3Verifier {
     }
 }
 
-fn check_cancel(options: &VerifyOptions) -> Result<()> {
+pub(super) fn check_cancel(options: &VerifyOptions) -> Result<()> {
     if options
         .cancel
         .as_ref()
@@ -280,6 +321,8 @@ fn check_cancel(options: &VerifyOptions) -> Result<()> {
     Ok(())
 }
 
+/// Open a regular file without following a final symlink. A path that is not
+/// a regular file, or changes while it is opened, gives `InvalidInput`.
 pub(super) fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -324,6 +367,62 @@ pub(super) fn open_regular(path: &Path) -> io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+/// Open a source for reading. `None` for a source that is absent, is a
+/// symlink or other non-regular file, or was replaced while it was opened:
+/// none of those is read, and each is reported missing.
+pub(super) fn open_source(path: &Path) -> io::Result<Option<File>> {
+    match open_regular(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Ok(None),
+        // O_NOFOLLOW reports a symlink that replaced the file after the check.
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Canonical BLAKE3 of the first `len` bytes of `file`, as one message. The
+/// bounded positioned reader hashes aligned subtrees on the current worker
+/// pool; work past its limits is hashed as a stream.
+pub(super) fn whole_file_digest(
+    file: &mut File,
+    len: u64,
+    options: &VerifyOptions,
+) -> Result<Digest> {
+    if len == 0 {
+        return Ok(*blake3::hash(&[]).as_bytes());
+    }
+    if let Ok(size) = usize::try_from(len)
+        && hashing::validate_source_work(size, std::iter::once(len)).is_ok()
+    {
+        return Ok(hashing::hash_files(
+            &[Source { file: &*file, len }],
+            size,
+            options.cancel.as_ref(),
+        )?[0]);
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file.take(len))?;
+    Ok(*hash.finalize().as_bytes())
+}
+
+/// A source whose on-disk length differs from its description is never
+/// complete, even when every described slice matches.
+fn file_verification_with_length(
+    desc: &FileDescription,
+    valid_slices: Vec<bool>,
+    length_differs: bool,
+) -> FileVerification {
+    let mut file = file_verification(desc, valid_slices, false);
+    if length_differs && matches!(file.status, FileStatus::Complete) {
+        file.status = FileStatus::Damaged(0);
+    }
+    file
 }
 
 fn file_verification(

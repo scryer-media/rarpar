@@ -1,0 +1,117 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use crate::path::is_generated_par2_artifact_name;
+use crate::placement::classify_matches;
+use crate::repairer::read_exact_file_at;
+use crate::{FileId, Par2FileSet, PlacementPlan, Result, VerifyOptions};
+
+use super::verify::{check_cancel, open_source, whole_file_digest};
+use super::{Blake3Verifier, Digest, unavailable};
+
+const PREFIX_BYTES: u64 = 16 * 1024;
+
+impl Blake3Verifier {
+    /// Match files directly beneath `dir` to the set's descriptions by
+    /// content, using the extension's BLAKE3 digests where the standard
+    /// [`crate::scan_placement`] uses the descriptions' MD5 hashes. The plan
+    /// has the same shape and is applied the same way.
+    ///
+    /// Only regular files are considered; symlinks are not followed. A file
+    /// whose length matches no description is not opened. Otherwise it is a
+    /// candidate for each description of its length whose 16 KiB prefix
+    /// digest equals the BLAKE3 of its first 16 KiB. A candidate already at
+    /// the one name it could have, with no other file competing for that
+    /// description, is accepted without further reading: verification reads
+    /// it in full anyway. Every other candidate is confirmed by its
+    /// whole-file BLAKE3. Two files confirmed for one description are a
+    /// conflict.
+    pub fn scan_placement(
+        &self,
+        set: &Par2FileSet,
+        dir: &Path,
+        options: &VerifyOptions,
+    ) -> Result<PlacementPlan> {
+        self.check_verification_options(set, options)?;
+        let mut lookup: HashMap<(Digest, u64), Vec<(FileId, &str, Digest)>> = HashMap::new();
+        for id in &set.recovery_file_ids {
+            let desc = &set.files[id];
+            // An empty file matches nothing, as in the standard scan.
+            if desc.length == 0 {
+                continue;
+            }
+            let (full, prefix) = self
+                .file_hashes(id)
+                .ok_or_else(|| unavailable("missing file digest"))?;
+            lookup.entry((prefix, desc.length)).or_default().push((
+                *id,
+                desc.filename.as_str(),
+                full,
+            ));
+        }
+        let lengths: HashSet<u64> = lookup.keys().map(|&(_, len)| len).collect();
+
+        // Pass 1: length, then the 16 KiB prefix digest.
+        let mut candidates = Vec::new();
+        let mut claimants: HashMap<FileId, u32> = HashMap::new();
+        for entry in fs::read_dir(dir)? {
+            check_cancel(options)?;
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name.to_ascii_lowercase().ends_with(".par2")
+                || is_generated_par2_artifact_name(&name)
+            {
+                continue;
+            }
+            let len = entry.metadata()?.len();
+            if !lengths.contains(&len) {
+                continue;
+            }
+            let Some(file) = open_source(&entry.path())? else {
+                continue;
+            };
+            let mut prefix = vec![0; len.min(PREFIX_BYTES) as usize];
+            if read_exact_file_at(&file, &mut prefix, 0).is_err() {
+                // Shortened since it was listed; it matches nothing now.
+                continue;
+            }
+            let Some(targets) = lookup.get(&(*blake3::hash(&prefix).as_bytes(), len)) else {
+                continue;
+            };
+            for (id, _, _) in targets {
+                *claimants.entry(*id).or_default() += 1;
+            }
+            candidates.push((name, file, len, targets));
+        }
+
+        // Pass 2: settle each candidate. Whole-file hashing is itself
+        // parallel, so candidates are taken one at a time.
+        let mut matches: HashMap<String, (FileId, String)> = HashMap::new();
+        let mut match_counts: HashMap<FileId, u32> = HashMap::new();
+        for (name, mut file, len, targets) in candidates {
+            let settled = match targets.as_slice() {
+                [(id, correct, _)] if *correct == name && claimants.get(id) == Some(&1) => {
+                    Some((*id, *correct))
+                }
+                _ => {
+                    let full = whole_file_digest(&mut file, len, options)?;
+                    targets
+                        .iter()
+                        .find(|(_, _, digest)| *digest == full)
+                        .map(|(id, correct, _)| (*id, *correct))
+                }
+            };
+            if let Some((id, correct)) = settled {
+                matches.insert(name, (id, correct.to_owned()));
+                *match_counts.entry(id).or_default() += 1;
+            }
+        }
+        Ok(classify_matches(set, matches, &match_counts))
+    }
+}

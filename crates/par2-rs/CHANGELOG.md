@@ -5,6 +5,12 @@
 - Verify a single source of up to 16 KiB directly on the caller, including the whole-file check after repair.
 - Record BLAKE3 file and prefix digests alongside slice and recovery digests in the experimental `b3sumIDXv01` packet. Expose file hashes and whole-file verification for repaired outputs.
 - Report source damage from embedded BLAKE3 digests and scan recovery copies in bounded parallel batches before reconstruction.
+- `Blake3Verifier::open`, `open_unpinned` and `manifest_present` resync past damaged packets, ignore other sets' packets and unusable parity files, and drop recovery rows whose header disagrees with the manifest.
+- `create_blake3` writes the same extension packet to the index file and every recovery volume, before the existing staged validation. Opening uses any intact copy: damaged, truncated or undecodable copies are skipped, identical copies are not decoded twice, and a pinned open skips copies that do not match the pin. Two different valid copies are rejected.
+- Add `Blake3Verifier::PACKET_TYPE`, `Par2FileSetScanner::saw_packet_type` and the defaulted `PacketSink::note_unknown`, so a standard scan reports extension packets it meets without another pass.
+- BLAKE3 verification reports missing, symlinked, non-regular, oversized, short-read and changing sources as damage rather than errors. An oversized source is verified over its described length.
+- Add `Blake3Verifier::scan_placement` and `verify_placement` to find renamed sources by BLAKE3 digest.
+- Add `Blake3Verifier::select_repair_rows`, `VerifiedRecovery` and `VerifiedRecoveryAccess`: verify only the rows a repair needs and read them from the parity files in place.
 
 ## 0.14.0
 

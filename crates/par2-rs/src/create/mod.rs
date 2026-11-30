@@ -42,6 +42,9 @@ pub(crate) trait CreateByteObserver: Sync {
 
     fn recovery_header(&self, exponent: u32, md5: [u8; 16]) -> Result<()>;
 
+    /// Build the extension packet that every output then carries. Only the
+    /// `blake3` feature writes it.
+    #[cfg_attr(not(feature = "blake3"), allow(dead_code))]
     fn finish_attempt(&self, metadata_packets: &mut dyn Iterator<Item = &[u8]>) -> Result<Vec<u8>>;
 }
 

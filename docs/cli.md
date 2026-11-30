@@ -124,12 +124,25 @@ digests for source verification, recovery block selection and post-repair
 verification. Each file has a full-file digest and a digest of its first 16 KiB
 (or its entire contents for shorter files). Repair checks each reconstructed file
 against its full-file digest. Mismatching source slices need reconstruction.
-Recovery copies with mismatching BLAKE3 digests are skipped. The embedded digests are as
-trustworthy as the PAR2 files that carry them. Library callers with an
-independently obtained pin can use `Blake3Verifier::open`.
+Recovery copies with mismatching BLAKE3 digests are skipped, and repair
+verifies only the rows it needs and reads them from the parity files in place.
+Smart placement matches renamed files by their BLAKE3 digests. A source longer
+than described is reported damaged and truncated to its described length on
+repair. A symlinked source is reported missing; repair does not write through
+the link. The embedded digests are as trustworthy as the PAR2 files that carry
+them. Library callers with an independently obtained pin can use
+`Blake3Verifier::open`.
 
-A set without the extension follows the standard PAR2 path. An invalid
-manifest produces a fallback notice, suppressed under `--quiet` and `--json`.
+The same packet is written to the index file and to every recovery volume, so
+any one of them carries the manifest. Verify and repair use any intact copy and
+skip damaged ones; the index file may be damaged or absent. Damaged, truncated
+or unreadable parity files and damaged source files keep the BLAKE3 path. A set
+without the extension follows the standard PAR2 path. When no usable copy
+remains, or the standard packets cannot be authenticated against it, a fallback
+notice is printed, suppressed under `--quiet` and `--json`. Sets made by
+earlier versions carry the manifest in the index file only; given a recovery
+volume alone, they use the standard PAR2 path unless `--experimental-blake3`
+is passed.
 Passing `--experimental-blake3` on read also requests a notice for an absent
 manifest. `--strict` explicitly selects standard MD5 verification. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
 The experimental

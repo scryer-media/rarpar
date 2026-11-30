@@ -197,6 +197,8 @@ pub struct Par2Set {
 pub(crate) struct LoadedPar2Set {
     set: par2_rs::Par2FileSet,
     fingerprints: Vec<FileStatFingerprint>,
+    /// What the scan met of the experimental BLAKE3 index (see `saw_blake3_index`).
+    blake3_index: Option<bool>,
 }
 
 impl Par2Set {
@@ -205,6 +207,12 @@ impl Par2Set {
     pub(crate) fn reusable_packets(&self) -> Option<par2_rs::Par2FileSet> {
         let loaded = self.loaded.as_ref()?;
         unchanged(&self.paths, &loaded.fingerprints).then(|| loaded.set.clone())
+    }
+
+    /// What the scan that loaded the set met of its experimental BLAKE3
+    /// index packet.
+    pub(crate) fn blake3_index_seen(&self) -> Option<bool> {
+        self.loaded.as_ref().and_then(|loaded| loaded.blake3_index)
     }
 }
 
@@ -1201,8 +1209,9 @@ fn build_par2_sets(
                 };
             }
             let (set, settled) = settled_scan_all(&paths, || {
-                crate::par2::scan_paths(&paths, !defer_recovery).ok()
+                crate::par2::scan_paths_noting_index(&paths, !defer_recovery).ok()
             });
+            let (set, blake3_index) = set.map_or((None, None), |(set, index)| (Some(set), index));
             let protected_files = set
                 .as_ref()
                 .map(|set| {
@@ -1212,9 +1221,13 @@ fn build_par2_sets(
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let loaded = set
-                .zip(settled)
-                .map(|(set, fingerprints)| Arc::new(LoadedPar2Set { set, fingerprints }));
+            let loaded = set.zip(settled).map(|(set, fingerprints)| {
+                Arc::new(LoadedPar2Set {
+                    set,
+                    fingerprints,
+                    blake3_index,
+                })
+            });
             Par2Set {
                 id,
                 base_dir,

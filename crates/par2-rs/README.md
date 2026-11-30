@@ -21,11 +21,25 @@ and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
 extension against a pin obtained through a trusted channel. A standard PAR2
 reader can still verify and repair the set using the standard checksums.
-BLAKE3 verifies source slices and identifies damage. Verify recovery rows
-with `prepare_repair` before reconstruction, then check the repaired output
-against the full-file BLAKE3 from `file_hashes`. Its second digest covers the
-first 16 KiB (or the entire file when shorter). Embedded digests are trusted to the same extent as
-the PAR2 files themselves.
+Creation writes the same extension packet to the index file and every recovery
+volume. Opening uses any intact copy and skips damaged or foreign packets,
+unreadable parity files and recovery rows whose header disagrees with the
+manifest; with a pin, copies that do not match it are skipped. It fails only
+when no usable copy remains, two valid copies differ, or the set's standard
+packets cannot be authenticated against it. `Par2FileSetScanner::saw_packet_type`
+reports whether a standard scan met a given packet type, such as
+`Blake3Verifier::PACKET_TYPE`, without an extra pass.
+BLAKE3 verifies source slices and identifies damage. A missing, symlinked or
+non-regular source is reported missing; a source longer than described is
+verified over its described length and reported damaged. `scan_placement` and
+`verify_placement` find renamed sources by their BLAKE3 digests. Before
+reconstruction, `select_repair_rows` verifies only the rows a repair needs and
+returns a `VerifiedRecovery` whose `access` wrapper reads them from the parity
+files in place; `prepare_repair` instead copies them into memory. Check the
+repaired output against the full-file BLAKE3 with `verify_repaired_file`,
+after truncating any source longer than described. Its second digest covers
+the first 16 KiB (or the entire file when shorter). Embedded digests are
+trusted to the same extent as the PAR2 files themselves.
 
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.

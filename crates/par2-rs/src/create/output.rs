@@ -502,6 +502,9 @@ enum ExpectedPacket {
     InputFileSliceChecksum(FileId),
     Recovery(RecoveryExponent),
     Creator,
+    /// The experimental BLAKE3 index, appended to every output.
+    #[cfg(feature = "blake3")]
+    Blake3Index,
 }
 
 struct RecoverySlot {
@@ -1832,41 +1835,43 @@ pub(crate) fn write_outputs(
         break staged;
     };
 
+    if let Some(observer) = observer {
+        check_cancel(&options.cancellation)?;
+        #[cfg(feature = "blake3")]
+        {
+            if staged
+                .volumes
+                .iter()
+                .map(|volume| volume.expected.len() + 1)
+                .sum::<usize>()
+                > crate::blake3_extension::MAX_PACKETS
+            {
+                return Err(Par2Error::ResourceLimitExceeded {
+                    reason: "experimental BLAKE3 output exceeds one million packets".into(),
+                });
+            }
+            // Every digest the index records is final once the recovery
+            // headers are written.
+            let metadata = build_critical_packets(plan, &sources)?;
+            let packet =
+                observer.finish_attempt(&mut metadata.iter().map(|(_, bytes)| bytes.as_slice()))?;
+            // The same bytes end the index file and every recovery volume, so
+            // any one output carries a usable copy. Written before
+            // validation, whose sync and read-back cover them.
+            for volume in &mut staged.volumes {
+                check_cancel(&options.cancellation)?;
+                volume.file.seek(SeekFrom::End(0))?;
+                append_packet(volume, ExpectedPacket::Blake3Index, &packet)?;
+            }
+        }
+        #[cfg(not(feature = "blake3"))]
+        let _ = observer;
+    }
     #[cfg(test)]
     if validation_fault::armed() {
         staged.corrupt_first_recovery_payload_byte()?;
     }
     staged.validate(plan, &sources, &options.cancellation)?;
-    if let Some(observer) = observer {
-        check_cancel(&options.cancellation)?;
-        #[cfg(feature = "blake3")]
-        if staged
-            .volumes
-            .iter()
-            .map(|volume| volume.expected.len())
-            .sum::<usize>()
-            >= crate::blake3_extension::MAX_PACKETS
-        {
-            return Err(Par2Error::ResourceLimitExceeded {
-                reason: "experimental BLAKE3 output exceeds one million packets".into(),
-            });
-        }
-        let metadata = build_critical_packets(plan, &sources)?;
-        let packet =
-            observer.finish_attempt(&mut metadata.iter().map(|(_, bytes)| bytes.as_slice()))?;
-        let main = &mut staged.volumes[0];
-        let at = main.file.seek(SeekFrom::End(0))?;
-        main.file.write_all(&packet)?;
-        main.file.sync_all()?;
-        let mut actual = vec![0; packet.len()];
-        crate::repairer::read_exact_file_at(&main.file, &mut actual, at)?;
-        if actual != packet {
-            return Err(validation_error(
-                &main.stage_path,
-                "BLAKE3 extension read-back differed".into(),
-            ));
-        }
-    }
     let bytes_written = staged.bytes_written()?;
     staged.commit(options.overwrite, &options.cancellation)?;
     Ok(Par2CreateOutcome {
@@ -2206,6 +2211,10 @@ fn validate_expected_packet(
                 ));
             }
         }
+        // The scan checked its MD5; the bytes were written from one buffer.
+        #[cfg(feature = "blake3")]
+        (ExpectedPacket::Blake3Index, Packet::Unknown { packet_type, .. })
+            if *packet_type == crate::Blake3Verifier::PACKET_TYPE => {}
         _ => {
             return Err(validation_error(
                 path,

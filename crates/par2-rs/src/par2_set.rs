@@ -201,6 +201,44 @@ pub struct Par2FileSetScanner {
     budget: PacketScanBudget,
     builder: Par2FileSetBuilder,
     failed: bool,
+    /// Distinct `(set, type)` pairs of unknown packets met, capped, each with
+    /// whether any copy passed its MD5 check.
+    unknown_types: Vec<(RecoverySetId, [u8; 16], bool)>,
+}
+
+/// Distinct unknown packet types a scan remembers; further ones are ignored.
+const MAX_NOTED_UNKNOWN_TYPES: usize = 64;
+
+struct ScannerSink<'a> {
+    builder: &'a mut Par2FileSetBuilder,
+    budget: &'a PacketScanBudget,
+    unknown_types: &'a mut Vec<(RecoverySetId, [u8; 16], bool)>,
+}
+
+impl PacketSink for ScannerSink<'_> {
+    fn accept(&mut self, packet: Packet, offset: u64, set_id: RecoverySetId) -> Result<()> {
+        self.builder
+            .add_packet_budgeted(packet, offset, Some(set_id), self.budget)?;
+        Ok(())
+    }
+
+    fn note_unknown(
+        &mut self,
+        packet_type: [u8; 16],
+        _offset: u64,
+        set_id: RecoverySetId,
+        authenticated: bool,
+    ) {
+        let types = &mut *self.unknown_types;
+        if let Some((_, _, valid)) = types
+            .iter_mut()
+            .find(|(set, kind, _)| *set == set_id && *kind == packet_type)
+        {
+            *valid |= authenticated;
+        } else if types.len() < MAX_NOTED_UNKNOWN_TYPES {
+            types.push((set_id, packet_type, authenticated));
+        }
+    }
 }
 
 impl Par2FileSetScanner {
@@ -211,6 +249,7 @@ impl Par2FileSetScanner {
             budget: PacketScanBudget::new(limits),
             builder: Par2FileSetBuilder::new(),
             failed: false,
+            unknown_types: Vec::new(),
         }
     }
 
@@ -233,10 +272,10 @@ impl Par2FileSetScanner {
             });
         }
         self.failed = true;
-        let mut sink = |packet, offset, set_id| {
-            self.builder
-                .add_packet_budgeted(packet, offset, Some(set_id), &self.budget)?;
-            Ok(())
+        let mut sink = ScannerSink {
+            builder: &mut self.builder,
+            budget: &self.budget,
+            unknown_types: &mut self.unknown_types,
         };
         crate::packet::scan_path_packets(
             path,
@@ -254,6 +293,18 @@ impl Par2FileSetScanner {
             .main_packet
             .as_ref()
             .map(|main| main.recovery_set_id)
+    }
+
+    /// Whether a scanned volume held a packet of `packet_type`, a type this
+    /// crate does not interpret, for `set_id`: `Some(true)` when a copy passed
+    /// its MD5 check, `Some(false)` when only damaged copies did not, `None`
+    /// when no copy was met. The scan validates such packets anyway; it
+    /// remembers up to 64 distinct types.
+    pub fn saw_packet_type(&self, set_id: RecoverySetId, packet_type: [u8; 16]) -> Option<bool> {
+        self.unknown_types
+            .iter()
+            .find(|(set, kind, _)| *set == set_id && *kind == packet_type)
+            .map(|&(_, _, valid)| valid)
     }
 
     /// File descriptions discovered so far, before cross-volume validation.

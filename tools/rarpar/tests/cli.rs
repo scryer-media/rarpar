@@ -365,15 +365,23 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         String::from_utf8_lossy(&repair.stderr)
     );
     assert_eq!(std::fs::read(&source).unwrap(), original);
-    // Damage the extension packet in the index while preserving the standard packets.
-    let index = temp.path().join("set.par2");
-    let mut packets = std::fs::read(&index).unwrap();
-    let offset = packets
-        .windows(16)
-        .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
-        .unwrap();
-    packets[offset + 16] ^= 1;
-    std::fs::write(index, packets).unwrap();
+    // Damage the extension packet in every output while preserving the
+    // standard packets; one damaged copy alone keeps the BLAKE3 path.
+    let outputs: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "par2"))
+        .collect();
+    assert!(outputs.len() > 1);
+    for path in &outputs {
+        let mut packets = std::fs::read(path).unwrap();
+        let offset = packets
+            .windows(16)
+            .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+            .unwrap();
+        packets[offset + 16] ^= 1;
+        std::fs::write(path, packets).unwrap();
+    }
     // With healthy sources, only the damaged manifest can trigger this fallback.
     std::fs::write(&source, &original).unwrap();
     let verify = invoke(&["par", "verify", "set.par2"]);
@@ -388,6 +396,215 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         &invoke(&["par", "verify", "--strict", "set.par2"]),
         "standard verify",
     );
+}
+
+/// A BLAKE3 set of `data.bin` and `tail.bin` in `dir`, with its index and
+/// recovery volumes. Returns the original `data.bin` bytes.
+fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    std::fs::write(dir.join("tail.bin"), b"partial slice").unwrap();
+    let create = Command::new(bin())
+        .current_dir(dir)
+        .args([
+            "par",
+            "create",
+            "--quiet",
+            "--experimental-blake3",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "4",
+            "set.par2",
+            "data.bin",
+            "tail.bin",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "experimental create");
+    original
+}
+
+fn experimental_blake3_volumes(dir: &Path) -> Vec<PathBuf> {
+    let mut volumes: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("set.vol"))
+        })
+        .collect();
+    volumes.sort();
+    volumes
+}
+
+fn assert_stayed_on_blake3(output: &Output, context: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("using standard PAR2 checks"),
+        "{context}: {stderr}"
+    );
+}
+
+#[test]
+fn experimental_blake3_cli_keeps_blake3_through_parity_and_source_damage() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let repair = ["par", "repair", "--experimental-blake3", "set.par2"];
+
+    // A renamed source is found by placement and moved back while a missing
+    // one is rebuilt.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    std::fs::rename(dir.join("data.bin"), dir.join("renamed.bin")).unwrap();
+    std::fs::remove_file(dir.join("tail.bin")).unwrap();
+    let output = invoke(dir, &repair);
+    assert_success(&output, "repair of a renamed source");
+    assert_stayed_on_blake3(&output, "renamed source");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("renames=1"), "{stdout}");
+    assert!(stdout.contains("normalized file placement"), "{stdout}");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(dir.join("tail.bin")).unwrap(),
+        b"partial slice"
+    );
+    assert!(!dir.join("renamed.bin").exists());
+
+    // Damaged parity files stay on BLAKE3, and repair writes nothing to the
+    // temporary directory.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let index = dir.join("set.par2");
+    let mut bytes = b"PAR2\0PKT junk before the first packet".to_vec();
+    bytes.extend(std::fs::read(&index).unwrap());
+    std::fs::write(&index, bytes).unwrap();
+    let volumes = experimental_blake3_volumes(dir);
+    assert!(volumes.len() >= 2, "{volumes:?}");
+    let first = std::fs::read(&volumes[0]).unwrap();
+    std::fs::write(&volumes[0], &first[..first.len() / 2]).unwrap();
+    let mut damaged = original.clone();
+    damaged[5] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let verify = invoke(dir, &["par", "verify", "--experimental-blake3", "set.par2"]);
+    assert!(!verify.status.success());
+    assert_stayed_on_blake3(&verify, "verify with damaged parity");
+    let scratch = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .current_dir(dir)
+        .env("TMPDIR", scratch.path())
+        .args(repair)
+        .output()
+        .unwrap();
+    assert_success(&output, "repair with damaged parity");
+    assert_stayed_on_blake3(&output, "repair with damaged parity");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+
+    // Given a recovery volume, the manifest is found in the deferred index.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let volume = experimental_blake3_volumes(dir)[0].clone();
+    let volume = volume.file_name().unwrap().to_str().unwrap();
+    let verify = invoke(dir, &["par", "verify", "--experimental-blake3", volume]);
+    assert_success(&verify, "verify through a recovery volume");
+    assert_stayed_on_blake3(&verify, "verify through a recovery volume");
+    let mut damaged = original.clone();
+    damaged[200_000] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let output = invoke(dir, &["par", "repair", volume]);
+    assert_success(&output, "repair through a recovery volume");
+    assert_stayed_on_blake3(&output, "repair through a recovery volume");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+
+    // Every recovery volume carries the index: a damaged copy in the index
+    // file, or no index file at all, keeps the BLAKE3 path, which alone
+    // truncates a source longer than described.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let index = dir.join("set.par2");
+    let mut packets = std::fs::read(&index).unwrap();
+    let at = packets
+        .windows(16)
+        .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+        .unwrap();
+    packets[at + 16] ^= 1;
+    std::fs::write(&index, packets).unwrap();
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    grown[100] ^= 1;
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let output = invoke(dir, &["par", "repair", "set.par2"]);
+    assert_success(&output, "repair with a damaged index-file copy");
+    assert_stayed_on_blake3(&output, "damaged index-file copy");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    std::fs::remove_file(&index).unwrap();
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let volume = experimental_blake3_volumes(dir)[1].clone();
+    let volume = volume.file_name().unwrap().to_str().unwrap();
+    let output = invoke(dir, &["par", "repair", volume]);
+    assert_success(&output, "repair without the index file");
+    assert_stayed_on_blake3(&output, "no index file");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+
+    // A source longer than described is damage; repair truncates it.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let verify = invoke(dir, &["par", "verify", "--experimental-blake3", "set.par2"]);
+    assert!(!verify.status.success());
+    assert_stayed_on_blake3(&verify, "verify of an oversized source");
+    let output = invoke(dir, &repair);
+    assert_success(&output, "repair of an oversized source");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    grown[9] ^= 1;
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let output = invoke(dir, &repair);
+    assert_success(&output, "repair of an oversized, damaged source");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+
+    // A symlinked source is reported missing and its target is not read
+    // or written.
+    #[cfg(unix)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = experimental_blake3_set(dir);
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("data.bin");
+        std::fs::rename(dir.join("data.bin"), &target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("data.bin")).unwrap();
+        let verify = invoke(
+            dir,
+            &[
+                "par",
+                "verify",
+                "--experimental-blake3",
+                "--par-placement",
+                "canonical",
+                "set.par2",
+            ],
+        );
+        assert!(!verify.status.success());
+        assert_stayed_on_blake3(&verify, "verify of a symlinked source");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+    }
 }
 
 #[test]

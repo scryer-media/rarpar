@@ -3,9 +3,9 @@ use std::io;
 use std::path::Path;
 
 use crate::{
-    BlockSizing, DiskFileAccess, FileAccess, FileId, MemoryFileAccess, Par2CreateOutcome,
-    Par2Creator, Par2CreatorOptions, RecoveryAmount, VerifyOptions, execute_repair, plan_repair,
-    verify_all_with_options,
+    BlockSizing, DiskFileAccess, FileAccess, FileId, FileStatus, MemoryFileAccess,
+    Par2CreateOutcome, Par2Creator, Par2CreatorOptions, RecoveryAmount, VerifyOptions,
+    execute_repair, plan_repair, verify_all_with_options,
 };
 
 use super::*;
@@ -276,24 +276,47 @@ fn bad_or_conflicting_pins_and_changed_standard_metadata_are_rejected() {
     let directory = tempfile::tempdir().unwrap();
     let (made, pin, _) = create(directory.path());
     let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
-    let original = fs::read(&made.main_path).unwrap();
+    let originals: Vec<_> = made
+        .output_paths
+        .iter()
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+    let original = originals[0].clone();
     let (ext, _) = packet_offset(&original, PacketType::Unknown(PACKET_TYPE)).unwrap();
+    let restore = || {
+        for (path, bytes) in made.output_paths.iter().zip(&originals) {
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    // Apply `edit` to the index copy, the last packet, of every output.
+    let edit_every_copy = |edit: &dyn Fn(&mut [u8])| {
+        for (path, bytes) in made.output_paths.iter().zip(&originals) {
+            let mut bytes = bytes.clone();
+            let (at, _) = packet_offset(&bytes, PacketType::Unknown(PACKET_TYPE)).unwrap();
+            edit(&mut bytes[at..]);
+            fs::write(path, bytes).unwrap();
+        }
+    };
 
     let wrong = Blake3Pin(blake3::hash(b"unrelated"));
     assert!(Blake3Verifier::open(&made.output_paths, &set, wrong).is_err());
+    // The index file's copy alone may be cut off or damaged.
     fs::write(&made.main_path, &original[..ext]).unwrap();
-    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_err());
-
+    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_ok());
     let mut bad_md5 = original.clone();
     bad_md5[ext + HEADER] ^= 1;
     fs::write(&made.main_path, bad_md5).unwrap();
+    assert!(Blake3Verifier::open_unpinned(&made.output_paths, &set).is_ok());
+    // With every copy damaged there is no extension.
+    edit_every_copy(&|packet| packet[HEADER] ^= 1);
+    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_err());
     assert!(Blake3Verifier::open_unpinned(&made.output_paths, &set).is_err());
 
     // Isolate the whole-file check: all source slice digests still match.
-    let mut wrong_full = original.clone();
-    wrong_full[ext + HEADER + MANIFEST_HEADER] ^= 1;
-    rewrite_md5(&mut wrong_full[ext..]);
-    fs::write(&made.main_path, wrong_full).unwrap();
+    edit_every_copy(&|packet| {
+        packet[HEADER + MANIFEST_HEADER] ^= 1;
+        rewrite_md5(packet);
+    });
     let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
     let options = VerifyOptions::default();
     assert!(
@@ -307,27 +330,116 @@ fn bad_or_conflicting_pins_and_changed_standard_metadata_are_rejected() {
             .verify_repaired_file(&set.recovery_file_ids[0], directory.path(), &options)
             .unwrap()
     );
+    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_err());
+    restore();
 
+    // Two valid copies that differ conflict, unless a pin picks one.
     let mut conflicting = original.clone();
     let mut second = original[ext..].to_vec();
     second[HEADER] ^= 1;
     rewrite_md5(&mut second);
     conflicting.extend_from_slice(&second);
     fs::write(&made.main_path, conflicting).unwrap();
-    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_err());
+    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_ok());
     assert!(Blake3Verifier::open_unpinned(&made.output_paths, &set).is_err());
+    restore();
 
+    // A copy that passes its MD5 but does not parse is damage: the clean
+    // copies in the other volumes still authenticate the set.
+    let mut invalid = original.clone();
+    let (at, header) = packet_offset(&invalid, PacketType::FileDescription).unwrap();
+    invalid[at + HEADER + 16] ^= 1;
+    rewrite_md5(&mut invalid[at..at + header.length as usize]);
+    fs::write(&made.main_path, invalid).unwrap();
+    assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_ok());
+
+    // A valid metadata packet that the extension does not cover is not.
     let mut changed = original.clone();
-    let (at, header) = packet_offset(&changed, PacketType::FileDescription).unwrap();
+    let (at, header) = packet_offset(&changed, PacketType::InputFileSliceChecksum).unwrap();
     changed[at + HEADER + 16] ^= 1;
     rewrite_md5(&mut changed[at..at + header.length as usize]);
     fs::write(&made.main_path, changed).unwrap();
     assert!(Blake3Verifier::open(&made.output_paths, &set, pin).is_err());
+    assert!(Blake3Verifier::open_unpinned(&made.output_paths, &set).is_err());
+}
+
+#[test]
+fn every_output_carries_one_identical_index_after_the_standard_bytes() {
+    let experimental = tempfile::tempdir().unwrap();
+    let standard = tempfile::tempdir().unwrap();
+    let (made, pin, data) = create(experimental.path());
+    fs::write(standard.path().join("source.bin"), &data).unwrap();
+    let mut options = Par2CreatorOptions::with_output(
+        standard.path().join("set.par2"),
+        Some(standard.path().to_path_buf()),
+        vec![standard.path().join("source.bin")],
+    );
+    options.block_sizing = BlockSizing::Bytes(8192);
+    options.recovery_amount = RecoveryAmount::Count(8);
+    let creator = Par2Creator::new(options);
+    let plain = creator.create(&creator.plan().unwrap()).unwrap();
+    assert_eq!(plain.output_paths.len(), made.output_paths.len());
+    assert!(made.output_paths.len() > 2);
+    let mut index = None;
+    for (with, without) in made.output_paths.iter().zip(&plain.output_paths) {
+        let with = fs::read(with).unwrap();
+        let without = fs::read(without).unwrap();
+        // The standard bytes are unchanged and the index follows them.
+        assert_eq!(&with[..without.len()], without.as_slice());
+        let copy = &with[without.len()..];
+        let header = PacketHeader::parse(&copy[..HEADER], 0).unwrap();
+        assert_eq!(header.packet_type, PacketType::Unknown(PACKET_TYPE));
+        assert_eq!(header.length as usize, copy.len());
+        assert_eq!(blake3::hash(copy), pin.0);
+        assert!(packet_offset(&without, PacketType::Unknown(PACKET_TYPE)).is_none());
+        assert!(index.get_or_insert_with(|| copy.to_vec()) == copy);
+    }
+
+    // The standard scan notes the copies it validates anyway.
+    let scan_of = |paths: &[PathBuf]| {
+        let mut scan = crate::par2_set::Par2FileSetScanner::metadata_only(Default::default());
+        for path in paths {
+            scan.scan_path(path).unwrap();
+        }
+        let id = scan.recovery_set_id().unwrap();
+        scan.saw_packet_type(id, Blake3Verifier::PACKET_TYPE)
+    };
+    assert_eq!(scan_of(&plain.output_paths), None);
+    assert_eq!(scan_of(&made.output_paths[..1]), Some(true));
+    let mut damaged = fs::read(&made.main_path).unwrap();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 1;
+    fs::write(&made.main_path, damaged).unwrap();
+    assert_eq!(scan_of(&made.output_paths[..1]), Some(false));
+    assert_eq!(scan_of(&made.output_paths), Some(true));
+}
+
+#[test]
+fn pinned_open_skips_a_damaged_or_foreign_copy_for_a_matching_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let (made, pin, _) = create(directory.path());
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let original = fs::read(&made.main_path).unwrap();
+    let (ext, _) = packet_offset(&original, PacketType::Unknown(PACKET_TYPE)).unwrap();
+    // Leave the index file and one volume, so exactly one other copy remains.
+    let paths = vec![made.main_path.clone(), made.volume_paths[0].clone()];
+    let mut damaged = original.clone();
+    damaged[ext + HEADER + 3] ^= 1;
+    fs::write(&made.main_path, &damaged).unwrap();
+    assert!(Blake3Verifier::open(&paths, &set, pin).is_ok());
+    rewrite_md5(&mut damaged[ext..]);
+    fs::write(&made.main_path, &damaged).unwrap();
+    assert!(Blake3Verifier::open(&paths, &set, pin).is_ok());
+    assert!(Blake3Verifier::open_unpinned(&paths, &set).is_err());
+    assert!(Blake3Verifier::open(&paths[..1], &set, pin).is_err());
+    // A copy is found even when the index file is not given at all.
+    assert!(Blake3Verifier::open(&paths[1..], &set, pin).is_ok());
+    assert!(Blake3Verifier::manifest_present(&paths[1..], set.recovery_set_id).unwrap());
 }
 
 #[cfg(unix)]
 #[test]
-fn pinned_verification_refuses_source_symlinks() {
+fn pinned_verification_reports_source_symlinks_missing_without_reading_them() {
     let directory = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let (made, pin, source) = create(directory.path());
@@ -338,9 +450,323 @@ fn pinned_verification_refuses_source_symlinks() {
     std::os::unix::fs::symlink(dest, path).unwrap();
     let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
     let verifier = Blake3Verifier::open(&made.output_paths, &set, pin).unwrap();
+    let verdict = verifier
+        .verify_directory(&set, directory.path(), &VerifyOptions::default())
+        .unwrap();
+    assert!(matches!(verdict.files[0].status, FileStatus::Missing));
+    assert_eq!(verdict.total_missing_blocks, 2);
+}
+
+/// Each listed parity file damage, applied alone to a set whose source has
+/// one damaged slice: the extension still opens, verifies and repairs.
+#[test]
+fn damaged_parity_files_keep_the_blake3_path() {
+    let other = tempfile::tempdir().unwrap();
+    let (foreign, _, _) = {
+        let data = vec![0x5a; 9000];
+        let source = other.path().join("source.bin");
+        fs::write(&source, &data).unwrap();
+        let (outcome, pin) = create_set(other.path(), vec![source], 4096, 2);
+        (outcome, pin, data)
+    };
+    let foreign_packet = {
+        let bytes = fs::read(&foreign.main_path).unwrap();
+        let (at, header) = packet_offset(&bytes, PacketType::Main).unwrap();
+        bytes[at..at + header.length as usize].to_vec()
+    };
+    type Damage = fn(&Par2CreateOutcome, &[u8]);
+    let damages: [(&str, Damage); 8] = [
+        ("garbage before the index packets", |made, _| {
+            let mut bytes = b"not a packet at all".to_vec();
+            bytes.extend(fs::read(&made.main_path).unwrap());
+            fs::write(&made.main_path, bytes).unwrap();
+        }),
+        ("recovery volume truncated mid-packet", |made, _| {
+            let path = &made.volume_paths[1];
+            let bytes = fs::read(path).unwrap();
+            let (at, _) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
+            fs::write(path, &bytes[..at + 200]).unwrap();
+        }),
+        ("volume tail shorter than a header", |made, _| {
+            let path = &made.volume_paths[0];
+            let mut bytes = fs::read(path).unwrap();
+            bytes.extend_from_slice(b"PAR2\0PKT tail");
+            fs::write(path, bytes).unwrap();
+        }),
+        ("packet of another recovery set", |made, foreign| {
+            let path = &made.volume_paths[0];
+            let mut bytes = fs::read(path).unwrap();
+            bytes.extend_from_slice(foreign);
+            fs::write(path, bytes).unwrap();
+        }),
+        ("one damaged copy of a critical packet", |made, _| {
+            let path = &made.volume_paths[0];
+            let mut bytes = fs::read(path).unwrap();
+            let (at, _) = packet_offset(&bytes, PacketType::FileDescription).unwrap();
+            bytes[at + HEADER + 20] ^= 1;
+            fs::write(path, bytes).unwrap();
+        }),
+        ("recovery header differing from the manifest", |made, _| {
+            let path = &made.volume_paths[0];
+            let mut bytes = fs::read(path).unwrap();
+            let (at, _) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
+            bytes[at + 16] ^= 1;
+            fs::write(path, bytes).unwrap();
+        }),
+        ("bad length field in a recovery header", |made, _| {
+            let path = &made.volume_paths[0];
+            let mut bytes = fs::read(path).unwrap();
+            let (at, _) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
+            bytes[at + 8] ^= 4;
+            fs::write(path, bytes).unwrap();
+        }),
+        ("parity file replaced by a directory", |made, _| {
+            let path = &made.volume_paths[1];
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        }),
+    ];
+    for (name, damage) in damages {
+        let directory = tempfile::tempdir().unwrap();
+        let (made, pin, source) = create(directory.path());
+        let source_path = directory.path().join("source.bin");
+        let mut bad = source.clone();
+        bad[100] ^= 1;
+        fs::write(&source_path, bad).unwrap();
+        let mut set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+        damage(&made, &foreign_packet);
+
+        assert!(
+            Blake3Verifier::manifest_present(&made.output_paths, set.recovery_set_id).unwrap(),
+            "{name}"
+        );
+        assert!(
+            Blake3Verifier::open(&made.output_paths, &set, pin).is_ok(),
+            "{name}"
+        );
+        let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let mut verdict = verifier
+            .verify_directory(&set, directory.path(), &VerifyOptions::default())
+            .unwrap();
+        assert_eq!(verdict.total_missing_blocks, 1, "{name}");
+        let (rows, _) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
+        assert_eq!(rows.len(), 1, "{name}");
+        let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+        let plan = plan_repair(&set, &verdict).unwrap();
+        execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
+        assert_eq!(fs::read(&source_path).unwrap(), source, "{name}");
+        assert!(
+            verifier
+                .verify_repaired_file(
+                    &set.recovery_file_ids[0],
+                    directory.path(),
+                    &VerifyOptions::default()
+                )
+                .unwrap(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn repair_selection_verifies_only_the_rows_it_needs_and_skips_bad_copies() {
+    let directory = tempfile::tempdir().unwrap();
+    let (made, _, source) = create(directory.path());
+    let source_path = directory.path().join("source.bin");
+    let mut bad = source.clone();
+    bad[8301] ^= 1;
+    fs::write(&source_path, bad).unwrap();
+    // Exponent 0 fails its digest, so the next row is taken instead.
+    let first = &made.volume_paths[0];
+    let mut recovery = fs::read(first).unwrap();
+    let (at, _) = packet_offset(&recovery, PacketType::RecoverySlice).unwrap();
+    recovery[at + HEADER + 4 + 9] ^= 1;
+    fs::write(first, recovery).unwrap();
+
+    let mut set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let mut verdict = verifier
+        .verify_directory(&set, directory.path(), &VerifyOptions::default())
+        .unwrap();
+    let (rows, rejected) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
+    assert_eq!(rejected, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(set.recovery_slices.keys().copied().collect::<Vec<_>>(), [1]);
+    assert!(matches!(
+        set.recovery_slices[&1].data,
+        RecoverySliceData::Provided { .. }
+    ));
+    assert_eq!(verdict.recovery_blocks_available, 1);
+    let mut out = vec![0; 16];
+    assert!(rows.read_recovery_range_into(0, 0, &mut out).is_err());
+    assert!(rows.read_recovery_range_into(1, 8190, &mut out).is_err());
+
+    let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+    let plan = plan_repair(&set, &verdict).unwrap();
+    execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
+    assert_eq!(fs::read(&source_path).unwrap(), source);
+}
+
+#[test]
+fn oversized_and_unreadable_sources_are_damage_not_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let (made, _, source) = create(directory.path());
+    let source_path = directory.path().join("source.bin");
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let options = VerifyOptions::default();
+
+    // Every described slice intact, extra bytes after them.
+    let mut grown = source.clone();
+    grown.extend_from_slice(&[0xEE; 100]);
+    fs::write(&source_path, &grown).unwrap();
+    let verdict = verifier
+        .verify_directory(&set, directory.path(), &options)
+        .unwrap();
+    assert!(matches!(verdict.files[0].status, FileStatus::Damaged(0)));
+    assert_eq!(verdict.files[0].valid_slices, [true, true]);
+    assert!(verdict.needs_repair());
+
+    // With a damaged slice too, repair rewrites that slice in place; the
+    // extra bytes fail the whole-file check until they are truncated.
+    grown[5] ^= 1;
+    fs::write(&source_path, &grown).unwrap();
+    let mut set = set;
+    let mut verdict = verifier
+        .verify_directory(&set, directory.path(), &options)
+        .unwrap();
+    assert!(matches!(verdict.files[0].status, FileStatus::Damaged(1)));
+    let (rows, _) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
+    let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+    let plan = plan_repair(&set, &verdict).unwrap();
+    execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
+    drop(disk);
+    let id = set.recovery_file_ids[0];
+    assert!(
+        !verifier
+            .verify_repaired_file(&id, directory.path(), &options)
+            .unwrap()
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&source_path)
+        .unwrap()
+        .set_len(source.len() as u64)
+        .unwrap();
+    assert_eq!(fs::read(&source_path).unwrap(), source);
     assert!(
         verifier
-            .verify_directory(&set, directory.path(), &VerifyOptions::default())
-            .is_err()
+            .verify_repaired_file(&id, directory.path(), &options)
+            .unwrap()
     );
+
+    // Through an accessor: an unknown length and a short read are damage.
+    struct Odd(Vec<u8>, Option<u64>);
+    impl FileAccess for Odd {
+        fn read_file_range(&self, _: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+            let start = (offset as usize).min(self.0.len());
+            let end = (start + len as usize).min(self.0.len());
+            Ok(self.0[start..end].to_vec())
+        }
+        fn file_exists(&self, _: &FileId) -> bool {
+            true
+        }
+        fn file_length(&self, _: &FileId) -> Option<u64> {
+            self.1
+        }
+        fn read_file(&self, _: &FileId) -> io::Result<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+        fn write_file_range(&mut self, _: &FileId, _: u64, _: &[u8]) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+    let unknown = verifier
+        .verify(&set, &Odd(source.clone(), None), &options)
+        .unwrap();
+    assert!(matches!(unknown.files[0].status, FileStatus::Damaged(2)));
+    // Claims the full length but holds less: the tail slice reads short.
+    let short = verifier
+        .verify(&set, &Odd(source[..8300].to_vec(), Some(8435)), &options)
+        .unwrap();
+    assert_eq!(short.files[0].valid_slices, [true, false]);
+    let longer = verifier
+        .verify(
+            &set,
+            &Odd([source.as_slice(), &[0xEE; 100]].concat(), Some(8535)),
+            &options,
+        )
+        .unwrap();
+    assert!(matches!(longer.files[0].status, FileStatus::Damaged(0)));
+}
+
+#[test]
+fn placement_scan_finds_renamed_sources_by_blake3() {
+    let directory = tempfile::tempdir().unwrap();
+    let sources =
+        [("first.bin", 20_000usize, 3u32), ("second.bin", 9_000, 7)].map(|(name, len, seed)| {
+            let bytes: Vec<u8> = (0..len)
+                .map(|index| {
+                    (index as u32 ^ seed)
+                        .wrapping_mul(2_654_435_761)
+                        .to_le_bytes()[2]
+                })
+                .collect();
+            let path = directory.path().join(name);
+            fs::write(&path, &bytes).unwrap();
+            (name, path, bytes)
+        });
+    let (made, _) = create_set(
+        directory.path(),
+        sources.iter().map(|(_, path, _)| path.clone()).collect(),
+        4096,
+        4,
+    );
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let options = VerifyOptions::default();
+    // Obfuscate the first file's name. A damaged copy of the second file
+    // under another name matches nothing, so the second file is missing.
+    fs::rename(&sources[0].1, directory.path().join("a1b2c3")).unwrap();
+    let mut damaged = sources[1].2.clone();
+    damaged[8_500] ^= 1;
+    fs::remove_file(&sources[1].1).unwrap();
+    fs::write(directory.path().join("zz.tmp"), &damaged).unwrap();
+    // Same length and prefix as the first file, different content: not a match.
+    let mut decoy = sources[0].2.clone();
+    decoy[19_000] ^= 1;
+    fs::write(directory.path().join("decoy"), decoy).unwrap();
+
+    let plan = verifier
+        .scan_placement(&set, directory.path(), &options)
+        .unwrap();
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(plan.renames.len(), 1);
+    assert_eq!(plan.renames[0].current_name, "a1b2c3");
+    assert_eq!(plan.unresolved.len(), 1);
+    let verdict = verifier
+        .verify_placement(&set, directory.path(), &plan, &options)
+        .unwrap();
+    let status = |name: &str| {
+        &verdict
+            .files
+            .iter()
+            .find(|file| file.filename == name)
+            .unwrap()
+            .status
+    };
+    assert!(matches!(status("first.bin"), FileStatus::Complete));
+    assert!(matches!(status("second.bin"), FileStatus::Missing));
+
+    // Two confirmed copies of one description are a conflict.
+    fs::copy(
+        directory.path().join("a1b2c3"),
+        directory.path().join("copy"),
+    )
+    .unwrap();
+    let plan = verifier
+        .scan_placement(&set, directory.path(), &options)
+        .unwrap();
+    assert_eq!(plan.conflicts.len(), 1);
 }

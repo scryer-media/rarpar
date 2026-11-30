@@ -2,6 +2,8 @@
 
 mod capture;
 mod hashing;
+mod placement;
+mod scan;
 #[cfg(test)]
 mod tests;
 mod verify;
@@ -10,17 +12,19 @@ pub(crate) use capture::Capture;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use crate::checksum::md5;
+#[cfg(test)]
+use crate::packet::PacketHeader;
 use crate::packet::header::TYPE_RECOVERY;
-use crate::packet::{PacketHeader, PacketType, RecoverySliceData, parse_packet};
+use crate::packet::{PacketType, RecoverySliceData, parse_packet};
 use crate::{
-    MAX_RECOVERY_EXPONENT, Par2Error, Par2FileSet, RecoverySetId, RecoverySlice, Result,
-    VerificationResult,
+    FileAccess, MAX_RECOVERY_EXPONENT, Par2Error, Par2FileSet, RecoverySetId, RecoverySlice,
+    Result, VerificationResult,
 };
+use scan::{HeaderScan, Step};
 
 const PACKET_TYPE: [u8; 16] = *b"b3sumIDXv01\0\0\0\0\0";
 const HEADER: usize = 64;
@@ -215,37 +219,37 @@ pub struct Blake3Verifier {
 }
 
 impl Blake3Verifier {
+    /// The extension's PAR2 packet type, for
+    /// [`crate::par2_set::Par2FileSetScanner::saw_packet_type`].
+    pub const PACKET_TYPE: [u8; 16] = PACKET_TYPE;
+
     /// Inspect packet headers for the extension without hashing any payloads.
     /// This is only a discovery hint; opening the manifest validates it.
+    ///
+    /// An unparsable header is skipped by searching for the next packet magic.
+    /// A parity input that is not a readable regular file is skipped, and a
+    /// read failure ends the walk of that file. The walk stops with `false`
+    /// after one million packet headers.
     pub fn manifest_present(paths: &[PathBuf], set_id: RecoverySetId) -> Result<bool> {
         let mut budget = MAX_PACKETS;
         for path in paths {
-            let mut file = File::open(path)?;
-            let length = file.metadata()?.len();
-            let mut offset = 0;
-            while length.saturating_sub(offset) >= HEADER as u64 {
-                if budget == 0 {
-                    return Ok(false);
-                }
-                budget -= 1;
-                let mut raw = [0; HEADER];
-                file.read_exact(&mut raw)?;
-                let Ok(header) = PacketHeader::parse(&raw, offset) else {
-                    break;
+            let Some(mut scan) = HeaderScan::open(path) else {
+                continue;
+            };
+            loop {
+                let candidate = match scan.next(&mut budget) {
+                    Ok(Step::Packet(candidate)) => candidate,
+                    Ok(Step::Exhausted) => return Ok(false),
+                    Ok(Step::End) | Err(_) => break,
                 };
-                if header.packet_type == PacketType::Unknown(PACKET_TYPE)
-                    && header.recovery_set_id == set_id
+                if candidate.header.packet_type == PacketType::Unknown(PACKET_TYPE)
+                    && candidate.header.recovery_set_id == set_id
                 {
                     return Ok(true);
                 }
-                let Some(next) = offset
-                    .checked_add(header.length)
-                    .filter(|&end| end <= length)
-                else {
+                if scan.seek(candidate.end()).is_err() {
                     break;
-                };
-                offset = next;
-                file.seek(SeekFrom::Start(next))?;
+                }
             }
         }
         Ok(false)
@@ -279,8 +283,11 @@ impl Blake3Verifier {
 
     /// Open a pinned extension using the supplied parity files and source metadata.
     ///
-    /// Missing, malformed, conflicting and unsupported extensions return an
-    /// error so the caller can retry using legacy PAR2 checks.
+    /// Damage to the parity files is tolerated as described for
+    /// [`Self::open_unpinned`]. Only an extension copy whose BLAKE3 equals
+    /// `pin` is accepted; other copies are skipped. When no copy matches,
+    /// or the matching copy does not authenticate the critical packets, an
+    /// error is returned so the caller can retry using legacy PAR2 checks.
     pub fn open(paths: &[PathBuf], set: &Par2FileSet, pin: Blake3Pin) -> Result<Self> {
         Self::open_with_pin(paths, set, Some(pin))
     }
@@ -290,6 +297,20 @@ impl Blake3Verifier {
     /// The embedded digests detect disagreement but grant no independent
     /// provenance. Source mismatches identify damaged slices; recovery copies
     /// with mismatching digests are excluded from reconstruction.
+    ///
+    /// Creation stores the extension in the index file and in every recovery
+    /// volume, so any one parity file can supply it. Damaged parity files do
+    /// not prevent opening. A parity input that is not a readable regular
+    /// file is treated as absent. Within a file, an unparsable or truncated
+    /// packet is skipped by searching for the next packet magic, packets of
+    /// other recovery sets are ignored, and a copy of a metadata or extension
+    /// packet whose MD5 fails, or an extension copy that does not decode, is
+    /// dropped. Further copies identical to the accepted extension, as their
+    /// header names it, are not read. Recovery packets whose header disagrees
+    /// with the extension are not offered for repair. The open fails only
+    /// when no usable extension copy is found, when two usable copies differ,
+    /// or when the clean critical packets do not match the extension's
+    /// metadata digest and the loaded set.
     pub fn open_unpinned(paths: &[PathBuf], set: &Par2FileSet) -> Result<Self> {
         Self::open_with_pin(paths, set, None)
     }
@@ -299,102 +320,122 @@ impl Blake3Verifier {
         if paths.len() > MAX_VOLUMES {
             return Err(unavailable("at most 1024 parity inputs may be opened"));
         }
-        let mut remaining = MAX_PACKETS;
+        let mut budget = MAX_PACKETS;
         let mut critical_bytes = 0usize;
         let mut critical_digests = BTreeSet::new();
         let mut critical = Vec::new();
-        let mut extension = None;
+        // The accepted extension copy: its header hash and length, decoded.
+        let mut chosen: Option<([u8; 16], u64, Manifest)> = None;
+        let (mut unpinned_copy, mut undecodable_copy) = (false, false);
         let mut rows: BTreeMap<u32, Vec<RowLocation>> = BTreeMap::new();
         let mut volumes = Vec::new();
-        for (volume, path) in paths.iter().enumerate() {
+        for path in paths {
             // Hold the same opened parity file for later recovery reads.
-            let mut file = BufReader::new(verify::open_regular(path)?);
-            let metadata = file.get_ref().metadata()?;
-            if !metadata.is_file() {
-                return Err(unavailable("parity inputs must be regular files"));
-            }
-            let mut offset = 0u64;
-            while offset < metadata.len() {
-                remaining = remaining
-                    .checked_sub(1)
-                    .ok_or_else(|| unavailable("packet scan exceeds one million packets"))?;
-                let mut raw = [0; HEADER];
-                file.read_exact(&mut raw)?;
-                let header = PacketHeader::parse(&raw, offset)?;
-                let next = offset
-                    .checked_add(header.length)
-                    .filter(|&next| next <= metadata.len())
-                    .ok_or_else(|| unavailable("truncated packet or packet offset overflow"))?;
-                if header.recovery_set_id != set.recovery_set_id {
-                    return Err(unavailable("mixed recovery sets"));
-                }
+            let Some(mut scan) = HeaderScan::open(path) else {
+                continue;
+            };
+            let volume = volumes.len();
+            loop {
+                // A read failure ends this file; what was read stays usable.
+                let candidate = match scan.next(&mut budget) {
+                    Ok(Step::Packet(candidate)) => candidate,
+                    Ok(Step::Exhausted) => {
+                        return Err(unavailable("packet scan exceeds one million packets"));
+                    }
+                    Ok(Step::End) | Err(_) => break,
+                };
+                let (offset, header) = (candidate.offset, &candidate.header);
+                let mut next = candidate.end();
                 match header.packet_type {
+                    _ if header.recovery_set_id != set.recovery_set_id => {}
+                    // A copy whose header names the accepted copy's packet
+                    // hash cannot add anything: it is not read.
+                    PacketType::Unknown(PACKET_TYPE)
+                        if chosen.as_ref().is_some_and(|(md5, length, _)| {
+                            *md5 == header.packet_hash && *length == header.length
+                        }) => {}
                     PacketType::Main
                     | PacketType::FileDescription
                     | PacketType::InputFileSliceChecksum
                     | PacketType::Unknown(PACKET_TYPE) => {
-                        if header.length > MAX_PACKET as u64 {
-                            return Err(unavailable("metadata packet exceeds the 8 MiB limit"));
-                        }
-                        let mut packet = vec![0; header.length as usize];
-                        packet[..HEADER].copy_from_slice(&raw);
-                        file.read_exact(&mut packet[HEADER..])?;
-                        let digest = blake3::hash(&packet);
-                        if header.packet_type == PacketType::Unknown(PACKET_TYPE) {
-                            header.validate_hash(&packet, offset)?;
-                            if pin.is_some_and(|pin| digest != pin.0) {
-                                return Err(unavailable("extension differs from its trusted pin"));
+                        let mut packet = Vec::new();
+                        let valid = header.length <= MAX_PACKET as u64 && {
+                            packet.resize(header.length as usize, 0);
+                            packet[..HEADER].copy_from_slice(&candidate.raw);
+                            if scan.read_exact(&mut packet[HEADER..]).is_err() {
+                                break;
                             }
-                            if extension
-                                .as_ref()
-                                .is_some_and(|existing| existing != &packet)
-                            {
-                                return Err(unavailable("conflicting extension packets"));
+                            header.validate_hash(&packet, offset).is_ok()
+                        };
+                        if !valid {
+                            // A damaged copy: look for the next packet inside it.
+                            next = offset + 1;
+                        } else if header.packet_type == PacketType::Unknown(PACKET_TYPE) {
+                            // Only a copy that matches the pin, when there is
+                            // one, and decodes is a candidate; any other copy
+                            // is damage another copy may replace.
+                            if pin.is_some_and(|pin| blake3::hash(&packet) != pin.0) {
+                                unpinned_copy = true;
+                            } else if let Ok(manifest) = Manifest::decode(&packet) {
+                                // Same bytes would have been skipped above,
+                                // so a second valid copy differs.
+                                if chosen.is_some() {
+                                    return Err(unavailable("conflicting extension packets"));
+                                }
+                                chosen = Some((header.packet_hash, header.length, manifest));
+                            } else {
+                                undecodable_copy = true;
                             }
-                            extension = Some(packet);
-                        } else if critical_digests.insert(*digest.as_bytes()) {
+                        } else if let Ok((parsed, _)) = parse_packet(&packet, offset)
+                            && critical_digests.insert(*blake3::hash(&packet).as_bytes())
+                        {
                             critical_bytes += packet.len();
                             if critical_bytes > MAX_CRITICAL_BYTES {
                                 return Err(unavailable("retained critical packets exceed 32 MiB"));
                             }
-                            critical.push(parse_packet(&packet, offset)?.0);
+                            critical.push(parsed);
                         }
                     }
                     PacketType::RecoverySlice => {
                         if header.length != HEADER as u64 + 4 + set.slice_size {
-                            return Err(unavailable(
-                                "recovery packet length does not match slice size",
-                            ));
+                            // Not a recovery packet of this layout; the
+                            // length is untrusted, so resynchronise inside it.
+                            next = offset + 1;
+                        } else {
+                            let mut exponent = [0; 4];
+                            if scan.read_exact(&mut exponent).is_err() {
+                                break;
+                            }
+                            let exponent = u32::from_le_bytes(exponent);
+                            if exponent <= MAX_RECOVERY_EXPONENT {
+                                rows.entry(exponent).or_default().push(RowLocation {
+                                    volume,
+                                    offset: offset + HEADER as u64 + 4,
+                                    md5: header.packet_hash,
+                                });
+                            }
                         }
-                        let mut exponent = [0; 4];
-                        file.read_exact(&mut exponent)?;
-                        let exponent = u32::from_le_bytes(exponent);
-                        if exponent > MAX_RECOVERY_EXPONENT {
-                            return Err(unavailable("invalid recovery exponent"));
-                        }
-                        rows.entry(exponent).or_default().push(RowLocation {
-                            volume,
-                            offset: offset + HEADER as u64 + 4,
-                            md5: header.packet_hash,
-                        });
-                        file.seek(SeekFrom::Start(next))?;
                     }
-                    _ => {
-                        file.seek(SeekFrom::Start(next))?;
-                    }
+                    _ => {}
                 }
-                offset = next;
+                if scan.seek(next).is_err() {
+                    break;
+                }
             }
-            volumes.push(file.into_inner());
+            volumes.push(scan.into_file());
         }
-        let manifest = Manifest::decode(
-            extension
-                .as_deref()
-                .ok_or_else(|| unavailable("extension packet absent"))?,
-        )?;
+        let Some((_, _, manifest)) = chosen else {
+            return Err(unavailable(if unpinned_copy {
+                "extension differs from its trusted pin"
+            } else if undecodable_copy {
+                "no extension copy decodes"
+            } else {
+                "extension packet absent"
+            }));
+        };
         if manifest.metadata != metadata_digest(&critical_digests) {
             return Err(unavailable(
-                "legacy critical packets differ from the pinned extension",
+                "legacy critical packets differ from the extension",
             ));
         }
         let metadata = Par2FileSet::from_packets(critical)?;
@@ -403,17 +444,15 @@ impl Blake3Verifier {
                 "loaded set does not match authenticated critical packets",
             ));
         }
-        for (exponent, locations) in &rows {
-            if manifest
-                .rows
-                .get(exponent)
-                .is_none_or(|(md5, _)| locations.iter().any(|location| &location.md5 != md5))
-            {
-                return Err(unavailable(
-                    "recovery header differs from the pinned extension",
-                ));
-            }
-        }
+        // Only a copy whose header names the extension's packet hash can be
+        // the recovery packet the extension describes.
+        rows.retain(|exponent, locations| {
+            let Some((md5, _)) = manifest.rows.get(exponent) else {
+                return false;
+            };
+            locations.retain(|location| &location.md5 == md5);
+            !locations.is_empty()
+        });
         if manifest.files.len() != set.recovery_file_ids.len() {
             return Err(unavailable("file digest count differs from Main"));
         }
@@ -433,11 +472,16 @@ impl Blake3Verifier {
         Ok(())
     }
 
-    /// Replace the set's repair rows with an owned, BLAKE3-verified subset.
+    /// Replace the set's repair rows with an owned, BLAKE3-verified subset
+    /// held in memory.
     ///
-    /// Returns the number of rejected copies encountered. The set and
-    /// verification result are changed only after all required rows have
-    /// been checked. The in-memory recovery limit is 128 MiB.
+    /// Verifies rows in exponent order until `verification.total_missing_blocks`
+    /// rows are accepted, trying further copies of a row whose digest fails.
+    /// Returns the number of rejected copies encountered. When too few rows
+    /// verify, returns [`Par2Error::InsufficientRecoveryData`] and leaves the
+    /// set and verification result unchanged. The rows needed must fit the
+    /// 128 MiB in-memory limit; [`Self::select_repair_rows`] has no such
+    /// limit and reads the rows from the parity files instead.
     pub fn prepare_repair(
         &self,
         set: &mut Par2FileSet,
@@ -474,13 +518,68 @@ impl Blake3Verifier {
         Ok(rejected)
     }
 
+    /// Authenticate the recovery rows a repair needs and name them on the set
+    /// as [`RecoverySliceData::Provided`] payloads, read from the opened
+    /// parity files in place.
+    ///
+    /// Verifies rows in exponent order until `verification.total_missing_blocks`
+    /// rows are accepted, trying further copies of a row whose digest fails,
+    /// and replaces the set's recovery rows and the verification's available
+    /// count with the accepted ones. When too few rows verify, the
+    /// verification reports the shortfall. Returns the accepted rows and the
+    /// number of rejected copies. Repair must read the rows through
+    /// [`VerifiedRecovery::access`].
+    ///
+    /// Nothing is copied: the repair reads each accepted row again from the
+    /// parity file it was verified in. A parity file rewritten in place
+    /// between the two reads is not detected here; check each repaired file
+    /// with [`Self::verify_repaired_file`] afterwards.
+    pub fn select_repair_rows(
+        &self,
+        set: &mut Par2FileSet,
+        verification: &mut VerificationResult,
+    ) -> Result<(VerifiedRecovery<'_>, u32)> {
+        self.verify_metadata(set)?;
+        let needed = verification.total_missing_blocks as usize;
+        let mut copies = BTreeMap::new();
+        let rejected = self.visit_rows(needed, |exponent, copy, _| {
+            copies.insert(exponent, copy);
+            Ok(())
+        })?;
+        set.recovery_slices = copies
+            .keys()
+            .map(|&exponent| {
+                let data = RecoverySliceData::provided(set.slice_size as usize);
+                (exponent, RecoverySlice { exponent, data })
+            })
+            .collect();
+        verification.recovery_blocks_available = set.recovery_block_count();
+        verification.refresh_repairability();
+        Ok((
+            VerifiedRecovery {
+                verifier: self,
+                copies,
+            },
+            rejected,
+        ))
+    }
+
     /// Supply up to `limit` distinct authenticated recovery rows in exponent
-    /// order. Tries redundant copies when a digest fails and returns the number
-    /// of rejected copies. Use `usize::MAX` to inspect all available rows.
+    /// order. Tries redundant copies when a digest fails or a copy cannot be
+    /// read, and returns the number of rejected copies. Use `usize::MAX` to
+    /// inspect all available rows.
     pub fn visit_verified_rows(
         &self,
         limit: usize,
         mut accept: impl FnMut(u32, &[u8]) -> Result<()>,
+    ) -> Result<u32> {
+        self.visit_rows(limit, |exponent, _, bytes| accept(exponent, bytes))
+    }
+
+    fn visit_rows(
+        &self,
+        limit: usize,
+        mut accept: impl FnMut(u32, usize, &[u8]) -> Result<()>,
     ) -> Result<u32> {
         use rayon::prelude::*;
 
@@ -493,6 +592,7 @@ impl Blake3Verifier {
             .min(limit);
         let mut buffer = vec![0; capacity * stride];
         let mut batch = Vec::with_capacity(capacity);
+        let mut prefilled = Vec::with_capacity(capacity);
         let mut rows = self.rows.iter();
         let mut remaining = limit;
         let mut rejected = 0;
@@ -509,37 +609,44 @@ impl Blake3Verifier {
                 let (a, b) = (&a.1[0], &b.1[0]);
                 a.volume == b.volume && a.offset.checked_add(stride as u64) == Some(b.offset)
             };
+            // A run whose read fails leaves its rows to be read one copy at a
+            // time below, where an unreadable copy counts as rejected.
+            prefilled.clear();
             let mut start = 0;
             for run in batch.chunk_by(adjacent) {
                 let row = &run[0].1[0];
                 let end = start + run.len() * stride;
-                crate::repairer::read_exact_file_at(
+                let read = crate::repairer::read_exact_file_at(
                     &self.volumes[row.volume],
                     &mut window[start..end - (HEADER + 4)],
                     row.offset,
-                )?;
+                );
+                prefilled.extend(std::iter::repeat_n(read.is_ok(), run.len()));
                 start = end;
             }
 
-            let verify = |(index, slot): (usize, &mut [u8])| -> Result<(bool, u32)> {
+            let verify = |(index, slot): (usize, &mut [u8])| -> (Option<usize>, u32) {
                 let (&exponent, copies) = batch[index];
                 let expected = self.manifest.rows[&exponent].1;
                 let prefix = recovery_prefix(self.metadata.recovery_set_id, exponent);
                 let bytes = &mut slot[..size];
                 for (i, copy) in copies.iter().enumerate() {
-                    if i > 0 {
-                        crate::repairer::read_exact_file_at(
+                    if (i > 0 || !prefilled[index])
+                        && crate::repairer::read_exact_file_at(
                             &self.volumes[copy.volume],
                             bytes,
                             copy.offset,
-                        )?;
+                        )
+                        .is_err()
+                    {
+                        continue;
                     }
                     let mut hash = blake3::Hasher::new();
                     if hash.update(&prefix).update(bytes).finalize().as_bytes() == &expected {
-                        return Ok((true, i as u32));
+                        return (Some(i), i as u32);
                     }
                 }
-                Ok((false, copies.len() as u32))
+                (None, copies.len() as u32)
             };
             let checked: Vec<_> =
                 if batch.len() > 1 && reedsolomon_rs::threading::parallel_enabled() {
@@ -547,13 +654,9 @@ impl Blake3Verifier {
                         .par_chunks_mut(stride)
                         .enumerate()
                         .map(verify)
-                        .collect::<Result<_>>()?
+                        .collect()
                 } else {
-                    window
-                        .chunks_mut(stride)
-                        .enumerate()
-                        .map(verify)
-                        .collect::<Result<_>>()?
+                    window.chunks_mut(stride).enumerate().map(verify).collect()
                 };
             for (((&exponent, _), bytes), (valid, failures)) in batch
                 .iter()
@@ -562,13 +665,145 @@ impl Blake3Verifier {
                 .zip(checked)
             {
                 rejected += failures;
-                if valid {
-                    accept(exponent, &bytes[..size])?;
+                if let Some(copy) = valid {
+                    accept(exponent, copy, &bytes[..size])?;
                     remaining -= 1;
                 }
             }
         }
         Ok(rejected)
+    }
+}
+
+/// Recovery rows [`Blake3Verifier::select_repair_rows`] authenticated for one
+/// repair, read from the parity files the verifier holds open.
+pub struct VerifiedRecovery<'a> {
+    verifier: &'a Blake3Verifier,
+    /// Exponent to the index of the copy that verified.
+    copies: BTreeMap<u32, usize>,
+}
+
+impl<'a> VerifiedRecovery<'a> {
+    /// Number of accepted rows.
+    pub fn len(&self) -> usize {
+        self.copies.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.copies.is_empty()
+    }
+
+    /// Fill `dst` with payload bytes of accepted row `exponent` from byte
+    /// `offset` of the payload on.
+    pub fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> std::io::Result<()> {
+        let location = self
+            .copies
+            .get(&exponent)
+            .map(|&copy| &self.verifier.rows[&exponent][copy])
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("recovery block {exponent} was not verified for this repair"),
+                )
+            })?;
+        if offset
+            .checked_add(dst.len() as u64)
+            .is_none_or(|end| end > self.verifier.metadata.slice_size)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "recovery range exceeds the slice size",
+            ));
+        }
+        crate::repairer::read_exact_file_at(
+            &self.verifier.volumes[location.volume],
+            dst,
+            location.offset + offset,
+        )
+    }
+
+    /// Wrap the repair's file access so it reads the accepted rows.
+    pub fn access<'b, A: FileAccess + ?Sized>(
+        &'b self,
+        inner: &'b mut A,
+    ) -> VerifiedRecoveryAccess<'b, 'a, A> {
+        VerifiedRecoveryAccess { inner, rows: self }
+    }
+}
+
+/// A [`FileAccess`] that serves source files from `inner` and recovery rows
+/// from a [`VerifiedRecovery`].
+pub struct VerifiedRecoveryAccess<'b, 'a, A: FileAccess + ?Sized> {
+    inner: &'b mut A,
+    rows: &'b VerifiedRecovery<'a>,
+}
+
+impl<A: FileAccess + ?Sized> FileAccess for VerifiedRecoveryAccess<'_, '_, A> {
+    fn read_file_range(
+        &self,
+        file_id: &crate::FileId,
+        offset: u64,
+        len: u64,
+    ) -> std::io::Result<Vec<u8>> {
+        self.inner.read_file_range(file_id, offset, len)
+    }
+
+    fn read_file_range_into(
+        &self,
+        file_id: &crate::FileId,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> std::io::Result<usize> {
+        self.inner.read_file_range_into(file_id, offset, dst)
+    }
+
+    fn open_sequential_reader(
+        &self,
+        file_id: &crate::FileId,
+    ) -> std::io::Result<Option<Box<dyn std::io::Read>>> {
+        self.inner.open_sequential_reader(file_id)
+    }
+
+    fn open_range_reader(
+        &self,
+        file_id: &crate::FileId,
+    ) -> std::io::Result<Option<Box<dyn crate::verify::FileRangeReader>>> {
+        self.inner.open_range_reader(file_id)
+    }
+
+    fn file_exists(&self, file_id: &crate::FileId) -> bool {
+        self.inner.file_exists(file_id)
+    }
+
+    fn file_length(&self, file_id: &crate::FileId) -> Option<u64> {
+        self.inner.file_length(file_id)
+    }
+
+    fn read_file(&self, file_id: &crate::FileId) -> std::io::Result<Vec<u8>> {
+        self.inner.read_file(file_id)
+    }
+
+    fn write_file_range(
+        &mut self,
+        file_id: &crate::FileId,
+        offset: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        self.inner.write_file_range(file_id, offset, data)
+    }
+
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> std::io::Result<()> {
+        self.rows.read_recovery_range_into(exponent, offset, dst)
     }
 }
 

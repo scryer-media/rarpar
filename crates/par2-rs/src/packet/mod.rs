@@ -75,6 +75,18 @@ pub struct ScannedPacket {
 pub trait PacketSink {
     fn accept(&mut self, packet: Packet, offset: u64, recovery_set_id: RecoverySetId)
     -> Result<()>;
+
+    /// Told of each packet of an unknown type the on-disk scan met, and
+    /// whether its MD5 held (`authenticated`). Its body is not kept. The
+    /// default ignores it.
+    fn note_unknown(
+        &mut self,
+        _packet_type: [u8; 16],
+        _offset: u64,
+        _recovery_set_id: RecoverySetId,
+        _authenticated: bool,
+    ) {
+    }
 }
 
 impl<F> PacketSink for F
@@ -98,6 +110,8 @@ where
 struct CollectingSink<'a> {
     budget: &'a PacketScanBudget,
     packets: Vec<ScannedPacket>,
+    /// Also list validated unknown packets, without their bodies.
+    keep_unknown: bool,
 }
 
 impl<'a> CollectingSink<'a> {
@@ -105,6 +119,7 @@ impl<'a> CollectingSink<'a> {
         Self {
             budget,
             packets: Vec::new(),
+            keep_unknown: false,
         }
     }
 }
@@ -132,6 +147,29 @@ impl PacketSink for CollectingSink<'_> {
             admission.record();
         }
         Ok(())
+    }
+
+    fn note_unknown(
+        &mut self,
+        packet_type: [u8; 16],
+        offset: u64,
+        recovery_set_id: RecoverySetId,
+        authenticated: bool,
+    ) {
+        // The examined-packet meter bounds how many of these one scan sees.
+        if self.keep_unknown
+            && authenticated
+            && budget::reserve_fallible(&mut self.packets, 1).is_ok()
+        {
+            self.packets.push(ScannedPacket {
+                packet: Packet::Unknown {
+                    packet_type,
+                    body: Vec::new(),
+                },
+                offset,
+                recovery_set_id,
+            });
+        }
     }
 }
 
@@ -752,7 +790,12 @@ pub(crate) fn scan_packets_from_path_with_set_ids_cancellable(
     cancellation: &CancellationToken,
 ) -> Result<Vec<ScannedPacket>> {
     let budget = PacketScanBudget::with_cancellation(limits, Some(cancellation.clone()));
-    collect_packets_from_path(path, &budget, true)
+    // Creation validates every packet it staged, including any extension of
+    // an unknown type, so those are listed (MD5-checked, body dropped).
+    let mut sink = CollectingSink::new(&budget);
+    sink.keep_unknown = true;
+    scan_path_packets(path, &budget, &mut sink, true)?;
+    Ok(sink.packets)
 }
 
 /// Read authenticated metadata packets for discovery without reading recovery payloads.
@@ -912,12 +955,17 @@ pub(crate) fn scan_path_packets(
                 budget.charge_examined()?;
                 if let Some(packet) = packet {
                     sink.accept(packet, packet_offset, header.recovery_set_id)?;
+                } else if let PacketType::Unknown(packet_type) = header.packet_type {
+                    sink.note_unknown(packet_type, packet_offset, header.recovery_set_id, true);
                 }
                 offset = packet_offset + header.length;
             }
             Err(Par2Error::Cancelled) => return Err(Par2Error::Cancelled),
             Err(error @ Par2Error::ResourceLimitExceeded { .. }) => return Err(error),
             Err(_) => {
+                if let PacketType::Unknown(packet_type) = header.packet_type {
+                    sink.note_unknown(packet_type, packet_offset, header.recovery_set_id, false);
+                }
                 rejected.charge(header.length)?;
                 reader
                     .seek(SeekFrom::Start(packet_offset + 1))
