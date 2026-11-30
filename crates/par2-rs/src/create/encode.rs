@@ -1096,7 +1096,8 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
     let feed = &feed;
     let source_count = provider.source_count();
 
-    // The producer hashes independent slices while the bands advance the
+    // The producer takes each slice's CRC (and its MD5, unless the paired
+    // kernel computes it with the file digest) while the bands advance the
     // ordered whole-file digest from previously published slots.
     let (file_hashes, slice_hashes) = observer.map(FusedSourceHasher::split).unzip();
     let observer = file_hashes.map(std::sync::Mutex::new);

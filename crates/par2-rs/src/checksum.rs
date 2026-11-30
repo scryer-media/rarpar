@@ -229,6 +229,30 @@ impl FileHashState {
     pub fn finalize(self) -> [u8; 16] {
         self.md5.finalize()
     }
+
+    /// Feed one whole slice to this file chain and return the slice's own MD5,
+    /// zero-padded to `pad_to` when the slice is shorter. The two chains share
+    /// one pass through the paired kernel where the native backend permits it.
+    pub(crate) fn update_with_slice_md5(&mut self, data: &[u8], pad_to: u64) -> [u8; 16] {
+        let mut slice = Md5State::new();
+        slice.update_pair(&mut self.md5, data);
+        self.bytes_fed += data.len() as u64;
+        let mut remaining = pad_to.saturating_sub(data.len() as u64);
+        while remaining > 0 {
+            let take = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
+            slice.update(&ZERO_PAD_CHUNK[..take]);
+            remaining -= take as u64;
+        }
+        slice.finalize()
+    }
+}
+
+/// Whether [`FileHashState::update_with_slice_md5`] runs both chains through
+/// the paired kernel for slices of `block_size` bytes. It needs the native
+/// backend and slices that keep the file chain on a 64-byte block boundary;
+/// otherwise the multi-buffer slice kernel is the cheaper arrangement.
+pub(crate) const fn paired_slice_md5(block_size: u64) -> bool {
+    cfg!(par2_md5_asm) && block_size > 0 && block_size.is_multiple_of(64)
 }
 
 impl Default for FileHashState {

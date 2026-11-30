@@ -1114,10 +1114,13 @@ fn hash_source_contents(
         // multi-buffer kernel in one pass. The whole-file MD5 stays a single
         // serial stream over the same bytes: it is a different message and
         // cannot be laned within one file (see the module note on why it is
-        // also not laned *across* files).
+        // also not laned *across* files). When the block keeps that stream on
+        // 64-byte boundaries, each slice digest instead rides the file chain
+        // through the paired kernel, and the multi-buffer pass is skipped.
         let window_slices = window_bytes / block_size_usize;
         let mut window = vec![0u8; window_slices * block_size_usize];
         let mut digests = vec![[0u8; 16]; lanes];
+        let md5_paired = checksum::paired_slice_md5(block_size);
         let mut lens = vec![0usize; lanes];
         let mut crcs = vec![0u32; lanes];
         let mut slice_index = 0usize;
@@ -1150,19 +1153,35 @@ fn hash_source_contents(
                     // Only the file's final slice can be short, so slice order
                     // within a window is file order.
                     let slice = &window[start..start + actual_len];
-                    absorb_file_stream(&mut full_hash, &mut first_hash, &mut first_bytes, slice);
+                    if md5_paired {
+                        digests[lane] = full_hash.update_with_slice_md5(slice, block_size);
+                        absorb_prefix(&mut first_hash, &mut first_bytes, slice);
+                    } else {
+                        absorb_file_stream(
+                            &mut full_hash,
+                            &mut first_hash,
+                            &mut first_bytes,
+                            slice,
+                        );
+                    }
                     crcs[lane] = checksum::crc32_padded(slice, block_size);
                     lens[lane] = actual_len;
                     on_bytes(slice_index + at, 0, slice)?;
                 }
 
-                let inputs = (0..batch_slices)
-                    .map(|lane| {
-                        let start = (batch_first + lane) * block_size_usize;
-                        &window[start..start + lens[lane]]
-                    })
-                    .collect::<Vec<_>>();
-                md5_simd::md5_multi_into(&inputs, Some(block_size), &mut digests[..batch_slices]);
+                if !md5_paired {
+                    let inputs = (0..batch_slices)
+                        .map(|lane| {
+                            let start = (batch_first + lane) * block_size_usize;
+                            &window[start..start + lens[lane]]
+                        })
+                        .collect::<Vec<_>>();
+                    md5_simd::md5_multi_into(
+                        &inputs,
+                        Some(block_size),
+                        &mut digests[..batch_slices],
+                    );
+                }
 
                 for lane in 0..batch_slices {
                     checksums.push(SliceChecksum {
@@ -1536,11 +1555,17 @@ struct FileStreamHasher<'a> {
     first_hash: Md5State,
     first_bytes: u64,
     hash_full: Vec<[u8; 16]>,
+    /// Set when the slice MD5s ride the file chain through the paired kernel
+    /// ([`checksum::paired_slice_md5`]); the slice digests in source order.
+    paired_slice_md5: Option<Vec<[u8; 16]>>,
+    block_size: u64,
 }
 
 struct InputSliceHasher<'a> {
     sources: &'a [CreationSource],
     block_size: u64,
+    /// The file half computes the slice MD5s; this half only takes CRCs.
+    md5_paired: bool,
     file_index: usize,
     next_source_index: usize,
     slice_checksums: Vec<Vec<SliceChecksum>>,
@@ -1565,6 +1590,7 @@ impl<'a> FusedSourceHasher<'a> {
                 })?;
             slice_ends.push(end);
         }
+        let md5_paired = checksum::paired_slice_md5(block_size);
         Ok(Self {
             files: FileStreamHasher {
                 sources,
@@ -1575,10 +1601,13 @@ impl<'a> FusedSourceHasher<'a> {
                 first_hash: Md5State::new(),
                 first_bytes: 0,
                 hash_full: Vec::with_capacity(sources.len()),
+                paired_slice_md5: md5_paired.then(|| Vec::with_capacity(end)),
+                block_size,
             },
             slices: InputSliceHasher {
                 sources,
                 block_size,
+                md5_paired,
                 file_index: 0,
                 next_source_index: 0,
                 slice_checksums: sources
@@ -1613,6 +1642,16 @@ impl<'a> FusedSourceHasher<'a> {
             return Err(Par2Error::InvalidCreationOptions {
                 reason: "fused source hashing did not see every source slice".to_string(),
             });
+        }
+        if let Some(digests) = self.files.paired_slice_md5 {
+            let mut digests = digests.into_iter();
+            for checksum in self.slices.slice_checksums.iter_mut().flatten() {
+                checksum.md5 = digests
+                    .next()
+                    .ok_or_else(|| Par2Error::InvalidCreationOptions {
+                        reason: "fused source hashing did not see every source slice".to_string(),
+                    })?;
+            }
         }
         Ok(FusedSourceHashes {
             hash_full: self.files.hash_full,
@@ -1676,12 +1715,18 @@ impl ForwardSourceObserver for FileStreamHasher<'_> {
                     reason: "fused source hashing ran past the recovery set".to_string(),
                 });
             }
-            absorb_file_stream(
-                &mut self.full_hash,
-                &mut self.first_hash,
-                &mut self.first_bytes,
-                bytes,
-            );
+            match self.paired_slice_md5.as_mut() {
+                Some(digests) => {
+                    digests.push(self.full_hash.update_with_slice_md5(bytes, self.block_size));
+                    absorb_prefix(&mut self.first_hash, &mut self.first_bytes, bytes);
+                }
+                None => absorb_file_stream(
+                    &mut self.full_hash,
+                    &mut self.first_hash,
+                    &mut self.first_bytes,
+                    bytes,
+                ),
+            }
         }
         self.next_source_index = first_source_index + slices.len();
         Ok(())
@@ -1695,8 +1740,11 @@ impl ForwardSourceObserver for InputSliceHasher<'_> {
                 reason: "slice hashing needs the feed in source order".to_string(),
             });
         }
+        self.digests.clear();
         self.digests.resize(slices.len(), [0; 16]);
-        md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        if !self.md5_paired {
+            md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        }
         if let Some(observer) = self.observer {
             for (index, bytes) in slices.iter().enumerate() {
                 observer.source_bytes(first + index, 0, bytes)?;
@@ -1864,6 +1912,48 @@ mod tests {
             hydrated[0].slice_checksums[2].crc32,
             checksum::crc32_padded(&payload[16..20], 8)
         );
+    }
+
+    /// With a 64-byte-multiple block the slice digests ride the file chain
+    /// through the paired kernel; split feeds across files must still produce
+    /// the multi-buffer kernel's digests and the plain whole-file digest.
+    #[test]
+    fn the_paired_fused_hasher_matches_independent_digests() {
+        const BLOCK: usize = 192;
+        assert!(checksum::paired_slice_md5(BLOCK as u64) == cfg!(par2_md5_asm));
+        let a: Vec<u8> = (0..BLOCK * 3 + 70).map(|i| (i * 7 + 3) as u8).collect();
+        let b: Vec<u8> = (0..BLOCK * 2).map(|i| (i * 13 + 1) as u8).collect();
+        let sources = [
+            planned_source("a.bin", a.len() as u64, BLOCK as u64, &a),
+            planned_source("b.bin", b.len() as u64, BLOCK as u64, &b),
+        ];
+        let slices: Vec<&[u8]> = a.chunks(BLOCK).chain(b.chunks(BLOCK)).collect();
+        let mut hasher = FusedSourceHasher::new(&sources, BLOCK as u64).unwrap();
+        {
+            let (files, slice_half) = hasher.split();
+            slice_half.observe_slices(0, &slices).unwrap();
+            files.observe_slices(0, &slices[..3]).unwrap();
+            files.observe_slices(3, &slices[3..]).unwrap();
+        }
+        let mut hydrated = sources.to_vec();
+        hasher.finish().unwrap().apply(&mut hydrated).unwrap();
+        assert_eq!(hydrated[0].hash_full, checksum::md5(&a));
+        assert_eq!(hydrated[1].hash_full, checksum::md5(&b));
+        let expected = md5_simd::md5_multi(&slices, Some(BLOCK as u64));
+        let got: Vec<[u8; 16]> = hydrated
+            .iter()
+            .flat_map(|source| source.slice_checksums.iter().map(|c| c.md5))
+            .collect();
+        assert_eq!(got, expected);
+        let crcs: Vec<u32> = hydrated
+            .iter()
+            .flat_map(|source| source.slice_checksums.iter().map(|c| c.crc32))
+            .collect();
+        let expected_crcs: Vec<u32> = slices
+            .iter()
+            .map(|slice| checksum::crc32_padded(slice, BLOCK as u64))
+            .collect();
+        assert_eq!(crcs, expected_crcs);
     }
 
     #[test]

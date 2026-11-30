@@ -152,6 +152,11 @@ parallel file-chain/SIMD-slice pipeline. File-parallel workers do not open a
 nested join and use the paired compressor instead. The portable backend
 retains its previous pipeline.
 
+Creation hashes each slice's MD5 together with its file's MD5 through the
+same paired assembly when the slice size is a multiple of 64 bytes, instead of
+a separate multi-buffer pass over the slices. Other slice sizes and the
+portable backend keep the multi-buffer slice batches.
+
 To compile without either handwritten MD5 assembly module:
 
 ```sh
