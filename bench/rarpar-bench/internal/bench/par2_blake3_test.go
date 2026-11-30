@@ -108,7 +108,6 @@ func BenchmarkPAR2Blake3(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				var extended string
 				for _, mode := range modes {
 					dir := filepath.Join(iteration, mode)
 					if err := os.Mkdir(dir, 0700); err != nil {
@@ -120,21 +119,17 @@ func BenchmarkPAR2Blake3(b *testing.B) {
 						}
 					}
 					args := []string{"par", "create", "--quiet", "-s", strconv.Itoa(layout.Slice), "--recovery-count", strconv.Itoa(layout.Rows)}
-					if mode == "blake3" {
-						args = append(args, "--experimental-blake3")
+					// The index is embedded by default; the MD5 row opts out.
+					if mode == "md5" {
+						args = append(args, "--no-blake3")
 					}
 					measure(dir, "create-"+mode, append(append(args, "set.par2"), files...))
-					if mode == "blake3" {
-						extended = dir
-					}
 				}
 				for _, mode := range modes {
-					// The normal diagnostic tells the benchmark if BLAKE3 fell back.
-					args := []string{"par", "verify"}
-					if mode == "blake3" {
-						args = append(args, "--experimental-blake3")
-					}
-					measure(extended, "verify-"+mode, append(args, "set.par2"))
+					// Each row verifies its own set: the one without the index
+					// takes the standard path. The normal diagnostic tells the
+					// benchmark if BLAKE3 fell back.
+					measure(filepath.Join(iteration, mode), "verify-"+mode, []string{"par", "verify", "set.par2"})
 				}
 				if err := os.RemoveAll(iteration); err != nil {
 					b.Fatal(err)

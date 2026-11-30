@@ -202,10 +202,7 @@ impl Capture {
     }
 
     pub(crate) fn pin(&self) -> Blake3Pin {
-        self.pin
-            .lock()
-            .unwrap()
-            .expect("a committed experimental set has a pin")
+        self.pin.lock().unwrap().expect("a committed set has a pin")
     }
 
     /// The file's full-file digest from its slice digests.
@@ -344,7 +341,7 @@ impl CreateByteObserver for Capture {
             metadata_bytes += packet.len();
             if packet.len() > super::MAX_PACKET || metadata_bytes > super::MAX_CRITICAL_BYTES {
                 return Err(unavailable(
-                    "standard critical packets exceed experimental metadata limits",
+                    "standard critical packets exceed BLAKE3 index metadata limits",
                 ));
             }
             digests.insert(*blake3::hash(packet).as_bytes());

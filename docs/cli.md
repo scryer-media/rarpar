@@ -107,16 +107,20 @@ code of the first step that fails.
 
 ## PAR2
 
-### Experimental BLAKE3 checks
+### BLAKE3 checks
 
-Pass `--experimental-blake3` at creation to embed a BLAKE3 index, the
-`b3sumIDXv01` packet. The `01` in the packet name is the format version.
-Verify and repair detect it automatically.
+`par create` embeds a BLAKE3 index, the `b3sumIDXv01` packet, by default. The `01` in the packet name is the format version. Verify and repair
+detect it automatically and use it in place of the MD5 checks. Pass
+`--no-blake3` at creation to write a set without it, and `--strict` on verify
+or repair to ignore an embedded index and run the standard MD5 checks.
 
 ```sh
-rarpar par create --experimental-blake3 release.par2 part01.rar part02.rar
+rarpar par create release.par2 part01.rar part02.rar
 rarpar par verify release.par2
 rarpar par repair release.par2
+
+rarpar par create --no-blake3 plain.par2 part01.rar part02.rar
+rarpar par verify --strict release.par2
 ```
 
 Creation writes standard PAR2 checksums for legacy readers and computes BLAKE3
@@ -152,11 +156,14 @@ or unreadable parity files and damaged source files keep the BLAKE3 path. A set
 without the extension follows the standard PAR2 path. When no usable copy
 remains, or the standard packets cannot be authenticated against it, a fallback
 notice is printed, suppressed under `--quiet` and `--json`.
-Passing `--experimental-blake3` on read also requests a notice for an absent
-index. `--strict` explicitly selects standard MD5 verification. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
-The experimental
-format supports CPU creation with recovery rows, flat filenames, up to
-1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.
+`--strict` explicitly selects standard MD5 verification. Source hashing uses
+the Rayon pool with a 32 MiB read-buffer budget.
+
+The index covers CPU creation with recovery rows, flat filenames, up to 1,024
+source files, slices up to 16 MiB, and an extension up to 8 MiB. A set outside
+those limits, and a `--dry-run`, is created as a standard PAR2 set without it.
+`--experimental-blake3`, the flag that requested the index before it became
+the default, is still accepted on `par create`, `par verify` and `par repair`.
 
 ### Standard PAR2 commands
 
@@ -445,8 +452,9 @@ unknown until its last byte, so the block size and recovery count are fixed up
 front: `--sidecar-block-size` and `--sidecar-recovery-count` (both required for
 `xz compress`; on `par3 archive` they are aliases of `-s` and `-c`, and `-c`
 defaults to 1). A PAR2 sidecar records the same packets in the same layout as
-`par create` over the finished archive with the same block size and recovery
-count, byte for byte. Verify and repair with `par verify|repair` or
+`par create --no-blake3` over the finished archive with the same block size and
+recovery count, byte for byte: a streamed sidecar is a standard PAR2 set
+without the BLAKE3 index. Verify and repair with `par verify|repair` or
 `par3 verify|repair` against the archive.
 
 An xz file names its set after itself (`data.tar.xz.par2`); `par3 archive`

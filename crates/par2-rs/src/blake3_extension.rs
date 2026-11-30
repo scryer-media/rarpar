@@ -49,7 +49,7 @@ const MAX_REPAIR_BYTES: u64 = 128 * 1024 * 1024;
 type Digest = [u8; 32];
 type RowDigest = ([u8; 16], Digest);
 
-/// Digest of the complete experimental extension packet.
+/// Digest of the complete extension packet.
 ///
 /// Obtain this pin through a trusted channel. Matching a pin supplied by the
 /// same untrusted party as the PAR2 set gives no additional authenticity.
@@ -72,7 +72,7 @@ impl FromStr for Blake3Pin {
 
 fn unavailable(reason: impl Into<String>) -> Par2Error {
     Par2Error::InsufficientCriticalData {
-        reason: format!("experimental BLAKE3: {}", reason.into()),
+        reason: format!("BLAKE3 index: {}", reason.into()),
     }
 }
 

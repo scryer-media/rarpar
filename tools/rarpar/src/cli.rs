@@ -73,7 +73,7 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub working_dir: Option<PathBuf>,
 
-    /// Check PAR2 prefix, whole-file and recovery packet MD5 hashes even for clean sources.
+    /// Check PAR2 prefix, whole-file and recovery packet MD5 hashes even for clean sources, ignoring an embedded BLAKE3 index.
     #[arg(long, global = true)]
     pub strict: bool,
 
@@ -721,7 +721,7 @@ the result after repair. Use --dry-run to report planned repair work only.")]
 #[derive(Debug, Clone, Args)]
 pub struct ParArgs {
     /// Report a missing BLAKE3 index. A valid index is used automatically unless --strict is set.
-    #[arg(long)]
+    #[arg(long, hide = true)]
     pub experimental_blake3: bool,
     /// PAR2 file or directory containing a PAR2 set.
     #[arg(value_name = "PAR2_OR_DIR")]
@@ -736,8 +736,11 @@ pub struct ParArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ParCreateArgs {
-    /// Embed experimental BLAKE3 digests alongside standard PAR2 checksums.
+    /// Write a standard PAR2 set without the BLAKE3 index packet, which is embedded by default.
     #[arg(long)]
+    pub no_blake3: bool,
+    /// Accepted for compatibility: the BLAKE3 index is embedded by default.
+    #[arg(long, hide = true, conflicts_with = "no_blake3")]
     pub experimental_blake3: bool,
     /// Output PAR2 path or stem; recovery volumes use this stem as well.
     #[arg(id = "destination", value_name = "OUTPUT")]

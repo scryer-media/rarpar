@@ -260,6 +260,7 @@ fn a_streamed_par2_sidecar_is_the_set_par_create_makes_from_the_finished_file() 
         &[
             "par",
             "create",
+            "--no-blake3",
             "-s",
             "32768",
             "--recovery-count",
@@ -912,6 +913,7 @@ mod archives {
             &[
                 "par",
                 "create",
+                "--no-blake3",
                 "-s",
                 "8192",
                 "--recovery-count",

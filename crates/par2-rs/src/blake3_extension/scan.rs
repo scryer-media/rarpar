@@ -1,4 +1,4 @@
-//! Packet-header walk over one parity file for the experimental extension.
+//! Packet-header walk over one parity file for the BLAKE3 extension.
 //!
 //! The walk follows packet lengths. A candidate whose header does not parse,
 //! or whose length runs past the end of the file, is skipped by searching for

@@ -502,7 +502,7 @@ enum ExpectedPacket {
     InputFileSliceChecksum(FileId),
     Recovery(RecoveryExponent),
     Creator,
-    /// The experimental BLAKE3 index, appended to every output.
+    /// The BLAKE3 index, appended to every output.
     #[cfg(feature = "blake3")]
     Blake3Index,
 }
@@ -1847,7 +1847,7 @@ pub(crate) fn write_outputs(
                 > crate::blake3_extension::MAX_PACKETS
             {
                 return Err(Par2Error::ResourceLimitExceeded {
-                    reason: "experimental BLAKE3 output exceeds one million packets".into(),
+                    reason: "BLAKE3 index output exceeds one million packets".into(),
                 });
             }
             // Every digest the index records is final once the recovery

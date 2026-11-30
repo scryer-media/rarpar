@@ -84,7 +84,34 @@ impl Par2Creator {
         self.create_inner(plan, None)
     }
 
-    /// Create a CPU recovery set with an experimental BLAKE3 packet.
+    /// Whether [`create_blake3`](Self::create_blake3) can write the BLAKE3
+    /// index for `plan`: not a dry run, at least one recovery row, the CPU
+    /// backend, and a set within the index format's limits (flat file names,
+    /// source file count, slice size, packet size).
+    ///
+    /// Callers that embed the index by default use this to fall back to
+    /// [`create`](Self::create) for a set the format does not cover. It
+    /// reads no source data and writes nothing.
+    #[cfg(feature = "blake3")]
+    pub fn blake3_index_supported(&self, plan: &Par2CreatePlan) -> bool {
+        if self.options.dry_run || plan.recovery_count == 0 {
+            return false;
+        }
+        let Ok(slice_size) = usize::try_from(plan.slice_size) else {
+            return false;
+        };
+        let cpu = metal::select_backend(
+            self.options.backend,
+            slice_size,
+            plan.source_slice_count as usize,
+            plan.recovery_count as usize,
+            self.options.memory_limit,
+        )
+        .is_ok_and(|selected| metal::selected_policy(&selected) == CreationBackend::Cpu);
+        cpu && crate::blake3_extension::Capture::new(plan).is_ok()
+    }
+
+    /// Create a CPU recovery set with the BLAKE3 index packet.
     ///
     /// Use the ordinary creation method for dry runs. The returned pin must
     /// be delivered to verifiers through a trusted channel.
@@ -96,9 +123,8 @@ impl Par2Creator {
         use crate::blake3_extension::Capture;
         if self.options.dry_run || plan.recovery_count == 0 {
             return Err(Par2Error::InvalidCreationOptions {
-                reason:
-                    "experimental BLAKE3 creation requires a non-dry-run plan with recovery rows"
-                        .into(),
+                reason: "BLAKE3 index creation requires a non-dry-run plan with recovery rows"
+                    .into(),
             });
         }
         let capture = Capture::new(plan)?;
@@ -155,7 +181,7 @@ impl Par2Creator {
         let selected_backend = metal::selected_policy(&selected);
         if observer.is_some() && selected_backend != CreationBackend::Cpu {
             return Err(Par2Error::InvalidCreationOptions {
-                reason: "experimental BLAKE3 creation requires the CPU backend".into(),
+                reason: "BLAKE3 index creation requires the CPU backend".into(),
             });
         }
         if self.options.dry_run {

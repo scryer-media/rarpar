@@ -15,8 +15,9 @@ Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `Ve
 
 ## Usage
 
-The optional Cargo feature `blake3` enables the experimental
-`Par2Creator::create_blake3` API. It returns the ordinary creation outcome
+The optional Cargo feature `blake3` enables the
+`Par2Creator::create_blake3` API; `Par2Creator::blake3_index_supported` says
+whether a plan is within what the index covers. It returns the ordinary creation outcome
 and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
 extension against a pin obtained through a trusted channel. A standard PAR2

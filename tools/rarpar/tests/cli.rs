@@ -398,6 +398,64 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
     );
 }
 
+/// `par create` embeds the BLAKE3 index unless `--no-blake3` is given, and
+/// writes a standard set when the index cannot cover the plan.
+#[test]
+fn par_create_embeds_the_blake3_index_unless_disabled() {
+    let has_index = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "par2"))
+            .any(|path| {
+                std::fs::read(path)
+                    .unwrap()
+                    .windows(16)
+                    .any(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+            })
+    };
+    let create = |extra: &[&str]| {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("data.bin"), vec![0x5a; 200_000]).unwrap();
+        let mut args = vec!["par", "create", "--quiet", "-s", "65536"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["set.par2", "data.bin"]);
+        let output = Command::new(bin())
+            .current_dir(temp.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        (temp, output)
+    };
+
+    let (dir, output) = create(&["--recovery-count", "2"]);
+    assert_success(&output, "default create");
+    assert!(has_index(dir.path()));
+
+    let (dir, output) = create(&["--recovery-count", "2", "--experimental-blake3"]);
+    assert_success(&output, "create with the former flag");
+    assert!(has_index(dir.path()));
+
+    let (dir, output) = create(&["--recovery-count", "2", "--no-blake3"]);
+    assert_success(&output, "create without the index");
+    assert!(!has_index(dir.path()));
+    let verify = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["par", "verify", "set.par2"])
+        .output()
+        .unwrap();
+    assert_success(&verify, "standard verify");
+    assert!(verify.stderr.is_empty());
+
+    // No recovery rows: outside what the index covers, so a standard set.
+    let (dir, output) = create(&["--recovery-count", "0"]);
+    assert_success(&output, "create without recovery rows");
+    assert!(!has_index(dir.path()));
+
+    let (_dir, output) = create(&["--no-blake3", "--experimental-blake3"]);
+    assert!(!output.status.success());
+}
+
 /// A BLAKE3 set of `data.bin` and `tail.bin` in `dir`, with its index and
 /// recovery volumes. Returns the original `data.bin` bytes.
 fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
@@ -410,7 +468,6 @@ fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
             "par",
             "create",
             "--quiet",
-            "--experimental-blake3",
             "-s",
             "65536",
             "--recovery-count",
@@ -421,7 +478,7 @@ fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
         ])
         .output()
         .unwrap();
-    assert_success(&create, "experimental create");
+    assert_success(&create, "default create");
     original
 }
 

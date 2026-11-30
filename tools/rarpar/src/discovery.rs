@@ -197,7 +197,7 @@ pub struct Par2Set {
 pub(crate) struct LoadedPar2Set {
     set: par2_rs::Par2FileSet,
     fingerprints: Vec<FileStatFingerprint>,
-    /// What the scan met of the experimental BLAKE3 index (see `saw_blake3_index`).
+    /// What the scan met of the BLAKE3 index (see `saw_blake3_index`).
     blake3_index: Option<bool>,
 }
 
@@ -209,7 +209,7 @@ impl Par2Set {
         unchanged(&self.paths, &loaded.fingerprints).then(|| loaded.set.clone())
     }
 
-    /// What the scan that loaded the set met of its experimental BLAKE3
+    /// What the scan that loaded the set met of its BLAKE3
     /// index packet.
     pub(crate) fn blake3_index_seen(&self) -> Option<bool> {
         self.loaded.as_ref().and_then(|loaded| loaded.blake3_index)

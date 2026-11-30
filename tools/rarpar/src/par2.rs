@@ -66,7 +66,7 @@ struct ResolvedPar2Input {
     scanned: Option<par2_rs::Par2FileSet>,
     /// Nonstandard sibling names, opened only if verification needs them.
     deferred_par2: Vec<PathBuf>,
-    /// Whether a scan of `par2_paths` met this set's experimental BLAKE3
+    /// Whether a scan of `par2_paths` met this set's BLAKE3
     /// index: `Some(true)` for a valid copy, `Some(false)` for damaged copies
     /// only, `None` when it met none or did not run.
     blake3_index: Option<bool>,
@@ -190,7 +190,9 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     let creator = Par2Creator::new(options);
     let plan: Par2CreatePlan = creator.plan()?;
     report::emit_par_create_plan(cli, &plan)?;
-    let outcome = if args.experimental_blake3 && !cli.dry_run {
+    // The BLAKE3 index is written unless the caller turns it off. A set the
+    // index format does not cover gets a standard recovery set.
+    let outcome = if !args.no_blake3 && creator.blake3_index_supported(&plan) {
         creator.create_blake3(&plan)?.0
     } else {
         creator.create(&plan)?
@@ -1485,7 +1487,7 @@ fn scan_discovered_set(
     scan_discovered_set_noting_index(paths, seed, authenticate).0
 }
 
-/// The discovered set, and what its scan met of the experimental BLAKE3
+/// The discovered set, and what its scan met of the BLAKE3
 /// index packet of the set.
 fn scan_discovered_set_noting_index(
     paths: &[PathBuf],
@@ -1511,7 +1513,7 @@ fn scan_discovered_set_noting_index(
 }
 
 /// The standard scan already validates unknown packets' MD5; this only asks
-/// whether it met this set's experimental BLAKE3 index: `Some(true)` for a
+/// whether it met this set's BLAKE3 index: `Some(true)` for a
 /// valid copy, `Some(false)` for damaged copies only.
 fn saw_blake3_index(scan: &par2_rs::par2_set::Par2FileSetScanner) -> Option<bool> {
     scan.recovery_set_id()
@@ -1519,7 +1521,7 @@ fn saw_blake3_index(scan: &par2_rs::par2_set::Par2FileSetScanner) -> Option<bool
 }
 
 /// [`scan_paths`], also reporting what the scanned volumes held of the
-/// experimental BLAKE3 index packet of the set.
+/// BLAKE3 index packet of the set.
 pub(crate) fn scan_paths_noting_index(
     paths: &[PathBuf],
     authenticate: bool,
@@ -1851,7 +1853,7 @@ fn embedded_verifier(
         Err(error) => {
             if !quiet {
                 safe_eprintln!(
-                    "rarpar: experimental BLAKE3 unavailable ({error}); using standard PAR2 checks"
+                    "rarpar: BLAKE3 index unavailable ({error}); using standard PAR2 checks"
                 );
             }
             Ok(None)
