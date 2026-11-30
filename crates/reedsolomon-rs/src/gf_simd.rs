@@ -1894,8 +1894,11 @@ mod fused_tests {
                     let stride = length + offset;
                     let source = bytes(stride * 8, length as u64 * 37 + offset as u64 + 13);
                     let words: Vec<u16> = source
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u16::from_le_bytes)
                         .collect();
                     let rows16: [Vec<u16>; 4] = std::array::from_fn(|row| {
                         words[row * stride + offset..(row + 1) * stride].to_vec()

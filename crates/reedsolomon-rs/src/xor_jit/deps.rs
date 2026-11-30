@@ -155,8 +155,8 @@ mod tests {
     fn deps_factor_one_is_identity() {
         // factor 1: output plane o == input plane o (identity map).
         let deps = compute_deps(1);
-        for o in 0..16usize {
-            assert_eq!(deps.rows[o], 1u16 << o, "row {o}");
+        for (o, row) in deps.rows.into_iter().enumerate() {
+            assert_eq!(row, 1u16 << o, "row {o}");
         }
     }
 }
