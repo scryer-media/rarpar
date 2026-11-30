@@ -248,8 +248,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm
-      - name: Check reedsolomon-rs and par2-rs on Rust 1.94
-        run: cargo +1.94 check --locked -p reedsolomon-rs -p par2-rs --features par2-rs/blake3
+      - name: Check reedsolomon-rs, par2-rs and par3-rs on Rust 1.94
+        run: cargo +1.94 check --locked -p reedsolomon-rs -p par2-rs -p par3-rs --features par2-rs/blake3
       - name: Check unrar-rs on Rust 1.97.1
         run: cargo +1.97.1 check --locked -p unrar-rs
 

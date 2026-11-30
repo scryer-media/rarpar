@@ -708,10 +708,12 @@ impl ScanWorkBudget {
     pub fn limit(&self) -> u64 {
         self.0.limit
     }
+    // `try_update`, its newer name, is not in the minimum supported Rust.
+    #[allow(deprecated)]
     pub(crate) fn charge(&self, bytes: usize) -> EngineResult<()> {
         self.0
             .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes as u64)
                     .filter(|next| *next <= self.0.limit)
             })

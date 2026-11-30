@@ -108,11 +108,13 @@ pub(crate) struct IoCounters {
 /// Move a counter by a signed delta, clamped at zero. A subtraction larger than
 /// the counter holds means a holder has already been accounted for; the floor
 /// keeps that from wrapping into an absurd total.
+// `try_update`, its newer name, is not in the minimum supported Rust.
+#[allow(deprecated)]
 fn adjust(counter: &AtomicU64, delta: i64) {
     if delta == 0 {
         return;
     }
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(if delta >= 0 {
             current.saturating_add(delta as u64)
         } else {
@@ -121,8 +123,10 @@ fn adjust(counter: &AtomicU64, delta: i64) {
     });
 }
 
+// `try_update`, its newer name, is not in the minimum supported Rust.
+#[allow(deprecated)]
 fn add(counter: &AtomicU64, value: u64) {
-    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
         Some(n.saturating_add(value))
     });
 }
