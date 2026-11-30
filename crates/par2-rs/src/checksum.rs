@@ -6,11 +6,10 @@ use md5::{Digest as Md5Digest, Md5 as RustCryptoMd5};
 
 const ZERO_PAD_CHUNK: [u8; 8192] = [0u8; 8192];
 
-/// Bytes one digest takes before the next digest takes the same bytes. Every
-/// digest of a slice (CRC-32, the MD5 chains and whatever the caller's `each`
-/// computes, such as BLAKE3) advances in chunks this size, so the bytes pass
-/// through the first-level cache once instead of once per digest. 16 KiB is
-/// also a whole number of the widest BLAKE3 SIMD batch.
+/// Bytes one digest takes before the next digest takes the same bytes. The
+/// digests of a slice that share a thread (CRC-32, the MD5 chains and
+/// whatever the caller's `each` computes) advance in chunks this size, so the
+/// bytes pass through the first-level cache once instead of once per digest.
 const FOLD_CHUNK: usize = 16 * 1024;
 
 /// Streaming CRC-32/ISO-HDLC.

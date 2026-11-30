@@ -1153,16 +1153,17 @@ fn hash_source_contents(
                     // Only the file's final slice can be short, so slice order
                     // within a window is file order.
                     let slice = &window[start..start + actual_len];
-                    // The CRC and the caller's digests advance with the file
-                    // chain, chunk by chunk.
-                    let each =
-                        |offset: usize, chunk: &[u8]| on_bytes(slice_index + at, offset, chunk);
+                    // The CRC advances with the file chain, chunk by chunk.
+                    // The caller takes the slice whole, so a digest of its
+                    // own can spread a large slice across the pool.
+                    let each = |_: usize, _: &[u8]| Ok::<(), Par2Error>(());
                     if md5_paired {
                         (crcs[lane], digests[lane]) =
                             full_hash.update_with_slice_checksum(slice, block_size, each)?;
                     } else {
                         crcs[lane] = full_hash.update_with_slice_crc(slice, block_size, each)?;
                     }
+                    on_bytes(slice_index + at, 0, slice)?;
                     absorb_prefix(&mut first_hash, &mut first_bytes, slice);
                     lens[lane] = actual_len;
                 }
@@ -1560,8 +1561,6 @@ struct FileStreamHasher<'a> {
     /// Every slice's CRC-32 in source order: it advances with the file chain.
     slice_crc32: Vec<u32>,
     block_size: u64,
-    /// Sees every slice in the chunks the file chain takes it in.
-    observer: Option<&'a dyn super::CreateByteObserver>,
 }
 
 struct InputSliceHasher<'a> {
@@ -1573,6 +1572,7 @@ struct InputSliceHasher<'a> {
     next_source_index: usize,
     slice_checksums: Vec<Vec<SliceChecksum>>,
     digests: Vec<[u8; 16]>,
+    observer: Option<&'a dyn super::CreateByteObserver>,
 }
 
 impl<'a> FusedSourceHasher<'a> {
@@ -1606,7 +1606,6 @@ impl<'a> FusedSourceHasher<'a> {
                 paired_slice_md5: md5_paired.then(|| Vec::with_capacity(end)),
                 slice_crc32: Vec::with_capacity(end),
                 block_size,
-                observer: None,
             },
             slices: InputSliceHasher {
                 sources,
@@ -1619,12 +1618,13 @@ impl<'a> FusedSourceHasher<'a> {
                     .map(|source| Vec::with_capacity(source.slice_checksums.len()))
                     .collect(),
                 digests: Vec::new(),
+                observer: None,
             },
         })
     }
 
     pub(super) fn observe_bytes(&mut self, observer: Option<&'a dyn super::CreateByteObserver>) {
-        self.files.observer = observer;
+        self.slices.observer = observer;
     }
 
     /// Each half consumes the same ordered feed and owns its digest state.
@@ -1721,11 +1721,9 @@ impl ForwardSourceObserver for FileStreamHasher<'_> {
                     reason: "fused source hashing ran past the recovery set".to_string(),
                 });
             }
-            let observer = self.observer;
-            let each = |offset: usize, chunk: &[u8]| match observer {
-                Some(observer) => observer.source_bytes(index, offset, chunk),
-                None => Ok(()),
-            };
+            // The observer's digests stay with the producer half: they need
+            // no file order, so they run beside this ordered chain, not on it.
+            let each = |_: usize, _: &[u8]| Ok::<(), Par2Error>(());
             let crc = match self.paired_slice_md5.as_mut() {
                 Some(digests) => {
                     let (crc, md5) =
@@ -1757,6 +1755,11 @@ impl ForwardSourceObserver for InputSliceHasher<'_> {
         self.digests.resize(slices.len(), [0; 16]);
         if !self.md5_paired {
             md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        }
+        if let Some(observer) = self.observer {
+            for (index, bytes) in slices.iter().enumerate() {
+                observer.source_bytes(first + index, 0, bytes)?;
+            }
         }
         for &md5 in &self.digests {
             while let Some(source) = self.sources.get(self.file_index) {

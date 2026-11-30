@@ -7,6 +7,7 @@
 - Add `Blake3IndexStream`: build the BLAKE3 index packet of a one-file set from the file's bytes as they stream by, for callers that assemble a set without `Par2Creator`.
 - BLAKE3 source hashing for verify and repair runs at most four workers.
 - Creation computes each slice MD5 in the same paired pass as its file's MD5 when the slice size is a multiple of 64 bytes, replacing the separate multi-buffer slice pass.
+- Creation advances each slice's CRC-32 together with its MD5 chains in 16 KiB chunks, instead of in a separate pass over the slice.
 - Add `Par2Creator::blake3_index_supported`: whether `create_blake3` can write the index for a plan, so a caller embedding it by default can fall back to `create`. BLAKE3 index errors no longer say "experimental".
 - `blake3_index_supported` and `create_blake3` check the one-million-packet output limit from the plan, before any source is read. A layout past it (many files with limited volume sizing) was previously rejected only after encoding.
 - `CacheEvictionDeferral` suppresses page-cache eviction while held and no longer evicts the files it covered when the last scope drops. A repaired set stays in the page cache, so the next read of it (a second verify, extraction) does not go back to storage.
