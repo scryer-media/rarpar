@@ -1113,3 +1113,94 @@ fn placement_scan_finds_renamed_sources_by_blake3() {
         .unwrap();
     assert_eq!(plan.conflicts.len(), 1);
 }
+
+fn written_packets(outcome: &Par2CreateOutcome) -> u64 {
+    let mut packets = 0;
+    for path in &outcome.output_paths {
+        let file = fs::read(path).unwrap();
+        let mut offset = 0;
+        while offset < file.len() {
+            let header =
+                PacketHeader::parse(&file[offset..offset + HEADER], offset as u64).unwrap();
+            offset += header.length as usize;
+            packets += 1;
+        }
+    }
+    packets
+}
+
+/// The packet count taken from the plan is the number the writer lays out.
+#[test]
+fn planned_packet_count_matches_the_written_set() {
+    for (files, slice_size, rows, volumes) in [
+        (1, 8192, 8, None),
+        (3, 1024, 5, Some(5)),
+        (2, 4096, 37, Some(3)),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let sources = (0..files)
+            .map(|index| {
+                let path = directory.path().join(format!("source{index}.bin"));
+                fs::write(&path, vec![index as u8 + 1; 9000 + index * 777]).unwrap();
+                path
+            })
+            .collect();
+        let mut options = Par2CreatorOptions::with_output(
+            directory.path().join("set.par2"),
+            Some(directory.path().to_path_buf()),
+            sources,
+        );
+        options.block_sizing = BlockSizing::Bytes(slice_size);
+        options.recovery_amount = RecoveryAmount::Count(rows);
+        if volumes.is_some() {
+            options.volume_scheme = crate::VolumeScheme::Uniform;
+            options.volume_count = volumes;
+        }
+        let creator = Par2Creator::new(options);
+        let plan = creator.plan().unwrap();
+        assert!(creator.blake3_index_supported(&plan));
+        let (outcome, _) = creator.create_blake3(&plan).unwrap();
+        assert_eq!(
+            crate::create::blake3_output_packets(&plan),
+            written_packets(&outcome),
+            "{files} files, {rows} rows, {volumes:?} volumes"
+        );
+    }
+}
+
+/// A layout whose outputs would pass a million packets is reported as not
+/// covered, and refused before any output exists, so a caller embedding the
+/// index by default falls back to a standard set.
+#[test]
+fn a_layout_past_the_packet_limit_is_not_covered() {
+    let directory = tempfile::tempdir().unwrap();
+    let sources = (0..500)
+        .map(|index| {
+            let path = directory.path().join(format!("source{index:04}.bin"));
+            fs::write(&path, [index as u8; 3]).unwrap();
+            path
+        })
+        .collect();
+    let mut options = Par2CreatorOptions::with_output(
+        directory.path().join("set.par2"),
+        Some(directory.path().to_path_buf()),
+        sources,
+    );
+    options.block_sizing = BlockSizing::Bytes(4);
+    options.recovery_amount = RecoveryAmount::Count(1023);
+    // One recovery block per volume: 1023 volumes, each repeating the
+    // 1001 critical packets.
+    options.volume_scheme = crate::VolumeScheme::Limited;
+    let creator = Par2Creator::new(options);
+    let plan = creator.plan().unwrap();
+    assert_eq!(plan.volumes.len(), 1023);
+    assert!(crate::create::blake3_output_packets(&plan) > MAX_PACKETS as u64);
+    // The packet count is the only limit this layout passes.
+    assert!(super::capture::Capture::new(&plan).is_ok());
+    assert!(!creator.blake3_index_supported(&plan));
+    assert!(matches!(
+        creator.create_blake3(&plan),
+        Err(Par2Error::ResourceLimitExceeded { .. })
+    ));
+    assert!(!directory.path().join("set.par2").exists());
+}

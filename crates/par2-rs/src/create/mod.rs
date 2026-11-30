@@ -27,6 +27,8 @@ pub use volume::RecoveryVolumePlan;
 
 use crate::error::{Par2Error, Result};
 
+#[cfg(all(test, feature = "blake3"))]
+pub(crate) use self::output::blake3_output_packets;
 use self::output::write_outputs;
 use self::plan::build_plan_with_cache;
 
@@ -87,7 +89,8 @@ impl Par2Creator {
     /// Whether [`create_blake3`](Self::create_blake3) can write the BLAKE3
     /// index for `plan`: not a dry run, at least one recovery row, the CPU
     /// backend, and a set within the index format's limits (flat file names,
-    /// source file count, slice size, packet size).
+    /// source file count, slice size, packet size, one million packets
+    /// across the outputs).
     ///
     /// Callers that embed the index by default use this to fall back to
     /// [`create`](Self::create) for a set the format does not cover. It
@@ -108,7 +111,12 @@ impl Par2Creator {
             self.options.memory_limit,
         )
         .is_ok_and(|selected| metal::selected_policy(&selected) == CreationBackend::Cpu);
-        cpu && crate::blake3_extension::Capture::new(plan).is_ok()
+        cpu && Self::blake3_packets_fit(plan) && crate::blake3_extension::Capture::new(plan).is_ok()
+    }
+
+    #[cfg(feature = "blake3")]
+    fn blake3_packets_fit(plan: &Par2CreatePlan) -> bool {
+        self::output::blake3_output_packets(plan) <= crate::blake3_extension::MAX_PACKETS as u64
     }
 
     /// Create a CPU recovery set with the BLAKE3 index packet.
@@ -125,6 +133,13 @@ impl Par2Creator {
             return Err(Par2Error::InvalidCreationOptions {
                 reason: "BLAKE3 index creation requires a non-dry-run plan with recovery rows"
                     .into(),
+            });
+        }
+        // Refused here, before any source is read, rather than once the
+        // recovery data is encoded.
+        if !Self::blake3_packets_fit(plan) {
+            return Err(Par2Error::ResourceLimitExceeded {
+                reason: "BLAKE3 index output exceeds one million packets".into(),
             });
         }
         let capture = Capture::new(plan)?;

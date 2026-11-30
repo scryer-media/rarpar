@@ -2934,6 +2934,25 @@ fn pad_body(body: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Packets a BLAKE3 set of `plan` holds across its index file and volumes,
+/// the index packet in each included: what the writer lays out, counted from
+/// the plan so the limit is known before anything is encoded.
+#[cfg(feature = "blake3")]
+pub(crate) fn blake3_output_packets(plan: &Par2CreatePlan) -> u64 {
+    // The main packet, then a description and a checksum packet per file.
+    let critical = 1 + 2 * plan.sources.len() as u64;
+    // Each output ends with the creator and the index packet.
+    let index_file = critical + 2;
+    plan.volumes.iter().fold(index_file, |total, volume| {
+        let rows = u64::from(volume.recovery_count);
+        let copies = u64::from(bit_length(volume.recovery_count)).max(1);
+        total
+            .saturating_add(rows)
+            .saturating_add(copies.saturating_mul(critical))
+            .saturating_add(2)
+    })
+}
+
 fn bit_length(value: u32) -> u32 {
     u32::BITS - value.leading_zeros()
 }
