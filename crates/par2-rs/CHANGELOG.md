@@ -4,6 +4,7 @@
 
 - The minimum supported Rust version is 1.94.
 - Raise the internal reedsolomon-rs dependency floor to 0.5.1.
+- Add `Blake3IndexStream`: build the BLAKE3 index packet of a one-file set from the file's bytes as they stream by, for callers that assemble a set without `Par2Creator`.
 - BLAKE3 source hashing for verify and repair runs at most four workers.
 - Add `Par2Creator::blake3_index_supported`: whether `create_blake3` can write the index for a plan, so a caller embedding it by default can fall back to `create`. BLAKE3 index errors no longer say "experimental".
 - `CacheEvictionDeferral` suppresses page-cache eviction while held and no longer evicts the files it covered when the last scope drops. A repaired set stays in the page cache, so the next read of it (a second verify, extraction) does not go back to storage.

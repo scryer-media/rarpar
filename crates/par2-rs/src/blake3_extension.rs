@@ -12,10 +12,12 @@ mod capture;
 mod hashing;
 mod placement;
 mod scan;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod verify;
 pub(crate) use capture::Capture;
+pub use stream::Blake3IndexStream;
 pub use verify::RepairedFileCheck;
 
 use std::collections::{BTreeMap, BTreeSet};

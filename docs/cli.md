@@ -452,9 +452,8 @@ unknown until its last byte, so the block size and recovery count are fixed up
 front: `--sidecar-block-size` and `--sidecar-recovery-count` (both required for
 `xz compress`; on `par3 archive` they are aliases of `-s` and `-c`, and `-c`
 defaults to 1). A PAR2 sidecar records the same packets in the same layout as
-`par create --no-blake3` over the finished archive with the same block size and
-recovery count, byte for byte: a streamed sidecar is a standard PAR2 set
-without the BLAKE3 index. Verify and repair with `par verify|repair` or
+`par create` over the finished archive with the same block size and recovery
+count, byte for byte, including the BLAKE3 index. Verify and repair with `par verify|repair` or
 `par3 verify|repair` against the archive.
 
 An xz file names its set after itself (`data.tar.xz.par2`); `par3 archive`
