@@ -137,20 +137,34 @@ impl Blake3Verifier {
                 return Ok(check);
             }
         } else {
-            let mut buffer = Vec::new();
-            for (index, (&valid, expected)) in verified.valid_slices.iter().zip(digests).enumerate()
-            {
-                if valid {
-                    continue;
-                }
+            let rewritten: Vec<usize> = verified
+                .valid_slices
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &valid)| (!valid).then_some(index))
+                .collect();
+            let source = Source {
+                file: &file,
+                len: desc.length,
+                tree_root: super::tree_layout(slice_size).then_some(desc.length <= slice_size),
+            };
+            // Adjacent rewritten slices share reads, and reads and hashing
+            // run on the current worker pool.
+            let limit = hashing::selected_slice_limit(slice_size as usize).max(1);
+            for batch in rewritten.chunks(limit) {
                 check_cancel(options)?;
-                let start = index as u64 * slice_size;
-                let len = (desc.length - start).min(slice_size) as usize;
-                buffer.resize(len, 0);
-                crate::repairer::read_exact_file_at(&file, &mut buffer, start)?;
-                check.bytes_read += len as u64;
-                if &super::slice_value(desc.length, slice_size, start, &buffer) != expected {
-                    return Ok(check);
+                let actual = hashing::hash_selected_slices(
+                    &source,
+                    slice_size as usize,
+                    batch,
+                    options.cancel.as_ref(),
+                )?;
+                for (&index, actual) in batch.iter().zip(&actual) {
+                    let start = index as u64 * slice_size;
+                    check.bytes_read += (desc.length - start).min(slice_size);
+                    if actual != &digests[index] {
+                        return Ok(check);
+                    }
                 }
             }
         }

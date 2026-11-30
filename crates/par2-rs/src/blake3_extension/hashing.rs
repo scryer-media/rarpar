@@ -63,42 +63,56 @@ pub(super) fn validate_source_work(
 
 fn read_tasks(inputs: &[Source<'_>], slice_size: usize) -> Result<Vec<ReadTask>> {
     let mut tasks = Vec::new();
-    let slices_per_task = (SPAN_BYTES / slice_size).max(1);
-    let group_bytes = (slices_per_task * slice_size) as u64;
     for (input, file) in inputs.iter().enumerate() {
-        let mut offset = 0;
-        while offset < file.len {
-            let bytes = (file.len - offset).min(group_bytes) as usize;
-            let spans = bytes.div_ceil(SPAN_BYTES);
-            if tasks.len() + spans > MAX_WORK_ITEMS {
-                return Err(unavailable("source hashing exceeds 524288 read tasks"));
-            }
-            if spans > 1 {
-                for span_offset in (0..bytes).step_by(SPAN_BYTES) {
-                    tasks.push(ReadTask {
-                        input,
-                        offset: offset + span_offset as u64,
-                        len: SPAN_BYTES.min(bytes - span_offset),
-                        value_count: 1,
-                        // Tree-layout spans sit at their file offset.
-                        subtree_offset: Some(
-                            span_offset as u64 + if file.tree_root.is_some() { offset } else { 0 },
-                        ),
-                    });
-                }
-            } else {
-                tasks.push(ReadTask {
-                    input,
-                    offset,
-                    len: bytes,
-                    value_count: bytes.div_ceil(slice_size),
-                    subtree_offset: None,
-                });
-            }
-            offset += bytes as u64;
-        }
+        push_range(&mut tasks, input, file, 0, file.len, slice_size)?;
     }
     Ok(tasks)
+}
+
+/// Queue the reads for bytes `start..end` of `file`, where `start` is a
+/// slice boundary.
+fn push_range(
+    tasks: &mut Vec<ReadTask>,
+    input: usize,
+    file: &Source<'_>,
+    start: u64,
+    end: u64,
+    slice_size: usize,
+) -> Result<()> {
+    let slices_per_task = (SPAN_BYTES / slice_size).max(1);
+    let group_bytes = (slices_per_task * slice_size) as u64;
+    let mut offset = start;
+    while offset < end {
+        let bytes = (end - offset).min(group_bytes) as usize;
+        let spans = bytes.div_ceil(SPAN_BYTES);
+        if tasks.len() + spans > MAX_WORK_ITEMS {
+            return Err(unavailable("source hashing exceeds 524288 read tasks"));
+        }
+        if spans > 1 {
+            for span_offset in (0..bytes).step_by(SPAN_BYTES) {
+                tasks.push(ReadTask {
+                    input,
+                    offset: offset + span_offset as u64,
+                    len: SPAN_BYTES.min(bytes - span_offset),
+                    value_count: 1,
+                    // Tree-layout spans sit at their file offset.
+                    subtree_offset: Some(
+                        span_offset as u64 + if file.tree_root.is_some() { offset } else { 0 },
+                    ),
+                });
+            }
+        } else {
+            tasks.push(ReadTask {
+                input,
+                offset,
+                len: bytes,
+                value_count: bytes.div_ceil(slice_size),
+                subtree_offset: None,
+            });
+        }
+        offset += bytes as u64;
+    }
+    Ok(())
 }
 
 fn thread_limit() -> usize {
@@ -197,21 +211,63 @@ fn assemble_slices(inputs: &[Source<'_>], slice_size: usize, values: &[Digest]) 
         while remaining > 0 {
             let len = remaining.min(slice_size as u64) as usize;
             let spans = len.div_ceil(SPAN_BYTES);
-            let hash = if spans == 1 {
-                values[offset]
-            } else if input.tree_root == Some(false) {
-                subtree_cv(&values[offset..offset + spans])
-            } else {
-                let (left, right) = children(&values[offset..offset + spans]);
-                *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
-            };
-            hashes.push(hash);
+            hashes.push(slice_from_spans(input, &values[offset..offset + spans]));
             offset += spans;
             remaining -= len as u64;
         }
     }
     debug_assert_eq!(offset, values.len());
     hashes
+}
+
+/// One slice's digest from the values of its spans.
+fn slice_from_spans(input: &Source<'_>, spans: &[Digest]) -> Digest {
+    if let [only] = spans {
+        *only
+    } else if input.tree_root == Some(false) {
+        subtree_cv(spans)
+    } else {
+        let (left, right) = children(spans);
+        *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
+    }
+}
+
+/// Slices one call of [`hash_selected_slices`] can take for `slice_size`.
+pub(super) fn selected_slice_limit(slice_size: usize) -> usize {
+    MAX_WORK_ITEMS / slice_size.div_ceil(SPAN_BYTES).max(1)
+}
+
+/// Digests of the slices of `source` that ascending `indices` name, in that
+/// order. Only those slices are read: adjacent ones share reads, and reads
+/// and hashing run on the current worker pool.
+pub(super) fn hash_selected_slices(
+    source: &Source<'_>,
+    slice_size: usize,
+    indices: &[usize],
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<Digest>> {
+    let slice = slice_size as u64;
+    let mut tasks = Vec::new();
+    for run in indices.chunk_by(|a, b| a + 1 == *b) {
+        let start = run[0] as u64 * slice;
+        let end = ((run[run.len() - 1] as u64 + 1) * slice).min(source.len);
+        push_range(&mut tasks, 0, source, start, end, slice_size)?;
+    }
+    let values = calculate_values(&tasks, std::slice::from_ref(source), slice_size, cancel)?;
+    if slice_size <= SPAN_BYTES {
+        return Ok(values);
+    }
+    let mut offset = 0;
+    Ok(indices
+        .iter()
+        .map(|&index| {
+            let len = (source.len - index as u64 * slice).min(slice) as usize;
+            let spans = len.div_ceil(SPAN_BYTES);
+            let hash = slice_from_spans(source, &values[offset..offset + spans]);
+            offset += spans;
+            hash
+        })
+        .collect())
 }
 
 pub(super) fn hash_files(
@@ -265,6 +321,35 @@ mod tests {
                     tree_root: None,
                 };
                 assert_eq!(hash_files(&[source], slice_size, None).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_slices_match_the_same_slices_of_a_full_pass() {
+        let payload = (0..5 * SPAN_BYTES + 777)
+            .map(|index| ((index ^ (index >> 9)) % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&payload).unwrap();
+        for slice_size in [1000, 65536, SPAN_BYTES, 2 * SPAN_BYTES, 3_000_000] {
+            let tree = slice_size.is_power_of_two().then_some(false);
+            let source = Source {
+                file: &file,
+                len: payload.len() as u64,
+                tree_root: tree,
+            };
+            let all = hash_files(std::slice::from_ref(&source), slice_size, None).unwrap();
+            let last = all.len() - 1;
+            for indices in [vec![0], vec![last], vec![0, 1, last], vec![1, last]] {
+                let mut indices = indices;
+                indices.dedup();
+                let expected: Vec<_> = indices.iter().map(|&index| all[index]).collect();
+                assert_eq!(
+                    hash_selected_slices(&source, slice_size, &indices, None).unwrap(),
+                    expected,
+                    "slice size {slice_size}, slices {indices:?}"
+                );
             }
         }
     }
