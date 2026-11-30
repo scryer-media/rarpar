@@ -1153,20 +1153,18 @@ fn hash_source_contents(
                     // Only the file's final slice can be short, so slice order
                     // within a window is file order.
                     let slice = &window[start..start + actual_len];
+                    // The CRC and the caller's digests advance with the file
+                    // chain, chunk by chunk.
+                    let each =
+                        |offset: usize, chunk: &[u8]| on_bytes(slice_index + at, offset, chunk);
                     if md5_paired {
-                        digests[lane] = full_hash.update_with_slice_md5(slice, block_size);
-                        absorb_prefix(&mut first_hash, &mut first_bytes, slice);
+                        (crcs[lane], digests[lane]) =
+                            full_hash.update_with_slice_checksum(slice, block_size, each)?;
                     } else {
-                        absorb_file_stream(
-                            &mut full_hash,
-                            &mut first_hash,
-                            &mut first_bytes,
-                            slice,
-                        );
+                        crcs[lane] = full_hash.update_with_slice_crc(slice, block_size, each)?;
                     }
-                    crcs[lane] = checksum::crc32_padded(slice, block_size);
+                    absorb_prefix(&mut first_hash, &mut first_bytes, slice);
                     lens[lane] = actual_len;
-                    on_bytes(slice_index + at, 0, slice)?;
                 }
 
                 if !md5_paired {
@@ -1212,9 +1210,10 @@ fn hash_source_contents(
                 let take = (actual_len - done).min(buffer.len());
                 read_exact_at_or_changed(file, &mut buffer[..take], file_offset, input)?;
                 let chunk = &buffer[..take];
-                slice_hash.update_with_file_hash(&mut full_hash, chunk);
+                slice_hash.update_with_file_hash(&mut full_hash, chunk, |offset, part| {
+                    on_bytes(slice_index, done + offset, part)
+                })?;
                 absorb_prefix(&mut first_hash, &mut first_bytes, chunk);
-                on_bytes(slice_index, done, chunk)?;
                 done += take;
                 file_offset += take as u64;
             }
@@ -1558,19 +1557,22 @@ struct FileStreamHasher<'a> {
     /// Set when the slice MD5s ride the file chain through the paired kernel
     /// ([`checksum::paired_slice_md5`]); the slice digests in source order.
     paired_slice_md5: Option<Vec<[u8; 16]>>,
+    /// Every slice's CRC-32 in source order: it advances with the file chain.
+    slice_crc32: Vec<u32>,
     block_size: u64,
+    /// Sees every slice in the chunks the file chain takes it in.
+    observer: Option<&'a dyn super::CreateByteObserver>,
 }
 
 struct InputSliceHasher<'a> {
     sources: &'a [CreationSource],
     block_size: u64,
-    /// The file half computes the slice MD5s; this half only takes CRCs.
+    /// The file half computes the slice MD5s; this half then only keeps count.
     md5_paired: bool,
     file_index: usize,
     next_source_index: usize,
     slice_checksums: Vec<Vec<SliceChecksum>>,
     digests: Vec<[u8; 16]>,
-    observer: Option<&'a dyn super::CreateByteObserver>,
 }
 
 impl<'a> FusedSourceHasher<'a> {
@@ -1602,7 +1604,9 @@ impl<'a> FusedSourceHasher<'a> {
                 first_bytes: 0,
                 hash_full: Vec::with_capacity(sources.len()),
                 paired_slice_md5: md5_paired.then(|| Vec::with_capacity(end)),
+                slice_crc32: Vec::with_capacity(end),
                 block_size,
+                observer: None,
             },
             slices: InputSliceHasher {
                 sources,
@@ -1615,13 +1619,12 @@ impl<'a> FusedSourceHasher<'a> {
                     .map(|source| Vec::with_capacity(source.slice_checksums.len()))
                     .collect(),
                 digests: Vec::new(),
-                observer: None,
             },
         })
     }
 
     pub(super) fn observe_bytes(&mut self, observer: Option<&'a dyn super::CreateByteObserver>) {
-        self.slices.observer = observer;
+        self.files.observer = observer;
     }
 
     /// Each half consumes the same ordered feed and owns its digest state.
@@ -1643,14 +1646,17 @@ impl<'a> FusedSourceHasher<'a> {
                 reason: "fused source hashing did not see every source slice".to_string(),
             });
         }
+        let missing = || Par2Error::InvalidCreationOptions {
+            reason: "fused source hashing did not see every source slice".to_string(),
+        };
+        let mut crcs = self.files.slice_crc32.into_iter();
+        for checksum in self.slices.slice_checksums.iter_mut().flatten() {
+            checksum.crc32 = crcs.next().ok_or_else(missing)?;
+        }
         if let Some(digests) = self.files.paired_slice_md5 {
             let mut digests = digests.into_iter();
             for checksum in self.slices.slice_checksums.iter_mut().flatten() {
-                checksum.md5 = digests
-                    .next()
-                    .ok_or_else(|| Par2Error::InvalidCreationOptions {
-                        reason: "fused source hashing did not see every source slice".to_string(),
-                    })?;
+                checksum.md5 = digests.next().ok_or_else(missing)?;
             }
         }
         Ok(FusedSourceHashes {
@@ -1715,18 +1721,25 @@ impl ForwardSourceObserver for FileStreamHasher<'_> {
                     reason: "fused source hashing ran past the recovery set".to_string(),
                 });
             }
-            match self.paired_slice_md5.as_mut() {
+            let observer = self.observer;
+            let each = |offset: usize, chunk: &[u8]| match observer {
+                Some(observer) => observer.source_bytes(index, offset, chunk),
+                None => Ok(()),
+            };
+            let crc = match self.paired_slice_md5.as_mut() {
                 Some(digests) => {
-                    digests.push(self.full_hash.update_with_slice_md5(bytes, self.block_size));
-                    absorb_prefix(&mut self.first_hash, &mut self.first_bytes, bytes);
+                    let (crc, md5) =
+                        self.full_hash
+                            .update_with_slice_checksum(bytes, self.block_size, each)?;
+                    digests.push(md5);
+                    crc
                 }
-                None => absorb_file_stream(
-                    &mut self.full_hash,
-                    &mut self.first_hash,
-                    &mut self.first_bytes,
-                    bytes,
-                ),
-            }
+                None => self
+                    .full_hash
+                    .update_with_slice_crc(bytes, self.block_size, each)?,
+            };
+            self.slice_crc32.push(crc);
+            absorb_prefix(&mut self.first_hash, &mut self.first_bytes, bytes);
         }
         self.next_source_index = first_source_index + slices.len();
         Ok(())
@@ -1745,12 +1758,7 @@ impl ForwardSourceObserver for InputSliceHasher<'_> {
         if !self.md5_paired {
             md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
         }
-        if let Some(observer) = self.observer {
-            for (index, bytes) in slices.iter().enumerate() {
-                observer.source_bytes(first + index, 0, bytes)?;
-            }
-        }
-        for (bytes, &md5) in slices.iter().zip(&self.digests) {
+        for &md5 in &self.digests {
             while let Some(source) = self.sources.get(self.file_index) {
                 if self.slice_checksums[self.file_index].len() < source.slice_checksums.len() {
                     break;
@@ -1763,27 +1771,15 @@ impl ForwardSourceObserver for InputSliceHasher<'_> {
                 .ok_or_else(|| Par2Error::InvalidCreationOptions {
                     reason: "slice hashing ran past the recovery set".to_string(),
                 })?;
-            output.push(SliceChecksum {
-                md5,
-                crc32: checksum::crc32_padded(bytes, self.block_size),
-            });
+            // The file half fills in the CRC.
+            output.push(SliceChecksum { md5, crc32: 0 });
         }
         self.next_source_index += slices.len();
         Ok(())
     }
 }
 
-/// Advance the serial whole-file MD5 and the MD5 of the first 16 KiB.
-fn absorb_file_stream(
-    full_hash: &mut FileHashState,
-    first_hash: &mut Md5State,
-    first_bytes: &mut u64,
-    chunk: &[u8],
-) {
-    full_hash.update(chunk);
-    absorb_prefix(first_hash, first_bytes, chunk);
-}
-
+/// Advance the MD5 of the first 16 KiB.
 fn absorb_prefix(first_hash: &mut Md5State, first_bytes: &mut u64, chunk: &[u8]) {
     if *first_bytes < FIRST_HASH_BYTES {
         let take = (FIRST_HASH_BYTES - *first_bytes).min(chunk.len() as u64) as usize;

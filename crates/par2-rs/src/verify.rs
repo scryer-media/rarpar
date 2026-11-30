@@ -703,7 +703,9 @@ impl<'a> StitchedVerdictStream<'a> {
                 .slices
                 .partial
                 .get_or_insert_with(checksum::SliceChecksumState::new);
-            part.update_with_file_hash(&mut self.file, &data[..take]);
+            let fed: std::result::Result<(), std::convert::Infallible> =
+                part.update_with_file_hash(&mut self.file, &data[..take], |_, _| Ok(()));
+            let Ok(()) = fed;
             self.slices.fed += take as u64;
             data = &data[take..];
             if self.slices.fed == quick_end && self.quick.is_none() {

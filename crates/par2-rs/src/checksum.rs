@@ -6,6 +6,13 @@ use md5::{Digest as Md5Digest, Md5 as RustCryptoMd5};
 
 const ZERO_PAD_CHUNK: [u8; 8192] = [0u8; 8192];
 
+/// Bytes one digest takes before the next digest takes the same bytes. Every
+/// digest of a slice (CRC-32, the MD5 chains and whatever the caller's `each`
+/// computes, such as BLAKE3) advances in chunks this size, so the bytes pass
+/// through the first-level cache once instead of once per digest. 16 KiB is
+/// also a whole number of the widest BLAKE3 SIMD batch.
+const FOLD_CHUNK: usize = 16 * 1024;
+
 /// Streaming CRC-32/ISO-HDLC.
 ///
 /// Wraps [`crc_turbo::Digest`], whose runtime dispatch picks the widest fold the
@@ -155,18 +162,32 @@ impl SliceChecksumState {
 
     /// Feed data into the checksum accumulators.
     pub fn update(&mut self, data: &[u8]) {
-        self.crc32.update(data);
-        self.md5.update(data);
+        for chunk in data.chunks(FOLD_CHUNK) {
+            self.crc32.update(chunk);
+            self.md5.update(chunk);
+        }
         self.bytes_fed += data.len() as u64;
     }
 
     /// Feed the same bytes to the independent file and slice MD5 chains,
     /// interleaving their rounds where the native backend permits it.
-    pub(crate) fn update_with_file_hash(&mut self, file: &mut FileHashState, data: &[u8]) {
-        self.crc32.update(data);
-        self.md5.update_pair(&mut file.md5, data);
-        self.bytes_fed += data.len() as u64;
-        file.bytes_fed += data.len() as u64;
+    ///
+    /// `each` sees every chunk, with its offset in `data`, between the CRC
+    /// and the MD5 pass over it.
+    pub(crate) fn update_with_file_hash<E>(
+        &mut self,
+        file: &mut FileHashState,
+        data: &[u8],
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (index, chunk) in data.chunks(FOLD_CHUNK).enumerate() {
+            self.crc32.update(chunk);
+            each(index * FOLD_CHUNK, chunk)?;
+            self.md5.update_pair(&mut file.md5, chunk);
+            self.bytes_fed += chunk.len() as u64;
+            file.bytes_fed += chunk.len() as u64;
+        }
+        Ok(())
     }
 
     /// How many bytes have been fed so far.
@@ -230,24 +251,62 @@ impl FileHashState {
         self.md5.finalize()
     }
 
-    /// Feed one whole slice to this file chain and return the slice's own MD5,
-    /// zero-padded to `pad_to` when the slice is shorter. The two chains share
-    /// one pass through the paired kernel where the native backend permits it.
-    pub(crate) fn update_with_slice_md5(&mut self, data: &[u8], pad_to: u64) -> [u8; 16] {
+    /// Feed one whole slice to this file chain and return the slice's CRC-32
+    /// and MD5, both zero-padded to `pad_to` when the slice is shorter. The
+    /// two MD5 chains share one pass through the paired kernel where the
+    /// native backend permits it, and the CRC advances with them. `each` sees
+    /// every chunk, with its offset in the slice, between the two.
+    pub(crate) fn update_with_slice_checksum<E>(
+        &mut self,
+        data: &[u8],
+        pad_to: u64,
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(u32, [u8; 16]), E> {
+        let mut crc = Crc32Hasher::new();
         let mut slice = Md5State::new();
-        slice.update_pair(&mut self.md5, data);
-        self.bytes_fed += data.len() as u64;
+        for (index, chunk) in data.chunks(FOLD_CHUNK).enumerate() {
+            crc.update(chunk);
+            each(index * FOLD_CHUNK, chunk)?;
+            slice.update_pair(&mut self.md5, chunk);
+            self.bytes_fed += chunk.len() as u64;
+        }
         let mut remaining = pad_to.saturating_sub(data.len() as u64);
         while remaining > 0 {
             let take = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
+            crc.update(&ZERO_PAD_CHUNK[..take]);
             slice.update(&ZERO_PAD_CHUNK[..take]);
             remaining -= take as u64;
         }
-        slice.finalize()
+        Ok((crc.finalize(), slice.finalize()))
+    }
+
+    /// Feed one whole slice to this file chain and return the slice's CRC-32,
+    /// zero-padded to `pad_to` when the slice is shorter. `each` is as in
+    /// [`Self::update_with_slice_checksum`].
+    pub(crate) fn update_with_slice_crc<E>(
+        &mut self,
+        data: &[u8],
+        pad_to: u64,
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<u32, E> {
+        let mut crc = Crc32Hasher::new();
+        for (index, chunk) in data.chunks(FOLD_CHUNK).enumerate() {
+            crc.update(chunk);
+            each(index * FOLD_CHUNK, chunk)?;
+            self.md5.update(chunk);
+            self.bytes_fed += chunk.len() as u64;
+        }
+        let mut remaining = pad_to.saturating_sub(data.len() as u64);
+        while remaining > 0 {
+            let take = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
+            crc.update(&ZERO_PAD_CHUNK[..take]);
+            remaining -= take as u64;
+        }
+        Ok(crc.finalize())
     }
 }
 
-/// Whether [`FileHashState::update_with_slice_md5`] runs both chains through
+/// Whether [`FileHashState::update_with_slice_checksum`] runs both chains through
 /// the paired kernel for slices of `block_size` bytes. It needs the native
 /// backend and slices that keep the file chain on a 64-byte block boundary;
 /// otherwise the multi-buffer slice kernel is the cheaper arrangement.
