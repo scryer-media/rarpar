@@ -12514,18 +12514,19 @@ mod tests {
         data: Vec<u8>,
         pos: usize,
         step: usize,
-        fail_at: Option<usize>,
+        fail_at: usize,
     }
 
     impl Read for ScriptedStoreReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.fail_at.is_some_and(|at| self.pos >= at) {
+            if self.pos >= self.fail_at {
                 return Err(std::io::Error::other("scripted read failure"));
             }
-            let mut end = self.data.len().min(self.pos + self.step.min(buf.len()));
-            if let Some(at) = self.fail_at {
-                end = end.min(at);
-            }
+            let end = self
+                .data
+                .len()
+                .min(self.fail_at)
+                .min(self.pos + self.step.min(buf.len()));
             let read = end - self.pos;
             buf[..read].copy_from_slice(&self.data[self.pos..end]);
             self.pos = end;
@@ -12539,7 +12540,7 @@ mod tests {
             data: data.to_vec(),
             pos: 0,
             step: 300_001,
-            fail_at,
+            fail_at: fail_at.unwrap_or(usize::MAX),
         }
     }
 

@@ -41,7 +41,9 @@ reference digest under a WebAssembly engine.
 | guard pages | — | — | `checksum::tests::paired_assembly_stops_at_guard_page` (Unix, native backend, also selected by Memcheck) | — |
 
 The sanitizer lanes run on nightly `nightly-2026-11-23` with an instrumented
-standard library. They use the RustCrypto backend for `unrar-rs` and
+standard library. ARM64 ASan and TSan use `nightly-2026-10-01` because
+the November runtimes crash during test discovery. The lanes use the
+RustCrypto backend for `unrar-rs` and
 `par2-rs`, so that the AES, BLAKE2sp and MD5 under the code being tested are
 Rust the sanitizer instruments; Memcheck uses the default backends (AWS-LC
 in `unrar-rs`, the `md5_asm` assembly in `par2-rs`), because assembly is what
