@@ -590,9 +590,9 @@ fn run_flow(
         validate_directory_path(dir, "search directory")?;
     }
     // A repair flow reads the same payload in its verify, accumulate, and
-    // re-verify passes; hold one cache-eviction deferral across all of them
-    // so intermediate passes are served from page cache. Verify-only flows
-    // keep the immediate-eviction discipline.
+    // re-verify passes; hold one cache-retention scope across all of them
+    // so each is served from page cache, and so is whatever reads the set
+    // next. Verify-only flows keep the immediate-eviction discipline.
     let _cache_retention = repair.then(par2_rs::CacheEvictionDeferral::acquire);
 
     let load_started = std::time::Instant::now();
