@@ -27,15 +27,22 @@ use super::volume::RecoveryVolumePlan;
 const CREATOR_ID: &[u8] = b"par2-rs";
 static ZERO_WRITE_BUFFER: [u8; 64 * 1024] = [0; 64 * 1024];
 
+/// The [`CancellationToken::identity`] of the one creation to cancel after
+/// its validation scan, or zero. Tests run concurrently, so the hook names
+/// its creation instead of taking whichever reaches the checkpoint first.
 #[cfg(test)]
-static CANCEL_AFTER_VALIDATION_SCAN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static CANCEL_AFTER_VALIDATION_SCAN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
 fn validation_checkpoint(cancellation: &CancellationToken) {
     use std::sync::atomic::Ordering;
 
-    if CANCEL_AFTER_VALIDATION_SCAN.swap(false, Ordering::Relaxed) {
+    let identity = cancellation.identity();
+    if CANCEL_AFTER_VALIDATION_SCAN
+        .compare_exchange(identity, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
         cancellation.cancel();
     }
 }
@@ -3668,11 +3675,11 @@ mod tests {
             vec![source],
         );
         options.recovery_amount = super::super::options::RecoveryAmount::Count(0);
-        options.cancellation = cancellation;
+        options.cancellation = cancellation.clone();
         let creator = crate::create::Par2Creator::new(options);
         let plan = creator.plan().unwrap();
 
-        CANCEL_AFTER_VALIDATION_SCAN.store(true, Ordering::Relaxed);
+        CANCEL_AFTER_VALIDATION_SCAN.store(cancellation.identity(), Ordering::Relaxed);
         let error = creator.create(&plan).unwrap_err();
 
         assert!(matches!(error, Par2Error::Cancelled));

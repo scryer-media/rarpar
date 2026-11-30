@@ -112,6 +112,13 @@ impl CancellationToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Identifies this token and its clones, so a test hook can single out
+    /// one creation among those running beside it.
+    #[cfg(test)]
+    pub(crate) fn identity(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.0) as usize
+    }
 }
 
 impl Default for CancellationToken {
