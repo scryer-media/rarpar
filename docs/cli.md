@@ -157,7 +157,7 @@ without the extension follows the standard PAR2 path. When no usable copy
 remains, or the standard packets cannot be authenticated against it, a fallback
 notice is printed, suppressed under `--quiet` and `--json`.
 `--strict` explicitly selects standard MD5 verification. Source hashing uses
-the Rayon pool with a 32 MiB read-buffer budget.
+at most four workers of the Rayon pool with a 32 MiB read-buffer budget.
 
 The index covers CPU creation with recovery rows, flat filenames, up to 1,024
 source files, slices up to 16 MiB, and an extension up to 8 MiB. A set outside

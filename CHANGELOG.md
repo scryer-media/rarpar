@@ -11,6 +11,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - Creation records whole-file and first-16-KiB BLAKE3 digests from the same buffers as the slice checksums. With a power-of-two slice size of at least 1 KiB, the full-file digest is the standard BLAKE3 hash of the file, merged from the slice digests, so each source byte is hashed once. Sets created with the experimental packet of 0.10.0 use standard PAR2 verification.
 - Creation writes the `b3sumIDXv01` packet to the index file and every recovery volume. Verify and repair use any intact copy, so a damaged or absent index file keeps the BLAKE3 path; they fall back to MD5 only when no usable copy remains or the standard packets cannot be authenticated. Damaged, truncated or unreadable parity files also keep the BLAKE3 path.
 - PAR2 repair no longer drops the set's files from the page cache when it finishes, so reading them again right after a repair does not go back to storage.
+- BLAKE3 verification hashes with at most four threads, which keeps its speed and uses less CPU on machines with many cores.
 - Sets without the packet pay no extra reads or opens: detection uses the packets the standard scan already validates.
 - On the BLAKE3 path, smart placement finds renamed files by BLAKE3 digest. A source longer than described is reported damaged and truncated on repair; a symlinked source is reported missing. Repair reads the verified recovery rows from the parity files in place instead of copying them to a temporary file.
 
