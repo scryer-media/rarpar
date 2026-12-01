@@ -222,6 +222,49 @@ impl Blake3Verifier {
         Ok(check)
     }
 
+    /// Check a file whose rewritten slices were all checked in memory against
+    /// their index digests as the repair wrote them, through
+    /// [`execute_repair_with_options`](crate::execute_repair_with_options)
+    /// with [`RepairOptions::blake3_index`](crate::RepairOptions::blake3_index)
+    /// set.
+    ///
+    /// Nothing is read: the file must be a regular file of its described
+    /// length, and the index's full-file digest must equal the digest its
+    /// slice digests determine. The in-memory check saw the bytes the repair
+    /// handed to its writer, not the bytes on disk, so a write the storage
+    /// stack lost or changed is not detected; use
+    /// [`Self::verify_repaired_file`] or [`Self::verify_file`] to read back.
+    pub fn verify_rebuilt_file(
+        &self,
+        verified: &FileVerification,
+        directory: &Path,
+    ) -> Result<RepairedFileCheck> {
+        let id = &verified.file_id;
+        let desc = self
+            .core
+            .metadata
+            .files
+            .get(id)
+            .ok_or_else(|| unavailable("unknown repaired file"))?;
+        let digests = self
+            .file_digests(id)
+            .ok_or_else(|| unavailable("missing file digest"))?;
+        if verified.valid_slices.len() != digests.len() {
+            return Err(unavailable("verification does not match the repaired file"));
+        }
+        let full = self
+            .file_hashes(id)
+            .ok_or_else(|| unavailable("missing file digest"))?
+            .0;
+        let consistent =
+            super::full_digest(desc.length, self.core.metadata.slice_size, digests) == full;
+        let metadata = std::fs::symlink_metadata(directory.join(&desc.filename))?;
+        Ok(RepairedFileCheck {
+            matches: consistent && metadata.is_file() && metadata.len() == desc.length,
+            bytes_read: 0,
+        })
+    }
+
     /// Check a whole file against its index full-file digest, reading every
     /// byte. The file must have its described length and must not change
     /// while it is read.

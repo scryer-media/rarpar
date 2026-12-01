@@ -416,6 +416,17 @@ pub struct RepairOptions {
     ///
     /// If `None`, the crate default bounded repair budget is used.
     pub memory_limit: Option<usize>,
+    /// The set's BLAKE3 index, if the caller has one.
+    ///
+    /// With an index, [`execute_repair_with_options`] checks each rebuilt
+    /// slice the index covers against its BLAKE3 slice digest in place of its
+    /// CRC32 and MD5, and computes neither. A slice that fails returns
+    /// [`Par2Error::RebuiltSliceCheckFailed`] with
+    /// [`RebuiltSliceCheck::Blake3`](crate::RebuiltSliceCheck::Blake3); the
+    /// same plan can then run again with this field `None`. Get the index
+    /// from [`Blake3Verifier::index`](crate::Blake3Verifier::index).
+    #[cfg(feature = "blake3")]
+    pub blake3_index: Option<std::sync::Arc<crate::Blake3Index>>,
 }
 
 impl Default for RepairOptions {
@@ -424,6 +435,8 @@ impl Default for RepairOptions {
             cancel: None,
             progress: None,
             memory_limit: Some(DEFAULT_REPAIR_MEMORY_LIMIT),
+            #[cfg(feature = "blake3")]
+            blake3_index: None,
         }
     }
 }
@@ -6138,46 +6151,134 @@ pub fn execute_repair_with_solver<S: RepairSolver + ?Sized>(
 }
 
 /// Execute a repair plan with cancellation, progress, and memory budget support.
+///
+/// Every slice the repair rebuilds is checked in memory as it is written.
+/// Without [`RepairOptions::blake3_index`], its CRC32 and MD5, zero-padded to
+/// the slice size, must match the set's IFSC entry. With an index, a slice
+/// the index covers is checked against its BLAKE3 slice digest instead, and
+/// no CRC32 or MD5 is computed for it.
+///
+/// A slice that fails stops the repair with
+/// [`Par2Error::RebuiltSliceCheckFailed`] naming the file, the slice and the
+/// check. Bytes already written stay where they are, so the caller discards
+/// the output as it does for any failed repair. The repair writes only into
+/// the plan's missing slices and reads only the slices the plan treats as
+/// present, so after a
+/// [`RebuiltSliceCheck::Blake3`](crate::RebuiltSliceCheck::Blake3) failure
+/// the caller can run the same plan again without the index; if that passes,
+/// the index was wrong for that slice, not the rebuilt data.
+///
+/// The check covers the bytes handed to [`FileAccess::write_file_range`]; it
+/// does not read the file back, so a write the storage stack loses or changes
+/// is not seen. Durability and any read-back are the caller's concern.
 pub fn execute_repair_with_options(
     plan: &RepairPlan,
     par2_set: &Par2FileSet,
     file_access: &mut dyn FileAccess,
     options: &RepairOptions,
 ) -> Result<()> {
-    let n = plan.missing_slices.len();
-    if n == 0 {
-        return Ok(());
+    #[cfg(feature = "blake3")]
+    let expected = match options.blake3_index.as_deref() {
+        Some(index) => Some(crate::blake3_extension::rebuilt_slice_expectations(
+            index,
+            par2_set,
+            &build_write_targets(plan, par2_set)?,
+        )),
+        None => None,
+    };
+    #[cfg(not(feature = "blake3"))]
+    let expected = None;
+    execute_repair_checked(plan, par2_set, file_access, options, expected.as_ref())?
+        .map(drop)
+        .map_err(crate::rebuilt_check::RebuiltSliceMismatch::into_error)
+}
+
+/// Run the repair with every rebuilt slice checked as it is written. The
+/// inner result is the slices checked, or the first slice that failed; the
+/// outer error is any other failure of the repair.
+pub(crate) fn execute_repair_checked(
+    plan: &RepairPlan,
+    par2_set: &Par2FileSet,
+    file_access: &mut dyn FileAccess,
+    options: &RepairOptions,
+    blake3: Option<&crate::rebuilt_check::Blake3Expected>,
+) -> Result<
+    std::result::Result<
+        crate::rebuilt_check::RebuiltSlices,
+        crate::rebuilt_check::RebuiltSliceMismatch,
+    >,
+> {
+    use crate::rebuilt_check::{CheckingAccess, RebuiltSliceChecker};
+    use crate::repair_transform::TransformOutcome;
+
+    if plan.missing_slices.is_empty() {
+        return Ok(Ok(Default::default()));
     }
 
     // Repair re-reads payload it already verified; evicting between those
     // passes forces physical re-reads (dominant on network block storage).
     let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
 
-    let slice_size = plan.slice_size as usize;
     assert!(
-        slice_size.is_multiple_of(2),
+        plan.slice_size.is_multiple_of(2),
         "PAR2 slice_size must be a multiple of 2"
     );
 
     let budget = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let targets = build_write_targets(plan, par2_set)?;
 
     // The transform arm is an alternative to the same CPU arithmetic the
     // streamed controller runs, under the same memory limit and the same write
     // path. It declines - writing nothing - whenever it is not admissible or
     // does not beat the dense fold count by a margin. `Diverged` means its own
     // per-band probe caught a disagreement: the dense executor then reruns the
-    // whole plan, rewriting every band from sources the arm never wrote to.
-    match crate::repair_transform::try_execute(plan, par2_set, file_access, options, budget)? {
-        crate::repair_transform::TransformOutcome::Executed => return Ok(()),
-        crate::repair_transform::TransformOutcome::Declined(reason) => {
+    // whole plan, rewriting every band from sources the arm never wrote to, so
+    // its slices are checked afresh.
+    let mut checker = RebuiltSliceChecker::new(&targets, par2_set, blake3, budget);
+    let outcome = crate::repair_transform::try_execute(
+        plan,
+        par2_set,
+        &mut CheckingAccess {
+            inner: &mut *file_access,
+            checker: &mut checker,
+        },
+        options,
+        budget,
+    );
+    match outcome {
+        Err(error) => {
+            return match checker.take_failure() {
+                Some(failure) => Ok(Err(failure)),
+                None => Err(error),
+            };
+        }
+        Ok(TransformOutcome::Executed) => return Ok(checker.finish()),
+        Ok(TransformOutcome::Declined(reason)) => {
             debug!(reason, "repair transform arm declined");
         }
-        crate::repair_transform::TransformOutcome::Diverged => {
+        Ok(TransformOutcome::Diverged) => {
             warn!("repair transform arm diverged; rerunning the repair on the dense path");
+            checker = RebuiltSliceChecker::new(&targets, par2_set, blake3, budget);
         }
     }
 
-    execute_repair_streaming(plan, par2_set, file_access, options, budget)
+    let outcome = execute_repair_streaming(
+        plan,
+        par2_set,
+        &mut CheckingAccess {
+            inner: file_access,
+            checker: &mut checker,
+        },
+        options,
+        budget,
+    );
+    match outcome {
+        Err(error) => match checker.take_failure() {
+            Some(failure) => Ok(Err(failure)),
+            None => Err(error),
+        },
+        Ok(()) => Ok(checker.finish()),
+    }
 }
 
 #[cfg(test)]
@@ -6652,6 +6753,7 @@ pub(crate) mod tests {
                 cancel: None,
                 progress: None,
                 memory_limit,
+                ..RepairOptions::default()
             },
         );
         let executed = transform_arm_stats().executed - before;

@@ -165,6 +165,7 @@ pub mod packet;
 pub mod par2_set;
 pub mod path;
 pub mod placement;
+mod rebuilt_check;
 pub mod rename;
 pub mod repair;
 pub mod repair_session;
@@ -190,7 +191,7 @@ pub use create::{
 };
 pub use disk::{DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess};
 pub use displaced::{DisplacedSlices, locate_displaced_slices};
-pub use error::{Par2Error, Result};
+pub use error::{Par2Error, RebuiltSliceCheck, Result};
 pub use evidence::{CommittedFileEvidence, ContiguousAssemblyProof, FileStatFingerprint};
 pub use file_cache::CacheEvictionDeferral;
 pub use gf::{add as gf_add, input_slice_constants, inv as gf_inv, mul as gf_mul, pow as gf_pow};

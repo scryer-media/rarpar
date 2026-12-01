@@ -136,9 +136,13 @@ BLAKE3 hash of the file, as `b3sum` prints it. For other slice sizes each slice
 digest is the BLAKE3 hash of the slice alone, and the full-file digest is a
 BLAKE3 hash, keyed by the context string `PAR2 BLAKE3 v1 slice list`, of the
 file's slice digests in order. Mismatching source slices need reconstruction.
-After repair, each repaired file must have its described length, and only the
-slices the repair rewrote are read back and checked against their digests;
-slices that matched before the repair are not read again. With `--search-dir`,
+Repair checks each slice it rebuilds against its BLAKE3 digest in memory as it
+is written, computing no MD5 or CRC32 for it. If a rebuilt slice does not
+match, repair prints a warning, repeats the repair with the standard CRC32 and
+MD5 check and verifies the repaired files with standard PAR2 checks instead of
+the index; it fails only if that repair fails too. After repair,
+each repaired file must have its described length; nothing else is read back.
+With `--search-dir`,
 and for a file whose displaced slices were moved into place, the whole repaired
 file is read and checked against its full-file digest.
 Recovery copies with mismatching BLAKE3 digests are skipped, and repair
@@ -219,6 +223,16 @@ is found, both modes authenticate recovery packets before reporting usable
 blocks or starting repair. A clean non-strict stdin verify reports
 `stream.recovery_blocks_available: null` in JSON. Verify fails if any file
 is incomplete.
+
+On the standard path (no BLAKE3 index, or `--strict`), repair checks every
+slice it rebuilds against its CRC32 and MD5 in memory as
+it is written, and fails if one does not match. By default a repaired file
+whose every damaged slice was rebuilt is then checked only for its described
+length; a file with moved slices, or one repaired with `--search-dir`, is read
+back as before. `--strict` reads the whole repaired file again, because
+the whole-file MD5 cannot be derived from slice checksums. The in-memory check
+covers the bytes repair wrote, not what the storage kept: a write that landed
+wrong on disk is caught only by `--strict` or a later verify.
 
 Bytes inserted into or deleted from a source shift every later slice off its
 offset, so verification reports those slices damaged. Repair then searches that

@@ -41,12 +41,12 @@ use crate::par2_set::{MergeResult, Par2FileSet};
 use crate::repair::{DEFAULT_REPAIR_MEMORY_LIMIT, repair_matrix_resource_limit_reason};
 use crate::repairer::{
     EvidenceScanTrust, PacketDiagnostics, Par2RepairOutcome, Par2RepairStatus, Par2Repairer,
-    Par2RepairerOptions, RepairInstall, RepairState, RepairVerificationAccess, ScanDiagnostics,
-    SourceLocation, stat_fingerprint,
+    Par2RepairerOptions, RepairInstall, RepairState, ScanDiagnostics, SourceLocation,
+    stat_fingerprint,
 };
 use crate::session::SliceEvidence;
 use crate::types::{CancellationToken, FileId, ProgressCallback};
-use crate::verify::{self, FileAccess, FileStatus, Repairability, VerificationResult};
+use crate::verify::{FileAccess, Repairability, VerificationResult};
 
 /// Default upper bound for memory owned by a retained repair session.
 pub const DEFAULT_RETAINED_STATE_LIMIT: usize = 64 * 1024 * 1024;
@@ -1095,37 +1095,18 @@ impl Par2RepairSession {
         verification: VerificationResult,
         options: Par2RepairerOptions,
     ) -> Result<Par2RepairOutcome, Par2Error> {
-        let access = RepairVerificationAccess::new(
+        let post = match repair.verify_staged(
+            &self.state.set,
             &self.state.files,
-            &repair.install_dir,
-            &repair.staged_file_ids,
             self.options.source_access.clone(),
-        );
-        let staged_ids = self
-            .state
-            .set
-            .recovery_file_ids
-            .iter()
-            .filter(|file_id| repair.staged_file_ids.contains(file_id))
-            .copied()
-            .collect::<Vec<_>>();
-        let post_staged =
-            verify::verify_repaired_file_ids_parallel(&self.state.set, &access, &staged_ids);
-        let post = verify::merge_verification_results(&self.state.set, &verification, post_staged);
-        if post.total_missing_blocks > 0
-            || !post
-                .files
-                .iter()
-                .all(|file| matches!(file.status, FileStatus::Complete))
-        {
-            let _ = fs::remove_dir_all(&repair.install_dir);
-            return Err(Par2Error::ReedSolomonError {
-                reason: format!(
-                    "post-repair verification failed: {} blocks remain damaged",
-                    post.total_missing_blocks
-                ),
-            });
-        }
+            &verification,
+        ) {
+            Ok(post) => post,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&repair.install_dir);
+                return Err(error);
+            }
+        };
         if let Err(error) = self.state.install_repaired_files(&repair, &options) {
             let _ = fs::remove_dir_all(&repair.install_dir);
             return Err(error);

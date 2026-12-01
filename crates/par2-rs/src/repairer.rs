@@ -29,10 +29,14 @@ use crate::packet::{
 };
 use crate::par2_set::{FileDescription, PacketAdmission, Par2FileSet, Par2FileSetBuilder};
 use crate::path::is_generated_par2_artifact_name;
+use crate::rebuilt_check::{RebuiltSliceMismatch, RebuiltSlices};
 use crate::repair::{
-    DEFAULT_REPAIR_MEMORY_LIMIT, RepairOptions, execute_repair_with_options,
+    DEFAULT_REPAIR_MEMORY_LIMIT, RepairOptions, execute_repair_checked,
     plan_repair_with_memory_limit, repair_matrix_resource_limit_reason,
 };
+
+/// What the in-memory check of a repair's rebuilt slices found.
+type RebuiltCheck = std::result::Result<RebuiltSlices, RebuiltSliceMismatch>;
 use crate::types::{
     CancellationToken, FileId, MAX_SLICES_PER_FILE, ProgressCallback, RecoverySetId, SliceChecksum,
 };
@@ -1419,7 +1423,7 @@ enum RepairPassResult {
     // Boxed: the outcome is several times the size of the failure variant.
     Success(Box<RepairPassSuccess>),
     PostRepairVerificationFailed {
-        reason: String,
+        error: Par2Error,
         carry: CarryDiagnostics,
     },
 }
@@ -1465,7 +1469,7 @@ impl Par2Repairer {
         let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
         match self.verify_or_repair_pass(want_carry)? {
             RepairPassResult::Success(success) => self.finish_or_retry(*success, want_carry),
-            RepairPassResult::PostRepairVerificationFailed { reason, carry } => {
+            RepairPassResult::PostRepairVerificationFailed { error, carry } => {
                 if carry.carry_applied {
                     debug!(
                         retry_reason = ?CarryRetryReason::PostRepairVerificationFailed,
@@ -1474,7 +1478,7 @@ impl Par2Repairer {
                     return self
                         .retry_fresh(want_carry, CarryRetryReason::PostRepairVerificationFailed);
                 }
-                Err(Par2Error::ReedSolomonError { reason })
+                Err(error)
             }
         }
     }
@@ -1538,9 +1542,7 @@ impl Par2Repairer {
                 };
                 Ok((success.outcome, success.carry))
             }
-            RepairPassResult::PostRepairVerificationFailed { reason, .. } => {
-                Err(Par2Error::ReedSolomonError { reason })
-            }
+            RepairPassResult::PostRepairVerificationFailed { error, .. } => Err(error),
         }
     }
 
@@ -1767,39 +1769,24 @@ impl Par2Repairer {
         } else {
             state.repair(&self.options, &verification)?
         };
-        let repaired_access = RepairVerificationAccess::new(
+        // Staged files are verified slice-by-slice against IFSC before
+        // installation: rebuilt slices were checked as they were written, the
+        // copied ones are read back.
+        let post = match repair.verify_staged(
+            &state.set,
             &state.files,
-            &repair.install_dir,
-            &repair.staged_file_ids,
             state.source_access.clone(),
-        );
-        // Fresh repair passes read staged files back and verify them
-        // slice-by-slice against IFSC before installation.
-        let staged_ids: Vec<FileId> = state
-            .set
-            .recovery_file_ids
-            .iter()
-            .filter(|file_id| repair.staged_file_ids.contains(file_id))
-            .copied()
-            .collect();
-        let post_staged =
-            verify::verify_repaired_file_ids_parallel(&state.set, &repaired_access, &staged_ids);
-        let post = verify::merge_verification_results(&state.set, &verification, post_staged);
-        if post.total_missing_blocks > 0
-            || !post
-                .files
-                .iter()
-                .all(|file| matches!(file.status, FileStatus::Complete))
-        {
-            let _ = fs::remove_dir_all(&repair.install_dir);
-            return Ok(RepairPassResult::PostRepairVerificationFailed {
-                reason: format!(
-                    "post-repair verification failed: {} blocks remain damaged",
-                    post.total_missing_blocks
-                ),
-                carry: carry_diagnostics,
-            });
-        }
+            &verification,
+        ) {
+            Ok(post) => post,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&repair.install_dir);
+                return Ok(RepairPassResult::PostRepairVerificationFailed {
+                    error,
+                    carry: carry_diagnostics,
+                });
+            }
+        };
 
         if let Err(error) = state.install_repaired_files(&repair, &self.options) {
             let _ = fs::remove_dir_all(&repair.install_dir);
@@ -2217,6 +2204,65 @@ pub(crate) struct RepairInstall {
     pub(crate) bytes_copied: u64,
     pub(crate) bytes_reconstructed: u64,
     pub(crate) validation_bytes: u64,
+    /// Per staged file, the slices the repair rebuilt and checked in memory
+    /// against their IFSC entries as it wrote them. Post-repair verification
+    /// reads back only the other slices.
+    pub(crate) rebuilt_checked: HashMap<FileId, Vec<bool>>,
+    /// Set when a rebuilt slice failed that check: the staged output is not
+    /// to be installed.
+    pub(crate) rebuilt_failure: Option<RebuiltSliceMismatch>,
+}
+
+impl RepairInstall {
+    /// Post-repair verification of the staged files: the slices the repair
+    /// rebuilt were checked as they were written, so only the slices staging
+    /// copied are read back. A rebuilt slice that failed its check returns
+    /// [`Par2Error::RebuiltSliceCheckFailed`]; anything left damaged,
+    /// [`Par2Error::ReedSolomonError`].
+    pub(crate) fn verify_staged(
+        &self,
+        set: &Par2FileSet,
+        files: &[SourceFileEntry],
+        source_access: Option<Arc<dyn FileAccess + Send + Sync>>,
+        verification: &VerificationResult,
+    ) -> Result<VerificationResult> {
+        if let Some(failure) = &self.rebuilt_failure {
+            return Err(failure.clone().into_error());
+        }
+        let repaired_access = RepairVerificationAccess::new(
+            files,
+            &self.install_dir,
+            &self.staged_file_ids,
+            source_access,
+        );
+        let staged_ids: Vec<FileId> = set
+            .recovery_file_ids
+            .iter()
+            .filter(|file_id| self.staged_file_ids.contains(file_id))
+            .copied()
+            .collect();
+        let post_staged = verify::verify_repaired_file_ids_parallel_with_proven(
+            set,
+            &repaired_access,
+            &staged_ids,
+            &self.rebuilt_checked,
+        );
+        let post = verify::merge_verification_results(set, verification, post_staged);
+        if post.total_missing_blocks > 0
+            || !post
+                .files
+                .iter()
+                .all(|file| matches!(file.status, FileStatus::Complete))
+        {
+            return Err(Par2Error::ReedSolomonError {
+                reason: format!(
+                    "post-repair verification failed: {} blocks remain damaged",
+                    post.total_missing_blocks
+                ),
+            });
+        }
+        Ok(post)
+    }
 }
 
 struct RepairStagingGuard {
@@ -4759,9 +4805,10 @@ impl RepairState {
             Ok(())
         };
 
-        let reconstruct = || -> Result<(u64, u64)> {
+        let reconstruct = || -> Result<(u64, u64, RebuiltCheck)> {
             let mut bytes_reconstructed = 0u64;
             let mut validation_bytes = 0u64;
+            let mut rebuilt: RebuiltCheck = Ok(Default::default());
             if verification.total_missing_blocks > 0 {
                 let mut access = RepairExecutionAccess::new(
                     install_dir.clone(),
@@ -4794,11 +4841,13 @@ impl RepairState {
                     cancel: options.cancel.clone(),
                     progress: options.progress.clone(),
                     memory_limit: options.memory_limit,
+                    ..RepairOptions::default()
                 };
-                execute_repair_with_options(&plan, &self.set, &mut access, &repair_options)?;
+                rebuilt =
+                    execute_repair_checked(&plan, &self.set, &mut access, &repair_options, None)?;
                 validation_bytes = access.validation_bytes();
             }
-            Ok((bytes_reconstructed, validation_bytes))
+            Ok((bytes_reconstructed, validation_bytes, rebuilt))
         };
 
         // Copy-only repairs retain the direct copy path. When reconstruction
@@ -4808,9 +4857,16 @@ impl RepairState {
         // contention without improving throughput, so keep the work ordered.
         copy_block_ranges(&block_copy_ranges)?;
         copy_validated_blocks()?;
-        let (bytes_reconstructed, reconstruction_validation_bytes) = reconstruct()?;
+        let (bytes_reconstructed, reconstruction_validation_bytes, rebuilt) = reconstruct()?;
         let validation_bytes = if validate_sources { bytes_copied } else { 0 }
             .saturating_add(reconstruction_validation_bytes);
+        // A rebuilt slice that failed its check is reported through
+        // post-repair verification, which removes the staging directory and
+        // installs nothing.
+        let (rebuilt_checked, rebuilt_failure) = match rebuilt {
+            Ok(rebuilt) => (rebuilt.checked, None),
+            Err(failure) => (HashMap::new(), Some(failure)),
+        };
 
         let repair = RepairInstall {
             install_dir,
@@ -4818,6 +4874,8 @@ impl RepairState {
             bytes_copied,
             bytes_reconstructed,
             validation_bytes,
+            rebuilt_checked,
+            rebuilt_failure,
         };
         staging_guard.disarm();
         Ok(repair)

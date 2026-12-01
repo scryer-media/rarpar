@@ -1388,6 +1388,7 @@ mod tests {
             cancel: Some(cancel),
             progress: None,
             memory_limit: None,
+            ..RepairOptions::default()
         };
         let staging = vec![0u8; slots.len() * 128];
         let mut output = vec![0u8; 4 * 128];
@@ -1447,6 +1448,7 @@ mod tests {
                     cancel: None,
                     progress: None,
                     memory_limit: limit,
+                    ..RepairOptions::default()
                 },
             )
             .expect("repair");
@@ -1487,6 +1489,7 @@ mod tests {
                 cancel: None,
                 progress: None,
                 memory_limit: Some(16 * 1024),
+                ..RepairOptions::default()
             },
             16 * 1024,
         )

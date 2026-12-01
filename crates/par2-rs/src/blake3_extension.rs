@@ -168,6 +168,71 @@ fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> D
     hasher.finalize_non_root()
 }
 
+/// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
+#[derive(Clone)]
+pub(crate) struct SliceHasher {
+    hasher: blake3::Hasher,
+    root: bool,
+}
+
+impl SliceHasher {
+    pub(crate) fn new(file_length: u64, slice_size: u64, start: u64) -> Self {
+        use blake3::hazmat::HasherExt;
+
+        let root = !tree_layout(slice_size) || file_length <= slice_size;
+        let mut hasher = blake3::Hasher::new();
+        if !root {
+            hasher.set_input_offset(start);
+        }
+        Self { hasher, root }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
+
+    pub(crate) fn finalize(&self) -> Digest {
+        use blake3::hazmat::HasherExt;
+
+        if self.root {
+            *self.hasher.finalize().as_bytes()
+        } else {
+            self.hasher.finalize_non_root()
+        }
+    }
+}
+
+/// The BLAKE3 digest each rebuilt slice of `targets` must match, from the
+/// index. Slices the index does not cover are left out.
+pub(crate) fn rebuilt_slice_expectations(
+    index: &Blake3Index,
+    set: &Par2FileSet,
+    targets: &[crate::repair::RepairWriteTarget],
+) -> crate::rebuilt_check::Blake3Expected {
+    let slice_size = set.slice_size;
+    let mut expected = crate::rebuilt_check::Blake3Expected::default();
+    for target in targets {
+        let Some(file_length) = set.files.get(&target.file_id).map(|desc| desc.length) else {
+            continue;
+        };
+        let slice = target.offset / slice_size;
+        let Some(digest) = index
+            .file_digests(&target.file_id)
+            .and_then(|digests| digests.get(slice as usize))
+        else {
+            continue;
+        };
+        expected.slices.insert(
+            (target.file_id, slice as u32),
+            crate::rebuilt_check::Blake3SliceExpected {
+                digest: *digest,
+                file_length,
+            },
+        );
+    }
+    expected
+}
+
 /// Full-file digest of a slice size outside the tree layout: a keyed digest
 /// of the file's slice digests in order.
 fn list_digest(slices: &[Digest]) -> Digest {
@@ -297,7 +362,7 @@ struct RowLocation {
 
 /// Experimental digest extension bound to the current set's standard metadata.
 pub struct Blake3Verifier {
-    core: Blake3Index,
+    core: std::sync::Arc<Blake3Index>,
     volumes: Vec<File>,
     rows: BTreeMap<u32, Vec<RowLocation>>,
 }
@@ -330,7 +395,11 @@ impl Blake3Verifier {
 
     /// The authenticated index this verifier holds, for the checks that read
     /// no files ([`Blake3Index::file_check`], [`Blake3Index::recovery_check`]).
-    pub fn index(&self) -> &Blake3Index {
+    ///
+    /// Clone the [`Arc`](std::sync::Arc) into
+    /// [`RepairOptions::blake3_index`](crate::RepairOptions::blake3_index) to
+    /// check rebuilt slices against it.
+    pub fn index(&self) -> &std::sync::Arc<Blake3Index> {
         &self.core
     }
 
@@ -469,7 +538,7 @@ impl Blake3Verifier {
             !locations.is_empty()
         });
         Ok(Self {
-            core,
+            core: std::sync::Arc::new(core),
             volumes,
             rows,
         })

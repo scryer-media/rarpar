@@ -1855,6 +1855,20 @@ pub fn verify_repaired_file_ids_parallel(
     access: &(dyn FileAccess + Sync),
     file_ids: &[FileId],
 ) -> VerificationResult {
+    verify_repaired_file_ids_parallel_with_proven(par2, access, file_ids, &HashMap::new())
+}
+
+/// [`verify_repaired_file_ids_parallel`] that skips the slices in `proven`:
+/// per file, a mask over its slices whose `true` entries the repair rebuilt
+/// and checked in memory against the same IFSC entries as it wrote them. Only
+/// the other slices, the ones staging copied, are read back. A mask that does
+/// not fit the file's layout is ignored and the whole file is read.
+pub(crate) fn verify_repaired_file_ids_parallel_with_proven(
+    par2: &Par2FileSet,
+    access: &(dyn FileAccess + Sync),
+    file_ids: &[FileId],
+    proven: &HashMap<FileId, Vec<bool>>,
+) -> VerificationResult {
     use rayon::prelude::*;
     // Parallelism runs on exactly one axis: across files when there are
     // several, across a lone file's slice spans otherwise. Nesting the span
@@ -1865,9 +1879,22 @@ pub fn verify_repaired_file_ids_parallel(
     let partials: Vec<VerificationResult> = file_ids
         .par_iter()
         .map(|file_id| {
-            verify_repaired_file_sliced(par2, access, file_id, span_parallel).unwrap_or_else(|| {
-                verify_selected_file_ids(par2, access, std::slice::from_ref(file_id))
-            })
+            let mask = proven.get(file_id).and_then(|mask| {
+                let slice_count = par2
+                    .file_description(file_id)?
+                    .length
+                    .div_ceil(par2.slice_size) as usize;
+                let mut mask = mask.clone();
+                (mask.len() <= slice_count && mask.iter().any(|slice| *slice)).then(|| {
+                    mask.resize(slice_count, false);
+                    mask
+                })
+            });
+            verify_file_sliced_with_evidence(par2, access, file_id, span_parallel, mask.as_deref())
+                .map(|file| single_file_result(par2, file))
+                .unwrap_or_else(|| {
+                    verify_selected_file_ids(par2, access, std::slice::from_ref(file_id))
+                })
         })
         .collect();
     combine_partial_results(par2, partials)
@@ -2531,23 +2558,6 @@ fn verify_file_sliced_serial_with_evidence(
     };
     let valid_slices = assemble_valid_slices(&plan, results);
     Some(finish_sliced_verification(file_id, &plan, valid_slices))
-}
-
-/// Slice-level readback verification of one staged file. Thin wrapper over
-/// [`verify_file_sliced`] (see there for the completeness argument) that lifts
-/// the per-file outcome into a set-level result. `Complete` from slice proof
-/// is additionally sound for a staged file because the repair just built it
-/// from the set's own layout, so its identity is definitional. Returns `None`
-/// for ineligible files (no description, no or incomplete IFSC, zero length,
-/// or a length mismatch) — the caller falls back to the serial pipeline.
-fn verify_repaired_file_sliced(
-    par2: &Par2FileSet,
-    access: &(dyn FileAccess + Sync),
-    file_id: &FileId,
-    span_parallel: bool,
-) -> Option<VerificationResult> {
-    verify_file_sliced(par2, access, file_id, span_parallel)
-        .map(|file| single_file_result(par2, file))
 }
 
 /// Fold per-file verification results into one set-level result, summing

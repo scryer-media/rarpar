@@ -982,25 +982,63 @@ fn run_flow(
         safe_println!("repairing {slices} slice(s) using {rows} recovery block(s)");
     }
 
+    // Every slice the repair rebuilds is checked in memory as it is written:
+    // its BLAKE3 slice digest alone when the set carries the index, otherwise
+    // CRC32 and MD5 against its IFSC entry. A slice that fails stops the
+    // repair. When a rebuilt slice fails its BLAKE3 digest, the same plan
+    // runs again with the standard check, and the result is verified without
+    // the index: the first attempt wrote only into missing slices.
+    let mut index_disagreed = false;
     if let Some(repair_plan) = &repair_plan {
-        let repair_options = par2_rs::RepairOptions::default();
+        let standard_options = par2_rs::RepairOptions::default();
+        let indexed_options = accelerated.as_ref().map(|verifier| par2_rs::RepairOptions {
+            blake3_index: Some(verifier.index().clone()),
+            ..par2_rs::RepairOptions::default()
+        });
         let mut repair_access: Box<dyn par2_rs::FileAccess> =
             build_repair_access(resolved, &par2_set, placement_plan.as_ref());
-        match &verified_rows {
+        let mut run = |options: &par2_rs::RepairOptions| match &verified_rows {
             Some(rows) => par2_rs::execute_repair_with_options(
                 repair_plan,
                 &par2_set,
                 &mut rows.access(&mut *repair_access),
-                &repair_options,
-            )?,
+                options,
+            ),
             None => par2_rs::execute_repair_with_options(
                 repair_plan,
                 &par2_set,
                 &mut *repair_access,
-                &repair_options,
-            )?,
+                options,
+            ),
         };
+        match run(indexed_options.as_ref().unwrap_or(&standard_options)) {
+            Ok(()) => {}
+            Err(par2_rs::Par2Error::RebuiltSliceCheckFailed {
+                filename,
+                slice,
+                check: par2_rs::RebuiltSliceCheck::Blake3,
+            }) => {
+                if !quiet {
+                    safe_eprintln!(
+                        "rarpar: BLAKE3 check of rebuilt slice {slice} of {filename} failed; repeating the repair with standard PAR2 checks"
+                    );
+                }
+                index_disagreed = true;
+                run(&standard_options)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
+    // Files whose damage was all rebuilt, and so checked as it was written,
+    // need no read back: a displaced file was also moved, and with search
+    // directories a slice may have been verified outside the primary
+    // directory, so those are read as before.
+    let rebuilt_checked: std::collections::HashSet<par2_rs::FileId> = match &repair_plan {
+        Some(plan) if resolved.search_dirs.is_empty() => {
+            rebuilt_checked_files(plan, &par2_set, &verification, displaced.as_ref())
+        }
+        _ => std::collections::HashSet::new(),
+    };
     // Slice repair writes inside the described length only, so a source that
     // grew keeps its extra bytes until it is trimmed here. Without the trim
     // the check below reads it as still damaged.
@@ -1016,7 +1054,7 @@ fn run_flow(
 
     let post_verify_started = std::time::Instant::now();
     let final_verification = match &accelerated {
-        Some(verifier) => {
+        Some(verifier) if !index_disagreed => {
             if let Some(found) = &displaced {
                 found.mark_unchecked(&mut verification);
             }
@@ -1027,7 +1065,11 @@ fn run_flow(
                 // With search directories a file may have been verified
                 // outside the primary directory, so its valid slices there
                 // say nothing about the primary file: read all of it.
-                let matches = if resolved.search_dirs.is_empty() {
+                let matches = if rebuilt_checked.contains(&file.file_id) {
+                    verifier
+                        .verify_rebuilt_file(file, &resolved.primary_dir)?
+                        .matches
+                } else if resolved.search_dirs.is_empty() {
                     verifier
                         .verify_repaired_file(file, &resolved.primary_dir, &options)?
                         .matches
@@ -1048,13 +1090,22 @@ fn run_flow(
             verification.refresh_repairability();
             verification
         }
-        None => {
+        _ => {
             let mut repaired: std::collections::HashSet<_> = repair_plan
                 .iter()
                 .flat_map(|plan| plan.missing_slices.iter().map(|(file_id, _)| *file_id))
                 .collect();
             if let Some(found) = &displaced {
                 repaired.extend(found.file_ids());
+            }
+            // Strict verification also checks each file's whole-file MD5,
+            // which the per-slice MD5s cannot give, so it reads every
+            // repaired file back. After the index disagreed with a rebuilt
+            // slice, the slices it called valid are not trusted either, so
+            // every repaired file is read back and checked.
+            if !strict && !index_disagreed {
+                repaired.retain(|file_id| !rebuilt_checked.contains(file_id));
+                mark_rebuilt_complete(&mut verification, &rebuilt_checked, resolved, &par2_set)?;
             }
             verify_after_repair(resolved, &par2_set, &verification, &repaired, &options)?
         }
@@ -2269,6 +2320,71 @@ fn find_displaced_slices(
     }
     found.mark_available(verification);
     Ok(Some(found))
+}
+
+/// Files whose every invalid slice the repair plan rebuilt, so that each was
+/// checked against its IFSC entry as it was written: the file has a complete
+/// IFSC table and was not displaced (realignment moves bytes outside the
+/// repair's writes).
+fn rebuilt_checked_files(
+    plan: &par2_rs::RepairPlan,
+    par2_set: &par2_rs::Par2FileSet,
+    verification: &par2_rs::VerificationResult,
+    displaced: Option<&par2_rs::DisplacedSlices>,
+) -> std::collections::HashSet<par2_rs::FileId> {
+    let rebuilt: std::collections::HashSet<(par2_rs::FileId, u32)> =
+        plan.missing_slices.iter().copied().collect();
+    let displaced: std::collections::HashSet<par2_rs::FileId> = displaced
+        .map(|found| found.file_ids().collect())
+        .unwrap_or_default();
+    verification
+        .files
+        .iter()
+        .filter(|file| {
+            !displaced.contains(&file.file_id)
+                && file.missing_slice_count > 0
+                && par2_set
+                    .file_checksums(&file.file_id)
+                    .is_some_and(|checksums| checksums.len() == file.valid_slices.len())
+                && file
+                    .valid_slices
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &valid)| valid || rebuilt.contains(&(file.file_id, index as u32)))
+        })
+        .map(|file| file.file_id)
+        .collect()
+}
+
+/// Mark the files in `rebuilt` complete without reading them back: each
+/// rebuilt slice was checked in memory as it was written, and the file must
+/// now be a regular file of its described length. The check saw the bytes
+/// handed to the writer, not the bytes on disk.
+fn mark_rebuilt_complete(
+    verification: &mut par2_rs::VerificationResult,
+    rebuilt: &std::collections::HashSet<par2_rs::FileId>,
+    resolved: &ResolvedPar2Input,
+    par2_set: &par2_rs::Par2FileSet,
+) -> Result<(), RarparError> {
+    for file in &mut verification.files {
+        if !rebuilt.contains(&file.file_id) {
+            continue;
+        }
+        let Some(desc) = par2_set.file_description(&file.file_id) else {
+            continue;
+        };
+        let metadata = std::fs::symlink_metadata(resolved.primary_dir.join(&desc.filename))?;
+        if !metadata.is_file() || metadata.len() != desc.length {
+            return Err(RarparError::Data(format!(
+                "repaired file {} does not have its described length",
+                file.filename
+            )));
+        }
+        file.status = par2_rs::FileStatus::Complete;
+        file.valid_slices.fill(true);
+        file.missing_slice_count = 0;
+    }
+    Ok(())
 }
 
 fn verify_after_repair(

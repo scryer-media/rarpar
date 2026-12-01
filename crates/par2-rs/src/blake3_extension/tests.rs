@@ -1320,8 +1320,9 @@ fn set_with_wrong_digests(
     let (made, _) = create_set(directory, vec![source.clone()], 4096, 4);
     let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
     let mut verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let core = std::sync::Arc::get_mut(&mut verifier.core).expect("the index is not shared yet");
     for &slice in wrong {
-        verifier.core.index.slices[slice] = [0x5a; 32];
+        core.index.slices[slice] = [0x5a; 32];
     }
     (set, verifier, source, bytes)
 }
@@ -1394,4 +1395,158 @@ fn cross_checking_stops_after_four_confirmed_damaged_slices() {
         .verify_directory(&set, directory.path(), &options)
         .unwrap();
     assert!(matches!(verdict.files[0].status, FileStatus::Damaged(5)));
+}
+
+/// Each rebuilt slice is checked against its BLAKE3 slice digest as the
+/// repair writes it, for a damaged file and a deleted one, in the tree layout
+/// and outside it. A file whose damage was all rebuilt then passes
+/// `verify_rebuilt_file` without a read, and a wrong digest fails the repair.
+#[test]
+fn repair_checks_rebuilt_slices_against_their_blake3_digests() {
+    use crate::repair::{RepairOptions, build_write_targets, execute_repair_checked};
+
+    for slice_size in [65536u64, 65540] {
+        let length = slice_size as usize * 5 + 1234;
+        let directory = tempfile::tempdir().unwrap();
+        let source: Vec<u8> = (0..length as u32)
+            .map(|value| value.wrapping_mul(2_654_435_761).to_le_bytes()[2])
+            .collect();
+        let source_path = directory.path().join("source.bin");
+        fs::write(&source_path, &source).unwrap();
+        let (made, _) = create_set(directory.path(), vec![source_path.clone()], slice_size, 8);
+        let options = VerifyOptions::default();
+
+        for deleted in [false, true] {
+            for corrupt_digest in [false, true] {
+                let label = format!("{slice_size} deleted={deleted} corrupt={corrupt_digest}");
+                if deleted {
+                    let _ = fs::remove_file(&source_path);
+                } else {
+                    let mut damaged = source.clone();
+                    damaged[slice_size as usize + 9] ^= 1;
+                    damaged[length - 2] ^= 1;
+                    fs::write(&source_path, damaged).unwrap();
+                }
+                let mut set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+                let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+                let mut verdict = verifier
+                    .verify_directory(&set, directory.path(), &options)
+                    .unwrap();
+                let (rows, _) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
+                let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+                let plan = plan_repair(&set, &verdict).unwrap();
+                let repair_options = RepairOptions::default();
+                if corrupt_digest {
+                    let targets = build_write_targets(&plan, &set).unwrap();
+                    let mut expected = rebuilt_slice_expectations(verifier.index(), &set, &targets);
+                    // With the index, every rebuilt slice is checked by BLAKE3
+                    // alone: no slice gets an MD5/CRC32 lane.
+                    let checker = crate::rebuilt_check::RebuiltSliceChecker::new(
+                        &targets,
+                        &set,
+                        Some(&expected),
+                        1 << 30,
+                    );
+                    assert_eq!(
+                        checker.slots_by_check(),
+                        (plan.missing_slices.len(), 0),
+                        "{label}"
+                    );
+                    drop(checker);
+                    // One rebuilt slice's index digest made wrong in memory.
+                    let (&(wrong_file, wrong_slice), entry) =
+                        expected.slices.iter_mut().next().unwrap();
+                    entry.digest[0] ^= 1;
+                    let failure = execute_repair_checked(
+                        &plan,
+                        &set,
+                        &mut rows.access(&mut disk),
+                        &repair_options,
+                        Some(&expected),
+                    )
+                    .unwrap()
+                    .unwrap_err();
+                    assert_eq!(failure.check, crate::RebuiltSliceCheck::Blake3, "{label}");
+                    assert_eq!(failure.slice, wrong_slice, "{label}");
+                    assert!(
+                        matches!(
+                            failure.clone().into_error(),
+                            Par2Error::RebuiltSliceCheckFailed {
+                                check: crate::RebuiltSliceCheck::Blake3,
+                                slice,
+                                ..
+                            } if slice == wrong_slice
+                        ),
+                        "{label}"
+                    );
+
+                    // Both the index and the IFSC entry wrong: the standard
+                    // rerun of the same plan fails too.
+                    let mut both_wrong = set.clone();
+                    both_wrong.slice_checksums.get_mut(&wrong_file).unwrap()
+                        [wrong_slice as usize]
+                        .md5[0] ^= 1;
+                    let error = crate::execute_repair_with_options(
+                        &plan,
+                        &both_wrong,
+                        &mut rows.access(&mut disk),
+                        &repair_options,
+                    )
+                    .unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            Par2Error::RebuiltSliceCheckFailed {
+                                check: crate::RebuiltSliceCheck::Md5,
+                                slice,
+                                ..
+                            } if slice == wrong_slice
+                        ),
+                        "{label}: {error}"
+                    );
+
+                    // The index alone wrong: the same plan repeated with the
+                    // standard check succeeds and rebuilds the file exactly.
+                    crate::execute_repair_with_options(
+                        &plan,
+                        &set,
+                        &mut rows.access(&mut disk),
+                        &repair_options,
+                    )
+                    .unwrap();
+                    drop(disk);
+                    assert_eq!(fs::read(&source_path).unwrap(), source, "{label}");
+                    continue;
+                }
+                let indexed = RepairOptions {
+                    blake3_index: Some(verifier.index().clone()),
+                    ..RepairOptions::default()
+                };
+                crate::execute_repair_with_options(
+                    &plan,
+                    &set,
+                    &mut rows.access(&mut disk),
+                    &indexed,
+                )
+                .unwrap();
+                drop(disk);
+                assert_eq!(fs::read(&source_path).unwrap(), source, "{label}");
+                let check = verifier
+                    .verify_rebuilt_file(&verdict.files[0], directory.path())
+                    .unwrap();
+                assert!(check.matches, "{label}");
+                assert_eq!(check.bytes_read, 0, "{label}");
+                // A file of another length fails without a read.
+                fs::write(&source_path, &source[..length - 1]).unwrap();
+                assert!(
+                    !verifier
+                        .verify_rebuilt_file(&verdict.files[0], directory.path())
+                        .unwrap()
+                        .matches,
+                    "{label}"
+                );
+                fs::write(&source_path, &source).unwrap();
+            }
+        }
+    }
 }

@@ -43,6 +43,7 @@ fn repair_with(
             cancel: None,
             progress: None,
             memory_limit,
+            ..RepairOptions::default()
         },
     );
     let after = transform_arm_stats();

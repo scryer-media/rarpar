@@ -1929,6 +1929,48 @@ impl Md5MultiStream {
     }
 }
 
+/// One step of an independent MD5 message on the lane kernels.
+///
+/// `chain` holds the chaining value after `fed` bytes (ignored while `fed`
+/// is 0). A middle step feeds `piece`, a non-zero whole number of blocks, and
+/// leaves the new chaining value in `chain`. A last step feeds `piece` of any
+/// length, zero-extends the whole message to `pad_to` when that is longer,
+/// and leaves the digest in `chain`.
+pub(crate) struct Md5LaneStep<'a> {
+    pub(crate) piece: &'a [u8],
+    pub(crate) fed: u64,
+    pub(crate) last: bool,
+}
+
+/// Advance each message in `steps` by its piece, [`max_lanes`] messages to
+/// a kernel pass. Unlike [`Md5MultiStream`] the messages need not advance
+/// together: each carries its own position, and pieces may differ in length.
+pub(crate) fn md5_lane_steps(
+    steps: &[Md5LaneStep<'_>],
+    chains: &mut [[u8; 16]],
+    pad_to: Option<u64>,
+) {
+    assert_eq!(steps.len(), chains.len(), "one chain per step");
+    let lanes = max_lanes();
+    let mut plans: Vec<LanePlan<'_>> = Vec::with_capacity(lanes.min(steps.len()));
+    for (steps, chains) in steps.chunks(lanes).zip(chains.chunks_mut(lanes)) {
+        plans.clear();
+        plans.extend(steps.iter().zip(chains.iter()).map(|(step, chain)| {
+            let init = (step.fed > 0).then(|| chaining_words(chain));
+            if step.last {
+                LanePlan::last_piece(step.piece, init, step.fed, pad_to)
+            } else {
+                assert!(
+                    !step.piece.is_empty() && step.piece.len().is_multiple_of(BLOCK),
+                    "a middle piece is a whole number of blocks"
+                );
+                LanePlan::piece(step.piece, init)
+            }
+        }));
+        md5_batch(&plans, chains);
+    }
+}
+
 /// A chaining value stored in digest byte order, as the kernel's `a..d`.
 fn chaining_words(state: &[u8; 16]) -> [u32; 4] {
     std::array::from_fn(|word| {

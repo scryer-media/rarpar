@@ -80,6 +80,19 @@ pub enum Par2Error {
     #[error("reed-solomon decode failed: {reason}")]
     ReedSolomonError { reason: String },
 
+    /// A slice the repair rebuilt failed the in-memory check made as it was
+    /// written. The repair stopped; the slices already written were all
+    /// missing or damaged before it began.
+    #[error("rebuilt slice {slice} of {filename} failed its {check} check")]
+    RebuiltSliceCheckFailed {
+        /// The file the slice belongs to.
+        filename: String,
+        /// The slice's index within its file.
+        slice: u32,
+        /// The check that failed.
+        check: RebuiltSliceCheck,
+    },
+
     #[error("repair target write failed for {filename} at offset {offset}: {source}")]
     RepairWriteFailed {
         filename: String,
@@ -119,6 +132,38 @@ pub enum Par2Error {
 
     #[error("Metal creation failed after staging began: {reason}")]
     MetalExecutionFailed { reason: String },
+}
+
+/// The check a rebuilt slice failed, in
+/// [`Par2Error::RebuiltSliceCheckFailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RebuiltSliceCheck {
+    /// The slice's CRC32 from the set's IFSC packet.
+    Crc32,
+    /// The slice's MD5 from the set's IFSC packet.
+    Md5,
+    /// The slice's digest from the BLAKE3 index named by
+    /// [`RepairOptions::blake3_index`](crate::RepairOptions::blake3_index).
+    /// The standard checksums were not computed, so the index may be what is
+    /// wrong: the same plan can run again without the index.
+    Blake3,
+    /// The slice's bytes were not written in order.
+    WriteOrder,
+    /// The repair finished without writing all of the slice.
+    CompleteWrite,
+}
+
+impl std::fmt::Display for RebuiltSliceCheck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Crc32 => "CRC32",
+            Self::Md5 => "MD5",
+            Self::Blake3 => "BLAKE3",
+            Self::WriteOrder => "in-order write",
+            Self::CompleteWrite => "complete-write",
+        })
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Par2Error>;

@@ -590,6 +590,68 @@ fn par_repair_without_the_index_truncates_a_source_longer_than_described() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
 }
 
+/// Repair restores a damaged file and a deleted one byte for byte, with and
+/// without the BLAKE3 index, on one worker thread and on many, in default and
+/// strict mode. Rebuilt slices are checked as they are written.
+#[test]
+fn par_repair_restores_damaged_and_deleted_files_byte_for_byte() {
+    const SLICE: usize = 65536;
+    let generated = |len: usize, mut state: u32| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    };
+    let first = generated(7 * SLICE + 999, 0x1234_5679);
+    let second = generated(6 * SLICE + 3, 0x0bad_cafd);
+    for index in [true, false] {
+        for threads in ["1", "8"] {
+            for strict in [false, true] {
+                let label = format!("index={index} threads={threads} strict={strict}");
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path();
+                std::fs::write(dir.join("a.bin"), &first).unwrap();
+                std::fs::write(dir.join("b.bin"), &second).unwrap();
+                let invoke = |args: &[&str]| {
+                    Command::new(bin())
+                        .current_dir(dir)
+                        .env("RAYON_NUM_THREADS", threads)
+                        .args(args)
+                        .output()
+                        .unwrap()
+                };
+                let mut create = vec!["par", "create", "--quiet", "-s", "65536"];
+                if !index {
+                    create.push("--no-blake3");
+                }
+                create.extend_from_slice(&["--recovery-count", "12", "set.par2", "a.bin", "b.bin"]);
+                assert_success(&invoke(&create), &label);
+
+                let mut damaged = first.clone();
+                damaged[2 * SLICE + 5] ^= 0x20;
+                let last = damaged.len() - 1;
+                damaged[last] ^= 1;
+                std::fs::write(dir.join("a.bin"), &damaged).unwrap();
+                std::fs::remove_file(dir.join("b.bin")).unwrap();
+
+                let mut repair = vec!["par", "repair"];
+                if strict {
+                    repair.push("--strict");
+                }
+                repair.push("set.par2");
+                assert_success(&invoke(&repair), &label);
+                assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), first, "{label}");
+                assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), second, "{label}");
+                assert_success(&invoke(&["par", "verify", "set.par2"]), &label);
+            }
+        }
+    }
+}
+
 /// Bytes inserted into or deleted from a source shift every later slice. A
 /// repair finds those slices at their new offsets, moves them back, and
 /// rebuilds only the slices the edit itself destroyed, with and without the

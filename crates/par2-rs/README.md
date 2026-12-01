@@ -66,8 +66,12 @@ the selected rows give a singular matrix, verifies further rows one at a time
 until a plan succeeds. After
 truncating any source longer than described, `verify_repaired_file` checks a
 repaired file by reading only the slices the repair rewrote, given the file's
-entry from the verification that planned the repair; `verify_file` reads a
-whole file and checks it against its full-file digest. Its second digest covers
+entry from the verification that planned the repair; `verify_rebuilt_file`
+checks the same file without reading it after a repair given the index through
+`RepairOptions::blake3_index`,
+from the slice digests the repair already checked in memory, and its length on
+disk; `verify_file` reads a whole file and checks it against its full-file
+digest. Its second digest covers
 the first 16 KiB (or the entire file when shorter). Embedded digests are
 trusted to the same extent as the PAR2 files themselves.
 
@@ -84,6 +88,22 @@ full-file digest is a BLAKE3 hash, keyed by the context string
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.
 Caller-proven slices can be skipped on this path.
+
+Repair checks every slice it rebuilds in memory, as the bytes are written:
+against the slice's CRC32 and MD5, or, when `RepairOptions::blake3_index`
+holds the set's index (`Blake3Verifier::index`), against its BLAKE3 digest
+alone, with no MD5 or CRC32 computed. A slice that fails, or a write that
+arrives out of order or incomplete, fails the repair with
+`Par2Error::RebuiltSliceCheckFailed`, naming the file, the slice and the
+`RebuiltSliceCheck`. After a `RebuiltSliceCheck::Blake3` failure the caller can
+run the same plan again without the index and verify with standard PAR2
+checks: the repair wrote only into missing slices.
+`Par2Repairer` and `Par2RepairSession` treat a checked slice as proven and do
+not read it back; strict verification still reads the whole file for its MD5,
+which cannot be derived from slice checksums. The check covers the bytes
+handed to `FileAccess::write_file_range`, not what reached the disk: a write
+the storage stored wrongly is no longer caught by a read-back. Durability and
+any read-back of the output are the caller's concern.
 
 ```rust
 use par2_rs::{DiskFileAccess, Par2FileSet, Repairability, scan_packets_from_path, verify_all};
