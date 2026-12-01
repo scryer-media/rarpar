@@ -314,6 +314,7 @@ impl Par2StreamCreator {
             return Err(invalid("too many source files"));
         }
         let mut names = std::collections::HashSet::with_capacity(files.len());
+        let mut declared_slices = 0u64;
         for file in &files {
             if file.par2_name.is_empty()
                 || file.par2_name.len() > MAX_PAR2_NAME_BYTES
@@ -330,11 +331,21 @@ impl Par2StreamCreator {
                     file.par2_name
                 )));
             }
-            if file.length.div_ceil(slice_size) > MAX_SLICES_PER_FILE as u64 {
+            let slices = file.length.div_ceil(slice_size);
+            if slices > MAX_SLICES_PER_FILE as u64 {
                 return Err(Par2Error::ResourceLimitExceeded {
                     reason: format!("{} has too many slices", file.par2_name),
                 });
             }
+            declared_slices += slices;
+        }
+        // Checked before any per-file checksum table is allocated.
+        if declared_slices > MAX_TOTAL_INPUT_SLICES as u64 {
+            return Err(Par2Error::ResourceLimitExceeded {
+                reason: format!(
+                    "declared input slice count {declared_slices} exceeds {MAX_TOTAL_INPUT_SLICES}"
+                ),
+            });
         }
         let skipped_empty: Vec<usize> = files
             .iter()
@@ -364,11 +375,6 @@ impl Par2StreamCreator {
             })
             .collect::<Result<Vec<_>>>()?;
         let total: usize = sources.iter().map(|s| s.slice_count() as usize).sum();
-        if total > MAX_TOTAL_INPUT_SLICES {
-            return Err(Par2Error::ResourceLimitExceeded {
-                reason: format!("input slice count {total} exceeds {MAX_TOTAL_INPUT_SLICES}"),
-            });
-        }
 
         // Set order: by file identifier. Each feed-order slice maps to its
         // place there, which fixes its input constant.
@@ -505,12 +511,19 @@ impl Par2StreamCreator {
 
     /// Start feeding file `index`, which must be the next declared file:
     /// the declared order is the feed order. Any other index returns an
-    /// error (it does not panic) and poisons the creator. Empty files are
-    /// begun and ended like any other.
+    /// error (it does not panic) and poisons the creator, as does an index
+    /// past the declared files. Empty files are begun and ended like any
+    /// other.
     pub fn begin_file(&mut self, index: usize) -> Result<()> {
         self.live()?;
         if self.current.is_some() {
             return self.poison(invalid("the previous file has not ended"));
+        }
+        if index >= self.files.len() {
+            return self.poison(invalid(format!(
+                "file {index} was not declared; the set declares {} files",
+                self.files.len()
+            )));
         }
         if index != self.next_file {
             return self.poison(invalid(format!(

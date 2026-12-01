@@ -12,6 +12,10 @@ use super::{Blake3Verifier, Digest, unavailable};
 
 const PREFIX_BYTES: u64 = 16 * 1024;
 
+/// Candidates whose open handle is kept from the prefix check to the
+/// full-file confirmation. Later candidates are reopened by path.
+const MAX_HELD_CANDIDATES: usize = 64;
+
 impl Blake3Verifier {
     /// Match files directly beneath `dir` to the set's descriptions by
     /// content, using the extension's BLAKE3 digests where the standard
@@ -26,12 +30,26 @@ impl Blake3Verifier {
     /// description, is accepted without further reading: verification reads
     /// it in full anyway. Every other candidate is confirmed by its
     /// full-file digest. Two files confirmed for one description are a
-    /// conflict.
+    /// conflict. The first 64 candidates stay open from the prefix check to
+    /// their confirmation; later ones are reopened by name if they need
+    /// confirming, so the number of files held open is bounded.
     pub fn scan_placement(
         &self,
         set: &Par2FileSet,
         dir: &Path,
         options: &VerifyOptions,
+    ) -> Result<PlacementPlan> {
+        self.scan_placement_holding(set, dir, options, MAX_HELD_CANDIDATES)
+    }
+
+    /// [`Self::scan_placement`], keeping at most `max_held` candidates open
+    /// between the two passes.
+    pub(super) fn scan_placement_holding(
+        &self,
+        set: &Par2FileSet,
+        dir: &Path,
+        options: &VerifyOptions,
+        max_held: usize,
     ) -> Result<PlacementPlan> {
         self.check_verification_options(set, options)?;
         let mut lookup: HashMap<(Digest, u64), Vec<(FileId, &str, Digest)>> = HashMap::new();
@@ -87,19 +105,31 @@ impl Blake3Verifier {
             for (id, _, _) in targets {
                 *claimants.entry(*id).or_default() += 1;
             }
-            candidates.push((name, file, len, targets));
+            // Past the first few candidates, keep the path and reopen it if
+            // it needs confirming, so a directory of look-alike files does
+            // not exhaust descriptors.
+            let held = (candidates.len() < max_held).then_some(file);
+            candidates.push((name, held, len, targets));
         }
 
         // Pass 2: settle each candidate. Whole-file hashing is itself
         // parallel, so candidates are taken one at a time.
         let mut matches: HashMap<String, (FileId, String)> = HashMap::new();
         let mut match_counts: HashMap<FileId, u32> = HashMap::new();
-        for (name, mut file, len, targets) in candidates {
+        for (name, held, len, targets) in candidates {
             let settled = match targets.as_slice() {
                 [(id, correct, _)] if *correct == name && claimants.get(id) == Some(&1) => {
                     Some((*id, *correct))
                 }
                 _ => {
+                    let file = match held {
+                        Some(file) => Some(file),
+                        None => open_source(&dir.join(&name))?,
+                    };
+                    // A file gone since it was listed matches nothing now.
+                    let Some(mut file) = file else {
+                        continue;
+                    };
                     let full = file_digest(&mut file, len, set.slice_size, options)?;
                     targets
                         .iter()

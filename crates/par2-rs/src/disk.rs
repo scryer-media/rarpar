@@ -131,8 +131,21 @@ fn open_directory_at(parent: &File, component: &OsStr, create: bool) -> io::Resu
     }
 }
 
-#[cfg(unix)]
 fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
+    open_confined_output(base_dir, destination, false)
+}
+
+/// Create `path`, which must not exist yet, for writing with owner-only
+/// permissions where the platform has them. Every component below
+/// `base_dir` is resolved as [`open_repair_output`] resolves it, without
+/// following a link, so a staging file lands only inside the working
+/// directory.
+pub(crate) fn create_new_within_base(base_dir: &Path, path: &Path) -> io::Result<File> {
+    open_confined_output(base_dir, path, true)
+}
+
+#[cfg(unix)]
+fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     let relative = destination.strip_prefix(base_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -154,7 +167,12 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
     }
 
     let filename = c_component(filename)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let mut mode = 0o666;
+    if create_new {
+        flags |= libc::O_EXCL;
+        mode = 0o600;
+    }
     // SAFETY: the directory descriptor and C string are valid for the call,
     // and the returned descriptor is immediately adopted by `File`.
     let fd = unsafe {
@@ -162,7 +180,7 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
             directory.as_raw_fd(),
             filename.as_ptr(),
             flags,
-            0o666 as libc::c_uint,
+            mode as libc::c_uint,
         )
     };
     if fd < 0 {
@@ -280,7 +298,7 @@ pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Resul
 }
 
 #[cfg(windows)]
-fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
+fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     use cap_std::ambient_authority;
     use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 
@@ -338,7 +356,11 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
     }
 
     let mut options = CapOpenOptions::new();
-    options.write(true).create(true).truncate(false);
+    if create_new {
+        options.write(true).create_new(true);
+    } else {
+        options.write(true).create(true).truncate(false);
+    }
     directory
         .open_with(filename, &options)
         .map(cap_std::fs::File::into_std)
@@ -386,7 +408,7 @@ pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Resul
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
+fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     let relative = destination.strip_prefix(base_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -433,6 +455,10 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
             io::ErrorKind::InvalidInput,
             format!("repair destination is a link: {}", destination.display()),
         )),
+        Ok(_) | Err(_) if create_new => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination),
         Ok(_) | Err(_) => OpenOptions::new()
             .write(true)
             .create(true)

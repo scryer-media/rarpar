@@ -418,3 +418,167 @@ fn rows_selected_through_file_access_repair_the_set() {
     feed(&mut check, &repaired, 65);
     assert!(check.finish().full_matches);
 }
+
+/// Missing zero-based slices of [`singular_set`].
+const SINGULAR_MISSING: [usize; 3] = [2, 48, 237];
+
+/// One file of 238 slices of 1024 bytes with five recovery rows,
+/// exponents 0 to 4. With slices 2, 48 and 237 missing, rows 0, 1 and 3 give
+/// a singular matrix and rows 0, 1 and 4 do not.
+fn singular_set() -> Made {
+    let directory = tempfile::tempdir().unwrap();
+    let data = bytes(238 * 1024 - 100, 17);
+    let path = directory.path().join("data.bin");
+    fs::write(&path, &data).unwrap();
+    let mut options = Par2CreatorOptions::with_output(
+        directory.path().join("set.par2"),
+        Some(directory.path().to_path_buf()),
+        vec![path],
+    );
+    options.block_sizing = BlockSizing::Bytes(1024);
+    options.recovery_amount = RecoveryAmount::Count(5);
+    let creator = Par2Creator::new(options);
+    let (outcome, pin) = creator.create_blake3(&creator.plan().unwrap()).unwrap();
+    let set = Par2FileSet::from_paths(&outcome.output_paths).unwrap();
+    assert_eq!(
+        set.recovery_slices.keys().copied().collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4]
+    );
+    let id = set.recovery_file_ids[0];
+    Made {
+        set,
+        pin,
+        paths: outcome.output_paths,
+        files: vec![(id, data)],
+        directory,
+    }
+}
+
+fn damage_missing_slices(data: &[u8]) -> Vec<u8> {
+    let mut damaged = data.to_vec();
+    for slice in SINGULAR_MISSING {
+        damaged[slice * 1024 + 5] ^= 1;
+    }
+    damaged
+}
+
+#[test]
+fn singular_selection_is_singular_by_the_crate_matrix() {
+    let constants = crate::gf::input_slice_constants(238);
+    let available: Vec<usize> = (0..238)
+        .filter(|slice| !SINGULAR_MISSING.contains(slice))
+        .collect();
+    let build = |rows: &[u32]| {
+        crate::matrix::build_repair_matrix_with_bad_row(
+            &available,
+            &SINGULAR_MISSING,
+            rows,
+            &constants,
+        )
+    };
+    assert!(build(&[0, 1, 3]).is_err());
+    assert!(build(&[0, 1, 4]).is_ok());
+}
+
+/// Selection through `FileAccess` accepts rows 0, 1 and 3 when row 2 is
+/// damaged; planning authenticates row 4 and repairs.
+#[test]
+fn planning_through_file_access_replaces_a_singular_selection() {
+    let made = singular_set();
+    let index = build(&made, None).unwrap();
+    let mut rows = recovery_payloads(&made);
+    rows.get_mut(&2).unwrap()[9] ^= 1;
+    let mut access = Rows {
+        files: MemoryFileAccess::new(),
+        rows,
+    };
+    let (id, clean) = &made.files[0];
+    access.files.add_file(*id, damage_missing_slices(clean));
+    let provided = |access: &Rows| {
+        access
+            .rows
+            .keys()
+            .map(|&exponent| {
+                let data = RecoverySliceData::provided(1024);
+                (exponent, RecoverySlice { exponent, data })
+            })
+            .collect()
+    };
+
+    // Selection alone leaves the planner a singular selection.
+    let mut set = made.set.clone();
+    set.recovery_slices = provided(&access);
+    let mut verification = crate::verify_all(&set, &access);
+    assert_eq!(verification.total_missing_blocks, 3);
+    index
+        .select_repair_rows_from(&access, &mut set, &mut verification)
+        .unwrap();
+    assert_eq!(
+        set.recovery_slices.keys().copied().collect::<Vec<_>>(),
+        [0, 1, 3]
+    );
+    assert!(crate::plan_repair(&set, &verification).is_err());
+
+    let mut set = made.set.clone();
+    set.recovery_slices = provided(&access);
+    let mut verification = crate::verify_all(&set, &access);
+    let (plan, rejected) = index
+        .plan_repair_from(&access, &mut set, &mut verification)
+        .unwrap();
+    assert_eq!(rejected, 1);
+    assert_eq!(plan.recovery_exponents, [0, 1, 4]);
+    crate::execute_repair(&plan, &set, &mut access).unwrap();
+    assert_eq!(&access.files.read_file(id).unwrap(), clean);
+}
+
+/// The path-based verifier selects rows 0, 1 and 3 when row 2 is damaged on
+/// disk; planning from the accepted rows authenticates row 4 and repairs.
+#[test]
+fn planning_from_verified_rows_replaces_a_singular_selection() {
+    let made = singular_set();
+    let directory = made.directory.path();
+    let (id, clean) = &made.files[0];
+    fs::write(directory.join("data.bin"), damage_missing_slices(clean)).unwrap();
+    let mut damaged_row = false;
+    for path in &made.paths {
+        let mut file = fs::read(path).unwrap();
+        let mut offset = 0;
+        while offset < file.len() {
+            let header = PacketHeader::parse(&file[offset..], offset as u64).unwrap();
+            let body = offset + HEADER;
+            if file[offset + 48..offset + 64] == *TYPE_RECOVERY
+                && file[body..body + 4] == 2u32.to_le_bytes()
+            {
+                file[body + 4 + 9] ^= 1;
+                damaged_row = true;
+            }
+            offset += header.length as usize;
+        }
+        fs::write(path, file).unwrap();
+    }
+    assert!(damaged_row);
+
+    let mut set = made.set.clone();
+    let verifier = Blake3Verifier::open_unpinned(&made.paths, &set).unwrap();
+    let mut verification = verifier
+        .verify_directory(&set, directory, &VerifyOptions::default())
+        .unwrap();
+    assert_eq!(verification.total_missing_blocks, 3);
+    let (mut rows, rejected) = verifier
+        .select_repair_rows(&mut set, &mut verification)
+        .unwrap();
+    assert_eq!(rejected, 1);
+    assert_eq!(
+        set.recovery_slices.keys().copied().collect::<Vec<_>>(),
+        [0, 1, 3]
+    );
+    assert!(crate::plan_repair(&set, &verification).is_err());
+    let (plan, rejected) = rows.plan_repair(&mut set, &mut verification).unwrap();
+    assert_eq!(rejected, 0);
+    assert_eq!(plan.recovery_exponents, [0, 1, 4]);
+    assert_eq!(rows.len(), 4);
+    let mut disk = crate::DiskFileAccess::new(directory.to_path_buf(), &set);
+    crate::execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
+    assert_eq!(&fs::read(directory.join("data.bin")).unwrap(), clean);
+    let _ = id;
+}

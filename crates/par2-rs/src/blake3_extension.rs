@@ -534,7 +534,9 @@ impl Blake3Verifier {
     /// and replaces the set's recovery rows and the verification's available
     /// count with the accepted ones. When too few rows verify, the
     /// verification reports the shortfall. Returns the accepted rows and the
-    /// number of rejected copies. Repair must read the rows through
+    /// number of rejected copies. Plan with [`VerifiedRecovery::plan_repair`],
+    /// which authenticates further rows only when the accepted ones give a
+    /// singular matrix. Repair must read the rows through
     /// [`VerifiedRecovery::access`].
     ///
     /// Nothing is copied: the repair reads each accepted row again from the
@@ -549,7 +551,7 @@ impl Blake3Verifier {
         self.verify_metadata(set)?;
         let needed = verification.total_missing_blocks as usize;
         let mut copies = BTreeMap::new();
-        let rejected = self.visit_rows(needed, |exponent, copy, _| {
+        let rejected = self.visit_rows(None, needed, |exponent, copy, _| {
             copies.insert(exponent, copy);
             Ok(())
         })?;
@@ -580,11 +582,14 @@ impl Blake3Verifier {
         limit: usize,
         mut accept: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<u32> {
-        self.visit_rows(limit, |exponent, _, bytes| accept(exponent, bytes))
+        self.visit_rows(None, limit, |exponent, _, bytes| accept(exponent, bytes))
     }
 
+    /// Visit rows in exponent order, starting after exponent `after` when
+    /// one is given.
     fn visit_rows(
         &self,
+        after: Option<u32>,
         limit: usize,
         mut accept: impl FnMut(u32, usize, &[u8]) -> Result<()>,
     ) -> Result<u32> {
@@ -600,7 +605,12 @@ impl Blake3Verifier {
         let mut buffer = vec![0; capacity * stride];
         let mut batch = Vec::with_capacity(capacity);
         let mut prefilled = Vec::with_capacity(capacity);
-        let mut rows = self.rows.iter();
+        let mut rows = match after {
+            Some(after) => self
+                .rows
+                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded)),
+            None => self.rows.range(..),
+        };
         let mut remaining = limit;
         let mut rejected = 0;
         while remaining > 0 {
@@ -698,6 +708,55 @@ impl<'a> VerifiedRecovery<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.copies.is_empty()
+    }
+
+    /// Plan the repair from the accepted rows, as [`crate::plan_repair`]
+    /// does, with `set` and `verification` as
+    /// [`Blake3Verifier::select_repair_rows`] left them.
+    ///
+    /// Selection accepts exactly as many rows as there are missing slices.
+    /// When those rows give a singular matrix, the planner has no other row
+    /// to try; this authenticates the next row after the accepted ones,
+    /// adds it to the set and to these rows, and plans again, until a
+    /// selection inverts or no row is left. A selection that inverts the
+    /// first time reads nothing more. Returns the plan and the number of
+    /// further copies rejected.
+    pub fn plan_repair(
+        &mut self,
+        set: &mut Par2FileSet,
+        verification: &mut VerificationResult,
+    ) -> Result<(crate::RepairPlan, u32)> {
+        let mut rejected = 0;
+        loop {
+            let error = match crate::plan_repair(set, verification) {
+                Err(error @ Par2Error::InsufficientRecoveryData { .. })
+                    if matches!(
+                        verification.repairable,
+                        crate::Repairability::Repairable { .. }
+                    ) =>
+                {
+                    error
+                }
+                other => return other.map(|plan| (plan, rejected)),
+            };
+            // Selection stops at the last row it accepts, so every row after
+            // the highest accepted exponent is still unread.
+            let after = self.copies.keys().next_back().copied();
+            let mut added = None;
+            rejected += self.verifier.visit_rows(after, 1, |exponent, copy, _| {
+                added = Some((exponent, copy));
+                Ok(())
+            })?;
+            let Some((exponent, copy)) = added else {
+                return Err(error);
+            };
+            self.copies.insert(exponent, copy);
+            let data = RecoverySliceData::provided(set.slice_size as usize);
+            set.recovery_slices
+                .insert(exponent, RecoverySlice { exponent, data });
+            verification.recovery_blocks_available = set.recovery_block_count();
+            verification.refresh_repairability();
+        }
     }
 
     /// Fill `dst` with payload bytes of accepted row `exponent` from byte

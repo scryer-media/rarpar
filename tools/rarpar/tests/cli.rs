@@ -955,6 +955,155 @@ fn experimental_blake3_cli_keeps_blake3_through_parity_and_source_damage() {
     }
 }
 
+/// A parity file that ends in a few stray bytes, a partial packet header
+/// among them, is read as the standard scan reads it.
+#[test]
+fn blake3_open_tolerates_a_partial_trailing_header() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let tails: [&[u8]; 3] = [b"x", b"PAR2\0P", b"PAR2\0PKT\x40\0\0\0\0\0\0\0partial"];
+    for tail in tails {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = experimental_blake3_set(dir);
+        let mut parity = experimental_blake3_volumes(dir);
+        parity.push(dir.join("set.par2"));
+        for path in &parity {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes.extend_from_slice(tail);
+            std::fs::write(path, bytes).unwrap();
+        }
+        for args in [
+            &["par", "verify", "set.par2"][..],
+            &["par", "verify", "--experimental-blake3", "set.par2"],
+        ] {
+            let verify = invoke(dir, args);
+            assert_success(&verify, "verify with a stray tail");
+            assert_stayed_on_blake3(&verify, "verify with a stray tail");
+        }
+        let mut damaged = original.clone();
+        damaged[70_000] ^= 1;
+        std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+        let repair = invoke(dir, &["par", "repair", "set.par2"]);
+        assert_success(&repair, "repair with a stray tail");
+        assert_stayed_on_blake3(&repair, "repair with a stray tail");
+        assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    }
+}
+
+/// A damaged Creator length that spans intact recovery packets hides them
+/// from the BLAKE3 open, which steps over the packet by that length. The
+/// standard scan still finds them, and the BLAKE3 path uses them once their
+/// index digests match.
+#[test]
+fn blake3_repair_finds_recovery_rows_behind_a_damaged_creator_length() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    // Two volumes joined into one: the first part's Creator packet now
+    // precedes the second part's recovery packets.
+    let volumes = experimental_blake3_volumes(dir);
+    assert_eq!(volumes.len(), 3, "{volumes:?}");
+    let mut joined = std::fs::read(&volumes[0]).unwrap();
+    joined.extend(std::fs::read(&volumes[1]).unwrap());
+    std::fs::remove_file(&volumes[0]).unwrap();
+    std::fs::remove_file(&volumes[1]).unwrap();
+    let creators: Vec<usize> = joined
+        .windows(16)
+        .enumerate()
+        .filter(|(_, kind)| *kind == b"PAR 2.0\0Creator\0")
+        .map(|(at, _)| at - 48)
+        .collect();
+    assert_eq!(creators.len(), 2);
+    let span = (creators[1] - creators[0]) as u64;
+    joined[creators[0] + 8..creators[0] + 16].copy_from_slice(&span.to_le_bytes());
+    std::fs::write(dir.join("set.vol0+3.par2"), joined).unwrap();
+
+    // Three of the five data slices damaged; the BLAKE3 open alone sees two
+    // recovery rows.
+    let mut damaged = original.clone();
+    for slice in [0, 2, 4] {
+        damaged[slice * 65536 + 9] ^= 1;
+    }
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let verify = invoke(dir, &["par", "verify", "set.par2"]);
+    assert!(!verify.status.success());
+    assert_stayed_on_blake3(&verify, "verify behind a damaged Creator length");
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(stdout.contains("recovery blocks available: 4"), "{stdout}");
+    let repair = invoke(dir, &["par", "repair", "set.par2"]);
+    assert_success(&repair, "repair behind a damaged Creator length");
+    assert_stayed_on_blake3(&repair, "repair behind a damaged Creator length");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// Under a descriptor limit the embedded check exceeds by holding every
+/// source open, verify and repair fall back to the standard checks.
+#[cfg(unix)]
+#[test]
+fn blake3_descriptor_exhaustion_falls_back_to_standard_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let names: Vec<String> = (0..96).map(|index| format!("f{index:03}.bin")).collect();
+    for (index, name) in names.iter().enumerate() {
+        let bytes: Vec<u8> = (0..3000u32)
+            .map(|value| (value.wrapping_mul(31) ^ index as u32) as u8)
+            .collect();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    let mut args = vec![
+        "par",
+        "create",
+        "--quiet",
+        "-s",
+        "4096",
+        "--recovery-count",
+        "2",
+        "set.par2",
+    ];
+    args.extend(names.iter().map(String::as_str));
+    let create = Command::new(bin())
+        .current_dir(dir)
+        .args(&args)
+        .output()
+        .unwrap();
+    assert_success(&create, "create of 96 files");
+    let limited = |args: &str| {
+        Command::new("sh")
+            .current_dir(dir)
+            .arg("-c")
+            .arg(format!("ulimit -n 64 && exec \"$0\" {args}"))
+            .arg(bin())
+            .output()
+            .unwrap()
+    };
+    let verify = limited("par verify set.par2");
+    assert_success(&verify, "verify under a descriptor limit");
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("using standard PAR2 checks"), "{stderr}");
+    let original = std::fs::read(dir.join("f007.bin")).unwrap();
+    let mut damaged = original.clone();
+    damaged[100] ^= 1;
+    std::fs::write(dir.join("f007.bin"), damaged).unwrap();
+    let repair = limited("par repair set.par2");
+    assert_success(&repair, "repair under a descriptor limit");
+    let stderr = String::from_utf8_lossy(&repair.stderr);
+    assert!(stderr.contains("using standard PAR2 checks"), "{stderr}");
+    assert_eq!(std::fs::read(dir.join("f007.bin")).unwrap(), original);
+}
+
 #[test]
 fn par_create_places_the_set_under_the_global_output_directory() {
     let temp = tempfile::tempdir().unwrap();

@@ -1121,6 +1121,38 @@ fn placement_scan_finds_renamed_sources_by_blake3() {
     assert_eq!(plan.conflicts.len(), 1);
 }
 
+/// Candidates past the held limit are reopened by name for confirmation and
+/// settle exactly as held ones do.
+#[test]
+fn placement_reopens_candidates_past_the_held_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let bytes: Vec<u8> = (0..20_000u32)
+        .map(|value| value.wrapping_mul(2_654_435_761).to_le_bytes()[1])
+        .collect();
+    let source = directory.path().join("first.bin");
+    fs::write(&source, &bytes).unwrap();
+    let (made, _) = create_set(directory.path(), vec![source.clone()], 4096, 2);
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let options = VerifyOptions::default();
+    fs::rename(&source, directory.path().join("a1b2c3")).unwrap();
+    // Same length and prefix, different content: candidates that match
+    // nothing once confirmed.
+    for index in 0..12 {
+        let mut decoy = bytes.clone();
+        decoy[19_000] ^= 1 + index as u8;
+        fs::write(directory.path().join(format!("decoy{index}")), decoy).unwrap();
+    }
+    for max_held in [0, 5, usize::MAX] {
+        let plan = verifier
+            .scan_placement_holding(&set, directory.path(), &options, max_held)
+            .unwrap();
+        assert!(plan.conflicts.is_empty(), "{max_held}");
+        assert_eq!(plan.renames.len(), 1, "{max_held}");
+        assert_eq!(plan.renames[0].current_name, "a1b2c3", "{max_held}");
+    }
+}
+
 fn written_packets(outcome: &Par2CreateOutcome) -> u64 {
     let mut packets = 0;
     for path in &outcome.output_paths {

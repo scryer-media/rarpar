@@ -55,7 +55,10 @@ verified over its described length and reported damaged. `scan_placement` and
 `verify_placement` find renamed sources by their BLAKE3 digests. Before
 reconstruction, `select_repair_rows` verifies only the rows a repair needs and
 returns a `VerifiedRecovery` whose `access` wrapper reads them from the parity
-files in place; `prepare_repair` instead copies them into memory. After
+files in place; `prepare_repair` instead copies them into memory.
+`VerifiedRecovery::plan_repair` plans the repair from those rows and, when
+the selected rows give a singular matrix, verifies further rows one at a time
+until a plan succeeds. After
 truncating any source longer than described, `verify_repaired_file` checks a
 repaired file by reading only the slices the repair rewrote, given the file's
 entry from the verification that planned the repair; `verify_file` reads a
@@ -113,7 +116,9 @@ After `verify_all`, `locate_displaced_slices` searches each damaged source at
 its recorded path for slices that bytes inserted or deleted earlier in the file
 have shifted. `DisplacedSlices::mark_available` counts them as present, so
 less recovery data is needed. `DisplacedSlices::realign` then writes a
-corrected copy beside the original and renames it over the original. The
+corrected copy beside the original and renames it over the original, through
+the same confined opens and renames as repair output, so a symlinked parent
+directory is refused. The
 original is only read, so a realignment that is interrupted at any point
 leaves the file as it was.
 
@@ -175,6 +180,8 @@ verifier, plus three more:
   payload, so the block never has to be held whole.
 - `select_repair_rows_from` authenticates the rows a repair needs through
   `FileAccess::read_recovery_range_into`, in pieces of at most 1 MiB.
+  `plan_repair_from` does the same and plans the repair, authenticating one
+  more row at a time while the selection is singular.
 
 `Blake3Verifier::index` returns the same checks for a verifier opened from
 paths. `select_repair_rows`, `prepare_repair`, `visit_verified_rows` and

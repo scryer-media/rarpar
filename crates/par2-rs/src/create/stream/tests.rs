@@ -431,6 +431,43 @@ fn misuse_is_an_error_not_a_panic() {
     drop(creator);
 }
 
+/// An index past the declared files is refused, and every later call fails
+/// instead of indexing past the declared list.
+#[test]
+fn begin_file_past_the_declared_files_is_an_error() {
+    let mut creator =
+        Par2StreamCreator::new(StreamCreatorOptions::new(4096, declared(&[("a", 8)]), 1)).unwrap();
+    creator.begin_file(0).unwrap();
+    creator.update(&[0; 8]).unwrap();
+    creator.end_file().unwrap();
+    assert!(creator.begin_file(1).is_err(), "undeclared index");
+    assert!(creator.update(&[0; 4]).is_err(), "poisoned update");
+    assert!(creator.fill(|_| Ok(0)).is_err(), "poisoned fill");
+    assert!(creator.end_file().is_err(), "poisoned end");
+
+    let mut creator =
+        Par2StreamCreator::new(StreamCreatorOptions::new(4096, declared(&[("a", 8)]), 1)).unwrap();
+    assert!(creator.begin_file(usize::MAX).is_err(), "far past the list");
+}
+
+/// The total declared slice count is refused before any per-file table is
+/// sized from it.
+#[test]
+fn declared_slice_total_is_checked_before_allocation() {
+    let per_file = crate::types::MAX_SLICES_PER_FILE as u64 * 4;
+    let result = Par2StreamCreator::new(StreamCreatorOptions::new(
+        4,
+        declared(&[("a", per_file), ("b", per_file)]),
+        1,
+    ));
+    match result {
+        Err(Par2Error::ResourceLimitExceeded { reason }) => {
+            assert!(reason.starts_with("declared input slice count"), "{reason}");
+        }
+        other => panic!("expected a resource limit error, got {:?}", other.err()),
+    }
+}
+
 /// A sink error stops the encoder and comes back from `finish`.
 #[test]
 fn sink_error_is_returned() {

@@ -143,6 +143,10 @@ and for a file whose displaced slices were moved into place, the whole repaired
 file is read and checked against its full-file digest.
 Recovery copies with mismatching BLAKE3 digests are skipped, and repair
 verifies only the rows it needs and reads them from the parity files in place.
+When the rows it selected cannot rebuild the damaged slices together, repair
+verifies further rows one at a time. When the index open recovers too few rows,
+the rows the standard scan found are added after each is checked against its
+BLAKE3 digest.
 Smart placement matches renamed files by their BLAKE3 digests. A source longer
 than described is reported damaged and truncated to its described length on
 repair. A symlinked source is reported missing; repair does not write through
@@ -164,8 +168,9 @@ any one of them carries the BLAKE3 index. Verify and repair use any intact copy 
 skip damaged ones; the index file may be damaged or absent. Damaged, truncated
 or unreadable parity files and damaged source files keep the BLAKE3 path. A set
 without the extension follows the standard PAR2 path. When no usable copy
-remains, or the standard packets cannot be authenticated against it, a fallback
-notice is printed, suppressed under `--quiet` and `--json`.
+remains, the standard packets cannot be authenticated against it, or BLAKE3
+verification runs out of file descriptors, a fallback notice is printed,
+suppressed under `--quiet` and `--json`.
 `--strict` explicitly selects standard MD5 verification. Source hashing uses
 at most four workers of the Rayon pool with a 32 MiB read-buffer budget.
 

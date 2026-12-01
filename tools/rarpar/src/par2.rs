@@ -645,9 +645,25 @@ fn run_flow(
         embedded_verifier(resolved, &mut par2_set, strict, experimental_blake3, quiet)?;
     // A reopen after deferred volumes are read accepts the same packet, so
     // the pin holds for the whole flow.
-    let blake3_pin = accelerated.as_ref().map(|verifier| verifier.pin().to_hex());
-    let (mut verification, mut placement_plan) = match &accelerated {
-        Some(verifier) => verify_blake3(verifier, resolved, &par2_set, &options)?,
+    let mut blake3_pin = accelerated.as_ref().map(|verifier| verifier.pin().to_hex());
+    let blake3_verdict = accelerated
+        .as_ref()
+        .map(|verifier| verify_blake3(verifier, resolved, &par2_set, &options));
+    let (mut verification, mut placement_plan) = match blake3_verdict {
+        // The embedded check holds every source open at once; the standard
+        // check does not, so it still runs under a descriptor limit the
+        // embedded one exceeds.
+        Some(Err(error)) if out_of_descriptors(&error) => {
+            if !quiet {
+                safe_eprintln!(
+                    "rarpar: BLAKE3 verification ran out of file descriptors ({error}); using standard PAR2 checks"
+                );
+            }
+            accelerated = None;
+            blake3_pin = None;
+            verify_set(resolved, &par2_set, &options)?
+        }
+        Some(verdict) => verdict?,
         None => verify_set(resolved, &par2_set, &options)?,
     };
     if accelerated.is_some() && verification.needs_repair() {
@@ -692,6 +708,18 @@ fn run_flow(
             })?;
             verification.recovery_blocks_available = par2_set.recovery_block_count();
             verification.refresh_repairability();
+        }
+        if matches!(
+            verification.repairable,
+            par2_rs::Repairability::Insufficient { .. }
+        ) {
+            add_rows_from_standard_scan(
+                verifier,
+                &resolved.par2_paths,
+                &mut par2_set,
+                &mut verification,
+                repair && !dry_run,
+            );
         }
         resolved.recovery_checked = true;
     } else if accelerated.is_none()
@@ -851,6 +879,9 @@ fn run_flow(
     let plan_started = std::time::Instant::now();
     let repair_plan = if truncate_only {
         None
+    } else if let Some(rows) = &mut verified_rows {
+        // Authenticates a further row only if the selected ones are singular.
+        Some(rows.plan_repair(&mut par2_set, &mut verification)?.0)
     } else {
         Some(par2_rs::plan_repair(&par2_set, &verification)?)
     };
@@ -2003,6 +2034,73 @@ fn embedded_verifier(
             Ok(None)
         }
     }
+}
+
+/// Whether `error` is the process or the system running out of file
+/// descriptors.
+fn out_of_descriptors(error: &RarparError) -> bool {
+    let io = match error {
+        RarparError::Io(io) | RarparError::Par2(par2_rs::Par2Error::Io(io)) => io,
+        _ => return false,
+    };
+    // ENFILE and EMFILE carry these numbers on Linux, macOS and the BSDs;
+    // Windows reports ERROR_TOO_MANY_OPEN_FILES.
+    #[cfg(unix)]
+    let codes = [23, 24];
+    #[cfg(windows)]
+    let codes = [4];
+    #[cfg(not(any(unix, windows)))]
+    let codes: [i32; 0] = [];
+    io.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// When the BLAKE3 path ends with too few recovery rows, add the rows the
+/// standard scan finds and the index authenticates.
+///
+/// The BLAKE3 open steps over packets it does not use by their stated
+/// length, so a damaged length there can hide an intact recovery packet
+/// that the standard scan, which checks each packet's MD5 and searches for
+/// the next packet when one fails, still finds. Each added row is read once
+/// and checked against its index digest; the repair reads it again from its
+/// parity file. With `enough_for_repair` the search stops once the set has
+/// a row for every missing slice; otherwise every usable row is counted, as
+/// verification reports them. Nothing is added when the scan fails.
+fn add_rows_from_standard_scan(
+    verifier: &par2_rs::Blake3Verifier,
+    paths: &[PathBuf],
+    set: &mut par2_rs::Par2FileSet,
+    verification: &mut par2_rs::VerificationResult,
+    enough_for_repair: bool,
+) {
+    let Ok(scanned) = par2_rs::Par2FileSet::from_paths(paths) else {
+        return;
+    };
+    if scanned.recovery_set_id != set.recovery_set_id || scanned.slice_size != set.slice_size {
+        return;
+    }
+    let needed = verification.total_missing_blocks as usize;
+    let mut payload = Vec::new();
+    for (exponent, slice) in scanned.recovery_slices {
+        if enough_for_repair && set.recovery_slices.len() >= needed {
+            break;
+        }
+        if set.recovery_slices.contains_key(&exponent) {
+            continue;
+        }
+        let Some(mut check) = verifier.index().recovery_check(exponent) else {
+            continue;
+        };
+        payload.resize(slice.data.len(), 0);
+        if slice.data.read_range_padded(0, &mut payload).is_err() {
+            continue;
+        }
+        check.update(&payload);
+        if check.matches() {
+            set.recovery_slices.insert(exponent, slice);
+        }
+    }
+    verification.recovery_blocks_available = set.recovery_block_count();
+    verification.refresh_repairability();
 }
 
 /// [`verify_set`] on the BLAKE3 path: the same placement policy, with files

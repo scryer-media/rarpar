@@ -40,6 +40,10 @@
 - BLAKE3 verification reports missing, symlinked, non-regular, oversized, short-read and changing sources as damage rather than errors. An oversized source is verified over its described length.
 - Add `Blake3Verifier::scan_placement` and `verify_placement` to find renamed sources by BLAKE3 digest.
 - Add `Blake3Verifier::select_repair_rows`, `VerifiedRecovery` and `VerifiedRecoveryAccess`: verify only the rows a repair needs and read them from the parity files in place.
+- Add `VerifiedRecovery::plan_repair` and `Blake3Index::plan_repair_from`: plan a repair from the authenticated rows and, when the selected rows give a singular matrix, authenticate one more row at a time and plan again. Before, a singular selection failed with `InsufficientRecoveryData` although other rows could repair the set.
+- `scan_placement` keeps at most 64 candidate files open; later candidates are reopened by name only when their full digest must be checked, so a directory with many same-size files no longer runs out of file descriptors.
+- `Par2StreamCreator::new` checks the total declared slice count against the limit before allocating per-file state, and `begin_file` with an index past the declared files returns an error and poisons the creator instead of panicking.
+- `DisplacedSlices::realign` creates its staged copy, renames it and removes it through the same confined opens as repair output. A symlinked parent directory is refused instead of followed, and the staged file is created exclusively.
 - The `blake3` feature is on by default. A dependency declared with `default-features = false` gets the BLAKE3 extension only by naming the feature.
 - The `blake3` feature turns on the `blake3` crate's `rayon` feature itself, and `Blake3IndexStream::finish` hashes the recovery rows across the current rayon pool.
 - Add `FileChecksumStream` and `FileChecksumVerdict`: check a file's slices, first-16-KiB MD5 and whole-file MD5 in one pass over bytes fed in order, in pieces of any size, using the paired MD5 routine where it is selected.

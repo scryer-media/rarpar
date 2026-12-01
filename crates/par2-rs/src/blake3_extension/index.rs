@@ -1,10 +1,13 @@
 //! The BLAKE3 index without parity file paths, for callers that meet the
 //! set's packets as bytes and read its members and volumes themselves.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::packet::{Packet, PacketHeader, PacketType, parse_packet};
-use crate::{FileAccess, FileId, Par2FileSet, RecoverySetId, Result, VerificationResult};
+use crate::{
+    FileAccess, FileId, Par2Error, Par2FileSet, RecoverySetId, RecoverySlice, RepairPlan, Result,
+    VerificationResult,
+};
 
 use super::{
     Blake3Pin, Digest, Index, MAX_CRITICAL_BYTES, MAX_PACKET, MAX_PACKETS, PACKET_TYPE,
@@ -372,7 +375,10 @@ impl Blake3Index {
     /// replace the set's recovery rows, keeping their data, and the
     /// verification's available count is updated; when too few verify, the
     /// verification reports the shortfall. Returns the number of rejected
-    /// rows, a row that cannot be read included.
+    /// rows, a row that cannot be read included. The rows not checked are
+    /// dropped, so a planner cannot replace an accepted row that gives a
+    /// singular matrix; [`Self::plan_repair_from`] selects and plans in one
+    /// step and tries further rows in that case.
     ///
     /// The repair reads each accepted row again through the same access. A
     /// row that changes between the two reads is not detected here; check
@@ -386,15 +392,70 @@ impl Blake3Index {
     ) -> Result<u32> {
         self.verify_metadata(set)?;
         let needed = verification.total_missing_blocks as usize;
-        let size = set.slice_size;
+        let mut candidates = std::mem::take(&mut set.recovery_slices);
+        let mut accepted = BTreeMap::new();
+        let rejected = self.authenticate_rows(access, &mut candidates, &mut accepted, needed);
+        set.recovery_slices = accepted;
+        verification.recovery_blocks_available = set.recovery_block_count();
+        verification.refresh_repairability();
+        Ok(rejected)
+    }
+
+    /// [`Self::select_repair_rows_from`] followed by
+    /// [`crate::plan_repair`]. When the accepted rows give a singular
+    /// matrix, the next candidate rows are authenticated one at a time and
+    /// the repair planned again, until a selection inverts or no candidate is
+    /// left; a selection that inverts the first time reads nothing more.
+    /// Returns the plan and the number of rejected rows. On success the set
+    /// holds the rows the plan may use.
+    pub fn plan_repair_from(
+        &self,
+        access: &dyn FileAccess,
+        set: &mut Par2FileSet,
+        verification: &mut VerificationResult,
+    ) -> Result<(RepairPlan, u32)> {
+        self.verify_metadata(set)?;
+        let needed = verification.total_missing_blocks as usize;
+        let mut candidates = std::mem::take(&mut set.recovery_slices);
+        let mut accepted = BTreeMap::new();
+        let mut rejected = self.authenticate_rows(access, &mut candidates, &mut accepted, needed);
+        loop {
+            set.recovery_slices = accepted;
+            verification.recovery_blocks_available = set.recovery_block_count();
+            verification.refresh_repairability();
+            match crate::plan_repair(set, verification) {
+                Err(Par2Error::InsufficientRecoveryData { .. })
+                    if !candidates.is_empty()
+                        && matches!(
+                            verification.repairable,
+                            crate::Repairability::Repairable { .. }
+                        ) => {}
+                other => return other.map(|plan| (plan, rejected)),
+            }
+            accepted = std::mem::take(&mut set.recovery_slices);
+            let want = accepted.len() + 1;
+            rejected += self.authenticate_rows(access, &mut candidates, &mut accepted, want);
+        }
+    }
+
+    /// Check candidates in exponent order, moving each that verifies into
+    /// `accepted`, until `accepted` holds `want` rows or no candidate is
+    /// left. Returns the number rejected, a row that cannot be read
+    /// included. A candidate the index has no digest for is dropped.
+    fn authenticate_rows(
+        &self,
+        access: &dyn FileAccess,
+        candidates: &mut BTreeMap<u32, RecoverySlice>,
+        accepted: &mut BTreeMap<u32, RecoverySlice>,
+        want: usize,
+    ) -> u32 {
+        let size = self.metadata.slice_size;
         let mut buffer = Vec::new();
         let mut rejected = 0;
-        let mut accepted = std::collections::BTreeMap::new();
-        let candidates = std::mem::take(&mut set.recovery_slices);
-        for (exponent, slice) in candidates {
-            if accepted.len() >= needed {
+        while accepted.len() < want {
+            let Some((exponent, slice)) = candidates.pop_first() else {
                 break;
-            }
+            };
             let Some(mut check) = self.recovery_check(exponent) else {
                 continue;
             };
@@ -425,10 +486,7 @@ impl Blake3Index {
                 rejected += 1;
             }
         }
-        set.recovery_slices = accepted;
-        verification.recovery_blocks_available = set.recovery_block_count();
-        verification.refresh_repairability();
-        Ok(rejected)
+        rejected
     }
 }
 

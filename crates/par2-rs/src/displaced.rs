@@ -14,7 +14,7 @@
 //! the original and renames it over the original in one step, as the
 //! repairer's own staging does; the original is not written to.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,6 +44,8 @@ struct SliceCopy {
 #[derive(Debug, Clone)]
 struct DisplacedFile {
     file_id: FileId,
+    /// The working directory `path` is confined to.
+    base: PathBuf,
     path: PathBuf,
     length: u64,
     slice_size: u64,
@@ -185,14 +187,10 @@ fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> 
         return Err(changed(&displaced.path));
     }
     let staged_path = staging_path(&displaced.path);
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let staged = open.open(&staged_path)?;
+    // Staging and replacement resolve every component below the working
+    // directory without following a link, as ordinary repair output does: a
+    // described name whose parent is a link out of the directory is refused.
+    let staged = crate::disk::create_new_within_base(&displaced.base, &staged_path)?;
     let result = (|| -> Result<u64> {
         staged.set_len(displaced.length)?;
         let copied = copy_slices(displaced, &original, &staged, stop_after_writes)?;
@@ -203,7 +201,7 @@ fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> 
         }
         staged.set_permissions(metadata.permissions())?;
         drop(staged);
-        fs::rename(&staged_path, &displaced.path)?;
+        crate::disk::rename_within_base(&displaced.base, &staged_path, &displaced.path)?;
         Ok(copied)
     })();
     match result {
@@ -211,7 +209,7 @@ fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> 
         // interrupted system call is an error like any other.
         Err(error) if stop_after_writes.is_some() => Err(error),
         Err(error) => {
-            let _ = fs::remove_file(&staged_path);
+            let _ = crate::disk::remove_file_within_base(&displaced.base, &staged_path);
             Err(error)
         }
         ok => ok,
@@ -389,6 +387,7 @@ pub fn locate_displaced_slices(
         }
         files.push(DisplacedFile {
             file_id: file.file_id,
+            base: directory.to_path_buf(),
             path: path.clone(),
             length: entry.length,
             slice_size,
@@ -605,6 +604,59 @@ mod tests {
         assert_eq!(
             fs::read_dir(&fixture.base).unwrap().count(),
             2 + fixture.par2.len()
+        );
+    }
+
+    /// A described name whose parent directory is a link out of the working
+    /// directory is refused, as ordinary repair output refuses it: nothing is
+    /// staged or renamed through the link.
+    #[cfg(unix)]
+    #[test]
+    fn realignment_refuses_a_symlinked_parent() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        fs::create_dir(base.join("nested")).unwrap();
+        let path = base.join("nested").join("file.bin");
+        fs::write(&path, pattern(20 * SLICE as usize, 3)).unwrap();
+        let mut options = Par2CreatorOptions::with_output(
+            base.join("set"),
+            Some(base.clone()),
+            vec![path.clone()],
+        );
+        options.block_sizing = BlockSizing::Bytes(SLICE);
+        options.recovery_amount = RecoveryAmount::Count(2);
+        let creator = Par2Creator::new(options);
+        let plan = creator.plan().unwrap();
+        creator.create(&plan).unwrap();
+        let par2: Vec<PathBuf> = fs::read_dir(&base)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "par2"))
+            .collect();
+        edit(&path, 4 * SLICE as usize + 5, 0, &[0xa5; 700]);
+
+        // Move the damaged file's directory out and leave a link in its place.
+        let moved = outside.path().join("elsewhere");
+        fs::rename(base.join("nested"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, base.join("nested")).unwrap();
+        let before = fs::read(moved.join("file.bin")).unwrap();
+
+        let set = Par2FileSet::from_paths(&par2).unwrap();
+        let verified = verify_all(&set, &DiskFileAccess::new(base.clone(), &set));
+        let found = locate_displaced_slices(&set, &base, &verified, None).unwrap();
+        assert!(
+            !found.is_empty(),
+            "the scan reads the file and finds slices"
+        );
+        assert!(found.realign().is_err());
+        assert_eq!(fs::read(moved.join("file.bin")).unwrap(), before);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 1, "nothing staged");
+        assert!(
+            fs::symlink_metadata(base.join("nested"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 
