@@ -55,9 +55,12 @@ and PAR2 workflows.
   second AWS-LC in their graph. The one exception is `par2-rs` MD5, which
   `aws-lc-rs` does not offer: on x86-64 and AArch64 it uses AWS-LC's
   single-stream assembly (`md5_asm.rs`) and the explicitly approved ParPar
-  public-domain/CC0 paired assembly (`md5_pair_asm.rs`), carried into `asm!`.
-  Preserve their pinned origins and license notices. Other targets use
-  RustCrypto `md-5`; `crypto-rust` excludes both handwritten MD5 modules.
+  public-domain/CC0 assembly, carried into `asm!`: the paired routines
+  (`md5_pair_asm.rs`) and, on x86-64, the single-stream AVX-512VL routine
+  (`md5_avx512_asm.rs`), which replaces the AWS-LC one where the paired
+  AVX-512VL routine is selected. Preserve their pinned origins and license
+  notices. Other targets use RustCrypto `md-5`; `crypto-rust` excludes every
+  handwritten MD5 module.
   The `crypto-rust` feature is the supported opt-out for library consumers
   that cannot carry a C or assembly dependency; it must never be the default,
   never be selected by the release matrix, and never change the AWS-LC code
