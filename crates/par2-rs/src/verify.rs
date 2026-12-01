@@ -1454,9 +1454,8 @@ fn verify_slices_batched_md5(
 
         for lane in 0..lanes {
             let expected = checksums[index + lane];
-            results[index + lane] = read_complete[lane]
-                && crc32s[lane] == expected.crc32
-                && md5s[lane] == expected.md5;
+            results[index + lane] =
+                read_complete[lane] && crc32s[lane] == expected.crc32 && md5s[lane] == expected.md5;
         }
 
         index += lanes;
@@ -1503,9 +1502,8 @@ fn verify_slices_batched_md5_from_reader(
 
         for lane in 0..lanes {
             let expected = checksums[index + lane];
-            results[index + lane] = read_complete[lane]
-                && crc32s[lane] == expected.crc32
-                && md5s[lane] == expected.md5;
+            results[index + lane] =
+                read_complete[lane] && crc32s[lane] == expected.crc32 && md5s[lane] == expected.md5;
         }
 
         index += lanes;
