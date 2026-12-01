@@ -4204,7 +4204,7 @@ fn read_exact_at_cached(
 /// `file_access`. This is the one place repair reads recovery bytes.
 ///
 /// [`RecoverySliceData::Provided`]: crate::packet::RecoverySliceData::Provided
-fn fill_recovery_chunk(
+pub(crate) fn fill_recovery_chunk(
     data: &crate::packet::RecoverySliceData,
     exponent: u32,
     start: usize,

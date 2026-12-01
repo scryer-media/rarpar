@@ -100,6 +100,18 @@ pub enum Par2Error {
         source: std::io::Error,
     },
 
+    /// A column repair's rebuilt slices failed the set's MD5 or CRC32, or a
+    /// source ended early outside the reported damage: the damage ranges did
+    /// not cover all of the damage. Nothing was written.
+    #[error(
+        "damage ranges did not cover the damage: {} slice(s) failed after rebuilding; nothing was written",
+        slices.len()
+    )]
+    DamageNotCovered {
+        /// The slices that failed, as (file, slice index within the file).
+        slices: Vec<(crate::types::FileId, u32)>,
+    },
+
     // --- Cancellation ---
     #[error("operation cancelled")]
     Cancelled,

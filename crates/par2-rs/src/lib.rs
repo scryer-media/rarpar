@@ -70,6 +70,18 @@
 //! either, [`Par2RepairSessionOptions::from_set`] takes the parsed set
 //! directly. Repair *output* is always real files either way.
 //!
+//! # Repairing known damage ranges
+//!
+//! When the caller knows which bytes are damaged, not only which slices,
+//! [`column_repair`] rebuilds just those bytes. Each 16-bit column of a slice
+//! needs only as many recovery blocks as there are slices damaged at that
+//! column, so scattered damage can be repaired with fewer recovery blocks than
+//! damaged slices. [`column_repair_need`] says how many from the set's layout
+//! alone; [`plan_column_repair`] and [`execute_column_repair`] take the same
+//! [`FileAccess`] and [`RepairOptions`] as ordinary repair. Damage ranges may
+//! over-report but must not under-report; every rebuilt slice is checked
+//! against the set before anything is written.
+//!
 //! # Damaged PAR2 files
 //!
 //! A malformed or truncated packet does not fail the set. The scanner skips
@@ -145,6 +157,7 @@ compile_error!(
 #[cfg(feature = "blake3")]
 mod blake3_extension;
 pub mod checksum;
+pub mod column_repair;
 mod cpu_repair_controller;
 pub mod create;
 pub mod disk;
@@ -183,6 +196,10 @@ pub use blake3_extension::{
     VerifiedRecovery, VerifiedRecoveryAccess,
 };
 pub use checksum::{FileHashState, SliceChecksumState};
+pub use column_repair::{
+    ColumnRepairNeed, ColumnRepairOutcome, ColumnRepairPlan, DamageMap, column_repair_need,
+    execute_column_repair, plan_column_repair,
+};
 pub use create::{
     BlockSizing, CreationBackend, CreationSource, ForwardKernel, PacketKind, Par2CreateOutcome,
     Par2CreatePlan, Par2Creator, Par2CreatorOptions, Par2MemoryPlan, Par2PacketSink,

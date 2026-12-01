@@ -226,6 +226,58 @@ paths. `select_repair_rows`, `prepare_repair`, `visit_verified_rows` and
 - Finds slices shifted inside a file by inserted or deleted bytes, and moves
   them back instead of rebuilding them.
 - Skips malformed or truncated packets instead of failing the whole set.
+- Repairs known damage ranges with fewer recovery blocks than damaged
+  slices (column repair, below).
+
+## Column repair
+
+PAR2's Reed-Solomon code works on each 16-bit word position of a slice on
+its own. When the caller knows which byte ranges are damaged, for example
+which articles of a download failed, each word position needs only as many
+recovery blocks as there are slices damaged at that position. Scattered
+damage across many slices can then be repaired with the most damaged slices
+at any one position, not the number of damaged slices.
+
+```rust,no_run
+use par2_rs::{DamageMap, DiskFileAccess, FileId, Par2FileSet, RepairOptions};
+use par2_rs::{column_repair_need, execute_column_repair, plan_column_repair};
+
+fn repair_known_damage(set: &Par2FileSet, file: FileId) -> Result<(), Box<dyn std::error::Error>> {
+    let mut damage = DamageMap::new();
+    damage.add_range(file, 1_000_000..1_716_800); // bytes known to be bad
+    damage.add_slice(file, 40); // a slice that failed its checksum
+    let need = column_repair_need(set, &damage)?; // layout only, no recovery data
+    println!("{} recovery blocks needed", need.recovery_blocks);
+
+    let limit = Some(1 << 30);
+    let plan = plan_column_repair(set, &damage, limit)?;
+    let mut files = DiskFileAccess::new("/downloads/release".into(), set);
+    let options = RepairOptions { memory_limit: limit, ..Default::default() };
+    execute_column_repair(&plan, set, &mut files, &options)?;
+    Ok(())
+}
+```
+
+- Damage is given as byte ranges, whole slices whose damage is not
+  located, and missing files. Ranges are rounded out to whole 16-bit words
+  and clipped to the file's length.
+- Ranges may over-report damage but must not under-report it. Over-reported
+  bytes are rebuilt and written back unchanged. Every rebuilt slice is
+  checked against the set's MD5 and CRC32 before any byte is written; if
+  unreported damage makes one fail, the repair returns
+  `Par2Error::DamageNotCovered` and writes nothing.
+- Each source slice is read once as an input. The damaged ranges are written once
+  each, in pieces of at most 16 MiB. The work runs on the current rayon pool.
+- Every rebuilt byte is held until it is checked, so the memory limit must
+  cover `ColumnRepairNeed::rebuilt_bytes` plus a working area of a few
+  slices; a smaller limit is refused at planning. Damaged slices are kept
+  from their first read for the check when they fit the limit, and read
+  again when they do not.
+
+Column repair does not lift PAR2's limit of 32,768 source slices, and it
+helps only when the damage locations are known: a slice with unlocated
+damage costs a recovery block at every position, as in ordinary repair.
+It works on any existing set, and ordinary repair is unchanged by it.
 
 ## Creation memory
 
