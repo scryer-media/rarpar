@@ -659,6 +659,8 @@ mod tests {
             3
         } else if std::is_x86_feature_detected!("bmi1") {
             2
+        } else if !std::is_x86_feature_detected!("avx") {
+            4
         } else {
             1
         };
@@ -687,6 +689,7 @@ mod tests {
         let selected = match backend {
             3 => "x86-avx512vl",
             2 => "x86-bmi1",
+            4 => "x86-sse2",
             _ => "x86-baseline",
         };
         eprintln!(
@@ -913,7 +916,7 @@ mod tests {
     }
 
     #[cfg(par2_md5_asm)]
-    fn assert_assembly_executions(before: [usize; 4], baseline: bool) {
+    fn assert_assembly_executions(before: [usize; 5], baseline: bool) {
         let after = crate::md5_pair_asm::executions();
         #[cfg(target_arch = "aarch64")]
         assert!(after[0] > before[0], "AArch64 assembly must execute");
@@ -921,6 +924,7 @@ mod tests {
         {
             if baseline {
                 assert!(after[1] > before[1], "baseline x86 assembly must execute");
+                assert!(after[4] > before[4], "SSE2 x86 assembly must execute");
             }
             if std::is_x86_feature_detected!("bmi1") {
                 assert!(

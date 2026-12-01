@@ -8,7 +8,9 @@
 //! How long a stripe is follows [`StripePolicy`]: by default the stripe's
 //! recovery rows and staged batch fit the host's last-level cache, and the
 //! sources are read once per stripe; the single-pass policy takes the longest
-//! stripe the memory budget allows, whole slices when they fit.
+//! stripe the memory budget allows, whole slices when they fit. The packed
+//! XOR-JIT in its SSE2 width takes whole slices under either policy when they
+//! fit, and works each input batch in chunk rounds over every recovery row.
 //!
 //! Accumulation and output finishing split each stripe between worker
 //! threads: into contiguous bands of recovery rows, or, under the single-pass
@@ -139,8 +141,9 @@ fn transfer_group_lanes() -> usize {
 const MAX_FOLDED_GROUPS: usize = DEFAULT_INPUT_GROUPING / gf_simd::FOLDED_GROUP;
 
 /// Worker bands used by forward accumulation. `RARPAR_PAR2_CREATE_THREADS=N`
-/// pins the band count (1 = the sequential pre-banding behavior) so the two
-/// shapes can be A/B'd without a rebuild (same escape-hatch pattern as
+/// pins the band count (1 = the sequential pre-banding behavior, except that
+/// the SSE2 packed XOR-JIT keeps a producer thread beside its one band) so the
+/// two shapes can be A/B'd without a rebuild (same escape-hatch pattern as
 /// `RARPAR_GF16_FOLDED_AVX512`); unset or `0` follows the host CPU count.
 ///
 /// The resolved value is process-stable by construction: it must not read
@@ -354,6 +357,11 @@ pub enum StripePolicy {
     /// the least processor time and memory. The sources are read once in file
     /// order to hash them and once more in pieces: each stripe reads its part
     /// of every slice, so a set is read with many short positioned reads.
+    ///
+    /// Where the packed XOR-JIT runs in its SSE2 width (x86-64 without AVX2),
+    /// this policy takes whole slices whenever every recovery row fits the
+    /// memory budget, reading the sources once as [`Self::SinglePass`] does,
+    /// and cache-sized stripes otherwise.
     #[default]
     CacheSized,
     /// Encode as much of every slice at a time as the memory budget allows,
@@ -597,7 +605,7 @@ impl ForwardEncoder {
             if capabilities.folded {
                 kernels.push(ForwardKernel::Folded);
             }
-            if capabilities.avx2_jit {
+            if capabilities.avx2_jit || capabilities.sse2_jit {
                 kernels.push(ForwardKernel::XorJitAvx2);
             }
             kernels
@@ -801,15 +809,20 @@ impl ForwardEncoder {
         // (342 of each per stripe on the 4096-source create shape).
         //
         // `banded` is false exactly when banding is off (single-threaded wasm
-        // and the `RARPAR_PAR2_CREATE_THREADS=1` escape hatch); the sequential
-        // arm performs the identical operation order on one thread, so the
-        // produced bytes cannot differ between the arms.
+        // and the `RARPAR_PAR2_CREATE_THREADS=1` escape hatch, except under
+        // the SSE2 packed XOR-JIT, which keeps one band and a producer); the
+        // sequential arm performs the identical operation order on one
+        // thread, so the produced bytes cannot differ between the arms.
         let batch_starts: Vec<usize> = (0..provider.source_count())
             .step_by(contract.input_grouping)
             .collect();
         // A stripe divided by byte range is worked in parallel whatever the
-        // row count, so a single recovery row is banded there too.
-        let banded = band_size < self.recovery_exponents.len() || buffers.columns.is_some();
+        // row count, so a single recovery row is banded there too. The SSE2
+        // packed XOR-JIT keeps its producer thread even with one band (see
+        // [`producer_hashes_beside_bands`]).
+        let banded = band_size < self.recovery_exponents.len()
+            || buffers.columns.is_some()
+            || producer_hashes_beside_bands(kernel);
 
         let mut stripe_offset = 0usize;
         let mut stripe_index = 0usize;
@@ -1277,7 +1290,17 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
     // published slots, and each slice's CRC and paired MD5 with it. The
     // producer feeds the observer (the BLAKE3 index digests) and hashes the
     // slice MD5s the paired kernel cannot take.
-    let (file_hashes, slice_hashes) = observer.map(FusedSourceHasher::split).unzip();
+    // Under the SSE2 packed XOR-JIT the producer hashes every batch itself,
+    // right after publishing it, so the bands only accumulate.
+    let producer_hashes = producer_hashes_beside_bands(kernel);
+    let (file_hashes, slice_hashes) = if producer_hashes {
+        (
+            None,
+            observer.map(|observer| observer as &mut dyn ForwardSourceObserver),
+        )
+    } else {
+        observer.map(FusedSourceHasher::split).unzip()
+    };
     let observer = file_hashes.map(std::sync::Mutex::new);
     let observer = observer.as_ref();
     let mut band_results: Vec<Result<()>> = Vec::with_capacity(band_count);
@@ -1327,6 +1350,7 @@ fn encode_stripe_banded<P: ForwardSourceProvider + ?Sized>(
             geometry,
             source_count,
             slice_hashes,
+            producer_hashes,
             feed,
         );
         if produced.is_err() {
@@ -1371,6 +1395,7 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
     geometry: StripeGeometry,
     source_count: usize,
     mut slice_hashes: Option<&mut dyn ForwardSourceObserver>,
+    hash_after_publish: bool,
     feed: &StripeFeed,
 ) -> Result<()> {
     let slot_stride = transfer_slot_stride(geometry.aligned_len)?;
@@ -1399,7 +1424,7 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
             &mut slot.slice_lens,
         )?;
         let live_inputs = live_batch_inputs(source_count, source_start, contract);
-        if let Some(observer) = slice_hashes.as_deref_mut() {
+        if !hash_after_publish && let Some(observer) = slice_hashes.as_deref_mut() {
             observe_batch(
                 observer,
                 slot.buffer.as_bytes(),
@@ -1418,6 +1443,22 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
                 live_inputs,
             },
         );
+        // The band reads the published area while this thread hashes its raw
+        // bytes; neither writes it, and only this thread refills it, after the
+        // hash returns.
+        if hash_after_publish && let Some(observer) = slice_hashes.as_deref_mut() {
+            let slot = &transfers[area];
+            observe_batch(
+                observer,
+                slot.buffer.as_bytes(),
+                source_start,
+                live_inputs,
+                slot.slot_stride,
+                &slot.slice_lens,
+            )?;
+            #[cfg(test)]
+            producer_hash_probe::record();
+        }
     }
     Ok(())
 }
@@ -1576,10 +1617,12 @@ fn resolve_kernel_with_capabilities(
         }
         #[cfg(target_arch = "x86_64")]
         ForwardKernel::XorJitAvx2 => {
-            if capabilities.avx2_jit {
+            // The packed family runs in its SSE2 width where AVX2 is absent
+            // ([`packed_jit_width`]); an explicit request takes it there too.
+            if capabilities.avx2_jit || capabilities.sse2_jit {
                 return Ok(ResolvedKernel::XorJitAvx2);
             }
-            Err(unavailable_kernel("packed AVX2 XOR-JIT"))
+            Err(unavailable_kernel("packed XOR-JIT"))
         }
         ForwardKernel::Auto => {
             // The oracle's ladder, arm for arm (`default_method`,
@@ -1600,8 +1643,16 @@ fn resolve_kernel_with_capabilities(
             // AVX2 codebook behind the same gate, where it is measured to
             // win. The AVX-512 JIT is gone entirely (c5-measured; git
             // history preserves it).
+            //
+            // Below the AVX2 line the oracle takes its SSE2 XOR-JIT for long
+            // regions on every CPU it does not consider emulated, ahead of
+            // SSSE3 shuffle; the packed family runs in its SSE2 width there
+            // ([`packed_jit_width`]), so it leads the ladder on those hosts.
             #[cfg(target_arch = "x86_64")]
             {
+                if capabilities.sse2_jit {
+                    return Ok(ResolvedKernel::XorJitAvx2);
+                }
                 if capabilities.folded {
                     return Ok(ResolvedKernel::Folded);
                 }
@@ -1623,6 +1674,81 @@ struct KernelCapabilities {
     /// Packed AVX2 XOR-JIT usable: fast-JIT CPU, no GFNI, strict W^X, not
     /// binary-translated (`JitWidth::detect`).
     avx2_jit: bool,
+    /// Packed SSE2 XOR-JIT usable: no AVX2, no GFNI, strict W^X, not
+    /// binary-translated (`JitWidth::detect_sse2`).
+    sse2_jit: bool,
+}
+
+/// Width of the packed XOR-JIT family on this host: SSE2 where AVX2 is
+/// absent and the SSE2 tier is usable, AVX2 otherwise.
+#[cfg(target_arch = "x86_64")]
+fn packed_jit_width() -> reedsolomon_rs::xor_jit::JitWidth {
+    static WIDTH: std::sync::OnceLock<reedsolomon_rs::xor_jit::JitWidth> =
+        std::sync::OnceLock::new();
+    *WIDTH.get_or_init(|| {
+        reedsolomon_rs::xor_jit::JitWidth::detect_sse2()
+            .unwrap_or(reedsolomon_rs::xor_jit::JitWidth::Avx2)
+    })
+}
+
+/// Whether the producer thread hashes every batch itself, beside the bands,
+/// and keeps that thread even for a one-band pass: true for the packed XOR-JIT
+/// in its SSE2 width, as the reference runs its SSE2 XOR-JIT (reading and
+/// hashing on the main thread, the compute threads beside it; one compute
+/// thread at `-t1`). Every other kernel shares the hashing out among its bands
+/// and runs a one-band pass on the calling thread.
+fn producer_hashes_beside_bands(kernel: ResolvedKernel) -> bool {
+    #[cfg(test)]
+    if producer_hash_probe::forced() {
+        return true;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        kernel == ResolvedKernel::XorJitAvx2
+            && packed_jit_width() == reedsolomon_rs::xor_jit::JitWidth::Sse2
+            && reedsolomon_rs::threading::parallel_enabled()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = kernel;
+        false
+    }
+}
+
+/// Test-only switch that takes the one-band producer-hashing arm on any
+/// kernel (the SSE2 width is not reachable on hosts with AVX2), and a count of
+/// the batches that arm hashed, so a test can show it ran. Both arms produce
+/// identical bytes, so a concurrent test that sees the switch set is unaffected.
+#[cfg(test)]
+pub(crate) mod producer_hash_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static FORCED: AtomicUsize = AtomicUsize::new(0);
+    static HASHED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn with<T>(body: impl FnOnce() -> T) -> T {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FORCED.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        FORCED.fetch_add(1, Ordering::SeqCst);
+        let _restore = Restore;
+        body()
+    }
+
+    pub(super) fn forced() -> bool {
+        FORCED.load(Ordering::SeqCst) > 0
+    }
+
+    pub(super) fn record() {
+        HASHED.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn hashed() -> usize {
+        HASHED.load(Ordering::SeqCst)
+    }
 }
 
 fn runtime_kernel_capabilities() -> KernelCapabilities {
@@ -1632,6 +1758,7 @@ fn runtime_kernel_capabilities() -> KernelCapabilities {
             folded: gf_simd::altmap_supported(),
             folded_wide: gf_simd::folded_wide_shuffle_available(),
             avx2_jit: reedsolomon_rs::xor_jit::JitWidth::detect().is_some(),
+            sse2_jit: reedsolomon_rs::xor_jit::JitWidth::detect_sse2().is_some(),
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -1639,6 +1766,7 @@ fn runtime_kernel_capabilities() -> KernelCapabilities {
         folded: false,
         folded_wide: false,
         avx2_jit: false,
+        sse2_jit: false,
     }
 }
 
@@ -1870,6 +1998,85 @@ fn stripe_tiles(aligned_len: usize, tile_bytes: usize) -> impl Iterator<Item = (
         .map(move |start| (start, tile.min(aligned_len - start)))
 }
 
+/// Length of one chunk round of a round-major packed stripe (see
+/// [`KernelContract::packed_rounds`]), a whole number of `block`s: the
+/// reference's chunk length for its SSE2 XOR-JIT (`calcChunkSize` in
+/// `controller_cpu.cpp`). The stripe is cut into rounds of about
+/// [`SSE2_JIT_MIN_CHUNK_BYTES`]; with more than one worker the round count is
+/// a multiple of the worker count, so the workers take equal runs of rounds.
+/// The reference sizes against its slice plus one checksum block; this
+/// encoder stages no checksum block, so the rounds cover the stripe alone.
+fn packed_round_len(aligned_len: usize, block: usize, workers: usize) -> usize {
+    let ideal = SSE2_JIT_MIN_CHUNK_BYTES;
+    let workers = workers.max(1);
+    let round_div = |value: usize, by: usize| (value + by / 2) / by;
+    let worker_share = aligned_len.div_ceil(workers);
+    let rounds = if worker_share <= ideal / 2 {
+        round_div(aligned_len, ideal).max(1)
+    } else {
+        round_div(worker_share, ideal)
+            .max(1)
+            .saturating_mul(workers)
+    };
+    aligned_len
+        .div_ceil(rounds)
+        .div_ceil(block.max(1))
+        .saturating_mul(block.max(1))
+        .max(block.max(1))
+}
+
+/// Chunk rounds of a round-major packed stripe that fall inside `window`:
+/// `(start, len)` in stripe bytes. Round `start / round_len` of a staged
+/// batch holds its regions back to back from `start * lanes`, each `len`
+/// bytes long, which is the `PackedRun` region layout for that round.
+fn packed_round_spans(
+    window: ByteWindow,
+    aligned_len: usize,
+    round_len: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    let end = window.start + window.len;
+    (window.start..end)
+        .step_by(round_len.max(1))
+        .map(move |start| (start, round_len.min(aligned_len - start)))
+}
+
+/// Where the reference's CPU worker starts fetching the next round's inputs:
+/// `(inputs fetched per call, in eighths of a region; first output row that
+/// fetches them)`, from `compute_worker` in `controller_cpu.cpp` with the
+/// SSE2 XOR-JIT's method facts (one input per ideal multiple, prefetch
+/// downscale 1). Each packed call spends its first two regions fetching the
+/// next output and the rest fetching inputs, so the last rows of a round
+/// fetch the next round's batch.
+fn packed_input_prefetch(live_inputs: usize, rows: usize) -> (usize, usize) {
+    const MAX_PF_FACTOR: u32 = 3;
+    const PF_FACTOR: u32 = 1;
+    let mut per_call = live_inputs;
+    let mut first_row = rows.saturating_sub(1);
+    if per_call > (1 << PF_FACTOR) {
+        per_call = (per_call - (1 << PF_FACTOR)) << (MAX_PF_FACTOR - PF_FACTOR);
+        let passes = (live_inputs << MAX_PF_FACTOR).div_ceil(per_call);
+        first_row = rows.saturating_sub(passes);
+    }
+    (per_call, first_row)
+}
+
+/// Test-only count of chunk rounds the round-major packed arm ran, so a test
+/// can show the arm executed on a host that selects it.
+#[cfg(test)]
+pub(crate) mod packed_round_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn record() {
+        ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn rounds() -> usize {
+        ROUNDS.load(Ordering::SeqCst)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct KernelContract {
     stride: usize,
@@ -1882,6 +2089,11 @@ struct KernelContract {
     /// `1` is the lane-major layout. See [`StagingLayout`] and
     /// [`configured_interleave_lanes`].
     interleave_lanes: usize,
+    /// The packed XOR-JIT in its SSE2 width: each input batch is staged
+    /// round-major and accumulated one chunk round at a time over every
+    /// output row, as the reference's CPU worker does. See
+    /// [`packed_round_len`].
+    packed_rounds: bool,
 }
 
 impl KernelContract {
@@ -1898,6 +2110,7 @@ impl KernelContract {
                 tile_bytes: family_tile_bytes(TABLE_TILE_BYTES, 2),
                 skewed_lanes: true,
                 interleave_lanes: 1,
+                packed_rounds: false,
             },
             ResolvedKernel::Simd => Self {
                 stride: simd_stride(),
@@ -1907,6 +2120,7 @@ impl KernelContract {
                 // than single lanes; one rule, either way.
                 skewed_lanes: true,
                 interleave_lanes: configured_interleave_lanes(),
+                packed_rounds: false,
             },
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::Folded => Self {
@@ -1932,14 +2146,17 @@ impl KernelContract {
                 // `split_encode_scatter`, which also splits the byte planes;
                 // the generic block interleave is not its layout.
                 interleave_lanes: 1,
+                packed_rounds: false,
             },
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::XorJitAvx2 => Self {
-                stride: reedsolomon_rs::xor_jit::JitWidth::Avx2.block_bytes(),
+                stride: packed_jit_width().block_bytes(),
                 input_grouping: DEFAULT_INPUT_GROUPING,
                 // Untiled by family contract: `PackedRun` addresses source
-                // region `r` at `src + r * len`, so a sub-range of the stripe
-                // is not expressible without re-laying-out staging.
+                // region `r` at `src + r * len`, so a sub-range of a
+                // lane-major stripe is not expressible. The SSE2 width stages
+                // round-major instead (`packed_rounds`), where each chunk
+                // round is its own `PackedRun`.
                 tile_bytes: UNTILED,
                 // The same contract fixes the lane stride at `len`; the skew
                 // for this family needs a `PackedRun` source stride first.
@@ -1947,6 +2164,7 @@ impl KernelContract {
                 // `PackedRun` addresses region `r` at `src + r * len`, which is
                 // lane-major by contract.
                 interleave_lanes: 1,
+                packed_rounds: packed_jit_width() == reedsolomon_rs::xor_jit::JitWidth::Sse2,
             },
         }
     }
@@ -2058,13 +2276,27 @@ fn factor_workspace_bytes(
 /// limit handed to them. Each band holds ONE active multi-row batch at a
 /// time (all of the band's rows for the current input batch) and recycles it
 /// before the next batch, so the reservation is one band-sized arena per
-/// band and never scales with the input-batch count.
-fn jit_workspace_bytes(kernel: ResolvedKernel, output_count: usize) -> Result<(usize, usize)> {
+/// band and never scales with the input-batch count. `columns` says whether
+/// the plan may divide its stripe by byte range (an uncapped stripe).
+fn jit_workspace_bytes(
+    kernel: ResolvedKernel,
+    output_count: usize,
+    columns: bool,
+) -> Result<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
     if matches!(kernel, ResolvedKernel::XorJitAvx2) {
-        let (band_size, band_count) = create_band_shape(output_count.max(1));
+        // A round-major stripe divided by byte range has one column per
+        // worker, each building every row (see [`ColumnPlan::for_stripe`]).
+        let (band_size, band_count) = if columns
+            && configured_create_threads() > 1
+            && KernelContract::for_kernel(kernel, LARGE_SLICE_BYTES).packed_rounds
+        {
+            (output_count.max(1), configured_create_threads())
+        } else {
+            create_band_shape(output_count.max(1))
+        };
         let estimate = reedsolomon_rs::xor_jit::packed::PackedJitBatch::memory_upper_bound(
-            reedsolomon_rs::xor_jit::JitWidth::Avx2,
+            packed_jit_width(),
             band_size.max(1),
             DEFAULT_INPUT_GROUPING,
         )
@@ -2075,7 +2307,7 @@ fn jit_workspace_bytes(kernel: ResolvedKernel, output_count: usize) -> Result<(u
             .ok_or_else(|| resource_limit("banded JIT workspace accounting overflows"))?;
         return Ok((reserved, estimate.executable_arena_bytes));
     }
-    let _ = (kernel, output_count);
+    let _ = (kernel, output_count, columns);
     Ok((0, 0))
 }
 
@@ -2130,6 +2362,33 @@ const CACHE_STRIPE_PER_WORKER_BYTES: usize = 8 * 1024 * 1024;
 /// cannot fit the cache at any useful chunk length; below this the extra read
 /// passes cost more than the cache saves.
 const CACHE_STRIPE_MIN_CHUNK_BYTES: usize = 16 * 1024;
+/// The cache-sized chunk floor for the packed XOR-JIT family in its SSE2
+/// width: the reference's chunk length for its SSE2 XOR-JIT (64 KiB). Each
+/// stripe and input batch runs one generated body per (output row, source)
+/// over the whole chunk, so the common 16 KiB floor would spend more on
+/// dispatch than the stripe saves. The AVX2 width keeps the common floor.
+const SSE2_JIT_MIN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// The chunk floor a cache-sized stripe stops shrinking at: the SSE2 packed
+/// XOR-JIT floor for a plan that reserves a JIT workspace in that width, the
+/// common floor for every other plan.
+fn capped_chunk_floor_bytes(jit_workspace_bytes: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if jit_workspace_bytes > 0 {
+        return jit_width_chunk_floor_bytes(packed_jit_width());
+    }
+    let _ = jit_workspace_bytes;
+    CACHE_STRIPE_MIN_CHUNK_BYTES
+}
+
+/// The cache-sized chunk floor for the packed XOR-JIT family in `width`.
+#[cfg(target_arch = "x86_64")]
+fn jit_width_chunk_floor_bytes(width: reedsolomon_rs::xor_jit::JitWidth) -> usize {
+    match width {
+        reedsolomon_rs::xor_jit::JitWidth::Sse2 => SSE2_JIT_MIN_CHUNK_BYTES,
+        reedsolomon_rs::xor_jit::JitWidth::Avx2 => CACHE_STRIPE_MIN_CHUNK_BYTES,
+    }
+}
 
 /// The working set [`StripePolicy::CacheSized`] aims for: two thirds of the
 /// host's last-level cache, and at most [`CACHE_STRIPE_PER_WORKER_BYTES`] per
@@ -2210,6 +2469,25 @@ impl ColumnPlan {
     /// worker walks are exactly the tiles the undivided loop walks.
     fn for_stripe(contract: KernelContract, aligned_len: usize) -> Option<Self> {
         let workers = configured_create_threads();
+        if contract.packed_rounds {
+            // The reference hands each worker an equal run of whole chunk
+            // rounds, every output row of them (`run_kernel` in
+            // `controller_cpu.cpp`); a column here is that run.
+            if workers <= 1 {
+                return None;
+            }
+            let round = packed_round_len(aligned_len, contract.stride, workers);
+            let len = aligned_len
+                .div_ceil(round)
+                .div_ceil(workers)
+                .checked_mul(round)?;
+            let count = aligned_len.div_ceil(len.max(1));
+            return (count > 1).then(|| Self {
+                len,
+                stride: len + stripe_skew_bytes(len),
+                count,
+            });
+        }
         let tile = contract.tile_bytes;
         if workers <= 1
             || tile == UNTILED
@@ -2260,6 +2538,8 @@ struct BufferPlan {
     // consume it.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     jit_build_limit_bytes: usize,
+    /// The JIT workspace reservation this plan was admitted with.
+    jit_workspace_bytes: usize,
 }
 
 impl BufferPlan {
@@ -2324,7 +2604,8 @@ impl BufferPlan {
         };
         let capped = chosen_stripe_limit < stripe_memory_limit;
         let chunk_floor = if capped {
-            round_up(CACHE_STRIPE_MIN_CHUNK_BYTES, contract.stride)?
+            let floor = capped_chunk_floor_bytes(jit_workspace_bytes);
+            round_up(floor, contract.stride)?
         } else {
             2
         };
@@ -2422,6 +2703,7 @@ impl BufferPlan {
                     data_bytes,
                     memory_bytes: reserved_bytes + data_bytes,
                     jit_build_limit_bytes,
+                    jit_workspace_bytes,
                 });
             }
             if chunk_len <= 2 {
@@ -2538,13 +2820,14 @@ fn select_kernel_with_stripe_cap(
     };
     let mut last_error = None;
     for kernel in candidates {
-        let plan = |shape_len| -> Result<BufferPlan> {
+        let plan = |shape_len, stripe_cap: Option<usize>| -> Result<BufferPlan> {
             let contract = KernelContract::for_kernel(kernel, shape_len);
             let factor_bytes = factor_workspace_bytes(kernel, source_count, shape_len)?;
             // One active multi-row batch per band, recycled between input
             // batches: admission reserves one band-sized arena per band, and
             // the build limit is the largest band's arena bound.
-            let (jit_bytes, jit_arena_bytes) = jit_workspace_bytes(kernel, output_count)?;
+            let (jit_bytes, jit_arena_bytes) =
+                jit_workspace_bytes(kernel, output_count, stripe_cap.is_none())?;
             BufferPlan::new_shaped(
                 slice_size,
                 shape_len,
@@ -2560,13 +2843,30 @@ fn select_kernel_with_stripe_cap(
         // The narrow large-slice shape is planned first; when the stripe it
         // admits is shorter than a large slice, the stripe is replanned with
         // the family grouping and ring depth, which can only shorten it.
-        let planned = plan(slice_size).map(|narrow| {
-            if slice_size < LARGE_SLICE_BYTES || narrow.chunk_len >= LARGE_SLICE_BYTES {
-                narrow
-            } else {
-                plan(narrow.chunk_len).unwrap_or(narrow)
+        let shaped = |stripe_cap: Option<usize>| {
+            plan(slice_size, stripe_cap).map(|narrow| {
+                if slice_size < LARGE_SLICE_BYTES || narrow.chunk_len >= LARGE_SLICE_BYTES {
+                    narrow
+                } else {
+                    plan(narrow.chunk_len, stripe_cap).unwrap_or(narrow)
+                }
+            })
+        };
+        // The round-major packed family holds whole slices when the budget
+        // admits every output row at full size, as the reference does: each
+        // source byte is then read once, in file order, and hashed on the way.
+        // Otherwise it takes the stripe the caller's policy gives.
+        let planned = if stripe_cap.is_some()
+            && configured_stripe_override().is_none()
+            && KernelContract::for_kernel(kernel, slice_size).packed_rounds
+        {
+            match shaped(None) {
+                Ok(whole) if whole.chunk_len == slice_size => Ok(whole),
+                _ => shaped(stripe_cap),
             }
-        });
+        } else {
+            shaped(stripe_cap)
+        };
         match planned {
             Ok(buffers) => return Ok((kernel, buffers)),
             Err(error) => last_error = Some(error),
@@ -2582,7 +2882,9 @@ fn auto_kernel_candidates(capabilities: KernelCapabilities) -> Vec<ResolvedKerne
     kernels.push(preferred);
     #[cfg(target_arch = "x86_64")]
     {
-        if capabilities.avx2_jit && preferred != ResolvedKernel::XorJitAvx2 {
+        if (capabilities.avx2_jit || capabilities.sse2_jit)
+            && preferred != ResolvedKernel::XorJitAvx2
+        {
             kernels.push(ResolvedKernel::XorJitAvx2);
         }
         if capabilities.folded && preferred != ResolvedKernel::Folded {
@@ -2779,7 +3081,7 @@ pub(crate) fn estimate_forward_memory(
         stripe,
     )?;
     let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count, buffers.shape_len)?;
-    let (jit_workspace_bytes, _) = jit_workspace_bytes(kernel, output_count)?;
+    let jit_workspace_bytes = buffers.jit_workspace_bytes;
     let transform_peak = admit_transform(
         slice_size,
         source_count,
@@ -2899,9 +3201,7 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
                     .is_multiple_of(gf_simd::FOLDED_GROUP)
         }
         #[cfg(target_arch = "x86_64")]
-        ResolvedKernel::XorJitAvx2 => {
-            aligned_len.is_multiple_of(reedsolomon_rs::xor_jit::JitWidth::Avx2.block_bytes())
-        }
+        ResolvedKernel::XorJitAvx2 => aligned_len.is_multiple_of(packed_jit_width().block_bytes()),
     };
     if !covered {
         staging_bytes.fill(0);
@@ -2967,7 +3267,7 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
             }
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::XorJitAvx2 => {
-                let width = reedsolomon_rs::xor_jit::JitWidth::Avx2;
+                let width = packed_jit_width();
                 let block = width.block_bytes();
                 debug_assert_eq!(aligned_len % block, 0);
                 // `PackedRun` reads region `r` at `src + r * len`.
@@ -2975,6 +3275,30 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
                 let lane_start = lane
                     .checked_mul(lane_stride)
                     .ok_or_else(|| resource_limit("packed staging offset overflow"))?;
+                if contract.packed_rounds {
+                    // Round-major, as the reference's `prepare_packed`: round
+                    // `k` holds every lane's bytes of that round back to back
+                    // from `k * round_len * lanes`, so each round is one
+                    // `PackedRun` over contiguous regions. Same total bytes as
+                    // the lane-major layout.
+                    let round_len =
+                        packed_round_len(aligned_len, block, configured_create_threads());
+                    for (round_start, round_bytes) in
+                        packed_round_spans(ByteWindow::whole(aligned_len), aligned_len, round_len)
+                    {
+                        let region = round_start * contract.input_grouping + lane * round_bytes;
+                        for offset in (0..round_bytes).step_by(block) {
+                            let from = slot_start + round_start + offset;
+                            unsafe {
+                                width.prepare_block(
+                                    &transfer_bytes[from..from + block],
+                                    &mut staging_bytes[region + offset..region + offset + block],
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for offset in (0..aligned_len).step_by(block) {
                     unsafe {
                         width.prepare_block(
@@ -3366,11 +3690,12 @@ fn accumulate_band(
             //
             // No tile loop: `PackedRun` addresses source region `r` at
             // `src + r * len`, so the family consumes the whole stripe per
-            // call by contract.
+            // call by contract. The SSE2 width stages round-major and runs
+            // one call per chunk round instead ([`accumulate_packed_rounds`]).
             debug_assert_eq!(contract.tile_bytes, UNTILED);
             debug_assert_eq!(lane_stride, aligned_len);
             debug_assert_eq!(contract.input_grouping, DEFAULT_INPUT_GROUPING);
-            let width = reedsolomon_rs::xor_jit::JitWidth::Avx2;
+            let width = packed_jit_width();
             let row_factors = factors.row_factors(source_start, live_inputs);
             let rows: Vec<[u16; DEFAULT_INPUT_GROUPING]> = exponents
                 .iter()
@@ -3390,6 +3715,24 @@ fn accumulate_band(
             let batch = jit_workspace
                 .build(width, &row_refs, jit_code_budget.max(1))
                 .map_err(|error| jit_build_error(error.to_string()))?;
+            if contract.packed_rounds {
+                let accumulated = accumulate_packed_rounds(
+                    width,
+                    &batch,
+                    output,
+                    staging_bytes,
+                    exponents.len(),
+                    live_inputs,
+                    aligned_len,
+                    window,
+                    output_stride,
+                    contract,
+                );
+                jit_workspace
+                    .recycle(batch)
+                    .map_err(|error| jit_build_error(error.to_string()))?;
+                return accumulated;
+            }
             for output_index in 0..exponents.len() {
                 let dst_start = output_index * output_stride;
                 let code = batch
@@ -3416,6 +3759,113 @@ fn accumulate_band(
             jit_workspace
                 .recycle(batch)
                 .map_err(|error| jit_build_error(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Accumulate one input batch of a round-major packed stripe into every row of
+/// `output` over `window`, as the reference's CPU worker (`compute_worker` in
+/// `controller_cpu.cpp`) runs its SSE2 XOR-JIT: chunk round by chunk round,
+/// every output row within a round, so one round's staged regions serve all
+/// rows from cache. Prefetch follows the same worker: each call fetches the
+/// next row's destination (after the last row, the first row's destination in
+/// the next round), the last rows of a round also fetch the next round's
+/// inputs, and the last row of the last round fetches nothing.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_packed_rounds(
+    width: reedsolomon_rs::xor_jit::JitWidth,
+    batch: &reedsolomon_rs::xor_jit::packed::PackedJitBatch,
+    output: &mut [u8],
+    staging: &[u8],
+    rows: usize,
+    live_inputs: usize,
+    aligned_len: usize,
+    window: ByteWindow,
+    output_stride: usize,
+    contract: KernelContract,
+) -> Result<()> {
+    let lanes = contract.input_grouping;
+    let round_len = packed_round_len(aligned_len, contract.stride, configured_create_threads());
+    debug_assert!(window.start.is_multiple_of(round_len));
+    let staged_bytes = checked_mul(lanes, aligned_len, "packed staging range overflow")?;
+    let output_bytes = checked_mul(rows, output_stride, "packed output range overflow")?;
+    let window_end = window
+        .start
+        .checked_add(window.len)
+        .ok_or_else(|| resource_limit("packed window overflow"))?;
+    // One bounds check for the whole call: every region below lies inside
+    // `lanes * aligned_len` staged bytes and every destination inside
+    // `rows * output_stride` output bytes.
+    if staging.len() < staged_bytes
+        || output.len() < output_bytes
+        || window.len > output_stride
+        || window_end > aligned_len
+    {
+        return Err(resource_limit(
+            "packed round buffers are shorter than the batch layout",
+        ));
+    }
+    let (inputs_per_call, first_input_row) = packed_input_prefetch(live_inputs, rows);
+    let staging_base = staging.as_ptr();
+    let output_base = output.as_mut_ptr();
+    for (start, len) in packed_round_spans(window, aligned_len, round_len) {
+        #[cfg(test)]
+        packed_round_probe::record();
+        let at = start - window.start;
+        let next_round = start + len < window_end;
+        // SAFETY: `start * lanes + lanes * len <= lanes * aligned_len`, which
+        // the check above bounds by `staging.len()`.
+        let src = unsafe { staging_base.add(start * lanes) };
+        for row in 0..rows {
+            let code = batch
+                .row(row)
+                .ok_or_else(|| invalid_input("packed XOR-JIT output row missing"))?;
+            let dst_start = row * output_stride + at;
+            // Prefetch bases are hints: x86 prefetches never fault, so they
+            // are formed with wrapping arithmetic and may run past the staged
+            // batch as the reference's do.
+            let prefetch_out = if row + 1 < rows {
+                Some(
+                    output_base
+                        .wrapping_add(dst_start + output_stride)
+                        .cast_const(),
+                )
+            } else if next_round {
+                Some(output_base.wrapping_add(at + len).cast_const())
+            } else {
+                None
+            };
+            let prefetch_in = (next_round && row >= first_input_row).then(|| {
+                staging_base.wrapping_add(
+                    (start + len) * lanes
+                        + ((inputs_per_call * (row - first_input_row) * len) >> 3),
+                )
+            });
+            // SAFETY: `dst_start + len <= (rows - 1) * output_stride +
+            // window.len <= rows * output_stride <= output.len()`, and the
+            // source regions are bounded above; staging and output are
+            // separate buffers, so the ranges do not overlap. `len` is a whole
+            // number of the width's blocks because the stripe and the round
+            // length are. The JIT width is the one `batch` was built for.
+            unsafe {
+                width
+                    .try_run_packed(
+                        code,
+                        &mut reedsolomon_rs::xor_jit::packed::PackedScratch::default(),
+                        reedsolomon_rs::xor_jit::packed::PackedRun {
+                            packed_regions: lanes,
+                            live_regions: live_inputs,
+                            dst: output_base.add(dst_start),
+                            src,
+                            len,
+                            prefetch_in,
+                            prefetch_out,
+                        },
+                    )
+                    .map_err(|error| jit_build_error(error.to_string()))?;
+            }
         }
     }
     Ok(())
@@ -3507,7 +3957,7 @@ fn finish_band(
                 gf_simd::altmap_decode(dst);
             }
             ResolvedKernel::XorJitAvx2 => {
-                let width = reedsolomon_rs::xor_jit::JitWidth::Avx2;
+                let width = packed_jit_width();
                 let block = width.block_bytes();
                 for offset in (0..aligned_len).step_by(block) {
                     unsafe { width.finish_block(&mut dst[offset..offset + block]) };
@@ -4031,6 +4481,66 @@ mod tests {
         );
     }
 
+    /// A one-band pass whose producer thread hashes every batch beside the band
+    /// (the SSE2 packed XOR-JIT's thread model) writes the same recovery set as
+    /// the one-thread sequential pass, and the producer arm actually ran.
+    #[test]
+    fn producer_hashing_beside_one_band_matches_the_sequential_pass() {
+        use crate::create::{BlockSizing, Par2Creator, Par2CreatorOptions, RecoveryAmount};
+
+        let create = |directory: &std::path::Path| {
+            let mut sources = Vec::new();
+            for (index, len) in [40_000usize, 9_000, 4_096].into_iter().enumerate() {
+                let path = directory.join(format!("source{index}.bin"));
+                std::fs::write(
+                    &path,
+                    (0..len)
+                        .map(|value| {
+                            (value as u32 ^ index as u32).wrapping_mul(2_654_435_761) as u8
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+                sources.push(path);
+            }
+            let mut options = Par2CreatorOptions::new(Some(directory.to_path_buf()), sources);
+            options.output = Some(directory.join("set.par2"));
+            options.block_sizing = BlockSizing::Bytes(4_096);
+            options.recovery_amount = RecoveryAmount::Count(1);
+            let creator = Par2Creator::new(options);
+            let plan = creator.plan().unwrap();
+            creator.create(&plan).unwrap();
+            let mut files = std::fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "par2")
+                })
+                .map(|path| {
+                    (
+                        path.file_name().unwrap().to_owned(),
+                        std::fs::read(&path).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        };
+
+        let sequential = tempfile::tempdir().unwrap();
+        let sequential = create(sequential.path());
+        let before = producer_hash_probe::hashed();
+        let producer = tempfile::tempdir().unwrap();
+        let producer = producer_hash_probe::with(|| create(producer.path()));
+        assert!(
+            producer_hash_probe::hashed() > before,
+            "the producer-hashing arm did not run"
+        );
+        assert!(!sequential.is_empty());
+        assert_eq!(producer, sequential);
+    }
+
     /// The banded accumulate/finish split must be byte-identical to the
     /// sequential pass for every runtime kernel, including an uneven trailing
     /// band (seven outputs over three bands).
@@ -4359,6 +4869,7 @@ mod tests {
             folded: true,
             folded_wide: false,
             avx2_jit: false,
+            sse2_jit: false,
         };
         assert_eq!(
             auto_kernel_candidates(folded_only),
@@ -4373,6 +4884,7 @@ mod tests {
             folded: false,
             folded_wide: false,
             avx2_jit: false,
+            sse2_jit: false,
         };
         assert_eq!(
             auto_kernel_candidates(direct_simd_only),
@@ -4390,6 +4902,7 @@ mod tests {
             folded: true,
             folded_wide: false,
             avx2_jit: true,
+            sse2_jit: false,
         };
         assert_eq!(
             resolve_kernel_with_capabilities(ForwardKernel::Auto, fast_jit_avx2).unwrap(),
@@ -4414,10 +4927,38 @@ mod tests {
             folded: false,
             folded_wide: false,
             avx2_jit: true,
+            sse2_jit: false,
         };
         assert_eq!(
             resolve_kernel_with_capabilities(ForwardKernel::Auto, jit_without_folded).unwrap(),
             ResolvedKernel::XorJitAvx2
+        );
+    }
+
+    /// A host without AVX2 (SSSE3 folded shuffle available) auto-selects the
+    /// packed XOR-JIT in its SSE2 width ahead of the shuffle, as the oracle
+    /// does, and keeps the shuffle as the first admission fallback.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn create_auto_ladder_prefers_sse2_jit_without_avx2() {
+        let sse2_host = KernelCapabilities {
+            folded: true,
+            folded_wide: false,
+            avx2_jit: false,
+            sse2_jit: true,
+        };
+        assert_eq!(
+            resolve_kernel_with_capabilities(ForwardKernel::Auto, sse2_host).unwrap(),
+            ResolvedKernel::XorJitAvx2
+        );
+        assert_eq!(
+            auto_kernel_candidates(sse2_host),
+            vec![
+                ResolvedKernel::XorJitAvx2,
+                ResolvedKernel::Folded,
+                ResolvedKernel::Simd,
+                ResolvedKernel::Portable,
+            ]
         );
     }
 
@@ -4428,6 +4969,7 @@ mod tests {
             folded: true,
             folded_wide: false,
             avx2_jit: false,
+            sse2_jit: false,
         };
         let raw = resolve_kernel_with_capabilities(ForwardKernel::Auto, capabilities).unwrap();
         assert_eq!(raw, ResolvedKernel::Folded);
@@ -4722,6 +5264,121 @@ mod tests {
         }
     }
 
+    /// The reference's chunk length and input-prefetch rows for its SSE2
+    /// XOR-JIT, at the slice sizes the parity benches use.
+    #[test]
+    fn packed_rounds_follow_the_reference_chunking() {
+        assert_eq!(packed_round_len(1 << 20, 256, 1), 65_536);
+        assert_eq!(packed_round_len(1 << 20, 256, 4), 65_536);
+        assert_eq!(packed_round_len(768_000, 256, 1), 64_000);
+        assert_eq!(packed_round_len(768_000, 256, 4), 64_000);
+        assert_eq!(packed_round_len(4 << 20, 256, 4), 65_536);
+        // Short stripes are one round, never shorter than a block.
+        assert_eq!(packed_round_len(256, 256, 4), 256);
+        assert_eq!(packed_round_len(16_384, 256, 1), 16_384);
+        // Twelve inputs: 40 eighths of a region per call, last three rows.
+        assert_eq!(packed_input_prefetch(12, 102), (40, 99));
+        assert_eq!(packed_input_prefetch(4, 10), (8, 6));
+        assert_eq!(packed_input_prefetch(2, 10), (2, 9));
+        assert_eq!(packed_input_prefetch(12, 2), (40, 0));
+        let spans: Vec<_> = packed_round_spans(
+            ByteWindow {
+                start: 128_000,
+                len: 640_000,
+            },
+            768_000,
+            64_000,
+        )
+        .collect();
+        assert_eq!(spans.len(), 10);
+        assert_eq!(spans[0], (128_000, 64_000));
+        assert_eq!(spans[9], (704_000, 64_000));
+
+        let contract = KernelContract {
+            stride: 256,
+            input_grouping: DEFAULT_INPUT_GROUPING,
+            tile_bytes: UNTILED,
+            skewed_lanes: false,
+            interleave_lanes: 1,
+            packed_rounds: true,
+        };
+        for aligned_len in [256usize, 70_144, 768_000, 1 << 20, 4 << 20] {
+            let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
+                continue;
+            };
+            let round = packed_round_len(aligned_len, 256, configured_create_threads());
+            assert!(columns.len.is_multiple_of(round), "{aligned_len}");
+            assert!(columns.count > 1 && columns.count <= configured_create_threads());
+            assert!(columns.count * columns.len >= aligned_len);
+            assert!((columns.count - 1) * columns.len < aligned_len);
+        }
+    }
+
+    /// On a host whose packed XOR-JIT runs round-major (its SSE2 width), the
+    /// round-major arm writes the portable definition's bytes at whole-slice
+    /// and cache-sized stripes, with short final input batches and rounds, and
+    /// actually ran.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn packed_rounds_match_the_portable_definition() {
+        if !ForwardEncoder::available_kernels().contains(&ForwardKernel::XorJitAvx2)
+            || !KernelContract::for_kernel(ResolvedKernel::XorJitAvx2, 1 << 20).packed_rounds
+        {
+            eprintln!("skipped: this host's packed XOR-JIT is not round-major");
+            return;
+        }
+        for (slice_size, source_count) in [(70_004usize, 27usize), (300_032, 13), (1 << 20, 12)] {
+            let sources = (0..source_count)
+                .map(|source| {
+                    (0..slice_size)
+                        .map(|index| (index.wrapping_mul(29) ^ (source * 97) ^ (index >> 9)) as u8)
+                        .collect()
+                })
+                .collect::<Vec<Vec<u8>>>();
+            let refs = sources.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            for exponents in [vec![7u32], vec![0, 1, 5, 6, 40, 41, 300, 2000, 9, 11]] {
+                let encoder = ForwardEncoder::new(slice_size, exponents).unwrap();
+                let reference = encoder
+                    .encode(
+                        &refs,
+                        &ForwardEncoderOptions {
+                            kernel: ForwardKernel::Portable,
+                            ..ForwardEncoderOptions::default()
+                        },
+                    )
+                    .unwrap();
+                // The last shape's budget cannot hold whole slices, so it
+                // takes the cache-sized fallback stripes.
+                for (stripe, memory_limit) in [
+                    (StripePolicy::SinglePass, None),
+                    (StripePolicy::CacheSized, None),
+                    (StripePolicy::CacheSized, Some(40 << 20)),
+                ] {
+                    let before = packed_round_probe::rounds();
+                    let actual = encoder
+                        .encode(
+                            &refs,
+                            &ForwardEncoderOptions {
+                                kernel: ForwardKernel::XorJitAvx2,
+                                stripe,
+                                memory_limit,
+                                ..ForwardEncoderOptions::default()
+                            },
+                        )
+                        .unwrap();
+                    assert!(
+                        packed_round_probe::rounds() > before,
+                        "the round-major arm did not run"
+                    );
+                    assert_eq!(
+                        actual, reference,
+                        "slice {slice_size}, {stripe:?}, limit {memory_limit:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn column_plan_covers_the_stripe_on_the_tile_grid() {
         let contract = KernelContract {
@@ -4730,6 +5387,7 @@ mod tests {
             tile_bytes: 4096,
             skewed_lanes: true,
             interleave_lanes: 1,
+            packed_rounds: false,
         };
         for aligned_len in [64usize, 4096, 4160, 70_016, 1 << 20, (1 << 22) + 128] {
             let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
@@ -4800,6 +5458,7 @@ mod tests {
             tile_bytes: 4096,
             skewed_lanes: true,
             interleave_lanes: 1,
+            packed_rounds: false,
         };
         let plan = |rows, cap| {
             BufferPlan::new_with_reserved(1 << 20, rows, contract, usize::MAX, 0, 0, 0, cap)
@@ -4833,6 +5492,49 @@ mod tests {
         .unwrap();
         assert!(tight.chunk_len < CACHE_STRIPE_MIN_CHUNK_BYTES);
         assert!(tight.data_bytes <= floored.data_bytes / 2);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn only_the_sse2_jit_width_raises_the_capped_chunk_floor() {
+        use reedsolomon_rs::xor_jit::JitWidth;
+        assert_eq!(
+            jit_width_chunk_floor_bytes(JitWidth::Sse2),
+            SSE2_JIT_MIN_CHUNK_BYTES
+        );
+        assert_eq!(
+            jit_width_chunk_floor_bytes(JitWidth::Avx2),
+            CACHE_STRIPE_MIN_CHUNK_BYTES
+        );
+    }
+
+    #[test]
+    fn a_jit_plan_stops_at_its_width_floor() {
+        let contract = KernelContract {
+            stride: 256,
+            input_grouping: DEFAULT_INPUT_GROUPING,
+            tile_bytes: UNTILED,
+            skewed_lanes: false,
+            interleave_lanes: 1,
+            packed_rounds: false,
+        };
+        let plan = |jit_bytes| {
+            BufferPlan::new_with_reserved(
+                1 << 20,
+                103,
+                contract,
+                usize::MAX,
+                0,
+                jit_bytes,
+                0,
+                Some(2 << 20),
+            )
+            .unwrap()
+        };
+        // A 2 MiB cap cannot hold 103 rows at any useful length, so each plan
+        // stops at its own floor.
+        assert_eq!(plan(0).chunk_len, CACHE_STRIPE_MIN_CHUNK_BYTES);
+        assert_eq!(plan(1 << 20).chunk_len, capped_chunk_floor_bytes(1 << 20));
     }
 
     #[test]
@@ -4904,6 +5606,7 @@ mod tests {
                 tile_bytes: TABLE_TILE_BYTES,
                 skewed_lanes: true,
                 interleave_lanes: 1,
+                packed_rounds: false,
             },
             1,
             0,
@@ -4983,6 +5686,7 @@ mod tests {
                 tile_bytes: TABLE_TILE_BYTES,
                 skewed_lanes: true,
                 interleave_lanes: 1,
+                packed_rounds: false,
             },
             &mut [0usize; MAX_INPUT_GROUPING],
         )
@@ -5082,6 +5786,7 @@ mod tests {
             tile_bytes: TABLE_TILE_BYTES,
             skewed_lanes: true,
             interleave_lanes: 1,
+            packed_rounds: false,
         };
         let plan =
             BufferPlan::new_with_reserved(65_536, 820, contract, usize::MAX, 0, 0, 0, ROW_BANDS)
@@ -5258,6 +5963,7 @@ mod tests {
                     tile_bytes: TABLE_TILE_BYTES,
                     skewed_lanes: true,
                     interleave_lanes: 1,
+                    packed_rounds: false,
                 };
                 let stride = lane_stride(base, aligned_len);
                 let planned = grouping * stride;
@@ -5308,6 +6014,7 @@ mod tests {
                 tile_bytes: TABLE_TILE_BYTES,
                 skewed_lanes: true,
                 interleave_lanes: interleave,
+                packed_rounds: false,
             };
             let stride = lane_stride(contract, 512);
             let needed = StagingLayout::new(contract, 512, stride)

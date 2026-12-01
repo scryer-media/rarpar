@@ -219,3 +219,9 @@ The 2 KiB and 4 KiB tiles and the 18-source batch were each slower than the ship
 - **Why they lost:** the cost is the number of times each output tile is brought in from the outer caches, once per source batch. Whole outputs in one pass never fit the cache at all. Smaller tiles raise the per-call overhead without fewer refills, and batches wider than 36 stop paying once the staged sources outgrow the inner cache.
 - **Try again if:** a kernel's per-call overhead drops enough to make smaller tiles free, or repair gains a layout where outputs stay cache-resident across batches.
 
+### A standalone producer-hash thread model on the SSE2 tier
+
+- **Tried:** letting the producer thread hash beside the encode bands, as a change of its own, on the SSE2 XOR-JIT width.
+- **Measured:** Intel Atom C3538 (four cores, no AVX), 1 GiB of sources, 1 MiB slices, one and four threads, interleaved. It made no clear difference to create wall or processor time.
+- **Why it lost:** it only moved hashing that already sat in the encode feed; the gap it aimed at came from the separate hash scan and second read, which the whole-slice batch loop removes. That loop carries the producer hashing itself.
+- **Try again if:** a tier keeps the cache-sized stripes and shows producer hashing as its serial bottleneck.

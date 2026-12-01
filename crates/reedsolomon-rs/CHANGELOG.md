@@ -3,6 +3,7 @@
 ## 0.5.1
 
 - The minimum supported Rust version is 1.94.
+- Added `xor_jit::JitWidth::Sse2`, an SSE2 width of the XOR-JIT kernel for x86-64 processors without AVX2, with its block prepare and finish steps, ported from ParPar.
 
 ## 0.5.0
 

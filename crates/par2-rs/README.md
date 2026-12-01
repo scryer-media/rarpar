@@ -200,7 +200,10 @@ staged sources fit about two thirds of the processor's last-level cache, as
 the host reports it (8 MiB when it does not), and at most 8 MiB per worker
 thread. This uses the least processor time and memory. The sources are read
 once in file order to hash them, then once more in pieces: each stripe reads
-its part of every slice with a short positioned read.
+its part of every slice with a short positioned read. On x86-64 processors
+without AVX2 the default instead holds whole slices whenever every recovery
+row fits the memory budget, reads the sources once, and works each input batch
+in 64 KiB chunk rounds over every recovery row.
 
 `StripePolicy::SinglePass` (`rarpar par create --single-pass`) takes the
 longest stripe the memory budget allows, whole slices when they fit. The
@@ -301,8 +304,9 @@ par2-rs = { version = "0.14", default-features = false, features = ["crypto-rust
 Strict single-read verification interleaves the independent file and slice
 MD5 chains using ParPar's paired assembly when verification is confined
 to one worker, on x86-64 and little-endian AArch64. x86 selects the AVX-512VL
-two-chain routine or the scalar BMI1 rounds only after runtime detection; the
-baseline x86 and ARM compressors need no optional instructions. AMD families
+two-chain routine or the scalar BMI1 rounds only after runtime detection;
+CPUs with neither AVX nor BMI1 run the SSE2 two-chain routine. The baseline
+x86 and ARM compressors need no optional instructions. AMD families
 19h and 1Ah (Zen 4 and Zen 5) keep the BMI1 rounds, because their two-cycle
 vector rotate makes the AVX-512VL routine slower there.
 The 16 KiB identity hash snapshots the file chain. Slice zero padding never

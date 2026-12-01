@@ -2,8 +2,9 @@
 //!
 //! Instruction sources, pinned to the reference used for this port:
 //! <https://github.com/animetosho/par2cmdline-turbo/tree/3e60f6fcfed52bf257e79c46deae616cb6135d59/parpar/hasher>
-//! `md5x2-x86-asm.h`, `md5x2-arm-asm.h` and the AVX-512VL routine of
-//! `md5x2-sse-asm.h`; upstream licensing:
+//! `md5x2-x86-asm.h`, `md5x2-arm-asm.h` and the SSE2 and AVX-512VL routines
+//! of `md5x2-sse-asm.h`, with its `md5_constants_sse` table from
+//! `tables.cpp`; upstream licensing:
 //! <https://github.com/animetosho/ParPar#license>.
 //!
 //! The instruction streams retain the two-chain scheduling and preloads.
@@ -19,8 +20,12 @@
 //! stream, so the routine is only as fast as its rotate: AMD families 19h and
 //! 1Ah execute vector rotates with two cycles of latency, and there the BMI1
 //! routine stays selected, as in the reference (see
-//! [`vector_rotate_is_slow`]). The SSE and AVX x2 routines are not part of
-//! dispatch.
+//! [`vector_rotate_is_slow`]).
+//!
+//! x86-64 hosts with neither AVX nor BMI1 run the SSE2 routine: the same two
+//! chains in dwords 0 and 2, rotated with `pshufd` and `psrlq`, the eight
+//! message vectors held in `xmm8`-`xmm15` for rounds two to four. The AVX x2
+//! routine is not part of dispatch.
 
 use core::arch::asm;
 
@@ -40,6 +45,9 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
         // SAFETY: CPU detection establishes BMI1; slices establish the exact
         // readable bounds. Independent mutable states cannot alias inputs.
         unsafe { blocks_bmi1(left, right, x, y) };
+    } else if sse2_selected() {
+        // SAFETY: SSE2 is baseline on x86-64; same slice bounds as above.
+        unsafe { blocks_sse2(left, right, x, y) };
     } else {
         // SAFETY: baseline x86-64 instructions; same slice bounds as above.
         unsafe { blocks_x86::<false>(left, right, x, y) };
@@ -154,12 +162,26 @@ pub(crate) const K: [u32; 64] = [
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
-/// The constants as the vector routine adds them: two per 128-bit operand,
-/// each repeated for the second chain, in the dword order the routine shifts
-/// its message words out. Within a group of four steps `[p, q, r, s]` gives the
-/// constant indices of dwords 0 and 1 of the first operand, then of the second.
+/// The constants as the vector routines add them: two per 128-bit operand,
+/// each repeated for the second chain, in the dword order the routines shift
+/// their message words out. Within a group of four steps `[p, q, r, s]` gives
+/// the constant indices of dwords 0 and 1 of the first operand, then of the
+/// second. This is the first 128 entries of the reference's
+/// `md5_constants_sse`.
 #[cfg(target_arch = "x86_64")]
-static AVX512VL_CONSTANTS: [u32; 128] = {
+static AVX512VL_CONSTANTS: [u32; 128] = VECTOR_CONSTANTS;
+
+/// [`VECTOR_CONSTANTS`] on a 16-byte boundary: the SSE2 routine loads and
+/// adds them as aligned 128-bit memory operands (`movdqa`, `paddd`).
+#[cfg(target_arch = "x86_64")]
+static SSE2_CONSTANTS: Aligned16 = Aligned16(VECTOR_CONSTANTS);
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+struct Aligned16([u32; 128]);
+
+#[cfg(target_arch = "x86_64")]
+const VECTOR_CONSTANTS: [u32; 128] = {
     const ORDER: [[usize; 4]; 4] = [[0, 1, 2, 3], [3, 0, 1, 2], [1, 0, 3, 2], [0, 1, 2, 3]];
     let mut table = [0u32; 128];
     let mut group = 0;
@@ -230,6 +252,65 @@ unsafe fn blocks_avx512vl(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y
     *right = [two(a), two(b), two(c), two(d)];
 }
 
+/// Whether dispatch runs the SSE2 routine: only once the AVX-512VL and BMI1
+/// routines are out, and only on CPUs without AVX.
+#[cfg(target_arch = "x86_64")]
+fn sse2_selected() -> bool {
+    !std::is_x86_feature_detected!("avx")
+}
+
+/// # Safety
+/// Both slices must contain equally many complete blocks. Unaligned is valid;
+/// SSE2 is part of the x86-64 baseline.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+#[inline(never)]
+unsafe fn blocks_sse2(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_set_epi32, _mm_shuffle_epi32,
+    };
+    #[cfg(test)]
+    if !x.is_empty() {
+        record_execution(4);
+    }
+    // Chain one in dword 0, chain two in dword 2; the odd dwords are scratch.
+    let pair = |one: u32, two: u32| _mm_set_epi32(0, two as i32, 0, one as i32);
+    let mut a = pair(left[0], right[0]);
+    let mut b = pair(left[1], right[1]);
+    let mut c = pair(left[2], right[2]);
+    let mut d = pair(left[3], right[3]);
+    for (x, y) in x.as_chunks::<64>().0.iter().zip(y.as_chunks::<64>().0) {
+        let previous = [a, b, c, d];
+        // SAFETY: only unaligned 128-bit loads (`movdqu`) at offsets 0, 16, 32
+        // and 48 of both blocks, and aligned 128-bit reads inside the 512-byte
+        // constant table, which `Aligned16` places on a 16-byte boundary.
+        // Every vector register the template names is declared, so Rust saves
+        // the callee-saved ones on Windows x64. The template touches no
+        // stack, flags or general register, calls nothing and writes no
+        // memory.
+        unsafe {
+            asm!(
+                include_str!("md5_pair_x86_sse2.inc"),
+                inout("xmm0") a, inout("xmm1") b, inout("xmm2") c, inout("xmm3") d,
+                out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
+                k = in(reg) SSE2_CONSTANTS.0.as_ptr(),
+                options(att_syntax, nostack, readonly, preserves_flags),
+            );
+        }
+        a = _mm_add_epi32(a, previous[0]);
+        b = _mm_add_epi32(b, previous[1]);
+        c = _mm_add_epi32(c, previous[2]);
+        d = _mm_add_epi32(d, previous[3]);
+    }
+    let one = |v| _mm_cvtsi128_si32(v) as u32;
+    let two = |v: __m128i| _mm_cvtsi128_si32(_mm_shuffle_epi32::<0b10>(v)) as u32;
+    *left = [one(a), one(b), one(c), one(d)];
+    *right = [two(a), two(b), two(c), two(d)];
+}
+
 /// # Safety
 /// Both slices must contain equally many complete blocks. Unaligned is valid.
 #[cfg(target_arch = "aarch64")]
@@ -279,7 +360,7 @@ unsafe fn blocks_aarch64(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y:
 
 #[cfg(test)]
 std::thread_local! {
-    static EXECUTIONS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    static EXECUTIONS: std::cell::Cell<[usize; 5]> = const { std::cell::Cell::new([0; 5]) };
 }
 
 #[cfg(test)]
@@ -292,18 +373,20 @@ fn record_execution(backend: usize) {
 }
 
 #[cfg(test)]
-pub(crate) fn executions() -> [usize; 4] {
+pub(crate) fn executions() -> [usize; 5] {
     EXECUTIONS.with(std::cell::Cell::get)
 }
 
 /// Exercise every routine the CPU can run, whichever one dispatch selects:
-/// always the baseline, and BMI1 and AVX-512VL where the CPU has them.
+/// always the baseline and SSE2, and BMI1 and AVX-512VL where the CPU has
+/// them.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn compress_baseline(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
     assert_eq!(x.len(), y.len());
     assert_eq!(x.len() % 64, 0);
     let (mut bmi_left, mut bmi_right) = (*left, *right);
     let (mut vl_left, mut vl_right) = (*left, *right);
+    let (mut sse2_left, mut sse2_right) = (*left, *right);
     // SAFETY: checked whole-block bounds and baseline x86-64 instructions.
     unsafe { blocks_x86::<false>(left, right, x, y) };
     if std::is_x86_feature_detected!("bmi1") {
@@ -317,4 +400,7 @@ pub(crate) fn compress_baseline(left: &mut [u32; 4], right: &mut [u32; 4], x: &[
         unsafe { blocks_avx512vl(&mut vl_left, &mut vl_right, x, y) };
         assert_eq!((vl_left, vl_right), (*left, *right));
     }
+    // SAFETY: checked whole-block bounds; SSE2 is baseline on x86-64.
+    unsafe { blocks_sse2(&mut sse2_left, &mut sse2_right, x, y) };
+    assert_eq!((sse2_left, sse2_right), (*left, *right));
 }

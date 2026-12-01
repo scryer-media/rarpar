@@ -831,7 +831,9 @@ pub struct ParCreateArgs {
     /// creation encodes a cache-sized part of every slice at a time, which
     /// uses less processor time and memory but reads the sources a second
     /// time in many short positioned reads; choose this when the sources are
-    /// on storage where that is slow.
+    /// on storage where that is slow. On x86-64 processors without AVX2 the
+    /// default already reads them once when the recovery fits the memory
+    /// budget.
     #[arg(long)]
     pub single_pass: bool,
 

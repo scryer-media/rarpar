@@ -41,7 +41,7 @@ assert_eq!(gf::mul(0x89ab, gf::inv(0x89ab)), 1);
 - `matrix` and `vandermonde_solve`: building and solving PAR2's repair
   equations.
 - `xor_jit`: generated code for GF(2¹⁶) multiplication on x86-64 CPUs
-  without GFNI.
+  without GFNI, in an AVX2 width and an SSE2 width for CPUs without AVX2.
 - `rar3` and `rar5`: RAR's own recovery coders, kept separate so the PAR2
   math is untouched.
 
@@ -68,7 +68,8 @@ Apache-2.0 from version 0.4.10 onward. See [LICENSE](https://github.com/scryer-m
 Releases before 0.4.10 stay under GPL-3.0-or-later.
 
 Several GF(2^16) kernels (the SSSE3 shuffle multiply-add and its block
-prepare and finish steps) are ports of routines from
+prepare and finish steps, and the SSE2 XOR-JIT code generator with its
+block prepare and finish steps) are ports of routines from
 [ParPar](https://github.com/animetosho/ParPar) by Anime Tosho, which its
 author released as public domain or CC0. The comments beside each port name
 the routine it follows. The additive transforms in `fft` follow Lin,
