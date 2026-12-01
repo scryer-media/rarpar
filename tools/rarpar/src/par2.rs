@@ -653,11 +653,19 @@ fn run_flow(
         // The embedded check holds every source open at once; the standard
         // check does not, so it still runs under a descriptor limit the
         // embedded one exceeds.
-        Some(Err(error)) if out_of_descriptors(&error) => {
+        // An index that marks a slice damaged which the standard checksums
+        // accept does not describe these files; nothing it says is used.
+        Some(Err(error)) if out_of_descriptors(&error) || index_disagrees(&error) => {
             if !quiet {
-                safe_eprintln!(
-                    "rarpar: BLAKE3 verification ran out of file descriptors ({error}); using standard PAR2 checks"
-                );
+                if let RarparError::Par2(inner) = &error
+                    && index_disagrees(&error)
+                {
+                    safe_eprintln!("rarpar: {inner}; using standard PAR2 checks");
+                } else {
+                    safe_eprintln!(
+                        "rarpar: BLAKE3 verification ran out of file descriptors ({error}); using standard PAR2 checks"
+                    );
+                }
             }
             accelerated = None;
             blake3_pin = None;
@@ -675,10 +683,22 @@ fn run_flow(
             .map(|file| file.file_id)
             .collect();
         if expand_deferred_volumes(resolved, &mut par2_set, &complete)? {
-            accelerated = Some(par2_rs::Blake3Verifier::open_unpinned(
-                &resolved.par2_paths,
-                &par2_set,
-            )?);
+            match par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, &par2_set) {
+                Ok(verifier) => accelerated = Some(verifier),
+                Err(error @ par2_rs::Par2Error::Io(_)) => return Err(error.into()),
+                Err(error) => {
+                    // As at the first open: the set the deferred volumes
+                    // completed is checked again without the index.
+                    if !quiet {
+                        safe_eprintln!(
+                            "rarpar: BLAKE3 index unavailable ({error}); using standard PAR2 checks"
+                        );
+                    }
+                    accelerated = None;
+                    blake3_pin = None;
+                    (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
+                }
+            }
         }
     }
     // Before recovery rows are chosen, so they are chosen for what is still
@@ -2034,6 +2054,15 @@ fn embedded_verifier(
             Ok(None)
         }
     }
+}
+
+/// Whether `error` is the BLAKE3 index marking a slice damaged that the
+/// standard checksums accept.
+fn index_disagrees(error: &RarparError) -> bool {
+    matches!(
+        error,
+        RarparError::Par2(par2_rs::Par2Error::Blake3IndexDisagreement { .. })
+    )
 }
 
 /// Whether `error` is the process or the system running out of file

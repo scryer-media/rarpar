@@ -8,7 +8,7 @@ and no `par2` program needed.
 
 ```toml
 [dependencies]
-par2-rs = "0.14"
+par2-rs = "0.15"
 ```
 
 Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `VerifyOptions::fast_verify` to false for whole-file MD5 verification.
@@ -51,7 +51,12 @@ as an NZB, can carry it there, for example as
 it to `Blake3Verifier::open` or `Blake3IndexBuilder::pinned`.
 BLAKE3 verifies source slices and identifies damage. A missing, symlinked or
 non-regular source is reported missing; a source longer than described is
-verified over its described length and reported damaged. `scan_placement` and
+verified over its described length and reported damaged. A whole slice that
+fails its BLAKE3 digest is checked against the set's IFSC MD5 and CRC32; when
+those accept it, verification returns `Par2Error::Blake3IndexDisagreement`
+instead of a verdict, and the caller verifies without the index. Checking
+stops once four failed slices fail the standard checksums too, so a heavily
+damaged set pays for at most four standard slice hashes. `scan_placement` and
 `verify_placement` find renamed sources by their BLAKE3 digests. Before
 reconstruction, `select_repair_rows` verifies only the rows a repair needs and
 returns a `VerifiedRecovery` whose `access` wrapper reads them from the parity
@@ -321,7 +326,7 @@ default backend is fast assembly:
   the results are the same.
 
 ```toml
-par2-rs = { version = "0.14", default-features = false, features = ["crypto-rust"] }
+par2-rs = { version = "0.15", default-features = false, features = ["crypto-rust"] }
 ```
 
 Strict single-read verification interleaves the independent file and slice

@@ -1,7 +1,9 @@
 # Changelog
 
-## 0.14.1
+## 0.15.0
 
+- **Breaking:** `Par2Error` has a new variant, `Blake3IndexDisagreement { file_id, filename, slice }`. Exhaustive matches on `Par2Error` need an arm for it.
+- BLAKE3 verification (`verify_directory`, `verify_placement` and `verify`) checks a whole slice that fails its BLAKE3 digest against the set's IFSC MD5 and CRC32. When those accept it, it returns `Par2Error::Blake3IndexDisagreement` instead of reporting the slice damaged. It stops checking once four failed slices fail the standard checksums too. Slices that match their digest are not read again, and `verify` checks from the bytes it already read.
 - The minimum supported Rust version is 1.94.
 - Raise the internal reedsolomon-rs dependency floor to 0.5.1.
 - Add `Blake3IndexStream`: build the BLAKE3 index packet of a one-file set from the file's bytes as they stream by, for callers that assemble a set without `Par2Creator`. `finish` returns the packet and its `Blake3Pin`.

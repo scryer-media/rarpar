@@ -167,10 +167,15 @@ The same packet is written to the index file and to every recovery volume, so
 any one of them carries the BLAKE3 index. Verify and repair use any intact copy and
 skip damaged ones; the index file may be damaged or absent. Damaged, truncated
 or unreadable parity files and damaged source files keep the BLAKE3 path. A set
-without the extension follows the standard PAR2 path. When no usable copy
-remains, the standard packets cannot be authenticated against it, or BLAKE3
-verification runs out of file descriptors, a fallback notice is printed,
-suppressed under `--quiet` and `--json`.
+without the extension follows the standard PAR2 path. A slice that fails its
+BLAKE3 digest is checked against the standard MD5 and CRC32 too, until four
+such slices fail both. When the standard checksums accept one, the index does
+not describe the files: verify and repair drop it and use the standard checks
+for the whole run. When no usable copy remains, the standard packets cannot be
+authenticated against it, the index disagrees with the standard checksums, or
+BLAKE3 verification runs out of file descriptors, a fallback notice is printed,
+suppressed under `--quiet` and `--json`. The same holds when the volumes read
+after damage is found carry a copy of the index that cannot be used.
 `--strict` explicitly selects standard MD5 verification. Source hashing uses
 at most four workers of the Rayon pool with a 32 MiB read-buffer budget.
 

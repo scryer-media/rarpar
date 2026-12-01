@@ -25,6 +25,8 @@ documented in each crate's own changelog so those notes ship with the crate.
 - BLAKE3 repair verifies another recovery row when the rows it selected cannot rebuild the damaged slices together, instead of failing.
 - When the BLAKE3 open recovers too few recovery rows, for example behind a packet with a damaged length, verify and repair add the rows the standard scan finds, each checked against its BLAKE3 digest before use.
 - When BLAKE3 verification runs out of file descriptors, verify and repair print a notice and use the standard PAR2 checks instead of failing.
+- When the BLAKE3 index marks a slice damaged that the standard MD5 and CRC32 accept, verify and repair print one notice naming the file and slice, drop the index and its pin, and verify and repair with the standard PAR2 checks.
+- When the volumes read after damage is found carry an unusable copy of the BLAKE3 index, verify and repair print the fallback notice and use the standard PAR2 checks instead of failing.
 - `par repair` finds source slices that moved inside a damaged file, as after bytes were inserted or deleted, and moves them back into place before repairing, so only the slices that are really gone need recovery data. It reports `moved N displaced slice(s) into place`, or `would move N` under `--dry-run`.
 - On x86-64 processors with AVX-512, default PAR2 verification hashes up to 32 slices at once and uses a quarter to two thirds less processor time, depending on slice size, for up to 16 MiB more memory per thread.
 - Default PAR2 verification of sets with slices over 2 MiB hashes as many slices at once as smaller slices do, and uses up to two thirds less processor time there.

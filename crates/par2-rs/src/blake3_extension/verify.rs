@@ -59,6 +59,54 @@ pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Re
     Ok(())
 }
 
+/// Slices that failed their BLAKE3 digest and are confirmed damaged by the
+/// standard checksums before a verification stops cross-checking. An index
+/// written wrong by its creator disagrees with the standard checksums on
+/// every slice it got wrong, so the first failed slices already show it; a
+/// heavily damaged set does not pay a standard hash for every damaged slice.
+const CROSS_CHECK_CONFIRMATIONS: usize = 4;
+
+/// Checks slices that failed their BLAKE3 digest against the set's IFSC
+/// entries, until [`CROSS_CHECK_CONFIRMATIONS`] of them fail both.
+struct CrossCheck<'a> {
+    set: &'a Par2FileSet,
+    confirmed: usize,
+}
+
+impl<'a> CrossCheck<'a> {
+    fn new(set: &'a Par2FileSet) -> Self {
+        Self { set, confirmed: 0 }
+    }
+
+    fn active(&self) -> bool {
+        self.confirmed < CROSS_CHECK_CONFIRMATIONS
+    }
+
+    /// `bytes` are the whole of slice `slice` of `desc`, which failed its
+    /// BLAKE3 digest. An error when its IFSC checksums accept it.
+    fn check(&mut self, desc: &FileDescription, slice: usize, bytes: &[u8]) -> Result<()> {
+        let Some(expected) = self
+            .set
+            .file_checksums(&desc.file_id)
+            .and_then(|checksums| checksums.get(slice))
+        else {
+            return Ok(());
+        };
+        let mut state = crate::SliceChecksumState::new();
+        state.update(bytes);
+        let (crc32, md5) = state.finalize(Some(self.set.slice_size));
+        if crc32 == expected.crc32 && md5 == expected.md5 {
+            return Err(Par2Error::Blake3IndexDisagreement {
+                file_id: desc.file_id,
+                filename: desc.filename.clone(),
+                slice: slice as u32,
+            });
+        }
+        self.confirmed += 1;
+        Ok(())
+    }
+}
+
 /// Outcome of [`Blake3Verifier::verify_repaired_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepairedFileCheck {
@@ -219,7 +267,14 @@ impl Blake3Verifier {
     /// description is verified over the described length and reported
     /// damaged even when every slice matches, as standard verification does.
     /// A source that changes while it is read is reported with every slice
-    /// damaged. Read failures other than an absent file are errors. Parallel
+    /// damaged. Read failures other than an absent file are errors.
+    ///
+    /// A whole slice that fails its BLAKE3 digest is read again and checked
+    /// against the set's IFSC MD5 and CRC32. When those accept it, the index
+    /// does not describe these files and a [`Par2Error::Blake3IndexDisagreement`] is
+    /// returned instead of a verdict. Cross-checking stops once four failed
+    /// slices fail the standard checksums too; slices that match their
+    /// digest are never read again. Parallel
     /// reads and hashing use the current Rayon pool and occupy its workers
     /// during blocking file I/O.
     pub fn verify_directory(
@@ -297,6 +352,8 @@ impl Blake3Verifier {
             hashing::hash_files(&inputs, set.slice_size as usize, options.cancel.as_ref())?;
         let mut actuals = computed.iter();
         let mut files = opened.iter();
+        let mut cross_check = CrossCheck::new(set);
+        let mut reread = Vec::new();
 
         let verdict = self.verify_sources(set, options, |desc, digests| {
             let Some(opened) = files.next().expect("sources opened in PAR2 order") else {
@@ -316,6 +373,24 @@ impl Blake3Verifier {
             {
                 // The digests may mix two versions of the file.
                 valid_slices.fill(false);
+            } else if cross_check.active() && valid_slices[..present].contains(&false) {
+                // The hashing reads kept no bytes: read each failed slice
+                // again through the open handle. Only slices that failed
+                // their digest are read, and only until the sample is done.
+                for slice in 0..present {
+                    if valid_slices[slice] || !cross_check.active() {
+                        continue;
+                    }
+                    let offset = slice as u64 * set.slice_size;
+                    let len = (desc.length - offset).min(set.slice_size);
+                    if offset + len > opened.len {
+                        // A short final slice has nothing to compare.
+                        continue;
+                    }
+                    reread.resize(len as usize, 0);
+                    crate::repairer::read_exact_file_at(&opened.file, &mut reread, offset)?;
+                    cross_check.check(desc, slice, &reread)?;
+                }
             }
             let oversized = opened.before.length() > desc.length;
             Ok(file_verification_with_length(desc, valid_slices, oversized))
@@ -333,7 +408,10 @@ impl Blake3Verifier {
     /// slice damaged. A source longer than its description is verified over
     /// the described length and reported damaged, and a slice whose read ends
     /// early is reported damaged, as in [`Self::verify_directory`]. Read
-    /// errors are returned.
+    /// errors are returned. A whole slice that fails its BLAKE3 digest is
+    /// checked against the IFSC checksums from the bytes already read, with
+    /// the same [`Par2Error::Blake3IndexDisagreement`] result as
+    /// [`Self::verify_directory`].
     pub fn verify(
         &self,
         set: &Par2FileSet,
@@ -342,6 +420,7 @@ impl Blake3Verifier {
     ) -> Result<VerificationResult> {
         self.check_verification_options(set, options)?;
         let mut buffer = vec![0; self.core.metadata.slice_size as usize];
+        let mut cross_check = CrossCheck::new(set);
         self.verify_sources(set, options, |desc, digests| {
             if !access.file_exists(&desc.file_id) {
                 return Ok(file_verification(desc, vec![false; digests.len()], true));
@@ -375,11 +454,14 @@ impl Blake3Verifier {
                     }
                     consumed += read;
                 }
-                valid_slices.push(
-                    consumed == actual.len()
-                        && &super::slice_value(desc.length, set.slice_size, offset, actual)
-                            == expected,
-                );
+                let complete = consumed == actual.len();
+                let valid = complete
+                    && &super::slice_value(desc.length, set.slice_size, offset, actual) == expected;
+                if complete && !valid && cross_check.active() {
+                    // The failed slice is still in the buffer.
+                    cross_check.check(desc, index, actual)?;
+                }
+                valid_slices.push(valid);
             }
             Ok(file_verification_with_length(
                 desc,

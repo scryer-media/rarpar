@@ -2032,7 +2032,7 @@ dependencies = [
 
 [[package]]
 name = "par2-rs"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "blake3",
  "bytes",

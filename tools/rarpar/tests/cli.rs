@@ -996,6 +996,149 @@ fn blake3_open_tolerates_a_partial_trailing_header() {
     }
 }
 
+/// Make slice digest `slice` of the BLAKE3 index wrong in every parity file
+/// of `dir`, with each packet's MD5 recomputed, as an index written wrong by
+/// its creator would carry it.
+fn break_index_slice_digest(dir: &Path, slice: usize) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "par2") {
+            break_index_slice_digest_in(&path, slice);
+        }
+    }
+}
+
+/// [`break_index_slice_digest`] for one parity file.
+fn break_index_slice_digest_in(path: &Path, slice: usize) {
+    {
+        let mut bytes = std::fs::read(path).unwrap();
+        let mut from = 0;
+        while let Some(found) = bytes[from..]
+            .windows(16)
+            .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+        {
+            // The packet type sits 48 bytes into the 64-byte header; the
+            // body holds a 32-byte metadata digest, three counts, 64 bytes
+            // per file and then the slice digests.
+            let start = from + found - 48;
+            let len = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()) as usize;
+            let files =
+                u32::from_le_bytes(bytes[start + 104..start + 108].try_into().unwrap()) as usize;
+            let at = start + 64 + 44 + files * 64 + slice * 32;
+            bytes[at..at + 32].fill(0x5a);
+            let hash = par2_rs::checksum::md5(&bytes[start + 32..start + len]);
+            bytes[start + 16..start + 32].copy_from_slice(&hash);
+            from = start + len;
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+
+/// A deferred volume whose index copy differs from the one the first open
+/// accepted makes the reopen after deferred volumes fail; the flow then uses
+/// the standard checks, as when the first open fails.
+#[test]
+fn a_conflicting_index_in_a_deferred_volume_falls_back_to_standard_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let volume = experimental_blake3_volumes(dir)[0].clone();
+    break_index_slice_digest_in(&volume, 0);
+    // A name the fast pass does not match: the volume is read only once
+    // verification finds damage.
+    std::fs::rename(&volume, dir.join("obfuscated.bin")).unwrap();
+    let mut damaged = original.clone();
+    damaged[70_000] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    for args in [
+        &["par", "verify", "set.par2"][..],
+        &["par", "repair", "set.par2"],
+    ] {
+        let output = Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("BLAKE3 index unavailable")
+                && stderr.contains("using standard PAR2 checks"),
+            "{args:?}: {stderr}"
+        );
+        if args[1] == "repair" {
+            assert_success(&output, "repair after a conflicting deferred index");
+        }
+    }
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// An index that marks an intact slice damaged is dropped: verify and
+/// repair warn once and use the standard checks. A slice that fails both
+/// checks is damage and keeps the BLAKE3 path.
+#[test]
+fn an_index_that_disagrees_with_the_standard_checksums_is_dropped() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let warning = "BLAKE3 index disagrees with standard checksums";
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let mut damaged = original.clone();
+    damaged[70_000] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let verify = invoke(dir, &["par", "verify", "set.par2"]);
+    assert_stayed_on_blake3(&verify, "truly damaged slice");
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(
+        stdout.contains("damaged: data.bin (1 bad slice(s))"),
+        "{stdout}"
+    );
+
+    for slice in [0, 3] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = experimental_blake3_set(dir);
+        break_index_slice_digest(dir, slice);
+        let verify = invoke(dir, &["par", "verify", "set.par2"]);
+        assert_success(&verify, "verify with a wrong index digest");
+        let stderr = String::from_utf8_lossy(&verify.stderr);
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        assert!(stderr.contains("using standard PAR2 checks"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&verify.stdout);
+        assert!(
+            stdout.contains("summary: 2 complete, 0 damaged, 0 missing"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("blake3 pin:"), "{stdout}");
+
+        let json = invoke(dir, &["--json", "par", "verify", "set.par2"]);
+        assert_success(&json, "json verify with a wrong index digest");
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(report["blake3_pin"].is_null(), "{report}");
+
+        // Slice 1 of data.bin is neither of the slices whose digest is
+        // wrong, whichever file the index lists first.
+        let mut damaged = original.clone();
+        damaged[70_000] ^= 1;
+        std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+        let repair = invoke(dir, &["par", "repair", "set.par2"]);
+        assert_success(&repair, "repair with a wrong index digest");
+        let stderr = String::from_utf8_lossy(&repair.stderr);
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+        assert_eq!(
+            std::fs::read(dir.join("tail.bin")).unwrap(),
+            b"partial slice"
+        );
+    }
+}
+
 /// A damaged Creator length that spans intact recovery packets hides them
 /// from the BLAKE3 open, which steps over the packet by that length. The
 /// standard scan still finds them, and the BLAKE3 path uses them once their

@@ -54,6 +54,19 @@ pub enum Par2Error {
         total_slices: u32,
     },
 
+    /// The embedded BLAKE3 index marked a slice damaged that the set's
+    /// standard checksums (the IFSC MD5 and CRC32) accept, so the index does
+    /// not describe these files. Verify the set without the index instead.
+    #[error("BLAKE3 index disagrees with standard checksums: {filename} slice {slice}")]
+    Blake3IndexDisagreement {
+        /// The file whose slice the two checks disagree on.
+        file_id: crate::FileId,
+        /// The file's described name.
+        filename: String,
+        /// The slice's index within the file.
+        slice: u32,
+    },
+
     // --- Repair errors ---
     #[error(
         "insufficient recovery data: need {needed} blocks, have {available} (deficit: {deficit})"

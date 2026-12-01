@@ -1305,3 +1305,93 @@ fn stream_rows_hashed_across_the_pool_match_one_at_a_time() {
         }
     }
 }
+
+/// A ten-slice source and its set, with the verifier's digest for each slice
+/// in `wrong` replaced in memory, as an index written wrong would hold it.
+fn set_with_wrong_digests(
+    directory: &Path,
+    wrong: &[usize],
+) -> (Par2FileSet, Blake3Verifier, PathBuf, Vec<u8>) {
+    let bytes: Vec<u8> = (0..40_960u32)
+        .map(|value| value.wrapping_mul(2_654_435_761).to_le_bytes()[2])
+        .collect();
+    let source = directory.join("data.bin");
+    fs::write(&source, &bytes).unwrap();
+    let (made, _) = create_set(directory, vec![source.clone()], 4096, 4);
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let mut verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    for &slice in wrong {
+        verifier.core.index.slices[slice] = [0x5a; 32];
+    }
+    (set, verifier, source, bytes)
+}
+
+fn zero_slices(path: &Path, bytes: &[u8], slices: impl IntoIterator<Item = usize>) {
+    let mut damaged = bytes.to_vec();
+    for slice in slices {
+        damaged[slice * 4096..(slice + 1) * 4096].fill(0);
+    }
+    fs::write(path, damaged).unwrap();
+}
+
+#[test]
+fn a_wrong_index_digest_is_reported_as_a_disagreement() {
+    let directory = tempfile::tempdir().unwrap();
+    let (set, verifier, _, _) = set_with_wrong_digests(directory.path(), &[6]);
+    let options = VerifyOptions::default();
+    let disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+    for result in [
+        verifier.verify_directory(&set, directory.path(), &options),
+        verifier.verify(&set, &disk, &options),
+    ] {
+        match result {
+            Err(Par2Error::Blake3IndexDisagreement {
+                filename, slice, ..
+            }) => {
+                assert_eq!(filename, "data.bin");
+                assert_eq!(slice, 6);
+            }
+            other => panic!("expected a disagreement, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn slices_that_fail_both_checks_stay_damaged() {
+    let directory = tempfile::tempdir().unwrap();
+    let (set, verifier, source, bytes) = set_with_wrong_digests(directory.path(), &[]);
+    zero_slices(&source, &bytes, [1, 7]);
+    let options = VerifyOptions::default();
+    let disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+    for verdict in [
+        verifier
+            .verify_directory(&set, directory.path(), &options)
+            .unwrap(),
+        verifier.verify(&set, &disk, &options).unwrap(),
+    ] {
+        assert!(matches!(verdict.files[0].status, FileStatus::Damaged(2)));
+        assert!(!verdict.files[0].valid_slices[1]);
+        assert!(!verdict.files[0].valid_slices[7]);
+    }
+}
+
+#[test]
+fn cross_checking_stops_after_four_confirmed_damaged_slices() {
+    let options = VerifyOptions::default();
+    // Three truly damaged slices leave the sample open: the wrong digest of
+    // slice 8 is caught.
+    let directory = tempfile::tempdir().unwrap();
+    let (set, verifier, source, bytes) = set_with_wrong_digests(directory.path(), &[8]);
+    zero_slices(&source, &bytes, 0..3);
+    assert!(matches!(
+        verifier.verify_directory(&set, directory.path(), &options),
+        Err(Par2Error::Blake3IndexDisagreement { slice: 8, .. })
+    ));
+    // Four confirm the index and close it: slice 8 is reported as the index
+    // says.
+    zero_slices(&source, &bytes, 0..4);
+    let verdict = verifier
+        .verify_directory(&set, directory.path(), &options)
+        .unwrap();
+    assert!(matches!(verdict.files[0].status, FileStatus::Damaged(5)));
+}
