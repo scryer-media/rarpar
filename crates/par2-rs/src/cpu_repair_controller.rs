@@ -275,6 +275,9 @@ pub(crate) struct CpuMethodContract {
     pub(crate) stride: usize,
     pub(crate) alignment: usize,
     pub(crate) ideal_input_multiple: usize,
+    /// Sources the method wants in one batch, before rounding to
+    /// `ideal_input_multiple`.
+    pub(crate) preferred_input_grouping: usize,
     /// Physical source rows required per logical input group.
     pub(crate) staging_multiple: usize,
     pub(crate) ideal_chunk_size: usize,
@@ -298,7 +301,8 @@ pub(crate) struct CpuPrefetch {
 impl CpuMethodContract {
     pub(crate) fn input_grouping(self) -> usize {
         let multiple = self.ideal_input_multiple.max(1);
-        let rounded = (DEFAULT_INPUT_GROUPING + multiple / 2) / multiple * multiple;
+        let target = self.preferred_input_grouping.max(1);
+        let rounded = (target + multiple / 2) / multiple * multiple;
         rounded.max(multiple)
     }
 
@@ -883,6 +887,7 @@ mod tests {
         stride: 32,
         alignment: 64,
         ideal_input_multiple: 1,
+        preferred_input_grouping: DEFAULT_INPUT_GROUPING,
         staging_multiple: 1,
         ideal_chunk_size: 64 * 1024,
         checksum_width: 32,
@@ -956,6 +961,15 @@ mod tests {
             }
             .input_grouping(),
             16
+        );
+        assert_eq!(
+            CpuMethodContract {
+                ideal_input_multiple: 6,
+                preferred_input_grouping: 24,
+                ..METHOD
+            }
+            .input_grouping(),
+            24
         );
     }
 

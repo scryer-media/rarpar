@@ -696,6 +696,26 @@ fn grouped_input_factors(coefficients: &matrix::Matrix) -> Vec<Vec<FactorIndex>>
 const PLAIN_IDEAL_CHUNK_BYTES: usize = 32 * 1024;
 const FOLDED_IDEAL_CHUNK_BYTES: usize = 8 * 1024;
 
+/// The folded kernels' wide batch: six six-source groups over a 16 KiB tile.
+/// The kernels read and write the destination tile once per call (one call
+/// covers two groups on the 512-bit tiers, one group otherwise). When many
+/// slices are rebuilt, the tiles of all of them together are far larger than
+/// the core's own caches, so a call that starts a batch pays to bring its tile
+/// in, and more groups per batch let the later calls find it still in L1.
+/// Measured on a 512-bit GFNI core, 1536 sources to 512 missing 1 MiB slices
+/// on one thread: 62.1 Gcycles at twelve sources over 8 KiB, 53.5 at
+/// twenty-four, 51.4 at twenty-four over 16 KiB, and 49.0 at thirty-six over
+/// 16 KiB; forty-eight gave no further gain.
+const FOLDED_WIDE_INPUT_GROUPING: usize = 6 * crate::gf_simd::FOLDED_GROUP;
+const FOLDED_WIDE_CHUNK_BYTES: usize = 16 * 1024;
+/// The wide batch is taken only when the outputs' tiles together exceed this,
+/// at the wide tile. Below it every output's tile stays cache-resident across
+/// a batch, so the wide batch only stages more sources for no gain.
+const FOLDED_WIDE_MIN_TILE_SET_BYTES: usize = 1024 * 1024;
+
+/// Folded groups in one batch, bounding the compute worker's staging views.
+const MAX_FOLDED_GROUPS: usize = FOLDED_WIDE_INPUT_GROUPING / crate::gf_simd::FOLDED_GROUP;
+
 /// ParPar's aarch64 staging block: `sizeof(uint8x16x2_t)`, the `blockLen`
 /// argument every aarch64 `GF_PREPARE_PACKED_FUNCS` invocation passes
 /// (`parpar/gf16/gf16_clmul_neon.c:27`, `gf16_shuffle_neon.c`'s matching call).
@@ -1295,6 +1315,7 @@ impl CpuKernelKind {
                 stride: 2,
                 alignment: 64,
                 ideal_input_multiple: 1,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
                 ideal_chunk_size: PLAIN_IDEAL_CHUNK_BYTES,
                 checksum_width: 2,
@@ -1309,6 +1330,7 @@ impl CpuKernelKind {
                 stride: crate::gf_simd::SPLIT_BLOCK_BYTES,
                 alignment: 64,
                 ideal_input_multiple: crate::gf_simd::FOLDED_GROUP,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: crate::gf_simd::FOLDED_GROUP,
                 ideal_chunk_size: FOLDED_IDEAL_CHUNK_BYTES,
                 checksum_width: crate::gf_simd::SPLIT_BLOCK_BYTES,
@@ -1329,6 +1351,7 @@ impl CpuKernelKind {
                 stride: NEON_PACKED_BLOCK_BYTES,
                 alignment: 64,
                 ideal_input_multiple: 1,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
                 ideal_chunk_size: PLAIN_IDEAL_CHUNK_BYTES,
                 checksum_width: NEON_PACKED_CHECKSUM_BYTES,
@@ -1344,6 +1367,7 @@ impl CpuKernelKind {
                 stride: width.block_bytes(),
                 alignment: 32,
                 ideal_input_multiple: 1,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
                 ideal_chunk_size: xorjit_ideal_chunk_bytes(),
                 checksum_width: width.block_bytes() / 16,
@@ -1354,6 +1378,27 @@ impl CpuKernelKind {
                 },
                 strict_wx_available: reedsolomon_rs::xor_jit::strict_wx_available(),
             },
+        }
+    }
+
+    /// The contract a repair rebuilding `output_count` slices runs with. The
+    /// folded kernels take their wide batch and tile once the outputs' tiles
+    /// together exceed `FOLDED_WIDE_MIN_TILE_SET_BYTES`; every other kernel,
+    /// and a folded repair of fewer slices, runs `method()` unchanged.
+    fn method_for_outputs(self, output_count: usize) -> CpuMethodContract {
+        let method = self.method();
+        match self {
+            Self::Folded
+                if output_count.saturating_mul(FOLDED_WIDE_CHUNK_BYTES)
+                    > FOLDED_WIDE_MIN_TILE_SET_BYTES =>
+            {
+                CpuMethodContract {
+                    preferred_input_grouping: FOLDED_WIDE_INPUT_GROUPING,
+                    ideal_chunk_size: FOLDED_WIDE_CHUNK_BYTES,
+                    ..method
+                }
+            }
+            _ => method,
         }
     }
 }
@@ -3495,8 +3540,8 @@ fn run_cpu_worker(
                         len: staging.len(),
                     });
                 }
-                debug_assert!(groups <= 2);
-                let mut staging_views: [&[u8]; 2] = [&[]; 2];
+                debug_assert!(groups <= MAX_FOLDED_GROUPS);
+                let mut staging_views: [&[u8]; MAX_FOLDED_GROUPS] = [&[]; MAX_FOLDED_GROUPS];
                 for (group, source) in scratch.folded_stagings.iter().enumerate() {
                     staging_views[group] =
                         unsafe { std::slice::from_raw_parts(source.src, source.len) };
@@ -4918,7 +4963,10 @@ fn execute_repair_streaming_with_trace(
         std::thread::available_parallelism().map_or(pool_workers, usize::from),
     );
     // The non-JIT kernel this host would otherwise run, and the chunk the
-    // XOR-JIT tier has to match to be selected.
+    // XOR-JIT tier has to match to be selected. The comparison uses the
+    // folded family's twelve-source, 8 KiB contract the XOR-JIT selection was
+    // tuned against, never its wide batch, so that batch does not move where
+    // that tier engages.
     #[cfg(target_arch = "x86_64")]
     let baseline_method = if crate::gf_simd::altmap_supported() {
         CpuKernelKind::Folded.method()
@@ -4981,7 +5029,7 @@ fn execute_repair_streaming_with_trace(
     let cpu_kernel = jit_memo
         .as_ref()
         .map_or(cpu_kernel, |memo| CpuKernelKind::XorJit(memo.width));
-    let method = cpu_kernel.method();
+    let method = cpu_kernel.method_for_outputs(n);
     // Only a deliberately instrumented build accepts the experiment override.
     // Shipped builds retain their established preferences pending broader
     // validation. This changes compute tiles, not the I/O chunk or budget.
@@ -7963,6 +8011,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn folded_repair_widens_its_batch_only_for_a_large_tile_set() {
+        let narrow = CpuKernelKind::Folded.method_for_outputs(64);
+        assert_eq!(narrow, CpuKernelKind::Folded.method());
+        assert_eq!(narrow.input_grouping(), 12);
+        assert_eq!(narrow.ideal_chunk_size, 8192);
+        let wide = CpuKernelKind::Folded.method_for_outputs(65);
+        assert_eq!(wide.input_grouping(), 36);
+        assert_eq!(wide.ideal_chunk_size, 16384);
+        assert_eq!(wide.staging_width(), 36);
+        assert_eq!(
+            CpuKernelKind::Plain.method_for_outputs(512),
+            CpuKernelKind::Plain.method()
+        );
+    }
+
+    #[test]
     fn established_cpu_chunk_preferences_are_unchanged() {
         assert_eq!(CpuKernelKind::Plain.method().ideal_chunk_size, 32768);
         assert_eq!(CpuKernelKind::Folded.method().ideal_chunk_size, 8192);
@@ -8419,6 +8483,7 @@ pub(crate) mod tests {
             stride: 32,
             alignment: 64,
             ideal_input_multiple: 1,
+            preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
             staging_multiple: 1,
             ideal_chunk_size: XORJIT_AVX2_IDEAL_CHUNK_BYTES,
             checksum_width: 2,

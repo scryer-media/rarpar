@@ -203,3 +203,19 @@ One CPU, 256 MiB: 11.17 s wall, 0.60 s sys, 258 MB, against 10.84 s, 0.48 s, 22 
 - **Create, reference port against the NEON kernel:** `--no-blake3`, page-cached, byte-identical output that the reference verifies. One thread: 1 MiB slices 100.4G → 101.8G cycles with 1.4 times the L2 refills, 4 MiB slices 35.9G → 36.4G. Sixteen threads: equal within 0.6%. Staged sixteen sources wide, the port loses more: one thread, 1 MiB slices 82.1G → 97.4G cycles, 4 MiB slices 31.7G → 35.8G.
 - **Why they lost:** the port retires about the same number of instructions as the NEON kernel and takes 6 to 43% more cycles. Its eight-source rows are the like-for-like comparison, and there SVE `PMULLB`/`PMULLT` issue more slowly than NEON `PMULL`/`PMULL2` on this core. The word layout saves the `LD2` deinterleave and the per-source middle operand, but it needs eight products per block where NEON needs six, so it is 1 to 4% slower with all lanes live. The only wins are with eight live sources in a sixteen-lane stream, which create never stages.
 - **Try again if:** a core issues SVE2 polynomial multiplies at the NEON rate, or a core has SVE vectors wider than 128 bits, where one `PMULLB` covers more words than one `PMULL`.
+
+### One-pass repair, smaller tiles and an 18-source batch for large repairs
+
+- **Tried:** three other shapes for repairs that rebuild many slices on the x86 GFNI and shuffle kernels, beside the 36-source, 16 KiB-tile batch that shipped for repairs of more than 64 slices: holding every output whole and running one pass under a 1 GiB memory limit; 2 KiB and 4 KiB tiles; and batches of 18, 24 and 48 sources.
+- **Measured:** Sapphire Rapids, one thread, 512 missing 1 MiB slices rebuilt from 1536 sources, BLAKE3 extension on, page-cached. The 12-source, 8 KiB-tile baseline took 61.7G cycles at 160 MB peak RSS; the shipped shape takes 49.4G at the same memory.
+
+| Shape | Cycles | Peak RSS |
+|---|---|---|
+| One pass, 1 GiB limit | 72.9G | 570 MB |
+| 24 sources, 16 KiB tile | 52.0G | 160 MB |
+| 48 sources, 16 KiB tile | 50.1G | 160 MB |
+
+The 2 KiB and 4 KiB tiles and the 18-source batch were each slower than the shipped shape. Applying the 36-source batch to every repair cost 36 to 48 MB of peak RSS on a 20-slice repair for no gain in time, which is why it is limited to large repairs.
+- **Why they lost:** the cost is the number of times each output tile is brought in from the outer caches, once per source batch. Whole outputs in one pass never fit the cache at all. Smaller tiles raise the per-call overhead without fewer refills, and batches wider than 36 stop paying once the staged sources outgrow the inner cache.
+- **Try again if:** a kernel's per-call overhead drops enough to make smaller tiles free, or repair gains a layout where outputs stay cache-resident across batches.
+
