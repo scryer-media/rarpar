@@ -181,7 +181,7 @@ BLAKE3 verification runs out of file descriptors, a fallback notice is printed,
 suppressed under `--quiet` and `--json`. The same holds when the volumes read
 after damage is found carry a copy of the index that cannot be used.
 `--strict` explicitly selects standard MD5 verification. Source hashing uses
-at most four workers of the Rayon pool with a 32 MiB read-buffer budget.
+every worker of the Rayon pool within a 32 MiB read-buffer budget.
 
 The index covers CPU creation with recovery rows, flat filenames, up to 1,024
 source files, slices up to 16 MiB, and an extension up to 8 MiB. A set outside

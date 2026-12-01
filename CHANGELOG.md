@@ -21,7 +21,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - `par repair` on a set without the BLAKE3 index trims a repaired file that is longer than described. Before, it rebuilt the damaged slices, left the extra bytes in place and reported the repair as failed.
 - Scanning a PAR2 set no longer drops its recovery volumes from the page cache, so a repair that follows in the same run reads them from memory instead of from storage.
 - PAR2 repair no longer drops the set's files from the page cache when it finishes, so reading them again right after a repair does not go back to storage.
-- BLAKE3 verification hashes with at most four threads, which keeps its speed and uses less CPU on machines with many cores.
+- BLAKE3 verification hashes on every configured thread.
 - Sets without the packet pay no extra reads or opens: detection uses the packets the standard scan already validates.
 - On the BLAKE3 path, smart placement finds renamed files by BLAKE3 digest. A source longer than described is reported damaged and truncated on repair; a symlinked source is reported missing. Repair reads the verified recovery rows from the parity files in place instead of copying them to a temporary file.
 - BLAKE3 repair verifies another recovery row when the rows it selected cannot rebuild the damaged slices together, instead of failing.

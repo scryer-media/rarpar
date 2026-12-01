@@ -10,7 +10,7 @@
 - Verification of a file shorter than its description reports every slice the file ends before as damaged. A slice whose missing bytes were zeros matched its zero-padded checksum and was reported valid, and repair then failed reading it with "failed to fill whole buffer".
 - Add `Blake3IndexStream`: build the BLAKE3 index packet of a one-file set from the file's bytes as they stream by, for callers that assemble a set without `Par2Creator`. `finish` returns the packet and its `Blake3Pin`.
 - Add `Blake3Index::pin`, `Blake3Verifier::pin`, `Blake3Pin::to_hex` and `Blake3Pin::as_bytes`: the pin of the accepted index copy is available after any open, pinned or not, and renders as 64 lower-case hexadecimal digits, the form `Display` writes and `FromStr` reads.
-- BLAKE3 source hashing for verify and repair runs at most four workers.
+- BLAKE3 source hashing for verify and repair runs on every thread of the pool, within its 32 MiB read-buffer budget.
 - Creation computes each slice MD5 in the same paired pass as its file's MD5 when the slice size is a multiple of 64 bytes, replacing the separate multi-buffer slice pass.
 - Creation advances each slice's CRC-32 together with its MD5 chains in 16 KiB chunks, instead of in a separate pass over the slice.
 - Creation hashes the recovery packets of a volume two at a time on the paired MD5 kernel as their rows are written, and no longer clears the encoder's staging and transfer buffers before every input batch.

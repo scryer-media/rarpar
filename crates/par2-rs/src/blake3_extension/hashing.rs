@@ -12,10 +12,6 @@ use super::{Digest, unavailable};
 pub(super) const SPAN_BYTES: usize = 1024 * 1024;
 const BUFFER_BUDGET: usize = 32 * SPAN_BYTES;
 const MAX_WORK_ITEMS: usize = 512 * 1024;
-/// Workers reading and hashing at once. Past four, wall time is flat and
-/// the added threads only cost CPU: four already hash faster than storage
-/// delivers.
-const MAX_HASH_WORKERS: usize = 4;
 
 pub(super) struct Source<'a> {
     pub file: &'a File,
@@ -141,7 +137,6 @@ fn calculate_values(
         return Ok(Vec::new());
     };
     let worker_count = thread_limit()
-        .min(MAX_HASH_WORKERS)
         .min(tasks.len())
         .min(BUFFER_BUDGET / buffer_bytes);
     let mut values = vec![[0; 32]; tasks.iter().map(|task| task.value_count).sum()];
