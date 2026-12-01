@@ -60,6 +60,31 @@ Each entry says what was tried, where it was measured, the numbers, and what wou
 - **Outcome:** span growth is kept on its own, bounded at 16 MiB per span.
 - **Try again if:** strict verify's multi-buffer staging streams slices rather than holding whole batches.
 
+### AArch64 multi-buffer MD5 alternatives on Neoverse V2
+
+Measured on AWS Graviton4 (Neoverse V2, SVE2 at 128-bit vectors), one core, 64 KiB messages, total throughput across the batch. The shipped selection is single-stream assembly for one message, paired assembly for two, scalar chains for three and four, and two interleaved 4-lane vector sets (SVE2 `xar`/`eor3` where available) for five to eight.
+
+| Kernel | Messages | MB/s |
+|---|---|---|
+| One 4-lane NEON set | 1 | 226 |
+| Single-stream asm | 1 | 619 |
+| One 4-lane NEON set | 2 | 452 |
+| Paired asm | 2 | 1174 |
+| One 4-lane NEON set | 4 | 904 |
+| One 4-lane SVE2 set | 4 | 959 |
+| Four scalar chains | 4 | 1369 |
+| Two NEON sets | 8 | 1769 |
+| Two SVE2 sets | 8 | 1916 |
+| NEON set + 4 scalar chains | 8 | 1723 |
+| Three NEON sets | 12 | 2602 |
+| Four NEON sets | 16 | 2896 |
+
+- **One 4-lane vector set (NEON or SVE2), the previous AArch64 kernel:** a single set is one long dependency chain per lane with vector latencies; four independent scalar chains are 1.5 times faster for four messages and the paired and single-stream assembly are 2.6 to 2.7 times faster for one or two. Try again if a core has single-cycle vector add and rotate.
+- **`rev32`-based rotate by 16:** no change against `shl`/`sri`; dropped to keep one rotate form.
+- **Mixed vector and scalar lanes (one vector set beside scalar chains, 8, 12 and 16 messages):** 3 to 25% slower than the same number of messages in pure vector sets; the scalar chains contend for the same issue slots. Try again on a core with more integer ALUs relative to vector pipes.
+- **Uniform-length 4-message fast path:** the same speed as the ragged-batch scalar chains, which handle every batch; removed as redundant.
+- **Three and four interleaved vector sets (12 and 16 messages):** faster per batch, but using them means raising `max_lanes` above eight, which also widens encode grouping and the repair scanner's batches on AArch64, and fast-verify spans of 1 MiB slices would grow past 8 MiB. Not adopted and not measured end to end. Try again with a verify and create measurement at 12 and 16 lanes.
+
 ## PAR2 repair arithmetic
 
 The transform arm of PAR2 repair treats a syndrome row as one output of a 65,535-point DFT over GF(2^16) and factors that length the coprime way (3 × 5 × 17 × 257, no twiddle multiplies between stages), with the 257-point stage run last, over results already pruned to the missing rows. The entries below are alternatives to that arrangement taken from ecosystem prior art.

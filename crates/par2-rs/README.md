@@ -198,6 +198,63 @@ stripes.
 Both policies write the same bytes. Callers can set an explicit memory limit
 under either. Peak process RSS also includes allocations outside the encoder.
 
+## Streaming creation
+
+`Par2StreamCreator` creates a set from bytes that arrive once, in order, with
+no paths: for example an archive as it is written, or a download as it lands.
+It runs the single-pass encoder and hashes each slice from the bytes it
+stages, so nothing is read twice and no file is opened. Its packets are the
+ones `Par2Creator` writes for the same files, slice size and recovery
+exponents.
+
+```rust,no_run
+use par2_rs::{PacketKind, Par2PacketSink, Par2StreamCreator, StreamCreatorOptions, StreamFile};
+
+struct Append(Vec<u8>);
+impl Par2PacketSink for Append {
+    fn packet(&mut self, _: PacketKind, parts: &[&[u8]]) -> par2_rs::Result<()> {
+        parts.iter().for_each(|part| self.0.extend_from_slice(part));
+        Ok(())
+    }
+}
+
+# fn main() -> par2_rs::Result<()> {
+let data = vec![0u8; 3_000_000];
+let file = StreamFile { par2_name: "data.bin".into(), length: data.len() as u64, prefix_md5: None };
+let mut creator = Par2StreamCreator::new(StreamCreatorOptions::new(1 << 20, vec![file], 10))?;
+creator.begin_file(0)?;
+for chunk in data.chunks(64 * 1024) {
+    creator.update(chunk)?;
+}
+creator.end_file()?;
+let mut sink = Append(Vec::new());
+creator.finish(&mut sink)?;
+# Ok(())
+# }
+```
+
+A caller must plan for two things:
+
+- **Every file is declared up front**: its name and exact length. Files are
+  then fed in the declared order, which need not be PAR2's own file order;
+  beginning a file out of turn is an error.
+- **A set of two or more non-empty files needs each file's 16 KiB MD5 up
+  front** (`prefix_md5`: the MD5 of the first 16 KiB, or of the whole file
+  when shorter). PAR2 weights each slice by its file's place in identifier
+  order, and the identifier includes that digest. A set of one non-empty
+  file needs none.
+
+`fill` lets a reader write straight into the encoder's buffer, as
+`std::io::Read::read` does, instead of copying through `update`. Empty files
+are declared and fed like any other; the set does not describe them.
+
+The recovery rows (`recovery_count × slice_size` bytes) stay in memory until
+`finish`, which hands each packet to the sink whole: the main, file
+description and slice checksum packets, the creator packet, then every
+recovery packet in exponent order, then the BLAKE3 index packet when
+`blake3_index` is set. The sink only appends; it never seeks or rewrites.
+`new` refuses a shape whose one-pass encode does not fit the memory limit.
+
 ## MD5 backend
 
 MD5 is the slowest single step in verifying, scanning and creating, so the
@@ -240,12 +297,13 @@ Slice checksums hashed apart from their file (fast verification, the repair
 scanner, recovery-packet bodies and the multi-buffer creation path) run up to
 32 MD5 messages at once: 32 lanes on x86-64 with AVX-512F and AVX-512VL (two
 interleaved 16-lane sets; batches of eight to sixteen take a 16-lane kernel
-and smaller ones an 8-lane kernel), 8 on AVX2, and 4 on SSE2,
-NEON and WebAssembly simd128. These kernels are Rust intrinsics selected at
+and smaller ones an 8-lane kernel), 8 on AVX2 and AArch64 (two interleaved
+4-lane sets, with SVE2 where the processor has it), and 4 on SSE2 and
+WebAssembly simd128. These kernels are Rust intrinsics selected at
 runtime and run under either crypto backend. Fast verification reads each
 file in spans of at least 4 MiB, grown to as many slices as the kernel has
-lanes while the span stays within 16 MiB. With the native backend on x86-64,
-a batch of one or two slices, as slices over 4 MiB give, runs on the
+lanes while the span stays within 16 MiB. With the native backend on x86-64
+and AArch64, a batch of one or two slices, as slices over 4 MiB give, runs on the
 single-stream or paired assembly instead.
 
 To compile without any handwritten MD5 assembly module:

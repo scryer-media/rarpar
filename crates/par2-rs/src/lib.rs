@@ -183,9 +183,10 @@ pub use blake3_extension::{
 };
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use create::{
-    BlockSizing, CreationBackend, CreationSource, ForwardKernel, Par2CreateOutcome, Par2CreatePlan,
-    Par2Creator, Par2CreatorOptions, Par2MemoryPlan, RecoveryAmount, RecoveryVolumePlan,
-    StripePolicy, VolumeScheme,
+    BlockSizing, CreationBackend, CreationSource, ForwardKernel, PacketKind, Par2CreateOutcome,
+    Par2CreatePlan, Par2Creator, Par2CreatorOptions, Par2MemoryPlan, Par2PacketSink,
+    Par2StreamCreator, RecoveryAmount, RecoveryVolumePlan, StreamCreateOutcome,
+    StreamCreatorOptions, StreamFile, StripePolicy, VolumeScheme,
 };
 pub use disk::{DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess};
 pub use displaced::{DisplacedSlices, locate_displaced_slices};

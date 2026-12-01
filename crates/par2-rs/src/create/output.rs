@@ -503,7 +503,7 @@ pub struct Par2CreateOutcome {
 }
 
 #[derive(Clone)]
-enum ExpectedPacket {
+pub(crate) enum ExpectedPacket {
     Main,
     FileDescription(FileId),
     InputFileSliceChecksum(FileId),
@@ -1901,8 +1901,18 @@ fn build_critical_packets(
     plan: &Par2CreatePlan,
     sources: &[CreationSource],
 ) -> Result<Vec<(ExpectedPacket, Vec<u8>)>> {
+    critical_packets_for(plan.slice_size, plan.recovery_set_id, sources)
+}
+
+/// The main, file description and slice checksum packets of a set whose
+/// `sources` are in file-identifier order.
+pub(crate) fn critical_packets_for(
+    slice_size: u64,
+    recovery_set_id: RecoverySetId,
+    sources: &[CreationSource],
+) -> Result<Vec<(ExpectedPacket, Vec<u8>)>> {
     let mut main_body = Vec::with_capacity(12 + sources.len() * 16);
-    main_body.extend_from_slice(&plan.slice_size.to_le_bytes());
+    main_body.extend_from_slice(&slice_size.to_le_bytes());
     main_body.extend_from_slice(&(sources.len() as u32).to_le_bytes());
     for source in sources {
         main_body.extend_from_slice(source.file_id.as_bytes());
@@ -1912,7 +1922,7 @@ fn build_critical_packets(
         ExpectedPacket::Main,
         encode_packet(
             crate::packet::header::TYPE_MAIN,
-            plan.recovery_set_id,
+            recovery_set_id,
             &main_body,
         )?,
     ));
@@ -1928,7 +1938,7 @@ fn build_critical_packets(
             ExpectedPacket::FileDescription(source.file_id),
             encode_packet(
                 crate::packet::header::TYPE_FILE_DESC,
-                plan.recovery_set_id,
+                recovery_set_id,
                 &body,
             )?,
         ));
@@ -1943,17 +1953,13 @@ fn build_critical_packets(
         pad_body(&mut body)?;
         packets.push((
             ExpectedPacket::InputFileSliceChecksum(source.file_id),
-            encode_packet(
-                crate::packet::header::TYPE_IFSC,
-                plan.recovery_set_id,
-                &body,
-            )?,
+            encode_packet(crate::packet::header::TYPE_IFSC, recovery_set_id, &body)?,
         ));
     }
     Ok(packets)
 }
 
-fn encode_creator_packet(set_id: RecoverySetId) -> Result<Vec<u8>> {
+pub(crate) fn encode_creator_packet(set_id: RecoverySetId) -> Result<Vec<u8>> {
     let mut body = CREATOR_ID.to_vec();
     pad_body(&mut body)?;
     encode_packet(TYPE_CREATOR, set_id, &body)

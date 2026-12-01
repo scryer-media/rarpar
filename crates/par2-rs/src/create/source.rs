@@ -49,10 +49,10 @@ pub(crate) fn create_hash_window_bytes(block_size: usize) -> usize {
 ///
 /// Consecutive slices are independent messages, so they lane directly. The
 /// width is the narrower of what the kernel offers ([`md5_simd::max_lanes`]:
-/// 32 on AVX-512, 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and what the
-/// staging budget
-/// affords. A block size large enough to leave only one lane falls back to the
-/// streaming scan, which needs just one [`create_hash_window_bytes`] chunk.
+/// 32 on AVX-512, 8 on AVX2 and AArch64, 4 on SSE2/simd128, 1 scalar) and what
+/// the staging budget affords. A block size large enough to leave only one
+/// lane falls back to the streaming scan, which needs just one
+/// [`create_hash_window_bytes`] chunk.
 pub(crate) fn create_md5_batch_lanes(block_size: usize) -> usize {
     if block_size == 0 {
         return 1;
@@ -112,6 +112,43 @@ impl CreationSource {
     /// Number of source slices represented by this source.
     pub fn slice_count(&self) -> u32 {
         self.slice_checksums.len() as u32
+    }
+
+    /// A source whose bytes a caller streams rather than a file on disk. The
+    /// name doubles as the path in error messages. `hash_16k` may be zero
+    /// until the bytes are seen; [`Self::refresh_file_id`] then derives the
+    /// identifier.
+    pub(crate) fn streamed(
+        par2_name: String,
+        file_length: u64,
+        hash_16k: [u8; 16],
+        block_size: u64,
+    ) -> Result<Self> {
+        let slices = usize::try_from(file_length.div_ceil(block_size)).map_err(|_| {
+            Par2Error::ResourceLimitExceeded {
+                reason: "source slice count exceeds addressable memory".to_string(),
+            }
+        })?;
+        let mut source = Self {
+            path: PathBuf::from(&par2_name),
+            par2_name,
+            file_id: FileId::from_bytes([0; 16]),
+            file_length,
+            hash_full: [0; 16],
+            hash_16k,
+            slice_checksums: vec![DEFERRED_SLICE_CHECKSUM; slices],
+        };
+        source.refresh_file_id();
+        Ok(source)
+    }
+
+    /// Derive the PAR2 file identifier from the 16 KiB digest, length and name.
+    pub(crate) fn refresh_file_id(&mut self) {
+        let mut file_id_hash = Md5State::new();
+        file_id_hash.update(&self.hash_16k);
+        file_id_hash.update(&self.file_length.to_le_bytes());
+        file_id_hash.update(self.par2_name.as_bytes());
+        self.file_id = FileId::from_bytes(file_id_hash.finalize());
     }
 }
 
@@ -1556,6 +1593,11 @@ struct FileStreamHasher<'a> {
     first_hash: Md5State,
     first_bytes: u64,
     hash_full: Vec<[u8; 16]>,
+    /// Every finished file's 16 KiB digest, in source order.
+    hash_16k: Vec<[u8; 16]>,
+    /// Whether each 16 KiB digest must equal the source's planned one; off
+    /// for a streamed file whose prefix was not declared.
+    check_prefix: bool,
     /// Set when the slice MD5s ride the file chain through the paired kernel
     /// ([`checksum::paired_slice_md5`]); the slice digests in source order.
     paired_slice_md5: Option<Vec<[u8; 16]>>,
@@ -1604,6 +1646,8 @@ impl<'a> FusedSourceHasher<'a> {
                 first_hash: Md5State::new(),
                 first_bytes: 0,
                 hash_full: Vec::with_capacity(sources.len()),
+                hash_16k: Vec::with_capacity(sources.len()),
+                check_prefix: true,
                 paired_slice_md5: md5_paired.then(|| Vec::with_capacity(end)),
                 slice_crc32: Vec::with_capacity(end),
                 block_size,
@@ -1638,7 +1682,19 @@ impl<'a> FusedSourceHasher<'a> {
         (&mut self.files, &mut self.slices)
     }
 
+    /// Record each file's 16 KiB digest instead of checking it against the
+    /// source's: a streamed file has no planned digest.
+    pub(crate) fn learn_prefixes(&mut self) {
+        self.files.check_prefix = false;
+    }
+
     pub(crate) fn finish(mut self) -> Result<FusedSourceHashes> {
+        self.take_hashes().map(|(hashes, _)| hashes)
+    }
+
+    /// [`Self::finish`] in place, also returning every file's 16 KiB digest.
+    /// The hasher is spent afterwards.
+    pub(crate) fn take_hashes(&mut self) -> Result<(FusedSourceHashes, Vec<[u8; 16]>)> {
         while self.files.file_index < self.files.sources.len() {
             self.files.finish_file()?;
         }
@@ -1650,20 +1706,23 @@ impl<'a> FusedSourceHasher<'a> {
         let missing = || Par2Error::InvalidCreationOptions {
             reason: "fused source hashing did not see every source slice".to_string(),
         };
-        let mut crcs = self.files.slice_crc32.into_iter();
+        let mut crcs = std::mem::take(&mut self.files.slice_crc32).into_iter();
         for checksum in self.slices.slice_checksums.iter_mut().flatten() {
             checksum.crc32 = crcs.next().ok_or_else(missing)?;
         }
-        if let Some(digests) = self.files.paired_slice_md5 {
+        if let Some(digests) = self.files.paired_slice_md5.take() {
             let mut digests = digests.into_iter();
             for checksum in self.slices.slice_checksums.iter_mut().flatten() {
                 checksum.md5 = digests.next().ok_or_else(missing)?;
             }
         }
-        Ok(FusedSourceHashes {
-            hash_full: self.files.hash_full,
-            slice_checksums: self.slices.slice_checksums,
-        })
+        Ok((
+            FusedSourceHashes {
+                hash_full: std::mem::take(&mut self.files.hash_full),
+                slice_checksums: std::mem::take(&mut self.slices.slice_checksums),
+            },
+            std::mem::take(&mut self.files.hash_16k),
+        ))
     }
 }
 
@@ -1681,11 +1740,12 @@ impl FileStreamHasher<'_> {
             });
         }
         let hash_16k = std::mem::replace(&mut self.first_hash, Md5State::new()).finalize();
-        if hash_16k != source.hash_16k {
+        if self.check_prefix && hash_16k != source.hash_16k {
             return Err(Par2Error::CreationSourceChanged {
                 path: source.path.display().to_string(),
             });
         }
+        self.hash_16k.push(hash_16k);
         self.hash_full
             .push(std::mem::take(&mut self.full_hash).finalize());
         self.first_bytes = 0;

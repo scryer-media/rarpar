@@ -8085,9 +8085,9 @@ fn can_record_block_location(
 /// Candidate blocks batched per multi-buffer MD5 call while scanning.
 ///
 /// The kernel width comes from the ISA ([`md5_simd::max_lanes`]: 32 on
-/// AVX-512, 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar); the memory budget
-/// caps how many
-/// slice-sized candidates may be held at once on top of that.
+/// AVX-512, 8 on AVX2 and AArch64, 4 on SSE2/simd128, 1 scalar); the memory
+/// budget caps how many slice-sized candidates may be held at once on top of
+/// that.
 fn scanner_md5_batch_lanes(slice_size: usize) -> usize {
     if slice_size == 0 {
         return 1;

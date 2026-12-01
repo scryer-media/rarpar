@@ -121,38 +121,71 @@ pub(crate) struct Capture {
     tree: bool,
     sources: Vec<Slot>,
     rows: Vec<Slot>,
-    set_id: RecoverySetId,
+    set_id: std::sync::OnceLock<RecoverySetId>,
     first_exponent: u32,
     pin: Mutex<Option<Blake3Pin>>,
 }
 
 impl Capture {
     pub(crate) fn new(plan: &Par2CreatePlan) -> Result<Self> {
-        supported_slice_size(plan.slice_size)?;
-        packet_size(
-            plan.source_slice_count as usize,
-            plan.recovery_count as usize,
-            plan.sources.len(),
-        )?;
-        if plan.sources.len() > super::verify::MAX_SOURCE_FILES {
-            return Err(unavailable("at most 1024 source files are supported"));
-        }
-        super::hashing::validate_source_work(
-            plan.slice_size as usize,
-            plan.sources.iter().map(|source| source.file_length),
-        )?;
-        if plan.output_paths.len() > super::MAX_VOLUMES
-            || plan.recovery_exponents.len() != plan.recovery_count as usize
-        {
+        if plan.recovery_exponents.len() != plan.recovery_count as usize {
             return Err(unavailable(
                 "inconsistent recovery layout or too many parity outputs",
             ));
         }
-        let mut remaining = u64::from(plan.source_slice_count);
-        for source in &plan.sources {
-            flat_name(&source.par2_name)?;
-            let count = source.file_length.div_ceil(plan.slice_size);
-            if count != u64::from(source.slice_count()) || count > remaining {
+        let capture = Self::for_layout(
+            plan.slice_size,
+            plan.sources.iter().map(|source| {
+                (
+                    source.par2_name.as_str(),
+                    source.file_length,
+                    source.slice_count(),
+                )
+            }),
+            plan.source_slice_count,
+            plan.first_exponent,
+            plan.recovery_count,
+            plan.output_paths.len(),
+        )?;
+        capture.set_recovery_set_id(plan.recovery_set_id);
+        Ok(capture)
+    }
+
+    /// A capture for files given as `(name, length, slice count)` in encoder
+    /// order, whose recovery set id is supplied later through
+    /// [`Self::set_recovery_set_id`], before any recovery byte.
+    pub(crate) fn for_layout<'n>(
+        slice_size: u64,
+        files: impl Iterator<Item = (&'n str, u64, u32)> + Clone,
+        source_slice_count: u32,
+        first_exponent: u32,
+        recovery_count: u32,
+        outputs: usize,
+    ) -> Result<Self> {
+        supported_slice_size(slice_size)?;
+        let file_count = files.clone().count();
+        packet_size(
+            source_slice_count as usize,
+            recovery_count as usize,
+            file_count,
+        )?;
+        if file_count > super::verify::MAX_SOURCE_FILES {
+            return Err(unavailable("at most 1024 source files are supported"));
+        }
+        super::hashing::validate_source_work(
+            slice_size as usize,
+            files.clone().map(|(_, length, _)| length),
+        )?;
+        if outputs > super::MAX_VOLUMES {
+            return Err(unavailable(
+                "inconsistent recovery layout or too many parity outputs",
+            ));
+        }
+        let mut remaining = u64::from(source_slice_count);
+        for (name, length, slices) in files.clone() {
+            flat_name(name)?;
+            let count = length.div_ceil(slice_size);
+            if count != u64::from(slices) || count > remaining {
                 return Err(unavailable("creation plan has inconsistent source slices"));
             }
             remaining -= count;
@@ -160,45 +193,51 @@ impl Capture {
         if remaining != 0 {
             return Err(unavailable("creation plan has inconsistent source slices"));
         }
-        let sources = plan
-            .sources
-            .iter()
-            .flat_map(|source| {
-                (0..source.slice_count()).map(|slice| {
-                    let offset = u64::from(slice) * plan.slice_size;
-                    Slot::new((source.file_length - offset).min(plan.slice_size))
+        let sources = files
+            .clone()
+            .flat_map(|(_, length, slices)| {
+                (0..slices).map(move |slice| {
+                    let offset = u64::from(slice) * slice_size;
+                    Slot::new((length - offset).min(slice_size))
                 })
             })
             .collect();
-        let rows = plan
-            .recovery_exponents
-            .iter()
-            .map(|_| Slot::new(plan.slice_size))
-            .collect();
+        let rows = (0..recovery_count).map(|_| Slot::new(slice_size)).collect();
         let mut first_slice = 0;
-        let files = plan
-            .sources
-            .iter()
-            .map(|source| {
+        let files = files
+            .map(|(_, length, slices)| {
                 let slot = FileSlot {
                     first_slice,
-                    length: source.file_length,
+                    length,
                     state: Mutex::default(),
                 };
-                first_slice += source.slice_count() as usize;
+                first_slice += slices as usize;
                 slot
             })
             .collect();
         Ok(Self {
             files,
-            slice_size: plan.slice_size,
-            tree: tree_layout(plan.slice_size),
+            slice_size,
+            tree: tree_layout(slice_size),
             sources,
             rows,
-            set_id: plan.recovery_set_id,
-            first_exponent: plan.first_exponent,
+            set_id: std::sync::OnceLock::new(),
+            first_exponent,
             pin: Mutex::new(None),
         })
+    }
+
+    /// Fix the recovery set id the recovery rows are hashed under. Only the
+    /// first call takes effect.
+    pub(crate) fn set_recovery_set_id(&self, set_id: RecoverySetId) {
+        let _ = self.set_id.set(set_id);
+    }
+
+    fn set_id(&self) -> Result<RecoverySetId> {
+        self.set_id
+            .get()
+            .copied()
+            .ok_or_else(|| unavailable("recovery set id is not known yet"))
     }
 
     pub(crate) fn pin(&self) -> Blake3Pin {
@@ -299,7 +338,7 @@ impl CreateByteObserver for Capture {
 
     fn recovery_bytes(&self, exponent: u32, offset: u64, bytes: &[u8]) -> Result<()> {
         self.row(exponent)?
-            .push(offset, bytes, &recovery_prefix(self.set_id, exponent))
+            .push(offset, bytes, &recovery_prefix(self.set_id()?, exponent))
     }
 
     fn recovery_header(&self, exponent: u32, md5: [u8; 16]) -> Result<()> {
@@ -368,7 +407,7 @@ impl CreateByteObserver for Capture {
             slices,
             rows,
         }
-        .encode(self.set_id)?;
+        .encode(self.set_id()?)?;
         *self.pin.lock().unwrap() = Some(Blake3Pin(blake3::hash(&packet)));
         Ok(packet)
     }

@@ -26,7 +26,8 @@ crate.
 | `par3-rs` | Only OS FFI: `statfs`/`GetVolumePathNameW` (`mount`), `fclonefileat`/`FICLONE`/`copy_file_range` (`repair_tree_clone`), Windows file identity (`repair_tree_windows`). Its threading (hash, FFT, repair and creation pools) has no unsafe code but is where a race would come from |
 
 The `md5_simd` multi-buffer kernels (SSE2, AVX2, the 8-lane AVX-512VL and
-16- and 32-lane AVX-512F kernels, NEON, simd128) read caller buffers through lane
+16- and 32-lane AVX-512F kernels, the AArch64 scalar-chain, two-set NEON and
+SVE2 kernels, simd128) read caller buffers through lane
 plans built in safe code. Each x86 kernel is called directly by a
 differential test against the scalar batch and RustCrypto MD5 over every lane
 count, ragged lengths, unaligned offsets and PAR2 padding, and each test
@@ -36,7 +37,11 @@ runs for every batch width. The AVX-512 tests run on hosts that advertise
 AVX-512F and AVX-512VL and record a skip elsewhere. Valgrind does not
 emulate AVX-512, so under Memcheck dispatch reports AVX2 and only the AVX2,
 SSE2 and scalar kernels are instrumented; AddressSanitizer instruments the
-AVX-512 kernels' loads on runners that have them.
+AVX-512 kernels' loads on runners that have them. On AArch64,
+`aarch64_kernels_match_reference` calls each lane kernel directly against
+RustCrypto MD5 with the same counter check, and
+`dispatch_runs_the_selected_aarch64_kernel` asserts the kernel for every
+batch width; the SVE2 kernel runs where SVE2 and SHA3 are detected.
 
 BLAKE2sp's `crypto::` tests exercise the x86 kernels available on the host,
 including AVX-512VL, and the AArch64 whole-tree SVE2 bulk path when available.

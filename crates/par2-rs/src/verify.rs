@@ -14,8 +14,8 @@ const VERIFY_SLICE_CHUNK_BYTES: usize = 64 * 1024;
 const VERIFY_SIMD_BATCH_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on the multi-buffer MD5 kernel width, used only to size stack
 /// arrays. The width actually driven is [`md5_simd::max_lanes`], which selects
-/// by ISA (32 on AVX-512, 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and
-/// never exceeds this.
+/// by ISA (32 on AVX-512, 8 on AVX2 and AArch64, 4 on SSE2/simd128, 1
+/// scalar) and never exceeds this.
 const VERIFY_SIMD_MAX_LANES: usize = 32;
 const QUICK_CHECK_16K_BYTES: usize = 16 * 1024;
 const VERIFY_FULL_HASH_CHUNK_BYTES: usize = 1024 * 1024;

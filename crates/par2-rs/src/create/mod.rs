@@ -10,6 +10,7 @@ mod encode;
 mod metal;
 mod output;
 mod plan;
+mod stream;
 mod transform;
 
 /// The process-stable worker width, under a name that says why the repairer
@@ -23,6 +24,10 @@ pub use options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryAmou
 pub use output::Par2CreateOutcome;
 pub use plan::{Par2CreatePlan, Par2MemoryPlan};
 pub use source::CreationSource;
+pub use stream::{
+    PacketKind, Par2PacketSink, Par2StreamCreator, StreamCreateOutcome, StreamCreatorOptions,
+    StreamFile,
+};
 pub use volume::RecoveryVolumePlan;
 
 use crate::error::{Par2Error, Result};

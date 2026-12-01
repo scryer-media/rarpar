@@ -33,7 +33,9 @@
 - Add `locate_displaced_slices` and `DisplacedSlices`: find source slices that a verification reported missing but that sit intact at another offset of the same file, as after bytes are inserted or deleted, and move them back into place through a staged copy and one rename, so repair rebuilds only the slices that are really gone.
 - On x86-64 with AVX-512VL (except AMD families 19h and 1Ah), single-stream MD5 uses ParPar's AVX-512VL routine, carried into `asm!`. `FileHashState`, `SliceChecksumState` and `checksum::md5` select it. Whole-file hashing on the single-stream path uses about 7% fewer cycles.
 - Multi-buffer MD5 on x86-64 with AVX-512F and AVX-512VL hashes up to 32 slices at once, as two interleaved 16-lane sets, with 16-lane and 8-lane kernels for smaller batches. `md5_simd::max_lanes` is 32 there.
-- With the native MD5 backend on x86-64, a batch of one or two slices uses the single-stream or paired assembly.
+- With the native MD5 backend on x86-64 and AArch64, a batch of one or two slices uses the single-stream or paired assembly.
+- Add `Par2StreamCreator`, which creates a PAR2 set from bytes fed once, in order, with no paths or second read, and hands each finished packet to a `Par2PacketSink`. Files are declared up front (name, length, and for sets of two or more files the MD5 of the first 16 KiB) and fed in the declared order. The packets match `Par2Creator`'s for the same files, slice size and recovery exponents, and the BLAKE3 index packet is available with the `blake3` feature. The recovery rows stay in memory until `finish`.
+- AArch64 multi-buffer MD5 runs three or four slices as independent scalar chains and five to eight as two interleaved 4-lane vector sets, using SVE2 `xar` and `eor3` when the processor has them. `md5_simd::max_lanes` is 8 on AArch64.
 - Fast verification reads each file in spans of up to 16 MiB so that slices fill the multi-buffer MD5 lanes. It uses 26% to 64% fewer cycles on an AVX-512 host, depending on slice size, and up to 16 MiB more memory per thread.
 
 ## 0.14.0

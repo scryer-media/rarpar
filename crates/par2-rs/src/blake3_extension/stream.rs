@@ -16,6 +16,8 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 /// Builds the BLAKE3 index packet for a set of one file from the file's
 /// bytes as they stream by, for callers that assemble a PAR2 set without
 /// [`Par2Creator`](crate::Par2Creator).
+/// [`Par2StreamCreator`](crate::Par2StreamCreator) builds the same packet
+/// itself, for sets of any number of files, when its options ask for it.
 ///
 /// Feed every byte of the file to [`update`](Self::update) in order, then
 /// call [`finish`](Self::finish) with the set's critical packets and

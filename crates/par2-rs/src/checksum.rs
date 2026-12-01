@@ -75,6 +75,9 @@ enum Md5StateInner {
     Native(NativeMd5),
 }
 
+#[cfg(test)]
+static PAIRED_UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Clone)]
 pub(crate) struct Md5State {
     inner: Md5StateInner,
@@ -119,12 +122,20 @@ impl Md5State {
         other.update(y);
     }
 
+    /// Chunks the paired MD5 kernel has taken since the process started.
+    #[cfg(test)]
+    pub(crate) fn paired_updates() -> usize {
+        PAIRED_UPDATES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[allow(irrefutable_let_patterns)]
     fn update_pair(&mut self, other: &mut Self, data: &[u8]) {
         #[cfg(par2_md5_asm)]
         if let (Md5StateInner::Native(left), Md5StateInner::Native(right)) =
             (&mut self.inner, &mut other.inner)
         {
+            #[cfg(test)]
+            PAIRED_UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             left.update_pair(right, data);
             return;
         }

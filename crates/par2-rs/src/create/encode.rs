@@ -269,6 +269,43 @@ fn create_band_shape(output_count: usize) -> (usize, usize) {
     (band_size, outputs.div_ceil(band_size))
 }
 
+/// Test-only record of which arithmetic family accumulated input batches, so
+/// a test can show a front end actually ran the kernel it expects.
+#[cfg(test)]
+pub(crate) mod kernel_probe {
+    use super::ForwardKernel;
+
+    static RUNS: std::sync::Mutex<Vec<(ForwardKernel, usize)>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record(kernel: ForwardKernel) {
+        let mut runs = RUNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match runs.iter_mut().find(|(seen, _)| *seen == kernel) {
+            Some((_, count)) => *count += 1,
+            None => runs.push((kernel, 1)),
+        }
+    }
+
+    /// Batches accumulated by `kernel` since the process started.
+    pub(crate) fn batches(kernel: ForwardKernel) -> usize {
+        RUNS.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(seen, _)| *seen == kernel)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    /// The kernel the automatic policy resolves to on this host.
+    pub(crate) fn automatic() -> ForwardKernel {
+        super::public_kernel(
+            super::resolve_kernel_with_capabilities(
+                ForwardKernel::Auto,
+                super::runtime_kernel_capabilities(),
+            )
+            .expect("automatic selection cannot fail"),
+        )
+    }
+}
+
 /// Forward working-set quantities used by both planning and encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ForwardMemoryEstimate {
@@ -417,6 +454,14 @@ pub(crate) trait ForwardSourceProvider {
         offset: usize,
         destination: &mut [u8],
     ) -> Result<usize>;
+
+    /// The PAR2 input-slice constant of each source in this provider's
+    /// order, when that order is not the set's own slice order (a streamed
+    /// set fed in a caller-chosen file order). `None` means the provider's
+    /// order is the set's order.
+    fn input_constants(&self) -> Option<Vec<u16>> {
+        None
+    }
 
     /// Fill one transform band: `[offset, offset + band_len)` of every slice
     /// into consecutive `band`-byte slots of `arena`, each zero-padded to the
@@ -629,6 +674,24 @@ impl ForwardEncoder {
         sink: &mut S,
         observer: Option<&mut FusedSourceHasher<'_>>,
     ) -> Result<EncodeAttempt> {
+        self.encode_attempt_hooked(provider, options, sink, observer, None)
+    }
+
+    /// [`Self::encode_attempt`] that also hands the fused hasher to
+    /// `before_rows` once every source slice has been observed and before the
+    /// sink receives the recovery rows. Only a single-stripe dense pass has
+    /// that moment; any other shape is refused when a hook is given.
+    pub(crate) fn encode_attempt_hooked<
+        P: ForwardSourceProvider + ?Sized,
+        S: ForwardRecoverySink,
+    >(
+        &self,
+        provider: &mut P,
+        options: &ForwardEncoderOptions,
+        sink: &mut S,
+        observer: Option<&mut FusedSourceHasher<'_>>,
+        mut before_rows: Option<&mut dyn FnMut(&mut FusedSourceHasher<'_>) -> Result<()>>,
+    ) -> Result<EncodeAttempt> {
         let mut observer = observer;
         let observer = &mut observer;
         validate_provider(provider, self.slice_size)?;
@@ -657,6 +720,8 @@ impl ForwardEncoder {
             options.memory_limit.is_some(),
             options.transform,
         ) && (observer.is_none() || arm.shape().passes == 1)
+            && before_rows.is_none()
+            && provider.input_constants().is_none()
         {
             return transform::encode(
                 &arm,
@@ -674,7 +739,18 @@ impl ForwardEncoder {
 
         let contract = KernelContract::for_kernel(kernel, self.slice_size);
 
-        let factors = FactorSource::new(provider.source_count());
+        let factors = match provider.input_constants() {
+            Some(constants) if constants.len() == provider.source_count() => {
+                FactorSource { constants }
+            }
+            Some(_) => return Err(invalid_input("input constants do not cover every source")),
+            None => FactorSource::new(provider.source_count()),
+        };
+        if before_rows.is_some() && buffers.chunk_len < self.slice_size {
+            return Err(resource_limit(
+                "a streamed create needs one whole-slice stripe within the memory limit",
+            ));
+        }
 
         // Held behind `Arc` so one filled area can be handed to every band
         // worker for the duration of a batch and reclaimed for refilling by
@@ -862,6 +938,11 @@ impl ForwardEncoder {
             // Each row's packet can be hashed and written independently. A
             // stripe divided by byte range hands each row over as one chunk
             // per column, in offset order.
+            if let Some(hook) = before_rows.as_mut()
+                && let Some(hasher) = observer.as_deref_mut()
+            {
+                hook(hasher)?;
+            }
             let rows = self.recovery_exponents.len();
             let (column_len, column_count) = match buffers.columns {
                 Some(columns) if banded => (columns.len, actual_len.div_ceil(columns.len)),
@@ -3003,6 +3084,8 @@ fn accumulate_band(
     if live_inputs == 0 {
         return Ok(());
     }
+    #[cfg(test)]
+    kernel_probe::record(public_kernel(kernel));
     let lane_stride = lane_stride(contract, aligned_len);
     let layout = StagingLayout::new(contract, aligned_len, lane_stride);
     let mut row = [0u16; MAX_INPUT_GROUPING];
