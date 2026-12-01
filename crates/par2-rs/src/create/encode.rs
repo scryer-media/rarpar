@@ -13,10 +13,11 @@
 //! fit, and works each input batch in chunk rounds over every recovery row.
 //!
 //! Accumulation and output finishing split each stripe between worker
-//! threads: into contiguous bands of recovery rows, or, under the single-pass
-//! policy, into byte ranges of every row.  Workers write disjoint regions and
-//! never share mutable state, so the produced recovery bytes are identical at
-//! every worker count and under either policy.
+//! threads: into contiguous bands of recovery rows, or into byte ranges of
+//! every row, under the single-pass policy and, for the folded x86-64
+//! kernels, when a cache-sized stripe holds a tile per worker.  Workers write
+//! disjoint regions and never share mutable state, so the produced recovery
+//! bytes are identical at every worker count and under either policy.
 
 use std::mem::size_of;
 
@@ -2094,6 +2095,14 @@ struct KernelContract {
     /// output row, as the reference's CPU worker does. See
     /// [`packed_round_len`].
     packed_rounds: bool,
+    /// Whether a cache-sized stripe is divided among the workers by byte
+    /// range (see [`ColumnPlan`]) rather than into row bands, as the
+    /// reference hands each of its compute threads its own run of chunks
+    /// over every output (`run_kernel` in `controller_cpu.cpp`). True for the
+    /// folded family only: with row bands every worker re-reads the whole
+    /// staged batch and keeps its rows of the whole stripe, which outgrows the
+    /// core's L2 once the stripe is sized for the shared last-level cache.
+    stripe_columns: bool,
 }
 
 impl KernelContract {
@@ -2111,6 +2120,7 @@ impl KernelContract {
                 skewed_lanes: true,
                 interleave_lanes: 1,
                 packed_rounds: false,
+                stripe_columns: false,
             },
             ResolvedKernel::Simd => Self {
                 stride: simd_stride(),
@@ -2121,6 +2131,7 @@ impl KernelContract {
                 skewed_lanes: true,
                 interleave_lanes: configured_interleave_lanes(),
                 packed_rounds: false,
+                stripe_columns: false,
             },
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::Folded => Self {
@@ -2147,6 +2158,7 @@ impl KernelContract {
                 // the generic block interleave is not its layout.
                 interleave_lanes: 1,
                 packed_rounds: false,
+                stripe_columns: true,
             },
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::XorJitAvx2 => Self {
@@ -2165,6 +2177,7 @@ impl KernelContract {
                 // lane-major by contract.
                 interleave_lanes: 1,
                 packed_rounds: packed_jit_width() == reedsolomon_rs::xor_jit::JitWidth::Sse2,
+                stripe_columns: false,
             },
         }
     }
@@ -2621,9 +2634,17 @@ impl BufferPlan {
             // shape per stripe length instead of one per family.
             let skew = stripe_skew_bytes(aligned_chunk_len);
             let lane_alloc = checked_add(aligned_chunk_len, skew, "staging lane overflow")?;
-            // Only the uncapped plan divides its stripe by byte range: a
+            // The uncapped plan divides its stripe by byte range, and so does
+            // a cache-sized stripe of a family that asks for it
+            // ([`KernelContract::stripe_columns`]) when the stripe holds at
+            // least one whole tile per worker: with fewer, byte-range columns
+            // would leave workers idle that row bands keep busy. Elsewhere a
             // cache-sized stripe is already the whole working set.
-            let columns = if stripe_cap.is_none() {
+            let columns = if stripe_cap.is_none()
+                || (contract.stripe_columns
+                    && aligned_chunk_len / contract.tile_bytes.max(1)
+                        >= configured_create_threads())
+            {
                 ColumnPlan::for_stripe(contract, aligned_chunk_len)
             } else {
                 None
@@ -2969,7 +2990,7 @@ pub(crate) struct ForwardFeedShape {
 /// Creation asks this to decide where the whole-file digests come from: a
 /// transform serves its first band from the file-parallel hashing sweep; a
 /// one-stripe dense pass can drive a fused hasher, while other dense feeds
-/// hydrate hashes separately. Funnels
+/// hash in a file-order read beside the pass. Funnels
 /// through `select_kernel_for_memory` exactly as `estimate_forward_memory`
 /// does, so the answer is the shape the pass will actually take.
 pub(crate) fn forward_feed_shape(
@@ -5301,6 +5322,7 @@ mod tests {
             skewed_lanes: false,
             interleave_lanes: 1,
             packed_rounds: true,
+            stripe_columns: false,
         };
         for aligned_len in [256usize, 70_144, 768_000, 1 << 20, 4 << 20] {
             let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
@@ -5388,6 +5410,7 @@ mod tests {
             skewed_lanes: true,
             interleave_lanes: 1,
             packed_rounds: false,
+            stripe_columns: false,
         };
         for aligned_len in [64usize, 4096, 4160, 70_016, 1 << 20, (1 << 22) + 128] {
             let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
@@ -5459,6 +5482,7 @@ mod tests {
             skewed_lanes: true,
             interleave_lanes: 1,
             packed_rounds: false,
+            stripe_columns: false,
         };
         let plan = |rows, cap| {
             BufferPlan::new_with_reserved(1 << 20, rows, contract, usize::MAX, 0, 0, 0, cap)
@@ -5517,6 +5541,7 @@ mod tests {
             skewed_lanes: false,
             interleave_lanes: 1,
             packed_rounds: false,
+            stripe_columns: false,
         };
         let plan = |jit_bytes| {
             BufferPlan::new_with_reserved(
@@ -5607,6 +5632,7 @@ mod tests {
                 skewed_lanes: true,
                 interleave_lanes: 1,
                 packed_rounds: false,
+                stripe_columns: false,
             },
             1,
             0,
@@ -5687,6 +5713,7 @@ mod tests {
                 skewed_lanes: true,
                 interleave_lanes: 1,
                 packed_rounds: false,
+                stripe_columns: false,
             },
             &mut [0usize; MAX_INPUT_GROUPING],
         )
@@ -5787,6 +5814,7 @@ mod tests {
             skewed_lanes: true,
             interleave_lanes: 1,
             packed_rounds: false,
+            stripe_columns: false,
         };
         let plan =
             BufferPlan::new_with_reserved(65_536, 820, contract, usize::MAX, 0, 0, 0, ROW_BANDS)
@@ -5964,6 +5992,7 @@ mod tests {
                     skewed_lanes: true,
                     interleave_lanes: 1,
                     packed_rounds: false,
+                    stripe_columns: false,
                 };
                 let stride = lane_stride(base, aligned_len);
                 let planned = grouping * stride;
@@ -6015,6 +6044,7 @@ mod tests {
                 skewed_lanes: true,
                 interleave_lanes: interleave,
                 packed_rounds: false,
+                stripe_columns: false,
             };
             let stride = lane_stride(contract, 512);
             let needed = StagingLayout::new(contract, 512, stride)

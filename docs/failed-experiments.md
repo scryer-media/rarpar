@@ -225,3 +225,49 @@ The 2 KiB and 4 KiB tiles and the 18-source batch were each slower than the ship
 - **Measured:** Intel Atom C3538 (four cores, no AVX), 1 GiB of sources, 1 MiB slices, one and four threads, interleaved. It made no clear difference to create wall or processor time.
 - **Why it lost:** it only moved hashing that already sat in the encode feed; the gap it aimed at came from the separate hash scan and second read, which the whole-slice batch loop removes. That loop carries the producer hashing itself.
 - **Try again if:** a tier keeps the cache-sized stripes and shows producer hashing as its serial bottleneck.
+
+### Byte-range columns in every cache-sized stripe for the folded kernels
+
+- **Tried:** dividing every cache-sized stripe of the folded x86 GFNI and shuffle kernels among the workers by byte range, as the single-pass policy does, instead of into recovery-row bands, whatever the stripe length.
+- **Measured:** `--no-blake3`, 1 MiB, 768000-byte and 4 MiB slices, ten percent recovery, page-cached, sixteen threads, byte-identical output that the reference verifies. On Sapphire Rapids (105 MiB last-level cache) wall time and processor time both fell. On an Intel Core i5-1240P (12 MiB last-level cache, a stripe of about 35 KiB per slice) wall time rose:
+
+| i5-1240P, 16 threads | Row bands | Columns |
+|---|---|---|
+| 1 MiB wall | 2.6-2.8 s | 3.5 s |
+| 768000 wall | 3.2-3.6 s | 4.8-5.9 s |
+| 4 MiB wall | 1.4 s | 1.2-1.3 s |
+
+- **Why it lost:** a 35 KiB stripe holds about nine 4 KiB kernel tiles, so sixteen workers get nine one-tile columns and seven sit idle, where row bands keep all sixteen busy. The shipped rule divides by byte range only when the stripe holds at least one tile per worker.
+- **Try again if:** columns can be split below the kernel tile, or a worker can take a share of rows inside a column.
+
+### Counting the hashing read's workers against the create threads
+
+- **Tried:** while the file-order hashing read runs beside a cache-sized encode on the folded x86 kernels, starting each stripe with that many fewer workers (fewer row bands, or adjacent byte-range columns sharing a worker) and taking them back for the first stripe after the read finishes.
+- **Measured:** `--no-blake3`, ten percent recovery, page-cached, byte-identical output, three runs each, wall seconds / processor seconds (user + system), against the same build without it.
+
+| Sapphire Rapids | Without | With |
+|---|---|---|
+| 1 MiB, 16 threads | 0.99 / 13.1 | 1.19 / 11.2 |
+| 768000, 16 threads | 1.24 / 15.9 | 1.40 / 13.3 |
+| 4 MiB, 16 threads | 0.89 / 6.3 | 0.86 / 6.0 |
+| 1 MiB, 12 threads | 1.00 / 12.4 | 1.29 / 9.5 |
+| 768000, 12 threads | 1.31 / 14.3 | 1.61 / 11.7 |
+| 1 MiB, 8 threads | 1.18 / 10.0 | 1.20 / 7.9 |
+| 768000, 8 threads | 1.39 / 12.6 | 1.43 / 10.0 |
+| 4 MiB, 8 threads | 0.86 / 6.0 | 0.87 / 5.2 |
+| 1 MiB, 4 threads | 1.75 / 7.7 | 2.02 / 7.7 |
+| 768000, 4 threads | 2.15 / 9.4 | 2.58 / 9.3 |
+
+| Intel Core i5-1240P | Without | With |
+|---|---|---|
+| 1 MiB, 16 threads | 2.37 / 26.8 | 2.34 / 27.2 |
+| 768000, 16 threads | 3.10 / 34.7 | 3.26 / 35.0 |
+| 4 MiB, 16 threads | 1.19 / 11.1 | 1.14 / 10.9 |
+| 1 MiB, 8 threads | 2.76 / 22.9 | 3.16 / 20.7 |
+| 768000, 8 threads | 3.81 / 30.2 | 4.18 / 27.7 |
+| 4 MiB, 8 threads | 1.11 / 9.3 | 1.41 / 8.8 |
+
+On Zen 4 at eight threads it took 1.12 s against 0.81 s at 1 MiB and 1.66 s against 1.29 s at 768000, with equal processor time.
+
+- **Why it lost:** it trades wall time for processor time. With the read's workers held back, the encode runs on fewer threads while the read lasts. On Sapphire Rapids at eight threads that costs no wall time, but with 1 MiB and 768000-byte slices at 4, 12 and 16 threads it costs 0.15 to 0.45 s; on the i5-1240P it is even at sixteen threads and costs 0.3 to 0.4 s at eight, and on Zen 4 it costs 0.3 to 0.4 s at eight threads without saving processor time.
+- **Try again if:** the hashing read becomes short against the encode, or the encode can hand threads back mid-stripe.

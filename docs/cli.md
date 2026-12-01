@@ -248,10 +248,10 @@ variable scheme by default and can be selected as `uniform` with
 creator's bounded planning/working budget.
 
 Creation encodes each slice in stripes sized to the processor's cache and
-reads the sources twice: once in file order to hash them, then in short
-positioned reads, one per slice per stripe. On x86-64 processors without AVX2,
-creation instead holds whole slices when the recovery fits the memory budget
-and reads the sources once. `--single-pass` reads them once, in
+reads the sources twice: once in file order to hash them, on a thread beside
+the encode, and once in short positioned reads, one per slice per stripe. On
+x86-64 processors without AVX2, creation instead holds whole slices when the
+recovery fits the memory budget and reads the sources once. `--single-pass` reads them once, in
 order, in slice-sized reads, and uses more memory and processor time; use it
 when the sources are on storage where extra or scattered reads are slow. Both
 write the same bytes.

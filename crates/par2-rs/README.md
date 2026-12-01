@@ -199,11 +199,16 @@ Dense creation encodes each slice in stripes. By default
 staged sources fit about two thirds of the processor's last-level cache, as
 the host reports it (8 MiB when it does not), and at most 8 MiB per worker
 thread. This uses the least processor time and memory. The sources are read
-once in file order to hash them, then once more in pieces: each stripe reads
-its part of every slice with a short positioned read. On x86-64 processors
-without AVX2 the default instead holds whole slices whenever every recovery
-row fits the memory budget, reads the sources once, and works each input batch
-in 64 KiB chunk rounds over every recovery row.
+once in file order to hash them, on a thread of its own beside the encode,
+and once more in pieces: each stripe reads its part of every slice with a
+short positioned read. Worker threads split a stripe's recovery rows between
+them, except on x86-64 processors with AVX2, where they divide the stripe by
+byte range whenever it holds at least one kernel tile per worker, so each
+keeps a small part of every row in its own core's cache. On x86-64 processors
+without AVX2 the default instead
+holds whole slices whenever every recovery row fits the memory budget, reads
+the sources once, and works each input batch in 64 KiB chunk rounds over every
+recovery row.
 
 `StripePolicy::SinglePass` (`rarpar par create --single-pass`) takes the
 longest stripe the memory budget allows, whole slices when they fit. The

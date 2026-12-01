@@ -1435,6 +1435,48 @@ pub(crate) fn hydrate_source_hashes(
     Ok(())
 }
 
+/// Reads every source for its content hashes, as [`hydrate_source_hashes`]
+/// does, but hands them back instead of storing them, so the read can run
+/// beside an encode that still borrows the sources.
+pub(crate) fn hash_identified_sources(
+    sources: &[CreationSource],
+    identities: &SourceIdentities,
+    block_size: u64,
+    cancellation: &CancellationToken,
+    observer: Option<&dyn super::CreateByteObserver>,
+) -> Result<FusedSourceHashes> {
+    let hash_one = |(source, first): (&CreationSource, usize)| {
+        hash_identified_source(
+            source,
+            identities,
+            block_size,
+            cancellation,
+            observer.map(|observer| (observer, first)),
+        )
+    };
+    let width = concurrent_hash_reads(sources.len());
+    let tasks = sources.iter().scan(0, |first, source| {
+        let start = *first;
+        *first += source.slice_checksums.len();
+        Some((source, start))
+    });
+    let hashes = if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
+        map_bounded(tasks.collect(), width, hash_one)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        tasks.map(hash_one).collect::<Result<Vec<_>>>()?
+    };
+    let (hash_full, slice_checksums) = hashes
+        .into_iter()
+        .map(|hashes| (hashes.hash_full, hashes.slice_checksums))
+        .unzip();
+    Ok(FusedSourceHashes {
+        hash_full,
+        slice_checksums,
+    })
+}
+
 /// Counts of the two source-reading hashing paths creation can take, so tests
 /// can pin which one served a create.
 #[cfg(test)]

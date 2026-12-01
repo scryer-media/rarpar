@@ -1572,12 +1572,12 @@ pub(crate) fn write_outputs(
         };
         let fuse_source_hashing = feed.is_some_and(|feed| !feed.transform && feed.passes == 1);
         let hash_during_first_band = !hydrated && feed.is_some_and(|feed| feed.transform);
-        // A single file has only one ordered file digest. Its bounded,
-        // sequential reader can run beside a stripe-major dense encode.
-        let hash_beside_encode = !hydrated
-            && sources.len() == 1
-            && super::encode::configured_create_threads() > 1
-            && feed.is_some_and(|feed| !feed.transform && feed.passes > 1);
+        // A stripe-major dense encode cannot feed the ordered file digests, so
+        // the file-order hashing read runs on its own thread beside it, as
+        // the reference runs its reader and hasher beside the compute
+        // threads (one compute thread at `-t1`), rather than before it.
+        let hash_beside_encode =
+            !hydrated && feed.is_some_and(|feed| !feed.transform && feed.passes > 1);
         if let Some(observer) = observer {
             observer.begin_attempt()?;
         }
@@ -1648,16 +1648,26 @@ pub(crate) fn write_outputs(
                                 )
                             };
                             if hash_beside_encode {
-                                let (attempt, hashes) = rayon::join(encode, || {
-                                    super::source::hash_identified_source(
-                                        &sources[0],
-                                        identities,
-                                        plan.slice_size,
-                                        &options.cancellation,
-                                        observer.map(|observer| (observer, 0)),
-                                    )
+                                // A scoped OS thread rather than `rayon::join`:
+                                // with a one-thread pool the join would run the
+                                // two halves one after the other.
+                                let (attempt, hashes) = std::thread::scope(|scope| {
+                                    let hashing = scope.spawn(|| {
+                                        super::source::hash_identified_sources(
+                                            &sources,
+                                            identities,
+                                            plan.slice_size,
+                                            &options.cancellation,
+                                            observer,
+                                        )
+                                    });
+                                    let attempt = encode();
+                                    let hashes = hashing.join().unwrap_or_else(|payload| {
+                                        std::panic::resume_unwind(payload)
+                                    });
+                                    (attempt, hashes)
                                 });
-                                (attempt?, Some(hashes?.into()))
+                                (attempt?, Some(hashes?))
                             } else {
                                 (encode()?, None)
                             }
