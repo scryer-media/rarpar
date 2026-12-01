@@ -742,6 +742,11 @@ fn neon_packed_enabled() -> bool {
 #[cfg(target_arch = "x86_64")]
 const XORJIT_AVX2_IDEAL_CHUNK_BYTES: usize = 128 * 1024;
 
+/// ParPar's XOR-JIT SSE2 compute tile (`gf16mul.cpp`: "JIT is a little slow,
+/// so larger blocks make things faster").
+#[cfg(target_arch = "x86_64")]
+const XORJIT_SSE2_IDEAL_CHUNK_BYTES: usize = 64 * 1024;
+
 /// The tile used when the L3 cache cannot be read from CPUID.
 #[cfg(target_arch = "x86_64")]
 const XORJIT_FALLBACK_CHUNK_BYTES: usize = 16 * 1024;
@@ -797,6 +802,22 @@ fn amd_l3_topology() -> Option<(usize, usize)> {
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
     static XORJIT_TILE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static XORJIT_WIDTH_OVERRIDE: std::cell::Cell<Option<reedsolomon_rs::xor_jit::JitWidth>> =
+        const { std::cell::Cell::new(None) };
+    static XORJIT_SELECTED_KERNEL: std::cell::Cell<Option<CpuKernelKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The XOR-JIT width repair runs with on this host: the AVX2 tier where it
+/// is selected, otherwise the SSE2 width on processors without AVX2 or GFNI.
+#[cfg(target_arch = "x86_64")]
+fn repair_jit_width() -> Option<reedsolomon_rs::xor_jit::JitWidth> {
+    #[cfg(test)]
+    if let Some(width) = XORJIT_WIDTH_OVERRIDE.with(std::cell::Cell::get) {
+        return Some(width);
+    }
+    reedsolomon_rs::xor_jit::JitWidth::detect()
+        .or_else(reedsolomon_rs::xor_jit::JitWidth::detect_sse2)
 }
 
 /// The XOR-JIT compute tile for this host, read once.
@@ -1363,13 +1384,18 @@ impl CpuKernelKind {
                 strict_wx_available: false,
             },
             #[cfg(target_arch = "x86_64")]
+            // The reference's XOR methods: alignment is the vector width
+            // (32 for AVX2, 16 for SSE2) and the stride sixteen of them.
             Self::XorJit(width) => CpuMethodContract {
                 stride: width.block_bytes(),
-                alignment: 32,
+                alignment: width.block_bytes() / 16,
                 ideal_input_multiple: 1,
                 preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
-                ideal_chunk_size: xorjit_ideal_chunk_bytes(),
+                ideal_chunk_size: match width {
+                    reedsolomon_rs::xor_jit::JitWidth::Avx2 => xorjit_ideal_chunk_bytes(),
+                    reedsolomon_rs::xor_jit::JitWidth::Sse2 => XORJIT_SSE2_IDEAL_CHUNK_BYTES,
+                },
                 checksum_width: width.block_bytes() / 16,
                 prefetch: CpuPrefetch {
                     inputs_per_invoke: 1,
@@ -4952,16 +4978,24 @@ fn execute_repair_streaming_with_trace(
     // persistent reservation leaves the controller a data chunk at least as
     // large as the non-JIT method would get; other machines, and every shape
     // where the reservation would cost a pass over the sources, retain the
-    // non-JIT controller. `RARPAR_PAR2_XORJIT=0` pins the non-JIT kernel.
+    // non-JIT controller. x86-64 processors without AVX2 or GFNI take the
+    // SSE2 width under the same rule, as creation does and as the reference
+    // repairs with the method it creates with. `RARPAR_PAR2_XORJIT=0` pins the
+    // non-JIT kernel.
     #[cfg(target_arch = "x86_64")]
-    let jit_width = reedsolomon_rs::xor_jit::JitWidth::detect()
+    let jit_width = repair_jit_width()
         .filter(|_| std::env::var_os("RARPAR_PAR2_XORJIT").is_none_or(|v| v != "0"));
     let pool_workers = rayon::current_num_threads().max(1);
+    // The SSE2 width computes on every pool thread, as the reference does;
+    // the processors kept back for the controller are the AVX2 tier's rule.
     #[cfg(target_arch = "x86_64")]
-    let jit_workers = xorjit_compute_workers(
-        pool_workers,
-        std::thread::available_parallelism().map_or(pool_workers, usize::from),
-    );
+    let jit_workers = match jit_width {
+        Some(reedsolomon_rs::xor_jit::JitWidth::Sse2) => pool_workers,
+        _ => xorjit_compute_workers(
+            pool_workers,
+            std::thread::available_parallelism().map_or(pool_workers, usize::from),
+        ),
+    };
     // The non-JIT kernel this host would otherwise run, and the chunk the
     // XOR-JIT tier has to match to be selected. The comparison uses the
     // folded family's twelve-source, 8 KiB contract the XOR-JIT selection was
@@ -5029,6 +5063,8 @@ fn execute_repair_streaming_with_trace(
     let cpu_kernel = jit_memo
         .as_ref()
         .map_or(cpu_kernel, |memo| CpuKernelKind::XorJit(memo.width));
+    #[cfg(all(test, target_arch = "x86_64"))]
+    XORJIT_SELECTED_KERNEL.with(|cell| cell.set(Some(cpu_kernel)));
     let method = cpu_kernel.method_for_outputs(n);
     // Only a deliberately instrumented build accepts the experiment override.
     // Shipped builds retain their established preferences pending broader
@@ -6174,7 +6210,7 @@ pub(crate) mod tests {
             assert_plain(kernel);
         }
         #[cfg(target_arch = "x86_64")]
-        if let Some(width) = reedsolomon_rs::xor_jit::JitWidth::detect() {
+        if let Some(width) = repair_jit_width() {
             assert_plain(CpuKernelKind::XorJit(width));
         }
     }
@@ -8039,6 +8075,60 @@ pub(crate) mod tests {
                 .ideal_chunk_size,
             xorjit_ideal_chunk_bytes()
         );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let sse2 = CpuKernelKind::XorJit(reedsolomon_rs::xor_jit::JitWidth::Sse2).method();
+            assert_eq!(sse2.ideal_chunk_size, 64 * 1024);
+            assert_eq!((sse2.alignment, sse2.stride), (16, 256));
+        }
+    }
+
+    /// Repair on the SSE2 XOR-JIT width selects it, runs it, and restores
+    /// the original bytes. Hosts without AVX2 or GFNI select
+    /// the width on their own; elsewhere the test pins it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_xorjit_repair_is_selected_and_matches_the_non_jit_kernel() {
+        use reedsolomon_rs::xor_jit::JitWidth;
+        if !reedsolomon_rs::xor_jit::strict_wx_available() {
+            return;
+        }
+        let slice_size = 192 * 1024u64;
+        let slices = 20u32;
+        let file_data: Vec<u8> = (0..slice_size as u32 * slices)
+            .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+            .collect();
+        let (par2_set, file_id) = setup_repairable_set(&file_data, slice_size, 7);
+        let mut damaged = file_data.clone();
+        for slice in [1usize, 2, 9, 13, 19] {
+            let start = slice * slice_size as usize;
+            damaged[start..start + slice_size as usize].fill(0x77);
+        }
+        let repair_with = |pinned: Option<JitWidth>| {
+            let mut access = MemoryFileAccess::new();
+            access.add_file(file_id, damaged.clone());
+            let result = verify::verify_all(&par2_set, &access);
+            let plan = plan_repair(&par2_set, &result).unwrap();
+            assert_eq!(plan.missing_slices.len(), 5);
+            XORJIT_WIDTH_OVERRIDE.with(|cell| cell.set(pinned));
+            XORJIT_SELECTED_KERNEL.with(|cell| cell.set(None));
+            let outcome = execute_repair(&plan, &par2_set, &mut access);
+            XORJIT_WIDTH_OVERRIDE.with(|cell| cell.set(None));
+            outcome.unwrap();
+            let kernel = XORJIT_SELECTED_KERNEL.with(std::cell::Cell::get);
+            (kernel, access.read_file(&file_id).unwrap())
+        };
+        let (kernel, repaired) = repair_with(Some(JitWidth::Sse2));
+        assert_eq!(kernel, Some(CpuKernelKind::XorJit(JitWidth::Sse2)));
+        assert!(
+            repaired == file_data,
+            "SSE2 XOR-JIT repair changed the bytes"
+        );
+        if JitWidth::detect().is_none() && JitWidth::detect_sse2().is_some() {
+            let (kernel, repaired) = repair_with(None);
+            assert_eq!(kernel, Some(CpuKernelKind::XorJit(JitWidth::Sse2)));
+            assert!(repaired == file_data);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -8222,7 +8312,7 @@ pub(crate) mod tests {
         #[cfg(target_arch = "x86_64")]
         let mut required = required;
         #[cfg(target_arch = "x86_64")]
-        if let Some(width) = reedsolomon_rs::xor_jit::JitWidth::detect() {
+        if let Some(width) = repair_jit_width() {
             let kernel = CpuKernelKind::XorJit(width);
             let controller_bytes = minimum_controller_bytes_for_test(plan, kernel);
             let memo = JitMemo::new(

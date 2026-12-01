@@ -509,6 +509,25 @@ fn max_buffered_non_recovery_body_len(packet_type: PacketType) -> Option<usize> 
     }
 }
 
+/// [`parse_non_recovery_packet_from_reader`] for a packet whose bytes the
+/// recovery lookahead window already holds.
+fn parse_non_recovery_packet_from_bytes(
+    header: &PacketHeader,
+    header_bytes: &[u8; HEADER_SIZE],
+    body: &[u8],
+    offset: u64,
+) -> Result<Option<Packet>> {
+    validate_streamed_hash(header, header_bytes, body, offset)?;
+    match max_buffered_non_recovery_body_len(header.packet_type) {
+        Some(max_body_len) if body.len() <= max_body_len => {
+            parse_packet_body(header, body.to_vec())
+                .map(Some)
+                .or(Ok(None))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn parse_non_recovery_packet_from_reader(
     reader: &mut BufReader<File>,
     header: &PacketHeader,
@@ -624,9 +643,25 @@ struct RecoveryHashWindow {
     bytes: Vec<u8>,
     verified: std::collections::VecDeque<(u64, [u8; HEADER_SIZE], u32)>,
     next_window: u64,
+    /// File offset of `bytes[0]`, and the end of the run of whole packets
+    /// parsed from it (equal to `start` when the window holds none).
+    start: u64,
+    parsed_end: u64,
 }
 
 impl RecoveryHashWindow {
+    const WINDOW: usize = 8 * 1024 * 1024;
+
+    /// The window for a recovery packet of `length` at `offset`, when one
+    /// is opened there: whole packets of that length, up to 8 MiB.
+    fn window_size(&self, offset: u64, file_len: u64, length: u64) -> Option<usize> {
+        let available = file_len - offset;
+        (offset >= self.next_window
+            && (64 * 1024..=Self::WINDOW as u64 / 2).contains(&length)
+            && available >= 2 * length)
+            .then(|| available.min(Self::WINDOW as u64 / length * length) as usize)
+    }
+
     fn lookup(
         &mut self,
         reader: &mut BufReader<File>,
@@ -635,18 +670,81 @@ impl RecoveryHashWindow {
         header: &[u8; HEADER_SIZE],
         budget: &PacketScanBudget,
     ) -> Result<Option<u32>> {
-        use rayon::prelude::*;
-        const WINDOW: usize = 8 * 1024 * 1024;
         let length = u64::from_le_bytes(header[8..16].try_into().unwrap());
-        let available = file_len - offset;
-        if offset >= self.next_window
-            && (64 * 1024..=WINDOW as u64 / 2).contains(&length)
-            && available >= 2 * length
-        {
-            let size = available.min(WINDOW as u64) as usize;
+        if let Some(size) = self.window_size(offset, file_len, length) {
             self.bytes.resize(size, 0);
             self.bytes[..HEADER_SIZE].copy_from_slice(header);
-            let read = read_exact_cancellable(reader, &mut self.bytes[HEADER_SIZE..], budget);
+            self.fill(reader, offset, HEADER_SIZE, budget)?;
+        }
+        while self.verified.front().is_some_and(|(at, _, _)| *at < offset) {
+            self.verified.pop_front();
+        }
+        if self
+            .verified
+            .front()
+            .is_some_and(|(at, bytes, _)| *at == offset && bytes == header)
+        {
+            let (_, _, exponent) = self.verified.pop_front().unwrap();
+            reader.seek(SeekFrom::Start(offset + length))?;
+            return Ok(Some(exponent));
+        }
+        Ok(None)
+    }
+
+    /// Open the next window at `offset`, where the current one ends partway
+    /// into a recovery packet, starting from the bytes it already holds.
+    /// Packets of mixed lengths rarely end exactly on the window's edge, and
+    /// without this the scanner would read that partial packet again.
+    fn carry(
+        &mut self,
+        reader: &mut BufReader<File>,
+        offset: u64,
+        file_len: u64,
+        budget: &PacketScanBudget,
+    ) -> Result<bool> {
+        if offset != self.parsed_end || offset >= self.start + self.bytes.len() as u64 {
+            return Ok(false);
+        }
+        let held = (offset - self.start) as usize;
+        let carried = self.bytes.len() - held;
+        let Some(Ok(header)) = self
+            .bytes
+            .get(held..held + HEADER_SIZE)
+            .map(|bytes| PacketHeader::parse(bytes, offset))
+        else {
+            return Ok(false);
+        };
+        if header.packet_type != PacketType::RecoverySlice {
+            return Ok(false);
+        }
+        let Some(size) = self
+            .window_size(offset, file_len, header.length)
+            .filter(|size| carried <= *size)
+        else {
+            return Ok(false);
+        };
+        self.bytes.copy_within(held.., 0);
+        self.bytes.resize(size, 0);
+        reader.seek(SeekFrom::Start(offset + carried as u64))?;
+        self.fill(reader, offset, carried, budget)?;
+        Ok(true)
+    }
+
+    /// Read the rest of a window whose first `held` bytes (at least the
+    /// header) are already in place, then parse and hash its packets.
+    fn fill(
+        &mut self,
+        reader: &mut BufReader<File>,
+        offset: u64,
+        held: usize,
+        budget: &PacketScanBudget,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        let size = self.bytes.len();
+        {
+            self.start = offset;
+            self.parsed_end = offset;
+            let read = read_exact_cancellable(reader, &mut self.bytes[held..], budget);
             reader.seek(SeekFrom::Start(offset + HEADER_SIZE as u64))?;
             self.next_window = offset + size as u64;
             self.verified.clear();
@@ -672,6 +770,7 @@ impl RecoveryHashWindow {
                     }
                     pos += packet.len();
                 }
+                self.parsed_end = offset + pos as u64;
                 // One multi-buffer pass per group of lanes: neighbouring
                 // recovery packets are the same length, so a group costs
                 // about one packet's worth of block steps.
@@ -710,19 +809,39 @@ impl RecoveryHashWindow {
                 self.next_window = offset + pos.max(size.div_ceil(2)) as u64;
             }
         }
+        Ok(())
+    }
+
+    /// The window's verified recovery packet starting at `offset`, if any:
+    /// its header bytes and exponent. The scanner takes it without reading
+    /// the packet's header from the file again, so a run of verified packets
+    /// costs no reads beyond the window's own.
+    fn take_verified_at(&mut self, offset: u64) -> Option<([u8; HEADER_SIZE], u32)> {
         while self.verified.front().is_some_and(|(at, _, _)| *at < offset) {
             self.verified.pop_front();
         }
         if self
             .verified
             .front()
-            .is_some_and(|(at, bytes, _)| *at == offset && bytes == header)
+            .is_some_and(|(at, _, _)| *at == offset)
         {
-            let (_, _, exponent) = self.verified.pop_front().unwrap();
-            reader.seek(SeekFrom::Start(offset + length))?;
-            return Ok(Some(exponent));
+            let (_, header, exponent) = self.verified.pop_front()?;
+            return Some((header, exponent));
         }
-        Ok(None)
+        None
+    }
+
+    /// The whole packet starting at `offset` when the window parsed it, so
+    /// the scanner can take a non-recovery packet between recovery packets
+    /// without refilling its buffer over bytes the window already read.
+    fn packet_at(&self, offset: u64) -> Option<&[u8]> {
+        if offset < self.start || offset >= self.parsed_end {
+            return None;
+        }
+        let data =
+            &self.bytes[(offset - self.start) as usize..(self.parsed_end - self.start) as usize];
+        let header = PacketHeader::parse(data, offset).ok()?;
+        data.get(..usize::try_from(header.length).ok()?)
     }
 }
 
@@ -845,8 +964,64 @@ pub(crate) fn scan_path_packets(
     let mut interned_path_charged = false;
     let mut offset = 0u64;
     let mut rejected = budget::RejectedHashMeter::new(file_len);
+    // Whether `reader` stands behind `offset` after packets were taken from
+    // the lookahead window without reading them again.
+    let mut reader_behind = false;
 
-    while let Some(packet_offset) = find_next_magic_in_reader(&mut reader, &mut offset, budget)? {
+    loop {
+        if let Some((header_bytes, exponent)) = recovery_hashes.take_verified_at(offset) {
+            budget.check_cancelled()?;
+            // The window parsed and hashed these exact bytes.
+            let header = PacketHeader::parse(&header_bytes, offset)?;
+            budget.charge_examined()?;
+            let packet = authenticated_recovery(
+                &shared_path,
+                &header,
+                offset + HEADER_SIZE as u64 + 4,
+                exponent,
+            );
+            sink.accept(packet, offset, header.recovery_set_id)?;
+            offset += header.length;
+            reader_behind = true;
+            continue;
+        }
+        // A packet between recovery packets in the window. Only a packet
+        // that validates is taken here; anything else goes through the
+        // ordinary path below, which reports or resyncs as usual.
+        if let Some(bytes) = recovery_hashes.packet_at(offset) {
+            let header_bytes = <[u8; HEADER_SIZE]>::try_from(&bytes[..HEADER_SIZE]).unwrap();
+            let header = PacketHeader::parse(&header_bytes, offset)?;
+            if header.packet_type != PacketType::RecoverySlice
+                && let Ok(packet) = parse_non_recovery_packet_from_bytes(
+                    &header,
+                    &header_bytes,
+                    &bytes[HEADER_SIZE..],
+                    offset,
+                )
+            {
+                budget.check_cancelled()?;
+                budget.charge_examined()?;
+                if let Some(packet) = packet {
+                    sink.accept(packet, offset, header.recovery_set_id)?;
+                } else if let PacketType::Unknown(packet_type) = header.packet_type {
+                    sink.note_unknown(packet_type, offset, header.recovery_set_id, true);
+                }
+                offset += header.length;
+                reader_behind = true;
+                continue;
+            }
+        }
+        if reader_behind && recovery_hashes.carry(&mut reader, offset, file_len, budget)? {
+            continue;
+        }
+        if reader_behind {
+            reader.seek(SeekFrom::Start(offset))?;
+            reader_behind = false;
+        }
+        let Some(packet_offset) = find_next_magic_in_reader(&mut reader, &mut offset, budget)?
+        else {
+            break;
+        };
         budget.check_cancelled()?;
         let mut header_bytes = [0u8; HEADER_SIZE];
         header_bytes[..MAGIC.len()].copy_from_slice(MAGIC);
@@ -1053,6 +1228,60 @@ mod tests {
                 })
                 .collect();
             assert_eq!(exponents, expected);
+        }
+    }
+
+    /// Packets between recovery packets in the lookahead window are taken
+    /// from it; the scan must still match the in-memory scanner exactly,
+    /// damaged packets and unknown types included.
+    #[test]
+    fn packets_between_windowed_recovery_packets_match_the_memory_scan() {
+        // 600 KiB packets leave each 8 MiB window ending partway into a
+        // recovery packet, which the next window carries over; packet 12 is
+        // the first one cut and is damaged.
+        for size in [96 * 1024, 600 * 1024] {
+            scan_matches_memory_with_packets_between(size);
+        }
+    }
+
+    fn scan_matches_memory_with_packets_between(size: usize) {
+        let rsid = [0x3c; 16];
+        let mut stream = make_main_packet_bytes(size as u64, rsid);
+        for exponent in 0..40u32 {
+            let mut recovery = make_recovery_packet(exponent, &vec![exponent as u8; size], rsid);
+            if matches!(exponent, 12 | 17 | 25) {
+                recovery[HEADER_SIZE + 9] ^= 1;
+            }
+            stream.extend_from_slice(&recovery);
+            let mut between = match exponent % 3 {
+                0 => make_full_packet(b"PAR 2.0\0Unknown\0", &[exponent as u8; 16], rsid),
+                _ => make_main_packet_bytes(size as u64, rsid),
+            };
+            if matches!(exponent, 10 | 21) {
+                *between.last_mut().unwrap() ^= 1;
+            }
+            stream.extend_from_slice(&between);
+        }
+        let summary = |packets: Vec<(Packet, u64)>| -> Vec<String> {
+            packets
+                .into_iter()
+                .map(|(packet, offset)| match packet {
+                    Packet::RecoverySlice(slice) => format!("{offset} R{}", slice.exponent),
+                    other => format!("{offset} {other:?}"),
+                })
+                .collect()
+        };
+        let expected = summary(scan_packets(&stream, 0).unwrap());
+        assert!(expected.len() > 60);
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &stream).unwrap();
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let got = pool.install(|| scan_packets_from_path(file.path()).unwrap());
+            assert_eq!(summary(got), expected, "size={size} threads={threads}");
         }
     }
 
