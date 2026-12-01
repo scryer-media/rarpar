@@ -69,6 +69,20 @@ type RowDigest = ([u8; 16], Digest);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blake3Pin(blake3::Hash);
 
+impl Blake3Pin {
+    /// The pin as 64 lower-case hexadecimal digits, the form
+    /// [`Display`](fmt::Display) writes and [`FromStr`] reads.
+    pub fn to_hex(&self) -> String {
+        self.0.to_hex().to_string()
+    }
+
+    /// The pin's 32 bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+}
+
+/// Writes the pin as 64 lower-case hexadecimal digits.
 impl fmt::Display for Blake3Pin {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(formatter)
@@ -318,6 +332,12 @@ impl Blake3Verifier {
     /// no files ([`Blake3Index::file_check`], [`Blake3Index::recovery_check`]).
     pub fn index(&self) -> &Blake3Index {
         &self.core
+    }
+
+    /// The pin of the extension copy this verifier accepted: the BLAKE3 of
+    /// the complete packet. See [`Blake3Index::pin`].
+    pub fn pin(&self) -> Blake3Pin {
+        self.core.pin()
     }
 
     /// Open a pinned extension using the supplied parity files and source metadata.

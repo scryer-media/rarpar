@@ -4,7 +4,8 @@
 
 - The minimum supported Rust version is 1.94.
 - Raise the internal reedsolomon-rs dependency floor to 0.5.1.
-- Add `Blake3IndexStream`: build the BLAKE3 index packet of a one-file set from the file's bytes as they stream by, for callers that assemble a set without `Par2Creator`.
+- Add `Blake3IndexStream`: build the BLAKE3 index packet of a one-file set from the file's bytes as they stream by, for callers that assemble a set without `Par2Creator`. `finish` returns the packet and its `Blake3Pin`.
+- Add `Blake3Index::pin`, `Blake3Verifier::pin`, `Blake3Pin::to_hex` and `Blake3Pin::as_bytes`: the pin of the accepted index copy is available after any open, pinned or not, and renders as 64 lower-case hexadecimal digits, the form `Display` writes and `FromStr` reads.
 - BLAKE3 source hashing for verify and repair runs at most four workers.
 - Creation computes each slice MD5 in the same paired pass as its file's MD5 when the slice size is a multiple of 64 bytes, replacing the separate multi-buffer slice pass.
 - Creation advances each slice's CRC-32 together with its MD5 chains in 16 KiB chunks, instead of in a separate pass over the slice.

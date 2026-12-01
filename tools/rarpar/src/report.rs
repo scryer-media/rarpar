@@ -1,7 +1,7 @@
 use crate::discovery::DiscoveryReport;
 use crate::error::RarparError;
 use crate::rar::RarRestoreOutcome;
-use par2_rs::{CreationBackend, Par2CreateOutcome, Par2CreatePlan};
+use par2_rs::{Blake3Pin, CreationBackend, Par2CreateOutcome, Par2CreatePlan};
 use rarpar::cli::Cli;
 use serde::Serialize;
 use unrar_rs::{
@@ -93,6 +93,9 @@ struct ParCreateOutcomeReport {
     dry_run: bool,
     backend_requested: &'static str,
     backend_selected: &'static str,
+    /// Pin of the BLAKE3 index packet as 64 lower-case hex digits; `null`
+    /// for a set written without the index.
+    blake3_pin: Option<String>,
 }
 
 impl ParCreatePlanReport {
@@ -161,8 +164,8 @@ impl ParCreatePlanReport {
     }
 }
 
-impl From<&Par2CreateOutcome> for ParCreateOutcomeReport {
-    fn from(outcome: &Par2CreateOutcome) -> Self {
+impl ParCreateOutcomeReport {
+    fn new(outcome: &Par2CreateOutcome, blake3_pin: Option<Blake3Pin>) -> Self {
         Self {
             recovery_set_id: outcome.recovery_set_id.to_string(),
             main_path: outcome.main_path.display().to_string(),
@@ -174,6 +177,7 @@ impl From<&Par2CreateOutcome> for ParCreateOutcomeReport {
             dry_run: outcome.dry_run,
             backend_requested: backend_name(outcome.requested_backend),
             backend_selected: backend_name(outcome.selected_backend),
+            blake3_pin: blake3_pin.map(|pin| pin.to_hex()),
         }
     }
 }
@@ -478,6 +482,7 @@ pub fn emit_par_create_outcome(
     cli: &Cli,
     plan: &Par2CreatePlan,
     outcome: &Par2CreateOutcome,
+    blake3_pin: Option<Blake3Pin>,
 ) -> Result<(), RarparError> {
     if cli.json {
         let report = ParCreateReport {
@@ -491,7 +496,7 @@ pub fn emit_par_create_outcome(
             dry_run: outcome.dry_run,
             success: true,
             plan: ParCreatePlanReport::from_plan(plan, outcome.selected_backend),
-            outcome: Some(outcome.into()),
+            outcome: Some(ParCreateOutcomeReport::new(outcome, blake3_pin)),
         };
         println!("{}", serde_json::to_string(&report)?);
     } else if !cli.quiet {
@@ -521,6 +526,9 @@ pub fn emit_par_create_outcome(
             outcome.output_paths.len()
         );
         safe_eprintln!("  bytes written: {}", outcome.bytes_written);
+        if let Some(pin) = blake3_pin {
+            safe_eprintln!("  blake3 pin: {pin}");
+        }
     }
     Ok(())
 }

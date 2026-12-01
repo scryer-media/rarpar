@@ -150,6 +150,15 @@ the link. The embedded digests are as trustworthy as the PAR2 files that carry
 them. Library callers with an independently obtained pin can use
 `Blake3Verifier::open`.
 
+The pin is the BLAKE3 hash of the complete index packet, written as 64
+lower-case hexadecimal digits. `par create` prints it as `blake3 pin: <hex>`
+and reports it as `outcome.blake3_pin` under `--json`. `par verify` and
+`par repair` print the pin of the index they used after the set summary and
+report it as `blake3_pin` under `--json`. The field is `null` for a set created
+with `--no-blake3` and for any run on the standard PAR2 path. The pin adds
+authenticity only when it reaches the verifier by a channel independent of the
+PAR2 files, such as the listing that names the set's files.
+
 The same packet is written to the index file and to every recovery volume, so
 any one of them carries the BLAKE3 index. Verify and repair use any intact copy and
 skip damaged ones; the index file may be damaged or absent. Damaged, truncated

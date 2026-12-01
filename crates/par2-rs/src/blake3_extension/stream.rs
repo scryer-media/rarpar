@@ -7,8 +7,8 @@ use blake3::hazmat::HasherExt;
 use crate::{RecoverySetId, Result};
 
 use super::{
-    Digest, FileDigests, Index, MAX_CRITICAL_BYTES, MAX_PACKET, full_digest, metadata_digest,
-    packet_size, recovery_prefix, supported_slice_size, tree_layout, unavailable,
+    Blake3Pin, Digest, FileDigests, Index, MAX_CRITICAL_BYTES, MAX_PACKET, full_digest,
+    metadata_digest, packet_size, recovery_prefix, supported_slice_size, tree_layout, unavailable,
 };
 
 const PREFIX_BYTES: u64 = 16 * 1024;
@@ -90,7 +90,9 @@ impl Blake3IndexStream {
         self.filled = 0;
     }
 
-    /// The index packet of the finished file.
+    /// The index packet of the finished file, and its pin: the BLAKE3 of the
+    /// complete packet, which [`Blake3Index::pin`](super::Blake3Index::pin)
+    /// reports when the set is opened.
     ///
     /// `critical` is every complete critical packet of the set (main, file
     /// description, slice checksums). `rows` gives, per recovery block, its
@@ -100,7 +102,7 @@ impl Blake3IndexStream {
         set_id: RecoverySetId,
         critical: impl IntoIterator<Item = &'a [u8]>,
         rows: impl IntoIterator<Item = (u32, [u8; 16], &'a [u8])>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<(Vec<u8>, Blake3Pin)> {
         if self.filled != 0 {
             let whole_file = self.slices.is_empty();
             self.close(whole_file);
@@ -133,7 +135,7 @@ impl Blake3IndexStream {
             }
             digests.insert(*blake3::hash(packet).as_bytes());
         }
-        Index {
+        let packet = Index {
             files: vec![FileDigests {
                 full: full_digest(self.len, self.slice_size, &self.slices),
                 prefix: *self.prefix.finalize().as_bytes(),
@@ -142,6 +144,8 @@ impl Blake3IndexStream {
             slices: self.slices,
             rows,
         }
-        .encode(set_id)
+        .encode(set_id)?;
+        let pin = Blake3Pin(blake3::hash(&packet));
+        Ok((packet, pin))
     }
 }

@@ -24,6 +24,9 @@ pub struct ParOutcome {
     pub message: String,
     pub repaired: bool,
     pub recovery_blocks_needed: Option<u32>,
+    /// Pin of the BLAKE3 index the flow verified with, as 64 lower-case hex
+    /// digits; `None` on the standard PAR2 path.
+    pub blake3_pin: Option<String>,
     /// The files a repair short of recovery data found damaged, missing or
     /// out of place, each under the directory the set resolves against;
     /// empty for any other outcome. `auto --dry-run` asks whether a PAR3
@@ -38,6 +41,7 @@ struct ParCommandReport<'a> {
     success: bool,
     repaired: bool,
     recovery_blocks_needed: Option<u32>,
+    blake3_pin: Option<&'a str>,
     message: &'a str,
 }
 
@@ -195,10 +199,11 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     report::emit_par_create_plan(cli, &plan)?;
     // The BLAKE3 index is written unless the caller turns it off. A set the
     // index format does not cover gets a standard recovery set.
-    let outcome = if !args.no_blake3 && creator.blake3_index_supported(&plan) {
-        creator.create_blake3(&plan)?.0
+    let (outcome, blake3_pin) = if !args.no_blake3 && creator.blake3_index_supported(&plan) {
+        let (outcome, pin) = creator.create_blake3(&plan)?;
+        (outcome, Some(pin))
     } else {
-        creator.create(&plan)?
+        (creator.create(&plan)?, None)
     };
     // The throttled callback never claims a phase is finished (no update is
     // identifiable as final); flush the latched truth once create returns.
@@ -208,7 +213,7 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .print();
     }
-    report::emit_par_create_outcome(cli, &plan, &outcome)?;
+    report::emit_par_create_outcome(cli, &plan, &outcome, blake3_pin)?;
     Ok(EXIT_SUCCESS)
 }
 
@@ -319,6 +324,7 @@ fn emit_command_outcome(
             success: outcome.success,
             repaired: outcome.repaired,
             recovery_blocks_needed: outcome.recovery_blocks_needed,
+            blake3_pin: outcome.blake3_pin.as_deref(),
             message: &outcome.message,
         };
         println!("{}", serde_json::to_string(&report)?);
@@ -632,6 +638,9 @@ fn run_flow(
     let verify_started = std::time::Instant::now();
     let mut accelerated =
         embedded_verifier(resolved, &mut par2_set, strict, experimental_blake3, quiet)?;
+    // A reopen after deferred volumes are read accepts the same packet, so
+    // the pin holds for the whole flow.
+    let blake3_pin = accelerated.as_ref().map(|verifier| verifier.pin().to_hex());
     let (mut verification, mut placement_plan) = match &accelerated {
         Some(verifier) => verify_blake3(verifier, resolved, &par2_set, &options)?,
         None => verify_set(resolved, &par2_set, &options)?,
@@ -722,6 +731,9 @@ fn run_flow(
             resolved,
             &par2_set,
         );
+        if let Some(pin) = &blake3_pin {
+            safe_println!("blake3 pin: {pin}");
+        }
         print_verification_report(
             &verification,
             placement_plan.as_ref(),
@@ -774,6 +786,7 @@ fn run_flow(
             ),
             repaired: false,
             recovery_blocks_needed: None,
+            blake3_pin: blake3_pin.clone(),
             damaged_paths: Vec::new(),
         });
     }
@@ -792,6 +805,7 @@ fn run_flow(
                 message: format!("no repair needed; completed in {:.2?}", started.elapsed()),
                 repaired: false,
                 recovery_blocks_needed: None,
+                blake3_pin: blake3_pin.clone(),
                 damaged_paths: Vec::new(),
             });
         }
@@ -808,6 +822,7 @@ fn run_flow(
                 ),
                 repaired: false,
                 recovery_blocks_needed: Some(*deficit),
+                blake3_pin: blake3_pin.clone(),
                 damaged_paths: verification
                     .files
                     .iter()
@@ -871,6 +886,7 @@ fn run_flow(
             ),
             repaired: false,
             recovery_blocks_needed: None,
+            blake3_pin: blake3_pin.clone(),
             damaged_paths: Vec::new(),
         });
     }
@@ -1005,6 +1021,7 @@ fn run_flow(
         ),
         repaired: success,
         recovery_blocks_needed: None,
+        blake3_pin,
         damaged_paths: Vec::new(),
     })
 }

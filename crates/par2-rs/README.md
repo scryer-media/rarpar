@@ -19,8 +19,8 @@ The Cargo feature `blake3` is on by default; a dependency declared with
 `default-features = false` gets it only by naming it. It enables the
 `Par2Creator::create_blake3` API; `Par2Creator::blake3_index_supported` says
 whether a plan is within what the index covers. `Blake3IndexStream` builds the
-same packet for a one-file set whose bytes arrive once, in order. It returns the ordinary creation outcome
-and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
+same packet for a one-file set whose bytes arrive once, in order. `create_blake3` returns the ordinary
+creation outcome and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
 extension against a pin obtained through a trusted channel. A standard PAR2
 reader can still verify and repair the set using the standard checksums.
@@ -32,6 +32,23 @@ when no usable copy remains, two valid copies differ, or the set's standard
 packets cannot be authenticated against it. `Par2FileSetScanner::saw_packet_type`
 reports whether a standard scan met a given packet type, such as
 `Blake3Verifier::PACKET_TYPE`, without an extra pass.
+
+### The pin
+
+The pin (`Blake3Pin`) is the BLAKE3 hash of the complete index packet, header
+included. Every creation surface returns it: `Par2Creator::create_blake3`,
+`Par2StreamCreator::finish` (`StreamCreateOutcome::blake3_pin`) and
+`Blake3IndexStream::finish`. On the read side `Blake3Index::pin` and
+`Blake3Verifier::pin` give the pin of the accepted copy, so an unpinned open
+reports the value a later pinned open would check. `to_hex` and `Display`
+write it as 64 lower-case hexadecimal digits, and `FromStr` reads that form
+back.
+
+A pin checked against the same files it came with adds nothing; it is meant to
+travel separately. A publisher that writes a listing of the set's files, such
+as an NZB, can carry it there, for example as
+`<meta type="par2-blake3-pin">` with the hex digits as its text, and a reader passes
+it to `Blake3Verifier::open` or `Blake3IndexBuilder::pinned`.
 BLAKE3 verifies source slices and identifies damage. A missing, symlinked or
 non-regular source is reported missing; a source longer than described is
 verified over its described length and reported damaged. `scan_placement` and

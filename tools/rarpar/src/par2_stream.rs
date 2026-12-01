@@ -244,6 +244,7 @@ impl Par2Lane {
                         ),
                     )
                     .ok()
+                    .map(|(packet, _pin)| packet)
             });
         Ok(Par2Set {
             critical,

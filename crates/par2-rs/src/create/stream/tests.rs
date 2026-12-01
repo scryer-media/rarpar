@@ -289,6 +289,72 @@ fn blake3_index_matches_creator() {
     }
 }
 
+/// The pin the streaming creator returns is the pin an open of the written
+/// set computes, and a pinned open accepts it and refuses any other.
+#[cfg(feature = "blake3")]
+#[test]
+fn streamed_pin_matches_the_pin_of_the_opened_set() {
+    use crate::{Blake3IndexBuilder, Blake3Pin, Blake3Verifier, Par2FileSet};
+
+    for &slice_size in &[768_000u64, 1 << 20] {
+        let files = [
+            ("one.bin", bytes(slice_size as usize * 2 + 100, 41)),
+            ("two.bin", bytes(slice_size as usize / 3 + 4, 42)),
+        ];
+        let declared = files
+            .iter()
+            .map(|(name, data)| StreamFile {
+                par2_name: name.to_string(),
+                length: data.len() as u64,
+                prefix_md5: Some(prefix(data)),
+            })
+            .collect();
+        let mut options = StreamCreatorOptions::new(slice_size, declared, 2);
+        options.blake3_index = true;
+        options.memory_limit = Some(256 << 20);
+        let mut creator = Par2StreamCreator::new(options).unwrap();
+        for (index, (_, data)) in files.iter().enumerate() {
+            creator.begin_file(index).unwrap();
+            creator.update(data).unwrap();
+            creator.end_file().unwrap();
+        }
+        let mut sink = Collect::default();
+        let pin = creator.finish(&mut sink).unwrap().blake3_pin.unwrap();
+
+        let hex = pin.to_hex();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(pin.to_string(), hex);
+        assert_eq!(hex.parse::<Blake3Pin>().unwrap(), pin);
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, data) in &files {
+            std::fs::write(dir.path().join(name), data).unwrap();
+        }
+        let path = dir.path().join("set.par2");
+        let stream: Vec<u8> = sink.packets.iter().flat_map(|(_, p)| p.clone()).collect();
+        std::fs::write(&path, stream).unwrap();
+        let paths = [path];
+        let set = Par2FileSet::from_paths(&paths).unwrap();
+
+        let opened = Blake3Verifier::open_unpinned(&paths, &set).unwrap();
+        assert_eq!(opened.pin(), pin, "slice {slice_size}");
+        assert_eq!(opened.index().pin(), pin);
+        let pinned = Blake3Verifier::open(&paths, &set, pin).unwrap();
+        assert_eq!(pinned.pin(), pin);
+        let mut wrong = *pin.as_bytes();
+        wrong[31] ^= 1;
+        let wrong: Blake3Pin = blake3::Hash::from_bytes(wrong).to_hex().parse().unwrap();
+        assert!(Blake3Verifier::open(&paths, &set, wrong).is_err());
+
+        let mut builder = Blake3IndexBuilder::new(set.recovery_set_id);
+        for (_, packet) in &sink.packets {
+            builder.offer_packet(packet).unwrap();
+        }
+        assert_eq!(builder.finish(&set).unwrap().pin(), pin);
+    }
+}
+
 #[test]
 fn one_short_slice_set_matches_creator() {
     let data = bytes(100, 31);

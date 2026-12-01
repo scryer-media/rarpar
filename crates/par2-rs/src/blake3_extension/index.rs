@@ -57,7 +57,7 @@ pub struct Blake3IndexBuilder {
     critical_digests: BTreeSet<Digest>,
     critical: Vec<Packet>,
     /// The accepted extension copy: its header hash and length, decoded.
-    chosen: Option<([u8; 16], u64, Index)>,
+    chosen: Option<([u8; 16], u64, Index, Blake3Pin)>,
     unpinned_copy: bool,
     undecodable_copy: bool,
 }
@@ -138,9 +138,9 @@ impl Blake3IndexBuilder {
     /// Whether `header` names the accepted extension copy's packet hash and
     /// length; such a copy is not read.
     pub(super) fn repeats_extension(&self, header: &PacketHeader) -> bool {
-        self.chosen
-            .as_ref()
-            .is_some_and(|(md5, length, _)| *md5 == header.packet_hash && *length == header.length)
+        self.chosen.as_ref().is_some_and(|(md5, length, _, _)| {
+            *md5 == header.packet_hash && *length == header.length
+        })
     }
 
     /// Take a critical or extension packet of this set whose MD5 passed.
@@ -154,7 +154,8 @@ impl Blake3IndexBuilder {
             // Only a copy that matches the pin, when there is one, and
             // decodes is a candidate; any other copy is damage another copy
             // may replace.
-            if self.pin.is_some_and(|pin| blake3::hash(packet) != pin.0) {
+            let pin = Blake3Pin(blake3::hash(packet));
+            if self.pin.is_some_and(|trusted| trusted != pin) {
                 self.unpinned_copy = true;
                 return Ok(PacketOffer::Unpinned);
             }
@@ -167,7 +168,7 @@ impl Blake3IndexBuilder {
             if self.chosen.is_some() {
                 return Err(unavailable("conflicting extension packets"));
             }
-            self.chosen = Some((header.packet_hash, header.length, decoded));
+            self.chosen = Some((header.packet_hash, header.length, decoded, pin));
             return Ok(PacketOffer::Extension);
         }
         let Ok((parsed, _)) = parse_packet(packet, offset) else {
@@ -196,7 +197,7 @@ impl Blake3IndexBuilder {
     /// back to the legacy PAR2 checks.
     pub fn finish(self, set: &Par2FileSet) -> Result<Blake3Index> {
         supported_slice_size(set.slice_size)?;
-        let Some((_, _, index)) = self.chosen else {
+        let Some((_, _, index, pin)) = self.chosen else {
             return Err(unavailable(if self.unpinned_copy {
                 "extension differs from its trusted pin"
             } else if self.undecodable_copy {
@@ -220,7 +221,11 @@ impl Blake3IndexBuilder {
             return Err(unavailable("file digest count differs from Main"));
         }
         super::verify::validate_sources(set, index.slices.len())?;
-        Ok(Blake3Index { metadata, index })
+        Ok(Blake3Index {
+            metadata,
+            index,
+            pin,
+        })
     }
 }
 
@@ -231,9 +236,21 @@ impl Blake3IndexBuilder {
 pub struct Blake3Index {
     pub(super) metadata: Par2FileSet,
     pub(super) index: Index,
+    pin: Blake3Pin,
 }
 
 impl Blake3Index {
+    /// The pin of the accepted extension copy: the BLAKE3 of the complete
+    /// packet, header included. It is the value a pinned open
+    /// ([`Blake3IndexBuilder::pinned`],
+    /// [`Blake3Verifier::open`](super::Blake3Verifier::open)) checks, and the
+    /// value creation returns. Publish it through a channel independent of
+    /// the set, such as the listing that names the set's files, for it to add
+    /// any authenticity.
+    pub fn pin(&self) -> Blake3Pin {
+        self.pin
+    }
+
     /// Digests of the full file and of its first 16 KiB, respectively.
     ///
     /// The prefix digest is always the canonical BLAKE3 of those bytes. The

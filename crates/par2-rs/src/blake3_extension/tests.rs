@@ -411,6 +411,13 @@ fn pinned_create_verifies_and_repairs_with_only_verified_rows() {
     let mut access = DiskFileAccess::new(directory.path().to_path_buf(), &set);
     assert!(!verify_all_with_options(&set, &access, &strict).needs_repair());
     let verifier = Blake3Verifier::open(&made.output_paths, &set, pin).unwrap();
+    assert_eq!(verifier.pin(), pin);
+    assert_eq!(
+        Blake3Verifier::open_unpinned(&made.output_paths, &set)
+            .unwrap()
+            .pin(),
+        pin
+    );
     let digest = *blake3::hash(&source).as_bytes();
     assert_eq!(
         verifier.file_hashes(&set.recovery_file_ids[0]),
@@ -1247,8 +1254,13 @@ fn stream_rows_hashed_across_the_pool_match_one_at_a_time() {
                     .unwrap()
             })
         };
-        let wide = packet(4);
-        assert_eq!(wide, packet(1), "slice {slice_size}, len {len}");
+        let (wide, pin) = packet(4);
+        assert_eq!(
+            (wide.clone(), pin),
+            packet(1),
+            "slice {slice_size}, len {len}"
+        );
+        assert_eq!(pin.as_bytes(), blake3::hash(&wide).as_bytes());
         let index = Index::decode(&wide).unwrap();
         for (exponent, md5, payload) in &rows {
             let mut expected = blake3::Hasher::new();

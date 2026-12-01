@@ -398,6 +398,99 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
     );
 }
 
+/// `par create`, `verify` and `repair` report the BLAKE3 index pin, the same
+/// value each time, in text and in `--json`.
+#[test]
+fn par_commands_report_the_blake3_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("data.bin");
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&source, &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = |output: &std::process::Output| -> serde_json::Value {
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let create = invoke(&[
+        "--json",
+        "par",
+        "create",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "2",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create");
+    let pin = json(&create)["outcome"]["blake3_pin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(pin.len(), 64);
+    assert!(pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    let verify = invoke(&["--json", "par", "verify", "set.par2"]);
+    assert_success(&verify, "verify");
+    assert_eq!(json(&verify)["blake3_pin"], pin.as_str());
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert_success(&verify, "text verify");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains(&format!("blake3 pin: {pin}")));
+
+    let mut damaged = original.clone();
+    damaged[70_000] ^= 1;
+    std::fs::write(&source, &damaged).unwrap();
+    let repair = invoke(&["--json", "par", "repair", "set.par2"]);
+    assert_success(&repair, "repair");
+    assert_eq!(json(&repair)["blake3_pin"], pin.as_str());
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+
+    // Text create prints the pin; a set without the index has none.
+    let again = tempfile::tempdir().unwrap();
+    std::fs::write(again.path().join("data.bin"), &original).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(again.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = run(&[
+        "par",
+        "create",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "2",
+        "a.par2",
+        "data.bin",
+    ]);
+    assert_success(&text, "text create");
+    assert!(String::from_utf8_lossy(&text.stderr).contains(&format!("blake3 pin: {pin}")));
+    let standard = run(&[
+        "--json",
+        "par",
+        "create",
+        "--no-blake3",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "2",
+        "b.par2",
+        "data.bin",
+    ]);
+    assert_success(&standard, "create without the index");
+    assert!(json(&standard)["outcome"]["blake3_pin"].is_null());
+    let verify = run(&["--json", "par", "verify", "b.par2"]);
+    assert_success(&verify, "standard verify");
+    assert!(json(&verify)["blake3_pin"].is_null());
+}
+
 /// `par create` embeds the BLAKE3 index unless `--no-blake3` is given, and
 /// writes a standard set when the index cannot cover the plan.
 #[test]
