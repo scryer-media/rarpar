@@ -23,6 +23,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - `par repair` finds source slices that moved inside a damaged file, as after bytes were inserted or deleted, and moves them back into place before repairing, so only the slices that are really gone need recovery data. It reports `moved N displaced slice(s) into place`, or `would move N` under `--dry-run`.
 - On x86-64 processors with AVX-512, default PAR2 verification hashes up to 32 slices at once and uses a quarter to two thirds less processor time, depending on slice size, for up to 16 MiB more memory per thread.
 - Default PAR2 verification of sets with slices over 2 MiB hashes as many slices at once as smaller slices do, and uses up to two thirds less processor time there.
+- With `--strict`, PAR2 volumes of the set found under other names are scanned together with the named volumes, so every volume is read and authenticated once. Before, finding one scanned all the set's volumes a second time.
 
 ## rarpar 0.10.0
 

@@ -181,7 +181,9 @@ For a named PAR2 input, volume discovery reuses the seed scan and first reads
 siblings matching `name.*.par2`. Other sibling names, including protected
 files at their recorded length, are deferred. If metadata is missing or
 verification finds an incomplete file, discovery checks the deferred siblings
-for matching recovery headers before reporting repairability. Obfuscated
+for matching recovery headers before reporting repairability. `--strict`
+checks them up front and scans the matching ones in the same pass as the
+named volumes, so each volume is read once. Obfuscated
 volumes remain usable, including a volume at a missing protected file's name
 and length. Directory and explicit wildcard inputs retain their requested
 scope.

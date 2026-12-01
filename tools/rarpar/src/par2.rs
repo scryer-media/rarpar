@@ -499,9 +499,14 @@ fn resolve_compat_input(
         return Err(RarparError::MissingInput(input.to_path_buf()));
     }
 
-    let (par2_paths, mut seed) = discover_compat_par2_paths(input, wildcard.as_deref(), strict)?;
-    let deferred_par2 = take_deferred_paths(&mut seed);
-    let (scanned, blake3_index) = scan_discovered_set_noting_index(&par2_paths, seed, strict);
+    let (mut par2_paths, mut seed) =
+        discover_compat_par2_paths(input, wildcard.as_deref(), strict)?;
+    let mut deferred_par2 = take_deferred_paths(&mut seed);
+    let (scanned, blake3_index) = if strict {
+        scan_discovered_set_with_deferred(&mut par2_paths, seed, strict, &mut deferred_par2)
+    } else {
+        scan_discovered_set_noting_index(&par2_paths, seed, strict)
+    };
     let set_id = scanned.as_ref().map_or_else(
         || format!("par2:{}", input.display()),
         |set| set.recovery_set_id.to_string(),
@@ -1031,14 +1036,20 @@ fn resolve_input(cli: &Cli, args: &ParArgs) -> Result<ResolvedPar2Input, RarparE
         return Err(RarparError::MissingInput(args.input.clone()));
     }
 
-    let (par2_paths, mut seed) = if args.input.is_dir() {
+    let (mut par2_paths, mut seed) = if args.input.is_dir() {
         (collect_par2_paths_from_dir(&args.input)?, None)
     } else {
         let (paths, seed) = discover_matching_par2_paths(&args.input, cli.strict)?;
         (paths, Some(seed))
     };
-    let deferred_par2 = take_deferred_paths(&mut seed);
-    let (scanned, blake3_index) = scan_discovered_set_noting_index(&par2_paths, seed, cli.strict);
+    let mut deferred_par2 = take_deferred_paths(&mut seed);
+    // Strict flows load the deferred siblings before verifying; load them in
+    // the discovery scan rather than scanning the whole set again.
+    let (scanned, blake3_index) = if cli.strict {
+        scan_discovered_set_with_deferred(&mut par2_paths, seed, true, &mut deferred_par2)
+    } else {
+        scan_discovered_set_noting_index(&par2_paths, seed, false)
+    };
     let set_id = scanned.as_ref().map_or_else(
         || format!("par2:{}", args.input.display()),
         |set| set.recovery_set_id.to_string(),
@@ -1579,6 +1590,68 @@ fn scan_discovered_set_noting_index(
     }
     match scan_paths_noting_index(paths, authenticate) {
         Ok((set, index)) => (Some(set), index),
+        Err(_) => (None, None),
+    }
+}
+
+/// [`scan_discovered_set_noting_index`] for a flow that loads every deferred
+/// sibling before verifying (`--strict`): the siblings that carry this set's
+/// header join the same scan and `paths`, and leave `deferred`, so
+/// [`expand_deferred_volumes`] finds nothing left to add and no volume is
+/// hashed twice. A sibling is judged exactly as that function judges it
+/// against the volumes scanned so far. When a sibling cannot be checked,
+/// `deferred` is left whole for that function to report.
+fn scan_discovered_set_with_deferred(
+    paths: &mut Vec<PathBuf>,
+    seed: Option<SeedParse>,
+    authenticate: bool,
+    deferred: &mut Vec<PathBuf>,
+) -> (Option<par2_rs::Par2FileSet>, Option<bool>) {
+    let (seed_path, mut scan) = match seed {
+        Some((Some(seed_path), scan, _)) => (seed_path, scan),
+        seed => return scan_discovered_set_noting_index(paths, seed, authenticate),
+    };
+    for path in paths.iter().filter(|path| **path != seed_path) {
+        if scan.scan_path(path).is_err() {
+            return (None, None);
+        }
+    }
+    if let Some(set_id) = scan.recovery_set_id() {
+        let described: Vec<(String, u64)> = scan
+            .file_descriptions()
+            .map(|desc| (desc.filename.clone(), desc.length))
+            .collect();
+        let protected = described
+            .iter()
+            .map(|(name, length)| (name.as_str(), *length))
+            .collect();
+        let found: Result<Vec<PathBuf>, RarparError> = deferred
+            .iter()
+            .filter_map(|path| {
+                match is_protected_non_volume(path, &protected)
+                    .and_then(|skip| Ok(!skip && has_recovery_set_header(path, set_id)?))
+                {
+                    Ok(true) => Some(Ok(path.clone())),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .collect();
+        if let Ok(found) = found {
+            deferred.clear();
+            for path in &found {
+                if scan.scan_path(path).is_err() {
+                    return (None, None);
+                }
+            }
+            paths.extend(found);
+            paths.sort();
+            paths.dedup();
+        }
+    }
+    let index = saw_blake3_index(&scan);
+    match scan.finish() {
+        Ok(set) => (Some(set), index),
         Err(_) => (None, None),
     }
 }
@@ -2610,6 +2683,48 @@ mod tests {
         };
         let _ = run_flow(&mut resolved, ParFlow::Verify, false, true, false, false).unwrap();
         assert!(resolved.par2_paths.contains(renamed));
+    }
+
+    #[test]
+    fn strict_discovery_scans_a_renamed_volume_once_with_the_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, outcome) = create_small_set(temp.path());
+        let renamed = &temp.path().join("renamed.par2");
+        std::fs::rename(&outcome.volume_paths[0], renamed).unwrap();
+        let discover = || {
+            let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
+            let mut seed = Some(seed);
+            let deferred = take_deferred_paths(&mut seed);
+            assert!(deferred.contains(renamed), "deferred={deferred:?}");
+            (paths, seed, deferred)
+        };
+
+        // The two-pass shape: discovery's scan, then the strict expansion.
+        let (paths, seed, deferred_par2) = discover();
+        let scanned = scan_discovered_set(&paths, seed, true);
+        let mut resolved = ResolvedPar2Input {
+            recovery_checked: true,
+            set_id: "test".into(),
+            par2_paths: paths,
+            primary_dir: temp.path().into(),
+            search_dirs: Vec::new(),
+            placement: ParPlacement::Canonical,
+            scanned: None,
+            deferred_par2,
+            blake3_index: None,
+        };
+        let mut expanded = scanned.unwrap();
+        assert!(expand_deferred_volumes(&mut resolved, &mut expanded, &[]).unwrap());
+
+        let (mut paths, seed, mut deferred) = discover();
+        let once = scan_discovered_set_with_deferred(&mut paths, seed, true, &mut deferred)
+            .0
+            .unwrap();
+        assert!(deferred.is_empty());
+        assert_eq!(paths, resolved.par2_paths);
+        assert_eq!(once.recovery_block_count(), expanded.recovery_block_count());
+        assert_eq!(once.recovery_slices.len(), expanded.recovery_slices.len());
+        assert_eq!(once.files.len(), expanded.files.len());
     }
 
     #[test]
