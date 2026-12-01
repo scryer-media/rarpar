@@ -14,6 +14,9 @@ NATIVE = {
     "checksum::tests::paired_streams_random_chunks_match_rustcrypto",
     "checksum::tests::paired_assembly_stops_at_guard_page",
     "checksum::tests::paired_assembly_respects_exact_allocations",
+    "checksum::tests::single_assembly_matches_scalar_states",
+    "checksum::tests::single_native_streaming_uses_selected_assembly",
+    "checksum::tests::public_streaming_states_use_selected_single_stream_assembly",
     "checksum::tests::stitched_md5_matches_independent_states_at_every_offset",
     "checksum::tests::md5_native_backend_matches_independent_reference",
     "checksum::tests::md5_native_backend_matches_reference_at_every_length_and_split",
@@ -65,7 +68,7 @@ def validate_listing(listing, mode, strict=False):
 def validate_rust_ir(text):
     if "RustCrypto" not in text:
         raise ValueError("Rust-only IR has no RustCrypto backend evidence")
-    if "md5_asm" in text or "md5_pair_asm" in text:
+    if any(name in text for name in ("md5_asm", "md5_pair_asm", "md5_avx512_asm")):
         raise ValueError("handwritten MD5 assembly module remains in Rust-only IR")
 
 
@@ -122,9 +125,10 @@ class CoverageChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_listing(self.listing(), "native", strict=True)
 
-    def test_ir_requires_rust_and_rejects_both_native_modules(self):
+    def test_ir_requires_rust_and_rejects_every_native_module(self):
         validate_rust_ir("RustCrypto MD5")
-        for text in ["", "RustCrypto md5_asm", "RustCrypto md5_pair_asm"]:
+        for text in ["", "RustCrypto md5_asm", "RustCrypto md5_pair_asm",
+                     "RustCrypto md5_avx512_asm"]:
             with self.assertRaises(ValueError):
                 validate_rust_ir(text)
 

@@ -651,6 +651,12 @@ fn run_flow(
             )?);
         }
     }
+    // Before recovery rows are chosen, so they are chosen for what is still
+    // missing once displaced slices count.
+    let mut displaced = None;
+    if accelerated.is_some() {
+        displaced = find_displaced_slices(repair, resolved, &par2_set, &mut verification)?;
+    }
     // A repair reads the authenticated rows from the parity files in place;
     // only as many rows as it needs are verified. Verify and dry-run report
     // every usable row and read none of them again.
@@ -703,6 +709,9 @@ fn run_flow(
             (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
         }
     }
+    if accelerated.is_none() {
+        displaced = find_displaced_slices(repair, resolved, &par2_set, &mut verification)?;
+    }
     info!(
         elapsed_ms = verify_started.elapsed().as_secs_f64() * 1_000.0,
         "initial PAR2 verification complete"
@@ -730,10 +739,12 @@ fn run_flow(
             par2_rs::Repairability::ResourceLimited { .. }
                 | par2_rs::Repairability::IncompleteMetadata { .. }
         )
-        && let Some(file) = verification
-            .files
-            .iter()
-            .find(|file| matches!(file.status, par2_rs::FileStatus::Damaged(0)))
+        && let Some(file) = verification.files.iter().find(|file| {
+            matches!(file.status, par2_rs::FileStatus::Damaged(0))
+                && displaced
+                    .as_ref()
+                    .is_none_or(|found| !found.contains_file(&file.file_id))
+        })
     {
         return Err(RarparError::Data(format!(
             "{} failed PAR2 file-description validation but has no damaged slices to repair",
@@ -767,7 +778,9 @@ fn run_flow(
         });
     }
 
-    let truncate_only = accelerated.is_some()
+    // A file whose only damage was displacement needs its slices moved into
+    // place, and no recovery data.
+    let truncate_only = (accelerated.is_some() || displaced.is_some())
         && matches!(verification.repairable, par2_rs::Repairability::NotNeeded)
         && verification.needs_repair();
     match &verification.repairable {
@@ -838,6 +851,14 @@ fn run_flow(
                 plan.swaps.len() + plan.renames.len()
             );
         }
+        if let Some(found) = &displaced
+            && !quiet
+        {
+            safe_println!(
+                "dry-run: would move {} displaced slice(s) into place",
+                found.slice_count()
+            );
+        }
         if !quiet {
             safe_println!("dry-run: would repair {slices} slice(s) using {rows} recovery block(s)");
         }
@@ -863,11 +884,32 @@ fn run_flow(
         }
     }
 
+    let execute_started = std::time::Instant::now();
+    // A realigned file is written at its described length, so a source that
+    // grew is trimmed by the realignment; it counts with those trimmed below.
+    let mut trimmed = 0;
+    if let Some(found) = &displaced {
+        trimmed = found
+            .file_ids()
+            .filter(|file_id| {
+                par2_set.file_description(file_id).is_some_and(|desc| {
+                    std::fs::symlink_metadata(resolved.primary_dir.join(&desc.filename))
+                        .is_ok_and(|metadata| metadata.len() > desc.length)
+                })
+            })
+            .count();
+        found.realign()?;
+        if !quiet {
+            safe_println!(
+                "moved {} displaced slice(s) into place",
+                found.slice_count()
+            );
+        }
+    }
     if !quiet {
         safe_println!("repairing {slices} slice(s) using {rows} recovery block(s)");
     }
 
-    let execute_started = std::time::Instant::now();
     if let Some(repair_plan) = &repair_plan {
         let repair_options = par2_rs::RepairOptions::default();
         let mut repair_access: Box<dyn par2_rs::FileAccess> =
@@ -890,7 +932,8 @@ fn run_flow(
     // Slice repair writes inside the described length only, so a source that
     // grew keeps its extra bytes until it is trimmed here. Without the trim
     // the check below reads it as still damaged.
-    let truncated = truncate_to_described(&resolved.primary_dir, &par2_set, &verification)?;
+    let truncated =
+        trimmed + truncate_to_described(&resolved.primary_dir, &par2_set, &verification)?;
     if truncated > 0 && !quiet {
         safe_println!("truncated {truncated} file(s) to their described length");
     }
@@ -902,6 +945,9 @@ fn run_flow(
     let post_verify_started = std::time::Instant::now();
     let final_verification = match &accelerated {
         Some(verifier) => {
+            if let Some(found) = &displaced {
+                found.mark_unchecked(&mut verification);
+            }
             for file in &mut verification.files {
                 if matches!(file.status, par2_rs::FileStatus::Complete) {
                     continue;
@@ -931,10 +977,14 @@ fn run_flow(
             verification
         }
         None => {
-            let repair_plan = repair_plan
-                .as_ref()
-                .expect("the standard path always plans a repair");
-            verify_after_repair(resolved, &par2_set, &verification, repair_plan, &options)?
+            let mut repaired: std::collections::HashSet<_> = repair_plan
+                .iter()
+                .flat_map(|plan| plan.missing_slices.iter().map(|(file_id, _)| *file_id))
+                .collect();
+            if let Some(found) = &displaced {
+                repaired.extend(found.file_ids());
+            }
+            verify_after_repair(resolved, &par2_set, &verification, &repaired, &options)?
         }
     };
     info!(
@@ -1974,18 +2024,43 @@ fn verify_set(
     }
 }
 
+/// For a repair, find slices that damaged files hold intact at another offset,
+/// as bytes inserted or deleted earlier in a file leave them, and count them
+/// as present. Only files with damaged slices are read, and only where their
+/// intact slices leave bytes unexplained, so a clean set costs nothing.
+/// Search directories leave a file's location open, so the search is skipped
+/// there.
+fn find_displaced_slices(
+    repair: bool,
+    resolved: &ResolvedPar2Input,
+    par2_set: &par2_rs::Par2FileSet,
+    verification: &mut par2_rs::VerificationResult,
+) -> Result<Option<par2_rs::DisplacedSlices>, RarparError> {
+    if !repair
+        || !resolved.search_dirs.is_empty()
+        || !verification
+            .files
+            .iter()
+            .any(|file| matches!(file.status, par2_rs::FileStatus::Damaged(bad) if bad > 0))
+    {
+        return Ok(None);
+    }
+    let found =
+        par2_rs::locate_displaced_slices(par2_set, &resolved.primary_dir, verification, None)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.mark_available(verification);
+    Ok(Some(found))
+}
+
 fn verify_after_repair(
     resolved: &ResolvedPar2Input,
     par2_set: &par2_rs::Par2FileSet,
     initial: &par2_rs::VerificationResult,
-    repair_plan: &par2_rs::RepairPlan,
+    repaired: &std::collections::HashSet<par2_rs::FileId>,
     options: &par2_rs::verify::VerifyOptions,
 ) -> Result<par2_rs::VerificationResult, RarparError> {
-    let repaired: std::collections::HashSet<_> = repair_plan
-        .missing_slices
-        .iter()
-        .map(|(file_id, _)| *file_id)
-        .collect();
     let repaired_file_ids: Vec<_> = par2_set
         .recovery_file_ids
         .iter()

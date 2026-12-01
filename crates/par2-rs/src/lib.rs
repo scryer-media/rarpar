@@ -79,14 +79,15 @@
 //! # Feature flags
 //!
 //! - `crypto-native` *(default)*: AWS-LC single-stream MD5 and ParPar paired
-//!   MD5 assembly on x86-64 and little-endian AArch64, carried into `asm!`;
-//!   see `md5_asm.rs` and `md5_pair_asm.rs` for origin and licences. Paired
-//!   x86 BMI1 rounds and the AVX-512VL two-chain routine require runtime
+//!   and AVX-512VL single-stream MD5 assembly on x86-64 and little-endian
+//!   AArch64, carried into `asm!`; see `md5_asm.rs`, `md5_pair_asm.rs` and
+//!   `md5_avx512_asm.rs` for origin and licences. Paired x86 BMI1 rounds and
+//!   the AVX-512VL two-chain and single-stream routines require runtime
 //!   detection; baseline x86 and ARM rounds use no optional instructions. No C toolchain or crypto library is
 //!   needed. Every other target uses RustCrypto `md-5`.
 //! - `crypto-rust`: the portable RustCrypto (`md-5`) MD5 backend on every
 //!   target. Select it with `default-features = false, features =
-//!   ["crypto-rust"]`. This excludes both handwritten MD5 assembly modules
+//!   ["crypto-rust"]`. This excludes every handwritten MD5 assembly module
 //!   at compile time; other SIMD, I/O and repair code still uses unsafe Rust.
 //!   It does not make this crate or its dependencies unsafe-free. Expect
 //!   slower hashing on x86-64; digests are unchanged.
@@ -147,6 +148,7 @@ pub mod checksum;
 mod cpu_repair_controller;
 pub mod create;
 pub mod disk;
+mod displaced;
 pub mod error;
 pub mod evidence;
 mod file_cache;
@@ -154,6 +156,8 @@ mod host_cache;
 pub mod matrix;
 #[cfg(par2_md5_asm)]
 mod md5_asm;
+#[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+mod md5_avx512_asm;
 #[cfg(par2_md5_asm)]
 mod md5_pair_asm;
 pub mod md5_simd;
@@ -173,8 +177,9 @@ pub mod verify;
 // Re-export key types for convenience.
 #[cfg(feature = "blake3")]
 pub use blake3_extension::{
-    Blake3IndexStream, Blake3Pin, Blake3Verifier, RepairedFileCheck, VerifiedRecovery,
-    VerifiedRecoveryAccess,
+    Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3IndexStream,
+    Blake3Pin, Blake3RecoveryCheck, Blake3Verifier, PacketOffer, RepairedFileCheck,
+    VerifiedRecovery, VerifiedRecoveryAccess,
 };
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use create::{
@@ -183,6 +188,7 @@ pub use create::{
     StripePolicy, VolumeScheme,
 };
 pub use disk::{DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess};
+pub use displaced::{DisplacedSlices, locate_displaced_slices};
 pub use error::{Par2Error, Result};
 pub use evidence::{CommittedFileEvidence, ContiguousAssemblyProof, FileStatFingerprint};
 pub use file_cache::CacheEvictionDeferral;
@@ -238,8 +244,9 @@ pub use types::{
 };
 pub use types::{FileId, RecoveryExponent, RecoverySetId, SliceChecksum, SliceIndex};
 pub use verify::{
-    FileAccess, FileStatus, FileVerification, MemoryFileAccess, Repairability, VerificationResult,
-    VerifyOptions, quick_check_16k, verify_all, verify_all_with_options, verify_full_hash,
+    FileAccess, FileChecksumStream, FileChecksumVerdict, FileStatus, FileVerification,
+    MemoryFileAccess, Repairability, VerificationResult, VerifyOptions, check_slices,
+    check_slices_into, quick_check_16k, verify_all, verify_all_with_options, verify_full_hash,
     verify_selected_file_ids, verify_selected_file_ids_with_options, verify_slices,
     verify_slices_from_crcs,
 };

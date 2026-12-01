@@ -45,6 +45,21 @@ Each entry says what was tried, where it was measured, the numbers, and what wou
 - **What the second read costs:** about 1.1G of 31G cycles on a Sapphire Rapids core for the shape above, around 3.5%.
 - **Try again if:** the encoder's read order changes to file order, or the whole-file hash is no longer needed from this pass.
 
+### Sixteen MD5 lanes as two 256-bit sets on AVX-512VL
+
+- **Tried:** a 16-lane multi-buffer MD5 kernel built from two interleaved 8-lane `ymm` sets, as an alternative to one 16-lane `zmm` set.
+- **Measured:** Intel Sapphire Rapids, one core, 16 messages of 1 MiB: 8.68 to 8.71 GB/s against 8.99 GB/s for the `zmm` kernel, about 3% slower.
+- **Why it lost:** the same work in twice the instructions; the 512-bit form halves the instruction count at equal port pressure.
+- **Try again if:** a core splits 512-bit operations into two 256-bit ones or lowers its clock for them enough that the `zmm` kernel loses. Not measured on AMD Zen 4.
+
+### A 16 MiB multi-buffer MD5 batch budget
+
+- **Tried:** raising the batch budget for multi-buffer slice hashing from 4 MiB to 16 MiB, together with growing fast-verify read spans to fill the kernel's lanes.
+- **Measured:** Intel Sapphire Rapids, 2 GiB in four files. Fast verify matched span growth alone (2.233G against 2.228G cycles at 1 MiB slices). Strict verify at 16 threads rose about 2% (10.32G → 10.55G cycles at 1 MiB slices, 10.60G → 10.79G at 2 MiB), and peak memory at 16 threads rose from 23 MB to between 72 and 81 MB.
+- **Why it lost:** the budget also feeds strict verify's side-by-side multi-buffer path, where a larger held batch costs cache and memory for no gain.
+- **Outcome:** span growth is kept on its own, bounded at 16 MiB per span.
+- **Try again if:** strict verify's multi-buffer staging streams slices rather than holding whole batches.
+
 ## PAR2 repair arithmetic
 
 The transform arm of PAR2 repair treats a syndrome row as one output of a 65,535-point DFT over GF(2^16) and factors that length the coprime way (3 × 5 × 17 × 257, no twiddle multiplies between stages), with the 257-point stage run last, over results already pruned to the missing rows. The entries below are alternatives to that arrangement taken from ecosystem prior art.

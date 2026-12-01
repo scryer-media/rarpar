@@ -138,8 +138,9 @@ BLAKE3 hash, keyed by the context string `PAR2 BLAKE3 v1 slice list`, of the
 file's slice digests in order. Mismatching source slices need reconstruction.
 After repair, each repaired file must have its described length, and only the
 slices the repair rewrote are read back and checked against their digests;
-slices that matched before the repair are not read again. With `--search-dir`
-the whole repaired file is read and checked against its full-file digest.
+slices that matched before the repair are not read again. With `--search-dir`,
+and for a file whose displaced slices were moved into place, the whole repaired
+file is read and checked against its full-file digest.
 Recovery copies with mismatching BLAKE3 digests are skipped, and repair
 verifies only the rows it needs and reads them from the parity files in place.
 Smart placement matches renamed files by their BLAKE3 digests. A source longer
@@ -196,7 +197,22 @@ verification authenticates recovery packets even for clean sources. When damage
 is found, both modes authenticate recovery packets before reporting usable
 blocks or starting repair. A clean non-strict stdin verify reports
 `stream.recovery_blocks_available: null` in JSON. Verify fails if any file
-is incomplete. Repair fails without rewriting a file when its description
+is incomplete.
+
+Bytes inserted into or deleted from a source shift every later slice off its
+offset, so verification reports those slices damaged. Repair then searches that
+file, at its recorded name, for the slices verification could not match, and
+reads only the byte ranges its matching slices do not cover. A slice found
+intact elsewhere in the file, by both CRC32 and MD5, counts as present, so the
+repair needs recovery data only for the slices that are really gone. Repair
+writes a corrected copy beside the original, with every intact slice at its own
+offset and at the described length. Then it renames that copy over the
+original, and rebuilds the remaining slices in place. The original is only
+read, so an interrupted repair leaves it as it was. The copy needs free space
+for one more file of that size, and the moved file is read back in full
+afterwards. `--dry-run` reports how many slices would be moved. Verify does not
+search. A repair with search directories does not search either, and neither
+does a renamed file. Repair fails without rewriting a file when its description
 fails validation and it has zero damaged slices. The par2cmdline-style `r` command reports “All files are correct”
 for this case by default. Before source deletion,
 auto strictly verifies associated PAR2 sources, including their prefix and

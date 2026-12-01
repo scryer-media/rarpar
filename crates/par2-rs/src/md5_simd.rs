@@ -12,11 +12,26 @@
 //!
 //! | ISA                    | lanes | vector             |
 //! |------------------------|-------|--------------------|
+//! | x86_64 + AVX-512F/VL   | 32    | 2 x `__m512i`      |
 //! | x86_64/x86 + AVX2      | 8     | `__m256i`          |
 //! | x86_64 (SSE2 baseline) | 4     | `__m128i`          |
 //! | aarch64 (NEON baseline)| 4     | `uint32x4_t`       |
 //! | wasm32 + simd128       | 4     | `v128`             |
 //! | anything else          | 1     | `u32` (scalar)     |
+//!
+//! A batch narrower than the widest kernel takes the narrower one: on
+//! AVX-512 a batch of eight to sixteen runs one 16-lane `__m512i` set and a
+//! batch of three to seven the 8-lane `__m256i` kernel, all with the same
+//! `vpternlogd`/`vprold` rounds, and on AVX2 a batch of three or four
+//! runs the SSE2 kernel. With the native MD5 backend on x86-64, a batch of one
+//! goes to the single-stream assembly and a batch of two to the paired
+//! assembly, since a lane kernel's block costs the same however few lanes are
+//! live. The 16-lane kernel is chosen over the 8-lane one on measurement: each
+//! block step is a latency-bound chain, so doubling the lanes nearly doubles
+//! throughput (about 9.0 against 4.9 GB/s per core on Sapphire Rapids for
+//! sixteen 1 MiB messages). The 32-lane kernel issues each step for two
+//! independent 16-lane sets, filling the ports one set's chain leaves idle
+//! (about 11.0 against 9.0 GB/s for thirty-two 1 MiB messages).
 //!
 //! Every kernel shares one round schedule (the `md5_block_rounds!` macro), so
 //! the scalar fallback is the same arithmetic with a lane count of one rather
@@ -337,6 +352,8 @@ macro_rules! md5_multi_kernel {
             if plans.is_empty() {
                 return;
             }
+            #[cfg(test)]
+            record_kernel(stringify!($name));
 
             let max_blocks = plans
                 .iter()
@@ -933,6 +950,240 @@ md5_multi_kernel!(
     "avx2"
 );
 
+// ---------------------------------------------------------------------------
+// x86-64 AVX-512 kernels: 8 lanes in __m256i (VL) and 16 lanes in __m512i (F)
+// ---------------------------------------------------------------------------
+//
+// AVX-512 gives each round function one `vpternlogd` and each rotate one
+// `vprold`. With the `K + M` add issued first, the chain from `b` is then
+// ternary-logic, accumulate, rotate, add: four operations per step against
+// six for AVX2 (two-operation F, three-operation shift/shift/or rotate).
+//
+// `vpternlogd`'s immediate is the truth table of `f(x, y, z)` indexed by
+// `x << 2 | y << 1 | z`, with `(x, y, z) = (b, c, d)` in every call below:
+// F `b ? c : d` is 0xCA, G `d ? b : c` is 0xE4, H `b ^ c ^ d` is 0x96 and
+// I `c ^ (b | ~d)` is 0x39.
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+macro_rules! avx512vl_op {
+    (add, $x:expr, $y:expr) => {
+        crate::md5_simd::x86_arch::_mm256_add_epi32($x, $y)
+    };
+    (splat, $k:expr) => {
+        crate::md5_simd::x86_arch::_mm256_set1_epi32($k as u32 as i32)
+    };
+    (splat_i, $k:expr) => {
+        crate::md5_simd::x86_arch::_mm256_set1_epi32($k as u32 as i32)
+    };
+    (acc_f, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm256_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm256_ternarylogic_epi32::<0xCA>($b, $c, $d),
+        )
+    };
+    (acc_g, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm256_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm256_ternarylogic_epi32::<0xE4>($b, $c, $d),
+        )
+    };
+    (acc_h, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm256_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm256_ternarylogic_epi32::<0x96>($b, $c, $d),
+        )
+    };
+    (acc_i, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm256_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm256_ternarylogic_epi32::<0x39>($b, $c, $d),
+        )
+    };
+    (rotl, $v:expr, $s:literal, $rs:literal) => {
+        crate::md5_simd::x86_arch::_mm256_rol_epi32::<$s>($v)
+    };
+    (store, $v:expr, $dst:expr) => {
+        crate::md5_simd::x86_arch::_mm256_storeu_si256($dst.as_mut_ptr().cast(), $v)
+    };
+}
+
+// The same 8x8 transposes as the AVX2 kernel: only the rounds change.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+md5_multi_kernel!(
+    md5_multi_avx512vl,
+    crate::md5_simd::x86_arch::__m256i,
+    8,
+    avx512vl_op,
+    avx2_load,
+    "avx2,avx512f,avx512vl"
+);
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+macro_rules! avx512f_op {
+    (add, $x:expr, $y:expr) => {
+        crate::md5_simd::x86_arch::_mm512_add_epi32($x, $y)
+    };
+    (splat, $k:expr) => {
+        crate::md5_simd::x86_arch::_mm512_set1_epi32($k as u32 as i32)
+    };
+    (splat_i, $k:expr) => {
+        crate::md5_simd::x86_arch::_mm512_set1_epi32($k as u32 as i32)
+    };
+    (acc_f, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm512_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm512_ternarylogic_epi32::<0xCA>($b, $c, $d),
+        )
+    };
+    (acc_g, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm512_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm512_ternarylogic_epi32::<0xE4>($b, $c, $d),
+        )
+    };
+    (acc_h, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm512_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm512_ternarylogic_epi32::<0x96>($b, $c, $d),
+        )
+    };
+    (acc_i, $a:expr, $b:expr, $c:expr, $d:expr) => {
+        crate::md5_simd::x86_arch::_mm512_add_epi32(
+            $a,
+            crate::md5_simd::x86_arch::_mm512_ternarylogic_epi32::<0x39>($b, $c, $d),
+        )
+    };
+    (rotl, $v:expr, $s:literal, $rs:literal) => {
+        crate::md5_simd::x86_arch::_mm512_rol_epi32::<$s>($v)
+    };
+    (store, $v:expr, $dst:expr) => {
+        crate::md5_simd::x86_arch::_mm512_storeu_si512($dst.as_mut_ptr().cast(), $v)
+    };
+}
+
+/// Load one whole block from each of sixteen lanes and transpose the 16x16
+/// word matrix, so lane `l`'s word `w` lands in element `l` of `m[w]`.
+///
+/// Two unpack stages leave, for each group of four lanes and each word
+/// residue `q`, a register whose 128-bit chunk `j` holds word `4j + q` of
+/// those four lanes. What remains is a 4x4 transpose of 128-bit chunks across
+/// the four lane groups, which two rounds of `vshufi32x4` finish.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+macro_rules! avx512f_load {
+    ($ptrs:expr) => {{
+        use crate::md5_simd::x86_arch::*;
+        let mut m = [_mm512_setzero_si512(); 16];
+        // `u[g][q]`: lanes `4g..4g + 4`, words `q`, `q + 4`, `q + 8`, `q + 12`.
+        let mut u = [[_mm512_setzero_si512(); 4]; 4];
+        for (group, lanes) in u.iter_mut().enumerate() {
+            let at = group * 4;
+            let r0 = _mm512_loadu_si512($ptrs[at].cast());
+            let r1 = _mm512_loadu_si512($ptrs[at + 1].cast());
+            let r2 = _mm512_loadu_si512($ptrs[at + 2].cast());
+            let r3 = _mm512_loadu_si512($ptrs[at + 3].cast());
+
+            let t0 = _mm512_unpacklo_epi32(r0, r1);
+            let t1 = _mm512_unpackhi_epi32(r0, r1);
+            let t2 = _mm512_unpacklo_epi32(r2, r3);
+            let t3 = _mm512_unpackhi_epi32(r2, r3);
+
+            lanes[0] = _mm512_unpacklo_epi64(t0, t2);
+            lanes[1] = _mm512_unpackhi_epi64(t0, t2);
+            lanes[2] = _mm512_unpacklo_epi64(t1, t3);
+            lanes[3] = _mm512_unpackhi_epi64(t1, t3);
+        }
+        for q in 0..4 {
+            // Chunks 0-1 and 2-3 of groups 0 and 1, then of groups 2 and 3.
+            let v0 = _mm512_shuffle_i32x4::<0x44>(u[0][q], u[1][q]);
+            let v1 = _mm512_shuffle_i32x4::<0xEE>(u[0][q], u[1][q]);
+            let v2 = _mm512_shuffle_i32x4::<0x44>(u[2][q], u[3][q]);
+            let v3 = _mm512_shuffle_i32x4::<0xEE>(u[2][q], u[3][q]);
+            m[q] = _mm512_shuffle_i32x4::<0x88>(v0, v2);
+            m[4 + q] = _mm512_shuffle_i32x4::<0xDD>(v0, v2);
+            m[8 + q] = _mm512_shuffle_i32x4::<0x88>(v1, v3);
+            m[12 + q] = _mm512_shuffle_i32x4::<0xDD>(v1, v3);
+        }
+        m
+    }};
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+md5_multi_kernel!(
+    md5_multi_avx512f,
+    crate::md5_simd::x86_arch::__m512i,
+    16,
+    avx512f_op,
+    avx512f_load,
+    "avx2,avx512f,avx512vl"
+);
+
+// Thirty-two lanes as two independent 16-lane sets, each step issued for both
+// sets back to back. One set's dependency chain leaves the vector ports idle
+// between steps; the second set fills them (about 11.0 against 9.0 GB/s per
+// core on Sapphire Rapids for thirty-two 1 MiB messages).
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+macro_rules! avx512f2_op {
+    (add, $x:expr, $y:expr) => {{
+        let (x, y) = ($x, $y);
+        [avx512f_op!(add, x[0], y[0]), avx512f_op!(add, x[1], y[1])]
+    }};
+    (splat, $k:expr) => {{
+        let k = avx512f_op!(splat, $k);
+        [k, k]
+    }};
+    (splat_i, $k:expr) => {{
+        let k = avx512f_op!(splat_i, $k);
+        [k, k]
+    }};
+    (rotl, $v:expr, $s:literal, $rs:literal) => {{
+        let v = $v;
+        [
+            avx512f_op!(rotl, v[0], $s, $rs),
+            avx512f_op!(rotl, v[1], $s, $rs),
+        ]
+    }};
+    (store, $v:expr, $dst:expr) => {{
+        let v = $v;
+        crate::md5_simd::x86_arch::_mm512_storeu_si512($dst.as_mut_ptr().cast(), v[0]);
+        crate::md5_simd::x86_arch::_mm512_storeu_si512($dst.as_mut_ptr().add(16).cast(), v[1]);
+    }};
+    ($round:ident, $a:expr, $b:expr, $c:expr, $d:expr) => {{
+        let (a, b, c, d) = ($a, $b, $c, $d);
+        [
+            avx512f_op!($round, a[0], b[0], c[0], d[0]),
+            avx512f_op!($round, a[1], b[1], c[1], d[1]),
+        ]
+    }};
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+macro_rules! avx512f2_load {
+    ($ptrs:expr) => {{
+        let ptrs = $ptrs;
+        let mut lo = [ZERO_BLOCK.as_ptr(); 16];
+        let mut hi = [ZERO_BLOCK.as_ptr(); 16];
+        lo.copy_from_slice(&ptrs[..16]);
+        hi.copy_from_slice(&ptrs[16..]);
+        let a = avx512f_load!(lo);
+        let b = avx512f_load!(hi);
+        let mut m = [[crate::md5_simd::x86_arch::_mm512_setzero_si512(); 2]; 16];
+        for w in 0..16 {
+            m[w] = [a[w], b[w]];
+        }
+        m
+    }};
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+md5_multi_kernel!(
+    md5_multi_avx512f2,
+    [crate::md5_simd::x86_arch::__m512i; 2],
+    32,
+    avx512f2_op,
+    avx512f2_load,
+    "avx2,avx512f,avx512vl"
+);
+
 /// One import path for both x86 widths so the kernel macros do not need to
 /// repeat the `x86` / `x86_64` split at every intrinsic.
 #[cfg(all(target_arch = "x86", target_endian = "little"))]
@@ -1043,20 +1294,7 @@ pub fn max_lanes() -> usize {
         target_endian = "little"
     ))]
     {
-        if avx2_available() {
-            return 8;
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            // SSE2 is part of the x86_64 baseline.
-            return 4;
-        }
-        #[cfg(target_arch = "x86")]
-        {
-            if std::is_x86_feature_detected!("sse2") {
-                return 4;
-            }
-        }
+        return x86_kernel().lanes();
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -1074,13 +1312,74 @@ pub fn max_lanes() -> usize {
     1
 }
 
+/// The widest x86 kernel dispatch drives; narrower batches may still take a
+/// narrower kernel (see [`md5_batch`]).
 #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     target_endian = "little"
 ))]
-fn avx2_available() -> bool {
-    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum X86Kernel {
+    /// AVX-512F + VL: the 32-lane kernel (two interleaved zmm sets) for
+    /// batches over sixteen, the 16-lane zmm kernel for eight to sixteen and
+    /// the 8-lane ymm kernel below that. All use `vpternlogd` rounds and
+    /// `vprold` rotates.
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    Avx2,
+    Sse2,
+    Scalar,
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+impl X86Kernel {
+    fn lanes(self) -> usize {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => 32,
+            Self::Avx2 => 8,
+            Self::Sse2 => 4,
+            Self::Scalar => 1,
+        }
+    }
+}
+
+/// Whether the AVX-512 kernels' instruction sets are all present. Both
+/// kernels require the full set, so the 8-lane one is always available to
+/// a host that runs the 16-lane one.
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+fn avx512_available() -> bool {
+    static AVX512: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX512.get_or_init(|| {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vl")
+    })
+}
+
+/// The x86 kernel selection, cached: the widest instruction set present.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_endian = "little"
+))]
+fn x86_kernel() -> X86Kernel {
+    static SELECTED: std::sync::OnceLock<X86Kernel> = std::sync::OnceLock::new();
+    *SELECTED.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if avx512_available() {
+            return X86Kernel::Avx512;
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            X86Kernel::Avx2
+        } else if cfg!(target_arch = "x86_64") || std::is_x86_feature_detected!("sse2") {
+            X86Kernel::Sse2
+        } else {
+            X86Kernel::Scalar
+        }
+    })
 }
 
 // Four independent chains let LLVM schedule the scalar and vector operations
@@ -1149,30 +1448,51 @@ fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
         target_endian = "little"
     ))]
     {
-        if plans.len() > 4 {
-            if avx2_available() {
-                unsafe { md5_multi_avx2(plans, out) };
-                return;
-            }
-            // Wider batch than the SSE2 kernel takes: split it.
-            let (head_plans, tail_plans) = plans.split_at(4);
-            let (head_out, tail_out) = out.split_at_mut(4);
+        let kernel = x86_kernel();
+        let width = kernel.lanes();
+        if plans.len() > width {
+            // Wider batch than the selected kernel takes: split it.
+            let (head_plans, tail_plans) = plans.split_at(width);
+            let (head_out, tail_out) = out.split_at_mut(width);
             md5_batch(head_plans, head_out);
             md5_batch(tail_plans, tail_out);
             return;
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            unsafe { md5_multi_sse2(plans, out) };
-            return;
-        }
-        #[cfg(target_arch = "x86")]
-        {
-            if std::is_x86_feature_detected!("sse2") {
-                unsafe { md5_multi_sse2(plans, out) };
-                return;
+        match kernel {
+            // Past sixteen lanes, one pass of the two-set kernel costs less
+            // than a 16-lane pass plus a pass for the rest.
+            #[cfg(target_arch = "x86_64")]
+            X86Kernel::Avx512 if plans.len() > 16 => {
+                // SAFETY: selection established AVX2, AVX-512F and AVX-512VL;
+                // `plans.len() <= 32`.
+                unsafe { md5_multi_avx512f2(plans, out) };
             }
+            #[cfg(target_arch = "x86_64")]
+            X86Kernel::Avx512 if plans.len() >= 8 => {
+                // SAFETY: selection established AVX2, AVX-512F and AVX-512VL;
+                // `plans.len() <= 16`.
+                unsafe { md5_multi_avx512f(plans, out) };
+            }
+            // Below eight lanes the 8-lane kernel is faster than the 16-lane
+            // one and, at four lanes, than the SSE2 kernel.
+            #[cfg(target_arch = "x86_64")]
+            X86Kernel::Avx512 => {
+                // SAFETY: selection established AVX2, AVX-512F and AVX-512VL;
+                // `plans.len() < 8`.
+                unsafe { md5_multi_avx512vl(plans, out) };
+            }
+            X86Kernel::Avx2 if plans.len() > 4 => {
+                // SAFETY: selection established AVX2; `plans.len() <= 8`.
+                unsafe { md5_multi_avx2(plans, out) };
+            }
+            X86Kernel::Avx2 | X86Kernel::Sse2 => {
+                // SAFETY: SSE2 is implied by AVX2 and otherwise detected;
+                // `plans.len() <= 4`.
+                unsafe { md5_multi_sse2(plans, out) };
+            }
+            X86Kernel::Scalar => md5_batch_scalar(plans, out),
         }
+        return;
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -1251,10 +1571,101 @@ pub fn md5_multi_into(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]
     let lanes = max_lanes();
     let mut plans: Vec<LanePlan<'_>> = Vec::with_capacity(lanes.min(inputs.len()));
     for (chunk, digests) in inputs.chunks(lanes).zip(out.chunks_mut(lanes)) {
+        #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+        if short_batch(chunk, pad_to, digests) {
+            continue;
+        }
         plans.clear();
         plans.extend(chunk.iter().map(|input| LanePlan::new(input, pad_to)));
         md5_batch(&plans, digests);
     }
+}
+
+/// Zeros fed to the stream routines for PAR2 padding, a segment at a time.
+#[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+static ZERO_PAD: [u8; 64 * 1024] = [0u8; 64 * 1024];
+
+/// One or two messages on the stream assembly instead of a lane kernel.
+///
+/// A lane kernel's block costs the same however few lanes are live, so a
+/// batch of one runs faster on the single-stream routine and a batch of two
+/// on the paired one; from three messages on, the lane kernels win. Returns
+/// `false`, untouched, for any other batch size.
+#[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+fn short_batch(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]]) -> bool {
+    use crate::checksum::Md5State;
+
+    let padded = |data: &[u8]| pad_to.map_or(data.len() as u64, |n| n.max(data.len() as u64));
+    // The message bytes from `at` on, or a run of padding zeros once the data
+    // is spent. Never empty while `at < len`.
+    fn segment<'a>(data: &'a [u8], len: u64, at: u64) -> &'a [u8] {
+        match usize::try_from(at) {
+            Ok(at) if at < data.len() => &data[at..],
+            _ => &ZERO_PAD[..(len - at).min(ZERO_PAD.len() as u64) as usize],
+        }
+    }
+    fn finish(state: &mut Md5State, data: &[u8], len: u64, mut at: u64) {
+        while at < len {
+            let bytes = segment(data, len, at);
+            state.update(bytes);
+            at += bytes.len() as u64;
+        }
+    }
+
+    match inputs {
+        [x] => {
+            let mut state = Md5State::new();
+            finish(&mut state, x, padded(x), 0);
+            out[0] = state.finalize();
+        }
+        [x, y] => {
+            let (x_len, y_len) = (padded(x), padded(y));
+            let (mut left, mut right) = (Md5State::new(), Md5State::new());
+            // Both streams advance by the same count, so they stay at the same
+            // block offset and `update_two` keeps them on the paired routine.
+            let mut at = 0u64;
+            while at < x_len.min(y_len) {
+                let (a, b) = (segment(x, x_len, at), segment(y, y_len, at));
+                let step = a.len().min(b.len());
+                left.update_two(&mut right, &a[..step], &b[..step]);
+                at += step as u64;
+            }
+            finish(&mut left, x, x_len, at);
+            finish(&mut right, y, y_len, at);
+            out[0] = left.finalize();
+            out[1] = right.finalize();
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static KERNEL_RUNS: std::cell::RefCell<Vec<(&'static str, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Count one kernel call on this thread, so tests can show which kernel ran.
+#[cfg(test)]
+fn record_kernel(name: &'static str) {
+    KERNEL_RUNS.with(|runs| {
+        let mut runs = runs.borrow_mut();
+        match runs.iter_mut().find(|(kernel, _)| *kernel == name) {
+            Some((_, count)) => *count += 1,
+            None => runs.push((name, 1)),
+        }
+    });
+}
+
+#[cfg(test)]
+fn kernel_runs(name: &str) -> usize {
+    KERNEL_RUNS.with(|runs| {
+        runs.borrow()
+            .iter()
+            .find(|(kernel, _)| *kernel == name)
+            .map_or(0, |(_, count)| *count)
+    })
 }
 
 #[cfg(test)]
@@ -1302,7 +1713,7 @@ mod tests {
 
     #[test]
     fn max_lanes_is_a_supported_width() {
-        assert!(matches!(max_lanes(), 1 | 4 | 8));
+        assert!(matches!(max_lanes(), 1 | 4 | 8 | 32));
     }
 
     #[test]
@@ -1630,7 +2041,7 @@ mod tests {
             any(target_arch = "x86", target_arch = "x86_64"),
             target_endian = "little"
         ))]
-        if avx2_available() {
+        if std::is_x86_feature_detected!("avx2") {
             for count in 1..=8usize {
                 let plans: Vec<LanePlan<'_>> = refs[..count]
                     .iter()
@@ -1640,6 +2051,449 @@ mod tests {
                 unsafe { md5_multi_avx2(&plans, &mut out) };
                 check("avx2", count, &out);
             }
+        }
+
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        if avx512_available() {
+            for count in 1..=8usize {
+                let plans: Vec<LanePlan<'_>> = refs[..count]
+                    .iter()
+                    .map(|input| LanePlan::new(input, None))
+                    .collect();
+                let mut out = vec![[0u8; 16]; count];
+                unsafe { md5_multi_avx512vl(&plans, &mut out) };
+                check("avx512vl", count, &out);
+                unsafe { md5_multi_avx512f(&plans, &mut out) };
+                check("avx512f", count, &out);
+            }
+        }
+    }
+
+    /// Run one wide kernel over a lane-count x length x padding matrix, plus
+    /// ragged batches and unaligned starts, against the scalar kernel and
+    /// the independent RustCrypto digest.
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    fn wide_kernel_matches_scalar(
+        name: &str,
+        lanes: usize,
+        kernel: unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]),
+    ) {
+        let mut rng = Xorshift(0x5151_A5A5_0F0F_C3C3 ^ lanes as u64);
+        let run = |inputs: &[&[u8]], pad_to: Option<u64>, what: &str| {
+            let plans: Vec<LanePlan<'_>> = inputs
+                .iter()
+                .map(|input| LanePlan::new(input, pad_to))
+                .collect();
+            let mut out = vec![[0u8; 16]; inputs.len()];
+            // SAFETY: the caller checked the kernel's instruction sets, and
+            // `inputs.len() <= lanes`.
+            unsafe { kernel(&plans, &mut out) };
+            let mut expected = vec![[0u8; 16]; inputs.len()];
+            md5_batch_scalar(&plans, &mut expected);
+            assert_eq!(out, expected, "{name} vs scalar: {what}");
+            for (lane, input) in inputs.iter().enumerate() {
+                let reference = match pad_to {
+                    Some(pad) => reference_md5_padded(input, pad),
+                    None => reference_md5(input),
+                };
+                assert_eq!(
+                    out[lane], reference,
+                    "{name} vs reference: {what} lane={lane}"
+                );
+            }
+        };
+
+        let lengths = [
+            0usize,
+            1,
+            55,
+            56,
+            63,
+            64,
+            65,
+            119,
+            120,
+            127,
+            128,
+            129,
+            1000,
+            4096 + 37,
+        ];
+        for count in 1..=lanes {
+            for len in lengths {
+                let inputs: Vec<Vec<u8>> = (0..count).map(|_| rng.bytes(len + 64)).collect();
+                for offset in [0usize, 1, 13, 63] {
+                    let refs: Vec<&[u8]> =
+                        inputs.iter().map(|v| &v[offset..offset + len]).collect();
+                    for pad_to in [None, Some(len as u64), Some(len as u64 + 61), Some(4096)] {
+                        run(
+                            &refs,
+                            pad_to,
+                            &format!("count={count} len={len} offset={offset} pad={pad_to:?}"),
+                        );
+                    }
+                }
+            }
+            for round in 0..16usize {
+                let inputs: Vec<Vec<u8>> = (0..count)
+                    .map(|lane| {
+                        let len = rng.next() as usize % 2000 + lane * round;
+                        rng.bytes(len)
+                    })
+                    .collect();
+                let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+                let what = format!("ragged count={count} round={round}");
+                run(&refs, None, &what);
+                run(&refs, Some(2048), &what);
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[test]
+    fn avx512vl_kernel_matches_scalar() {
+        if !avx512_available() {
+            eprintln!("AVX-512VL multi-buffer MD5 not supported here; skipped");
+            return;
+        }
+        let before = kernel_runs("md5_multi_avx512vl");
+        wide_kernel_matches_scalar("avx512vl", 8, md5_multi_avx512vl);
+        assert!(kernel_runs("md5_multi_avx512vl") > before);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[test]
+    fn avx512f_kernel_matches_scalar() {
+        if !avx512_available() {
+            eprintln!("AVX-512F multi-buffer MD5 not supported here; skipped");
+            return;
+        }
+        let before = kernel_runs("md5_multi_avx512f");
+        wide_kernel_matches_scalar("avx512f", 16, md5_multi_avx512f);
+        assert!(kernel_runs("md5_multi_avx512f") > before);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[test]
+    fn avx512f2_kernel_matches_scalar() {
+        if !avx512_available() {
+            eprintln!("AVX-512F multi-buffer MD5 not supported here; skipped");
+            return;
+        }
+        let before = kernel_runs("md5_multi_avx512f2");
+        wide_kernel_matches_scalar("avx512f2", 32, md5_multi_avx512f2);
+        assert!(kernel_runs("md5_multi_avx512f2") > before);
+    }
+
+    /// Batches of one and two on the stream assembly: unequal lengths, PAR2
+    /// padding past the data and past the 64 KiB zero segment, and no padding.
+    #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+    #[test]
+    fn short_batches_match_scalar() {
+        let mut rng = Xorshift(0x5407_7BA7_C400_0002);
+        let lengths = [0usize, 1, 55, 63, 64, 65, 1000, 4133, 70_000];
+        let inputs: Vec<Vec<u8>> = lengths.iter().map(|&len| rng.bytes(len)).collect();
+        let pads = [None, Some(64), Some(4133), Some(200_000)];
+        let paired_before = crate::md5_pair_asm::executions().iter().sum::<usize>();
+        for pad in pads {
+            let expected = |input: &[u8]| match pad {
+                Some(pad) => reference_md5_padded(input, pad),
+                None => Md5::digest(input).into(),
+            };
+            for x in &inputs {
+                assert_eq!(md5_multi(&[x], pad), [expected(x)], "len={}", x.len());
+                for y in &inputs {
+                    assert_eq!(
+                        md5_multi(&[x, y], pad),
+                        [expected(x), expected(y)],
+                        "lens={},{} pad={pad:?}",
+                        x.len(),
+                        y.len()
+                    );
+                }
+            }
+        }
+        assert!(crate::md5_pair_asm::executions().iter().sum::<usize>() > paired_before);
+    }
+
+    /// Public dispatch reaches the kernel selection names: on an AVX-512 host
+    /// that is an AVX-512 kernel for every batch width it drives.
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_endian = "little"
+    ))]
+    #[test]
+    fn dispatch_runs_the_selected_x86_kernel() {
+        let mut rng = Xorshift(0x0DD5_EED5_1234_4321);
+        let inputs: Vec<Vec<u8>> = (0..max_lanes()).map(|_| rng.bytes(777)).collect();
+        let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+        let names = [
+            "md5_multi_avx512f2",
+            "md5_multi_avx512f",
+            "md5_multi_avx512vl",
+            "md5_multi_avx2",
+            "md5_multi_sse2",
+            "md5_multi_scalar_kernel",
+        ];
+        #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+        let paired_runs = || crate::md5_pair_asm::executions().iter().sum::<usize>();
+        for count in 1..=refs.len() {
+            let before = names.map(kernel_runs);
+            #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+            let paired_before = paired_runs();
+            let digests = md5_multi(&refs[..count], Some(1024));
+            for (lane, input) in refs[..count].iter().enumerate() {
+                assert_eq!(digests[lane], reference_md5_padded(input, 1024));
+            }
+            let ran = names.map(kernel_runs);
+            // One or two messages take the stream assembly, no lane kernel.
+            #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+            if count <= 2 {
+                assert_eq!(ran, before, "no lane kernel for count={count}");
+                assert_eq!(paired_runs() > paired_before, count == 2);
+                continue;
+            }
+            let expected = match x86_kernel() {
+                #[cfg(target_arch = "x86_64")]
+                X86Kernel::Avx512 if count > 16 => "md5_multi_avx512f2",
+                #[cfg(target_arch = "x86_64")]
+                X86Kernel::Avx512 if count >= 8 => "md5_multi_avx512f",
+                #[cfg(target_arch = "x86_64")]
+                X86Kernel::Avx512 => "md5_multi_avx512vl",
+                X86Kernel::Avx2 if count > 4 => "md5_multi_avx2",
+                X86Kernel::Avx2 | X86Kernel::Sse2 => "md5_multi_sse2",
+                X86Kernel::Scalar => "md5_multi_scalar_kernel",
+            };
+            for (at, name) in names.iter().enumerate() {
+                let delta = ran[at] - before[at];
+                if *name == expected {
+                    assert!(delta > 0, "{name} must run for count={count}");
+                } else {
+                    assert_eq!(delta, 0, "{name} must not run for count={count}");
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        if avx512_available() {
+            assert_eq!(x86_kernel(), X86Kernel::Avx512);
+        }
+        eprintln!(
+            "multi-buffer MD5 dispatch: kernel={:?}, lanes={}",
+            x86_kernel(),
+            max_lanes()
+        );
+    }
+
+    /// Kernel throughput over sixteen 1 MiB messages, for choosing the
+    /// x86 default. Run with `--ignored --nocapture` on a release build.
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_endian = "little"
+    ))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn x86_kernel_throughput() {
+        const MESSAGE: usize = 1 << 20;
+        let mut rng = Xorshift(0x7E57_7E57_7E57_7E57);
+        let inputs: Vec<Vec<u8>> = (0..16).map(|_| rng.bytes(MESSAGE)).collect();
+        let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+        let plans: Vec<LanePlan<'_>> = refs
+            .iter()
+            .map(|input| LanePlan::new(input, None))
+            .collect();
+        let mut expected = vec![[0u8; 16]; 16];
+        md5_batch_scalar(&plans, &mut expected);
+        let mut kernels: Vec<(&str, usize, unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]))> =
+            vec![("sse2", 4, md5_multi_sse2)];
+        if std::is_x86_feature_detected!("avx2") {
+            kernels.push(("avx2", 8, md5_multi_avx2));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if avx512_available() {
+            kernels.push(("avx512vl", 8, md5_multi_avx512vl));
+            kernels.push(("avx512f", 16, md5_multi_avx512f));
+            // Partial batches: the kernel a narrower batch should take.
+            for (name, lanes, kernel) in [
+                (
+                    "vl8@8",
+                    8,
+                    md5_multi_avx512vl as unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]),
+                ),
+                ("f16@8", 8, md5_multi_avx512f),
+                ("vl8@4", 4, md5_multi_avx512vl),
+                ("f16@4", 4, md5_multi_avx512f),
+                ("sse2@4", 4, md5_multi_sse2),
+            ] {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let mut out = vec![[0u8; 16]; lanes];
+                    let start = std::time::Instant::now();
+                    // SAFETY: instruction sets checked above.
+                    unsafe { kernel(&plans[..lanes], &mut out) };
+                    best = best.min(start.elapsed().as_secs_f64());
+                    assert_eq!(out, expected[..lanes], "{name}");
+                }
+                eprintln!(
+                    "md5 partial batch {name:>7}: {:.3} ms per batch of {lanes} x 1 MiB",
+                    best * 1e3
+                );
+            }
+        }
+        for (name, lanes, kernel) in kernels {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let mut out = vec![[0u8; 16]; 16];
+                let start = std::time::Instant::now();
+                for (chunk, digests) in plans.chunks(lanes).zip(out.chunks_mut(lanes)) {
+                    // SAFETY: instruction sets checked above; chunks of at
+                    // most `lanes` plans.
+                    unsafe { kernel(chunk, digests) };
+                }
+                best = best.min(start.elapsed().as_secs_f64());
+                assert_eq!(out, expected, "{name}");
+            }
+            let bytes = (16 * MESSAGE) as f64;
+            eprintln!(
+                "md5 multi-buffer {name:>9} x{lanes:<2}: {:.0} MB/s ({:.3} ms per 16 MiB)",
+                bytes / best / 1e6,
+                best * 1e3
+            );
+        }
+    }
+
+    /// Two interleaved 16-lane sets against one, over thirty-two 1 MiB
+    /// messages. Run with `--ignored --nocapture` on a release build.
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn x86_two_set_throughput() {
+        if !avx512_available() {
+            return;
+        }
+        wide_kernel_matches_scalar("avx512f2", 32, md5_multi_avx512f2);
+        const MESSAGE: usize = 1 << 20;
+        let mut rng = Xorshift(0x7E57_7E57_7E57_0032);
+        let inputs: Vec<Vec<u8>> = (0..32).map(|_| rng.bytes(MESSAGE)).collect();
+        let plans: Vec<LanePlan<'_>> = inputs
+            .iter()
+            .map(|input| LanePlan::new(input, None))
+            .collect();
+        let mut expected = vec![[0u8; 16]; 32];
+        md5_batch_scalar(&plans, &mut expected);
+        let kernels: [(&str, usize, unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]])); 2] = [
+            ("avx512f x16", 16, md5_multi_avx512f),
+            ("avx512f2 x32", 32, md5_multi_avx512f2),
+        ];
+        for round in 0..2 {
+            for (name, lanes, kernel) in kernels {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let mut out = vec![[0u8; 16]; 32];
+                    let start = std::time::Instant::now();
+                    for (chunk, digests) in plans.chunks(lanes).zip(out.chunks_mut(lanes)) {
+                        // SAFETY: AVX-512 checked above; chunks of at most
+                        // `lanes` plans.
+                        unsafe { kernel(chunk, digests) };
+                    }
+                    best = best.min(start.elapsed().as_secs_f64());
+                    assert_eq!(out, expected, "{name}");
+                }
+                eprintln!(
+                    "md5 two-set r{round} {name:>13}: {:.0} MB/s ({:.3} ms per 32 MiB)",
+                    (32 * MESSAGE) as f64 / best / 1e6,
+                    best * 1e3
+                );
+            }
+        }
+    }
+
+    /// Short batches: wall time to hash `n` 1 MiB messages through each
+    /// candidate, for finding the count at which a lane kernel overtakes the
+    /// single-stream and paired routines. Run with `--ignored --nocapture` on
+    /// a release build.
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn x86_short_batch_throughput() {
+        use crate::checksum::Md5State;
+        const MESSAGE: usize = 1 << 20;
+        let mut rng = Xorshift(0x5407_7BA7_C400_0001);
+        let inputs: Vec<Vec<u8>> = (0..16).map(|_| rng.bytes(MESSAGE)).collect();
+        let plans: Vec<LanePlan<'_>> = inputs
+            .iter()
+            .map(|input| LanePlan::new(input, None))
+            .collect();
+        let mut expected = vec![[0u8; 16]; 16];
+        md5_batch_scalar(&plans, &mut expected);
+        let time = |run: &dyn Fn(&mut [[u8; 16]]), n: usize| {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let mut out = vec![[0u8; 16]; n];
+                let start = std::time::Instant::now();
+                run(&mut out);
+                best = best.min(start.elapsed().as_secs_f64());
+                assert_eq!(out, expected[..n]);
+            }
+            best * 1e3
+        };
+        let avx2 = std::is_x86_feature_detected!("avx2");
+        let avx512 = avx512_available();
+        for n in 1..=16usize {
+            let mut row = format!("md5 short n={n:<2}");
+            let single = time(
+                &|out| {
+                    for (input, digest) in inputs.iter().zip(out.iter_mut()) {
+                        let mut state = Md5State::new();
+                        state.update(input);
+                        *digest = state.finalize();
+                    }
+                },
+                n,
+            );
+            row += &format!(" single {single:.3}");
+            let paired = time(
+                &|out| {
+                    let mut at = 0;
+                    while at + 2 <= out.len() {
+                        let (mut x, mut y) = (Md5State::new(), Md5State::new());
+                        x.update_two(&mut y, &inputs[at], &inputs[at + 1]);
+                        out[at] = x.finalize();
+                        out[at + 1] = y.finalize();
+                        at += 2;
+                    }
+                    if at < out.len() {
+                        let mut state = Md5State::new();
+                        state.update(&inputs[at]);
+                        out[at] = state.finalize();
+                    }
+                },
+                n,
+            );
+            row += &format!(" paired {paired:.3}");
+            let mut kernels: Vec<(&str, usize, unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]))> =
+                vec![("sse2", 4, md5_multi_sse2)];
+            if avx2 {
+                kernels.push(("avx2", 8, md5_multi_avx2));
+            }
+            if avx512 {
+                kernels.push(("vl8", 8, md5_multi_avx512vl));
+                kernels.push(("f16", 16, md5_multi_avx512f));
+            }
+            for (name, lanes, kernel) in kernels {
+                let ms = time(
+                    &|out| {
+                        for (chunk, digests) in plans[..n].chunks(lanes).zip(out.chunks_mut(lanes))
+                        {
+                            // SAFETY: instruction sets checked above; chunks
+                            // of at most `lanes` plans.
+                            unsafe { kernel(chunk, digests) };
+                        }
+                    },
+                    n,
+                );
+                row += &format!(" {name} {ms:.3}");
+            }
+            eprintln!("{row} (ms)");
         }
     }
 }

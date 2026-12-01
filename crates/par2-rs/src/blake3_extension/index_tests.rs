@@ -1,0 +1,420 @@
+//! Tests of the path-free index ([`Blake3IndexBuilder`], [`Blake3Index`])
+//! against the path-based verifier, on sets made by the crate's creator.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+
+use crate::{
+    BlockSizing, FileId, MemoryFileAccess, Par2Creator, Par2CreatorOptions, RecoveryAmount,
+    VerifyOptions,
+};
+
+use super::*;
+
+const PIECES: [usize; 6] = [1, 63, 64, 65, 4096, 700_000];
+
+fn bytes(len: usize, seed: u32) -> Vec<u8> {
+    (0..len as u32)
+        .map(|index| (index ^ seed).wrapping_mul(2_654_435_761).to_le_bytes()[1])
+        .collect()
+}
+
+struct Made {
+    set: Par2FileSet,
+    pin: Blake3Pin,
+    paths: Vec<PathBuf>,
+    files: Vec<(FileId, Vec<u8>)>,
+    directory: tempfile::TempDir,
+}
+
+/// A set with the extension, made by the crate's own creator: one file with
+/// a short last slice, one of exactly two slices and one shorter than a
+/// slice (or only the first, for `single`).
+fn make(slice: usize, single: bool) -> Made {
+    let directory = tempfile::tempdir().unwrap();
+    let mut files = vec![
+        ("tail.bin", bytes(3 * slice + 1234, 7)),
+        ("whole.bin", bytes(2 * slice, 11)),
+        ("short.bin", bytes(slice / 2 + 3, 13)),
+    ];
+    if single {
+        files.truncate(1);
+    }
+    let sources = files
+        .iter()
+        .map(|(name, data)| {
+            let path = directory.path().join(name);
+            fs::write(&path, data).unwrap();
+            path
+        })
+        .collect();
+    let mut options = Par2CreatorOptions::with_output(
+        directory.path().join("set.par2"),
+        Some(directory.path().to_path_buf()),
+        sources,
+    );
+    options.block_sizing = BlockSizing::Bytes(slice as u64);
+    options.recovery_amount = RecoveryAmount::Count(3);
+    let creator = Par2Creator::new(options);
+    let (outcome, pin) = creator.create_blake3(&creator.plan().unwrap()).unwrap();
+    let set = Par2FileSet::from_paths(&outcome.output_paths).unwrap();
+    let files = files
+        .into_iter()
+        .map(|(name, data)| {
+            let id = set
+                .files
+                .values()
+                .find(|desc| desc.filename == name)
+                .unwrap()
+                .file_id;
+            (id, data)
+        })
+        .collect();
+    Made {
+        set,
+        pin,
+        paths: outcome.output_paths,
+        files,
+        directory,
+    }
+}
+
+/// Every packet of every parity file, in file order, as the bytes a
+/// streaming caller meets.
+fn packets(paths: &[PathBuf]) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    for path in paths {
+        let file = fs::read(path).unwrap();
+        let mut offset = 0;
+        while offset < file.len() {
+            let header = PacketHeader::parse(&file[offset..], offset as u64).unwrap();
+            let end = offset + header.length as usize;
+            packets.push(file[offset..end].to_vec());
+            offset = end;
+        }
+    }
+    packets
+}
+
+fn is_extension(packet: &[u8]) -> bool {
+    packet[48..64] == PACKET_TYPE
+}
+
+fn build(made: &Made, pin: Option<Blake3Pin>) -> Result<Blake3Index> {
+    let mut builder = match pin {
+        Some(pin) => Blake3IndexBuilder::pinned(made.set.recovery_set_id, pin),
+        None => Blake3IndexBuilder::new(made.set.recovery_set_id),
+    };
+    for packet in packets(&made.paths) {
+        builder.offer_packet(&packet)?;
+    }
+    builder.finish(&made.set)
+}
+
+fn feed(check: &mut Blake3FileCheck<'_>, data: &[u8], piece: usize) {
+    let mut seen = 0;
+    for chunk in data.chunks(piece) {
+        let completed = check.update(chunk);
+        assert_eq!(check.slice_verdicts().len(), seen + completed);
+        seen += completed;
+    }
+}
+
+#[test]
+fn index_from_packets_agrees_with_the_path_verifier() {
+    for (slice, single) in [
+        (4096, false),
+        (768_000, false),
+        (1024 * 1024, false),
+        (4096, true),
+    ] {
+        let made = make(slice, single);
+        let verifier = Blake3Verifier::open(&made.paths, &made.set, made.pin).unwrap();
+        for pin in [None, Some(made.pin)] {
+            let index = build(&made, pin).unwrap();
+            assert_eq!(
+                index.recovery_exponents().collect::<Vec<_>>(),
+                verifier.index().recovery_exponents().collect::<Vec<_>>()
+            );
+            for (id, data) in &made.files {
+                assert_eq!(index.file_hashes(id), verifier.file_hashes(id));
+                assert_eq!(index.file_digests(id), verifier.file_digests(id));
+                assert!(
+                    verifier
+                        .verify_file(id, made.directory.path(), &VerifyOptions::default())
+                        .unwrap()
+                );
+                for (number, bytes) in data.chunks(slice).enumerate() {
+                    assert!(index.slice_matches(id, number, bytes));
+                }
+                for piece in PIECES {
+                    let mut check = index.file_check(id).unwrap();
+                    feed(&mut check, data, piece);
+                    let verdict = check.finish();
+                    let slices = data.len().div_ceil(slice);
+                    assert_eq!(verdict.valid_slices, vec![true; slices], "slice {slice}");
+                    assert!(
+                        verdict.prefix_matches && verdict.full_matches,
+                        "slice {slice}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn file_check_finds_a_flipped_byte_in_each_slice() {
+    for slice in [4096, 768_000] {
+        let made = make(slice, false);
+        let index = build(&made, None).unwrap();
+        let (id, clean) = &made.files[0];
+        for damaged in 0..clean.len().div_ceil(slice) {
+            let mut data = clean.clone();
+            let at = (damaged * slice + 5).min(data.len() - 1);
+            data[at] ^= 0x10;
+            let expected: Vec<bool> = data
+                .chunks(slice)
+                .enumerate()
+                .map(|(number, bytes)| index.slice_matches(id, number, bytes))
+                .collect();
+            assert_eq!(expected.iter().filter(|valid| !**valid).count(), 1);
+            for piece in [1, 65, 700_000] {
+                let mut check = index.file_check(id).unwrap();
+                feed(&mut check, &data, piece);
+                let verdict = check.finish();
+                assert_eq!(
+                    verdict.valid_slices, expected,
+                    "slice {slice} piece {piece}"
+                );
+                assert!(!verdict.full_matches);
+                assert_eq!(verdict.prefix_matches, at >= 16 * 1024);
+            }
+        }
+        // A short or long feed fails the file.
+        let mut check = index.file_check(id).unwrap();
+        check.update(&clean[..clean.len() - 1]);
+        let short = check.finish();
+        assert!(!short.full_matches && !short.valid_slices[3]);
+        let mut check = index.file_check(id).unwrap();
+        check.update(clean);
+        check.update(&[0]);
+        let long = check.finish();
+        assert!(!long.full_matches && long.valid_slices.iter().all(|&valid| valid));
+    }
+}
+
+/// Recovery payloads and the index digests, by exponent.
+fn recovery_payloads(made: &Made) -> BTreeMap<u32, Vec<u8>> {
+    packets(&made.paths)
+        .into_iter()
+        .filter(|packet| packet[48..64] == *TYPE_RECOVERY)
+        .map(|packet| {
+            let exponent = u32::from_le_bytes(packet[HEADER..HEADER + 4].try_into().unwrap());
+            (exponent, packet[HEADER + 4..].to_vec())
+        })
+        .collect()
+}
+
+#[test]
+fn recovery_check_streams_and_rejects_a_flipped_byte() {
+    let made = make(4096, false);
+    let index = build(&made, None).unwrap();
+    let payloads = recovery_payloads(&made);
+    assert_eq!(payloads.len(), 3);
+    for (&exponent, payload) in &payloads {
+        assert!(index.recovery_packet_hash(exponent).is_some());
+        for piece in PIECES {
+            let mut check = index.recovery_check(exponent).unwrap();
+            for chunk in payload.chunks(piece) {
+                check.update(chunk);
+            }
+            assert!(check.matches(), "exponent {exponent} piece {piece}");
+        }
+        let mut damaged = payload.clone();
+        damaged[payload.len() / 2] ^= 1;
+        let mut check = index.recovery_check(exponent).unwrap();
+        check.update(&damaged);
+        assert!(!check.matches());
+        let mut check = index.recovery_check(exponent).unwrap();
+        check.update(&payload[1..]);
+        assert!(!check.matches(), "a short payload fails");
+    }
+    assert!(index.recovery_check(1000).is_none());
+}
+
+#[test]
+fn builder_applies_the_copy_rules() {
+    let made = make(4096, false);
+    let all = packets(&made.paths);
+    let extensions: Vec<_> = all.iter().filter(|packet| is_extension(packet)).collect();
+    assert!(
+        extensions.len() > 1,
+        "every parity file carries the extension"
+    );
+    let critical: Vec<_> = all
+        .iter()
+        .filter(|packet| {
+            matches!(
+                PacketHeader::parse(packet, 0).unwrap().packet_type,
+                PacketType::Main | PacketType::FileDescription | PacketType::InputFileSliceChecksum
+            )
+        })
+        .collect();
+
+    // A flipped byte in a copy fails its MD5; another copy replaces it.
+    let mut damaged = extensions[0].clone();
+    damaged[HEADER + 40] ^= 1;
+    let mut builder = Blake3IndexBuilder::new(made.set.recovery_set_id);
+    assert_eq!(
+        builder.offer_packet(&damaged).unwrap(),
+        PacketOffer::Damaged
+    );
+    for packet in &critical {
+        let offer = builder.offer_packet(packet).unwrap();
+        assert!(matches!(
+            offer,
+            PacketOffer::Critical | PacketOffer::Duplicate
+        ));
+    }
+    assert!(!builder.has_extension());
+    assert_eq!(
+        builder.offer_packet(extensions[1]).unwrap(),
+        PacketOffer::Extension
+    );
+    assert_eq!(
+        builder.offer_packet(extensions[0]).unwrap(),
+        PacketOffer::Duplicate
+    );
+    assert!(builder.finish(&made.set).is_ok());
+
+    // Only damaged copies: no index.
+    let mut builder = Blake3IndexBuilder::new(made.set.recovery_set_id);
+    builder.offer_packet(&damaged).unwrap();
+    for packet in &critical {
+        builder.offer_packet(packet).unwrap();
+    }
+    assert!(builder.finish(&made.set).is_err());
+
+    // Every copy of one critical packet missing: authentication fails.
+    let mut builder = Blake3IndexBuilder::new(made.set.recovery_set_id);
+    builder.offer_packet(extensions[0]).unwrap();
+    for packet in critical.iter().filter(|packet| **packet != critical[0]) {
+        builder.offer_packet(packet).unwrap();
+    }
+    assert!(builder.finish(&made.set).is_err());
+
+    // A pin of other bytes rejects every copy.
+    let wrong = Blake3Pin(blake3::hash(b"another set"));
+    let mut builder = Blake3IndexBuilder::pinned(made.set.recovery_set_id, wrong);
+    assert_eq!(
+        builder.offer_packet(extensions[0]).unwrap(),
+        PacketOffer::Unpinned
+    );
+    for packet in &critical {
+        builder.offer_packet(packet).unwrap();
+    }
+    assert!(builder.finish(&made.set).is_err());
+
+    // Recovery packets are ignored, and so is another set's packet.
+    let mut builder = Blake3IndexBuilder::new(RecoverySetId::from_bytes([9; 16]));
+    assert_eq!(
+        builder.offer_packet(extensions[0]).unwrap(),
+        PacketOffer::Ignored
+    );
+    let recovery = all
+        .iter()
+        .find(|packet| packet[48..64] == *TYPE_RECOVERY)
+        .unwrap();
+    let mut builder = Blake3IndexBuilder::new(made.set.recovery_set_id);
+    assert_eq!(
+        builder.offer_packet(recovery).unwrap(),
+        PacketOffer::Ignored
+    );
+}
+
+/// Serves source files from memory and recovery payloads by exponent.
+struct Rows {
+    files: MemoryFileAccess,
+    rows: BTreeMap<u32, Vec<u8>>,
+}
+
+impl FileAccess for Rows {
+    fn read_file_range(&self, id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+        self.files.read_file_range(id, offset, len)
+    }
+
+    fn file_exists(&self, id: &FileId) -> bool {
+        self.files.file_exists(id)
+    }
+
+    fn file_length(&self, id: &FileId) -> Option<u64> {
+        self.files.file_length(id)
+    }
+
+    fn read_file(&self, id: &FileId) -> io::Result<Vec<u8>> {
+        self.files.read_file(id)
+    }
+
+    fn write_file_range(&mut self, id: &FileId, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.files.write_file_range(id, offset, bytes)
+    }
+
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
+        let row = self.rows.get(&exponent).ok_or(io::ErrorKind::NotFound)?;
+        let start = offset as usize;
+        dst.copy_from_slice(&row[start..start + dst.len()]);
+        Ok(())
+    }
+}
+
+#[test]
+fn rows_selected_through_file_access_repair_the_set() {
+    let made = make(4096, false);
+    let index = build(&made, None).unwrap();
+    let mut rows = recovery_payloads(&made);
+    // The first row is damaged; the next two verify.
+    let first = *rows.keys().next().unwrap();
+    rows.get_mut(&first).unwrap()[7] ^= 1;
+    let mut access = Rows {
+        files: MemoryFileAccess::new(),
+        rows,
+    };
+    let (id, clean) = &made.files[0];
+    let mut damaged = clean.clone();
+    damaged[4096 + 3] ^= 1;
+    damaged[3 * 4096 + 3] ^= 1;
+    for (other, data) in &made.files {
+        let data = if other == id { &damaged } else { data };
+        access.files.add_file(*other, data.clone());
+    }
+    let mut set = made.set.clone();
+    set.recovery_slices = access
+        .rows
+        .keys()
+        .map(|&exponent| {
+            let data = RecoverySliceData::provided(4096);
+            (exponent, RecoverySlice { exponent, data })
+        })
+        .collect();
+    let mut verification = crate::verify_all(&set, &access);
+    assert_eq!(verification.total_missing_blocks, 2);
+    let rejected = index
+        .select_repair_rows_from(&access, &mut set, &mut verification)
+        .unwrap();
+    assert_eq!(rejected, 1);
+    assert_eq!(set.recovery_slices.len(), 2);
+    assert!(!set.recovery_slices.contains_key(&first));
+    let plan = crate::plan_repair(&set, &verification).unwrap();
+    crate::execute_repair(&plan, &set, &mut access).unwrap();
+    let repaired = access.files.read_file(id).unwrap();
+    let mut check = index.file_check(id).unwrap();
+    feed(&mut check, &repaired, 65);
+    assert!(check.finish().full_matches);
+}

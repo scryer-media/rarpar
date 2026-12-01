@@ -32,6 +32,10 @@
 //! changed: the prologue and epilogue, which only save registers and load the
 //! state, are replaced by the operand lists. Everything outside the block
 //! function (buffering, padding, length) is ordinary Rust.
+//!
+//! On x86-64 hosts where the AVX-512VL paired routine is selected, the block
+//! function is the AVX-512VL single-stream routine in `md5_avx512_asm.rs`
+//! instead.
 
 use core::arch::asm;
 
@@ -182,15 +186,36 @@ impl Md5 {
     }
 }
 
-/// Runs the block function over `data`, whose length is a multiple of 64.
-fn blocks(state: &mut [u32; 4], data: &[u8]) {
+/// Runs the block function over `data`, whose length is a multiple of 64:
+/// on x86-64 the AVX-512VL routine where `md5_pair_asm::avx512vl_selected`
+/// selects the vector pair routine, otherwise the scalar one.
+pub(crate) fn blocks(state: &mut [u32; 4], data: &[u8]) {
     debug_assert_eq!(data.len() % 64, 0);
+    #[cfg(target_arch = "x86_64")]
+    if !data.is_empty() && crate::md5_pair_asm::avx512vl_selected() {
+        // SAFETY: selection establishes AVX2, AVX-512F and AVX-512VL; `data`
+        // holds whole blocks.
+        unsafe { crate::md5_avx512_asm::blocks(state, data) };
+        return;
+    }
     // The AArch64 loop counts blocks in a 32-bit register.
     for chunk in data.chunks(64 << 20) {
         let nblocks = chunk.len() / 64;
         if nblocks > 0 {
             // SAFETY: `chunk` holds exactly `nblocks` 64-byte blocks, and the
             // block function reads only those and the four state words.
+            unsafe { block_data_order(state, chunk.as_ptr(), nblocks) }
+        }
+    }
+}
+
+/// The scalar block function over whole blocks, whatever dispatch selects.
+#[cfg(test)]
+pub(crate) fn blocks_scalar(state: &mut [u32; 4], data: &[u8]) {
+    for chunk in data.chunks(64 << 20) {
+        let nblocks = chunk.len() / 64;
+        if nblocks > 0 {
+            // SAFETY: as in `blocks`.
             unsafe { block_data_order(state, chunk.as_ptr(), nblocks) }
         }
     }

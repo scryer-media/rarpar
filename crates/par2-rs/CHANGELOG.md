@@ -26,6 +26,15 @@
 - BLAKE3 verification reports missing, symlinked, non-regular, oversized, short-read and changing sources as damage rather than errors. An oversized source is verified over its described length.
 - Add `Blake3Verifier::scan_placement` and `verify_placement` to find renamed sources by BLAKE3 digest.
 - Add `Blake3Verifier::select_repair_rows`, `VerifiedRecovery` and `VerifiedRecoveryAccess`: verify only the rows a repair needs and read them from the parity files in place.
+- The `blake3` feature is on by default. A dependency declared with `default-features = false` gets the BLAKE3 extension only by naming the feature.
+- Add `FileChecksumStream` and `FileChecksumVerdict`: check a file's slices, first-16-KiB MD5 and whole-file MD5 in one pass over bytes fed in order, in pieces of any size, using the paired MD5 routine where it is selected.
+- Add `check_slices` and `check_slices_into`: check a batch of slices against their slice checksums with the multi-buffer MD5 kernel.
+- Add `Blake3IndexBuilder`, `PacketOffer`, `Blake3Index`, `Blake3FileCheck`, `Blake3FileVerdict`, `Blake3RecoveryCheck`, `Blake3Index::select_repair_rows_from` and `Blake3Verifier::index`: build and use the authenticated BLAKE3 index from packet bytes as a caller meets them, without parity file paths. The builder keeps the critical packets and the decoded index and never holds recovery payloads.
+- Add `locate_displaced_slices` and `DisplacedSlices`: find source slices that a verification reported missing but that sit intact at another offset of the same file, as after bytes are inserted or deleted, and move them back into place through a staged copy and one rename, so repair rebuilds only the slices that are really gone.
+- On x86-64 with AVX-512VL (except AMD families 19h and 1Ah), single-stream MD5 uses ParPar's AVX-512VL routine, carried into `asm!`. `FileHashState`, `SliceChecksumState` and `checksum::md5` select it. Whole-file hashing on the single-stream path uses about 7% fewer cycles.
+- Multi-buffer MD5 on x86-64 with AVX-512F and AVX-512VL hashes up to 32 slices at once, as two interleaved 16-lane sets, with 16-lane and 8-lane kernels for smaller batches. `md5_simd::max_lanes` is 32 there.
+- With the native MD5 backend on x86-64, a batch of one or two slices uses the single-stream or paired assembly.
+- Fast verification reads each file in spans of up to 16 MiB so that slices fill the multi-buffer MD5 lanes. It uses 26% to 64% fewer cycles on an AVX-512 host, depending on slice size, and up to 16 MiB more memory per thread.
 
 ## 0.14.0
 

@@ -15,7 +15,8 @@ Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `Ve
 
 ## Usage
 
-The optional Cargo feature `blake3` enables the
+The Cargo feature `blake3` is on by default; a dependency declared with
+`default-features = false` gets it only by naming it. It enables the
 `Par2Creator::create_blake3` API; `Par2Creator::blake3_index_supported` says
 whether a plan is within what the index covers. `Blake3IndexStream` builds the
 same packet for a one-file set whose bytes arrive once, in order. It returns the ordinary creation outcome
@@ -91,6 +92,14 @@ fn main() -> par2_rs::Result<()> {
 `Par2Repairer` does the whole job: scan, verify, work out the repair, rebuild,
 and verify again.
 
+After `verify_all`, `locate_displaced_slices` searches each damaged source at
+its recorded path for slices that bytes inserted or deleted earlier in the file
+have shifted. `DisplacedSlices::mark_available` counts them as present, so
+less recovery data is needed. `DisplacedSlices::realign` then writes a
+corrected copy beside the original and renames it over the original. The
+original is only read, so a realignment that is interrupted at any point
+leaves the file as it was.
+
 `Par2RepairSession` is for files that are still downloading. It remembers
 what it has already verified, so each new check only looks at what changed,
 and repair starts from what is known. Its input can be files in a
@@ -107,6 +116,53 @@ unfinished, budgeted scan. Call `scan_path` for the seed, inspect
 This avoids reopening the seed and retains slice checksums whose descriptions
 arrive in a later volume. Propagate scan errors; a failed scanner cannot finish.
 
+## Streaming verification
+
+These checks take bytes, not paths, for callers that read members and
+volumes themselves and feed them as they arrive. None of them opens, reads,
+seeks or syncs anything.
+
+- `FileChecksumStream::new(&set, &file_id)` checks one file in a single pass.
+  Feed its bytes in order with `update`, in pieces of any size. Each slice's
+  CRC32 and MD5 are judged as soon as the slice is complete (the last slice
+  zero-padded). `finish` judges the 16 KiB and whole-file MD5. Where the
+  native MD5 backend is built and the slice size is a multiple of 64 bytes,
+  the slice and file MD5s run together in the paired kernel. Otherwise whole
+  slices are hashed in multi-buffer lanes next to the file hash. After the
+  first bad slice the whole-file hash is skipped, since the file cannot match.
+- `check_slices(&slices, &expected, slice_size)` checks a batch of slices
+  from anywhere in the set against their IFSC checksums. MD5 runs in
+  multi-buffer lanes and CRC32 comes from `crc-turbo`. A short last slice is
+  zero-padded without the padding being copied.
+
+With the `blake3` feature, `Blake3IndexBuilder` builds a `Blake3Index`
+without parity paths. Offer it every complete packet you meet: the index
+authenticates the set's Main, File Description and IFSC packets by their
+exact bytes, so those are needed as well as the extension. The trust model
+and the copy rules are those of `Blake3Verifier::open_unpinned`, or of
+`Blake3Verifier::open` with `Blake3IndexBuilder::pinned`. A copy that fails
+its MD5 is reported and skipped. A copy that repeats the accepted extension
+is not hashed again. A second extension copy that decodes but differs fails
+the offer. The builder keeps only the parsed critical packets, a digest of
+each, and the decoded index. It ignores recovery packets and copies nothing
+from them.
+
+`Blake3Index` has `file_hashes`, `file_digests` and `slice_matches`, like the
+verifier, plus three more:
+
+- `file_check` takes a file's bytes in order and returns per-slice verdicts,
+  then the 16 KiB and full-file verdicts. Each byte is hashed once, for
+  either digest layout.
+- `recovery_check` checks a recovery block's payload, fed in pieces of any
+  size. The digest covers the set ID, the packet type, the exponent and the
+  payload, so the block never has to be held whole.
+- `select_repair_rows_from` authenticates the rows a repair needs through
+  `FileAccess::read_recovery_range_into`, in pieces of at most 1 MiB.
+
+`Blake3Verifier::index` returns the same checks for a verifier opened from
+paths. `select_repair_rows`, `prepare_repair`, `visit_verified_rows` and
+`VerifiedRecovery` still read rows from the parity files the verifier holds.
+
 ## What it does
 
 - Reads every PAR2 packet type, from any number of `.par2` files, as one set.
@@ -115,6 +171,8 @@ arrive in a later volume. Propagate scan errors; a failed scanner cannot finish.
 - Identifies files cheaply from their first 16 KiB, and by their full MD5
   when a set has no per-block checksums.
 - Finds renamed and moved files by their content.
+- Finds slices shifted inside a file by inserted or deleted bytes, and moves
+  them back instead of rebuilding them.
 - Skips malformed or truncated packets instead of failing the whole set.
 
 ## Creation memory
@@ -146,8 +204,10 @@ MD5 is the slowest single step in verifying, scanning and creating, so the
 default backend is fast assembly:
 
 - `crypto-native` (default): AWS-LC's MD5 assembly, built into this crate, on
-  x86-64 and little-endian AArch64; RustCrypto's `md-5` elsewhere. No C
-  compiler is needed. The speed figures below use it.
+  x86-64 and little-endian AArch64; RustCrypto's `md-5` elsewhere. On x86-64
+  with AVX-512VL, single-stream MD5 runs ParPar's AVX-512VL routine instead,
+  except on AMD families 19h and 1Ah (see below). No C compiler is needed.
+  The speed figures below use it.
 - `crypto-rust`: RustCrypto's `md-5` everywhere. About 25% slower on x86-64;
   the results are the same.
 
@@ -176,7 +236,19 @@ a separate multi-buffer pass over the slices. Other slice sizes and the
 portable backend keep the multi-buffer slice batches. The slice CRC-32 advances in
 the same 16 KiB chunks as the file MD5.
 
-To compile without either handwritten MD5 assembly module:
+Slice checksums hashed apart from their file (fast verification, the repair
+scanner, recovery-packet bodies and the multi-buffer creation path) run up to
+32 MD5 messages at once: 32 lanes on x86-64 with AVX-512F and AVX-512VL (two
+interleaved 16-lane sets; batches of eight to sixteen take a 16-lane kernel
+and smaller ones an 8-lane kernel), 8 on AVX2, and 4 on SSE2,
+NEON and WebAssembly simd128. These kernels are Rust intrinsics selected at
+runtime and run under either crypto backend. Fast verification reads each
+file in spans of at least 4 MiB, grown to as many slices as the kernel has
+lanes while the span stays within 16 MiB. With the native backend on x86-64,
+a batch of one or two slices, as slices over 4 MiB give, runs on the
+single-stream or paired assembly instead.
+
+To compile without any handwritten MD5 assembly module:
 
 ```sh
 cargo build --locked -p par2-rs --no-default-features --features crypto-rust
@@ -185,8 +257,9 @@ cargo nextest run --locked -p par2-rs --no-default-features --features crypto-ru
 
 This configuration uses safe RustCrypto streaming MD5, including the safe
 pair-update fallback. The earlier paired scalar Rust compressor is also
-retained as the independent assembly-test oracle. The native single-stream
-and paired assembly modules are excluded at compile time. This is an MD5
+retained as the independent assembly-test oracle. The native single-stream,
+AVX-512VL single-stream and paired assembly modules are excluded at compile
+time. This is an MD5
 backend guarantee: the crate still contains unsafe SIMD, mmap, file-system
 FFI and repair-buffer code, and its dependencies are not certified unsafe-free.
 It does not provide a whole-crate `forbid(unsafe_code)` configuration.
@@ -262,6 +335,6 @@ Apache-2.0 from version 0.10.11 onward. See
 Releases before 0.10.11 stay under GPL-3.0-or-later.
 
 The single-stream AArch64 MD5 assembly comes from AWS-LC (originally
-OpenSSL), also under Apache-2.0. The paired MD5 instruction streams come from
+OpenSSL), also under Apache-2.0. The paired and AVX-512VL single-stream MD5 instruction streams come from
 [ParPar](https://github.com/animetosho/ParPar#license), Public Domain/CC0. The repository's tests adapted from par2cmdline stay GPL and are
 not part of the published crate.

@@ -14,12 +14,16 @@ const VERIFY_SLICE_CHUNK_BYTES: usize = 64 * 1024;
 const VERIFY_SIMD_BATCH_MEMORY_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on the multi-buffer MD5 kernel width, used only to size stack
 /// arrays. The width actually driven is [`md5_simd::max_lanes`], which selects
-/// by ISA (8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and never exceeds this.
-const VERIFY_SIMD_MAX_LANES: usize = 8;
+/// by ISA (32 on AVX-512, 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and
+/// never exceeds this.
+const VERIFY_SIMD_MAX_LANES: usize = 32;
 const QUICK_CHECK_16K_BYTES: usize = 16 * 1024;
 const VERIFY_FULL_HASH_CHUNK_BYTES: usize = 1024 * 1024;
 /// Read span per task for slice-parallel staged-file verification.
 const VERIFY_SPAN_TARGET_BYTES: usize = 4 * 1024 * 1024;
+/// Ceiling on a span grown past [`VERIFY_SPAN_TARGET_BYTES`] so that its
+/// slices fill the multi-buffer MD5 kernel's lanes.
+const VERIFY_SPAN_LANES_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Seekable reader used by repair streams that revisit many ranges in one
 /// source file. Implementations may return one to avoid reopening per slice.
@@ -626,20 +630,10 @@ impl<'a> SliceVerdictStream<'a> {
                     taken += len;
                     cursor = end;
                 }
-                if let [input] = &inputs[..lanes] {
-                    // A lone slice gains nothing from the lane kernel, which
-                    // runs it at a fraction of the scalar rate.
-                    let mut state = checksum::SliceChecksumState::new();
-                    state.update(input);
-                    let (crc32, md5) = state.finalize(Some(self.slice_size));
-                    self.push(crc32, md5);
-                } else {
-                    let inputs = &inputs[..lanes];
-                    let md5s = md5_simd::md5_multi(inputs, Some(self.slice_size));
-                    for (input, md5) in inputs.iter().zip(md5s) {
-                        self.push(checksum::crc32_padded(input, self.slice_size), md5);
-                    }
-                }
+                let slice_size = self.slice_size;
+                slice_checksum_batch(&inputs[..lanes], slice_size, |_, crc32, md5| {
+                    self.push(crc32, md5)
+                });
                 self.fed = cursor;
                 data = &data[taken..];
                 continue;
@@ -663,6 +657,258 @@ impl<'a> SliceVerdictStream<'a> {
     /// slice (a short read), in which case it says nothing reliable.
     fn finish(self) -> Option<Vec<bool>> {
         (self.partial.is_none() && self.valid.len() == self.checksums.len()).then_some(self.valid)
+    }
+}
+
+/// The (CRC-32, MD5) of each of up to [`md5_simd::max_lanes`] slices, each
+/// zero-padded to `slice_size`, handed to `emit` with its position. A lone
+/// slice gains nothing from the lane kernel, which runs it at a fraction of
+/// the scalar rate, so it takes the single-stream state; a batch of two or
+/// more is one [`md5_simd::md5_multi_into`] call, with CRC-32 from
+/// `crc-turbo`.
+fn slice_checksum_batch(
+    inputs: &[&[u8]],
+    slice_size: u64,
+    mut emit: impl FnMut(usize, u32, [u8; 16]),
+) {
+    if let [input] = inputs {
+        let mut state = checksum::SliceChecksumState::new();
+        state.update(input);
+        let (crc32, md5) = state.finalize(Some(slice_size));
+        emit(0, crc32, md5);
+        return;
+    }
+    let mut md5s = [[0u8; 16]; VERIFY_SIMD_MAX_LANES];
+    let md5s = &mut md5s[..inputs.len()];
+    md5_simd::md5_multi_into(inputs, Some(slice_size), md5s);
+    #[cfg(test)]
+    MULTI_BATCHES.with(|count| count.set(count.get() + 1));
+    for (lane, (input, md5)) in inputs.iter().zip(md5s.iter()).enumerate() {
+        emit(lane, checksum::crc32_padded(input, slice_size), *md5);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Lane batches [`slice_checksum_batch`] handed to the multi-buffer MD5.
+    static MULTI_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Check a batch of slices against their IFSC checksums.
+///
+/// `slices[i]` holds the bytes of a slice whose checksums are `expected[i]`;
+/// the slices need not be adjacent or of one file. A slice shorter than
+/// `slice_size` (a file's last slice) is zero-padded to it, as PAR2 requires,
+/// without the padding being materialized. Returns one verdict per slice; a
+/// slice longer than `slice_size` does not match.
+///
+/// Slices are hashed [`md5_simd::max_lanes`] at a time with the multi-buffer
+/// MD5, and CRC-32 comes from `crc-turbo`. A batch of one, and the last
+/// slice of a batch that leaves one over, take the single-stream MD5, which
+/// is faster for a lone slice. Results equal those of
+/// [`SliceChecksumState`](checksum::SliceChecksumState) for every slice.
+///
+/// # Panics
+///
+/// Panics when `slices` and `expected` differ in length.
+pub fn check_slices(slices: &[&[u8]], expected: &[SliceChecksum], slice_size: u64) -> Vec<bool> {
+    let mut out = vec![false; slices.len()];
+    check_slices_into(slices, expected, slice_size, &mut out);
+    out
+}
+
+/// [`check_slices`] writing into a caller-owned slice.
+///
+/// # Panics
+///
+/// Panics when `slices`, `expected` and `out` are not all the same length.
+pub fn check_slices_into(
+    slices: &[&[u8]],
+    expected: &[SliceChecksum],
+    slice_size: u64,
+    out: &mut [bool],
+) {
+    assert_eq!(slices.len(), expected.len(), "one checksum per slice");
+    assert_eq!(slices.len(), out.len(), "one verdict slot per slice");
+    let lanes = md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES);
+    for ((batch, expected), out) in slices
+        .chunks(lanes)
+        .zip(expected.chunks(lanes))
+        .zip(out.chunks_mut(lanes))
+    {
+        slice_checksum_batch(batch, slice_size, |lane, crc32, md5| {
+            out[lane] = batch[lane].len() as u64 <= slice_size
+                && expected[lane].crc32 == crc32
+                && expected[lane].md5 == md5;
+        });
+    }
+}
+
+/// Incremental check of one file against its PAR2 checksums, for callers
+/// that read the file's bytes themselves and feed them in order.
+///
+/// Feed the file in pieces of any size, a piece may span slice boundaries.
+/// Each slice's CRC-32 and MD5 are judged against its IFSC entry as soon as
+/// its last byte arrives (the last slice zero-padded to the slice size), and
+/// the 16 KiB and whole-file MD5 against the File Description at
+/// [`finish`](Self::finish). One pass covers both: where the native MD5
+/// backend is built and the slice size is a multiple of 64 bytes, the slice
+/// and file MD5 chains run together through the paired kernel; otherwise
+/// whole slices within a piece are hashed in multi-buffer lanes beside a
+/// single-stream file chain. Once a slice fails, the file cannot match, so
+/// the file chain stops and only the slice checks continue.
+pub struct FileChecksumStream<'a> {
+    length: u64,
+    hash_16k: [u8; 16],
+    hash_full: [u8; 16],
+    fed: u64,
+    inner: ChecksumStreamInner<'a>,
+}
+
+enum ChecksumStreamInner<'a> {
+    Paired(StitchedVerdictStream<'a>),
+    Lanes {
+        slices: SliceVerdictStream<'a>,
+        quick: checksum::FileHashState,
+        full: Option<checksum::FileHashState>,
+    },
+}
+
+/// Outcome of [`FileChecksumStream::finish`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChecksumVerdict {
+    /// One verdict per described slice; a slice not fed in full is `false`.
+    pub valid_slices: Vec<bool>,
+    /// MD5 of the first 16 KiB (the whole file when shorter), when the file
+    /// chain reached that far.
+    pub hash_16k: Option<[u8; 16]>,
+    /// MD5 of the bytes fed, when the file chain ran to the end: `None` once
+    /// a slice failed or past the described length.
+    pub hash_full: Option<[u8; 16]>,
+    /// Exactly the described length was fed and both file hashes match the
+    /// File Description.
+    pub complete: bool,
+}
+
+impl<'a> FileChecksumStream<'a> {
+    /// A stream for file `id` of `set`. `None` when the set has no
+    /// description of the file, its slice size is zero, or the file is not
+    /// empty and its IFSC entries are missing or not one per slice.
+    pub fn new(set: &'a Par2FileSet, id: &FileId) -> Option<Self> {
+        let desc = set.file_description(id)?;
+        let slice_size = set.slice_size;
+        if slice_size == 0 {
+            return None;
+        }
+        let count = desc.length.div_ceil(slice_size);
+        let checksums: &'a [SliceChecksum] = match set.file_checksums(id) {
+            Some(checksums) => checksums,
+            None if count == 0 => &[],
+            None => return None,
+        };
+        if checksums.len() as u64 != count {
+            return None;
+        }
+        let inner = if checksum::paired_slice_md5(slice_size) {
+            ChecksumStreamInner::Paired(StitchedVerdictStream::new(
+                checksums,
+                slice_size,
+                desc.length,
+            ))
+        } else {
+            ChecksumStreamInner::Lanes {
+                slices: SliceVerdictStream::new(checksums, slice_size, desc.length),
+                quick: checksum::FileHashState::new(),
+                full: None,
+            }
+        };
+        Some(Self {
+            length: desc.length,
+            hash_16k: desc.hash_16k,
+            hash_full: desc.hash_full,
+            fed: 0,
+            inner,
+        })
+    }
+
+    /// Hash the next bytes of the file. Bytes past the described length are
+    /// counted but not hashed, and fail the whole-file verdict.
+    pub fn update(&mut self, bytes: &[u8]) {
+        let inside = (self.length.saturating_sub(self.fed) as usize).min(bytes.len());
+        self.fed += bytes.len() as u64;
+        let bytes = &bytes[..inside];
+        if bytes.is_empty() {
+            return;
+        }
+        match &mut self.inner {
+            ChecksumStreamInner::Paired(stream) => stream.feed(bytes),
+            ChecksumStreamInner::Lanes {
+                slices,
+                quick,
+                full,
+            } => {
+                if !slices.any_invalid {
+                    update_quick_and_full_hash_states(quick, full, bytes);
+                }
+                slices.feed(bytes);
+            }
+        }
+    }
+
+    /// Bytes fed so far, including any past the described length.
+    pub fn bytes_fed(&self) -> u64 {
+        self.fed
+    }
+
+    /// Verdicts of the slices completed so far, in file order.
+    pub fn slice_verdicts(&self) -> &[bool] {
+        match &self.inner {
+            ChecksumStreamInner::Paired(stream) => &stream.slices.valid,
+            ChecksumStreamInner::Lanes { slices, .. } => &slices.valid,
+        }
+    }
+
+    /// The verdicts once every byte has been fed.
+    pub fn finish(self) -> FileChecksumVerdict {
+        let quick_end = (QUICK_CHECK_16K_BYTES as u64).min(self.length);
+        let exact = self.fed == self.length;
+        let (slices, hash_16k, hash_full) = match self.inner {
+            ChecksumStreamInner::Paired(stream) => {
+                let ran = !stream.slices.any_invalid && exact;
+                let full = ran.then(|| stream.file.clone().finalize());
+                // A file that ends inside the first 16 KiB has no snapshot:
+                // its 16 KiB hash is its whole hash.
+                let whole = self.fed >= quick_end && !stream.slices.any_invalid;
+                let quick = stream
+                    .quick
+                    .or_else(|| whole.then(|| stream.file.finalize()));
+                (stream.slices, quick, full)
+            }
+            ChecksumStreamInner::Lanes {
+                slices,
+                quick,
+                full,
+            } => {
+                let ran = !slices.any_invalid && exact;
+                let quick_hash = (quick.bytes_fed() >= quick_end).then(|| quick.clone().finalize());
+                let full_hash =
+                    ran.then(|| full.map_or_else(|| quick.finalize(), |full| full.finalize()));
+                (slices, quick_hash, full_hash)
+            }
+        };
+        let count = slices.checksums.len();
+        let mut valid_slices = slices.valid;
+        valid_slices.resize(count, false);
+        let complete = exact
+            && valid_slices.iter().all(|&valid| valid)
+            && hash_16k == Some(self.hash_16k)
+            && hash_full == Some(self.hash_full);
+        FileChecksumVerdict {
+            valid_slices,
+            hash_16k,
+            hash_full,
+            complete,
+        }
     }
 }
 
@@ -1631,8 +1877,14 @@ fn sliced_verify_plan(
                 .collect(),
         ),
         None => {
-            let span_slices = ((VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1) as usize)
-                .min(expected_slices);
+            // At least the target span, and as many slices as the MD5 kernel
+            // has lanes while that stays within the lane ceiling: a 4 MiB span
+            // of 1 MiB slices would otherwise leave three quarters of a
+            // 16-lane kernel idle.
+            let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
+            let by_lanes =
+                (md5_simd::max_lanes() as u64).min(VERIFY_SPAN_LANES_MAX_BYTES as u64 / slice_size);
+            let span_slices = (by_target.max(by_lanes) as usize).min(expected_slices);
             SlicedVerifyWork::Spans(
                 (0..expected_slices)
                     .step_by(span_slices)
@@ -2558,6 +2810,9 @@ fn verify_selected_file_ids_resolved(
         repairable,
     }
 }
+
+#[cfg(test)]
+mod streaming_tests;
 
 #[cfg(test)]
 mod tests {

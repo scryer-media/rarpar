@@ -714,7 +714,10 @@ comparison with conventional PAR2 verification tools.")]
     /// Repair files using a PAR2 set.
     #[command(long_about = "\
 Repair files using a PAR2 set, apply unambiguous placement fixes, and verify
-the result after repair. Use --dry-run to report planned repair work only.")]
+the result after repair. Slices shifted by bytes inserted into or deleted from
+a damaged file are found and moved back into place instead of being rebuilt;
+the corrected file is written beside the original and then renamed over it.
+Use --dry-run to report planned repair work only.")]
     Repair(ParArgs),
 }
 

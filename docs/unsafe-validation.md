@@ -22,8 +22,21 @@ crate.
 | --- | --- |
 | `reedsolomon-rs` | GF(2^8)/GF(2^16) SIMD kernels (`gf_simd`, `gf8`, `gf_pmul`, `sve2`: SSSE3/AVX2/AVX-512/GFNI, NEON, SVE2); the FFT's shared row banks and raw row views (`fft`); the tiled inversion's byte views (`matrix_tiled`); the x86-64 XOR JIT (`xor_jit`: W^X mappings and an `asm!` trampoline); the Metal and wgpu backends (opt-in features) |
 | `unrar-rs` | The LZ window and bit readers' unaligned loads and stores (`decompress::lz::window`, `block_reader`); the parallel RAR5 decoder's fast symbol path (`decompress::lz::parallel`); BLAKE2sp and AES SIMD (`crypto::`); the AWS-LC backend's FFI; member metadata FFI (`archive::member`: umask, owners, extended attributes, Windows security); `mktime` in `rar4` |
-| `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
+| `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_avx512_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
 | `par3-rs` | Only OS FFI: `statfs`/`GetVolumePathNameW` (`mount`), `fclonefileat`/`FICLONE`/`copy_file_range` (`repair_tree_clone`), Windows file identity (`repair_tree_windows`). Its threading (hash, FFT, repair and creation pools) has no unsafe code but is where a race would come from |
+
+The `md5_simd` multi-buffer kernels (SSE2, AVX2, the 8-lane AVX-512VL and
+16- and 32-lane AVX-512F kernels, NEON, simd128) read caller buffers through lane
+plans built in safe code. Each x86 kernel is called directly by a
+differential test against the scalar batch and RustCrypto MD5 over every lane
+count, ragged lengths, unaligned offsets and PAR2 padding, and each test
+asserts through a test-only execution counter that the kernel ran;
+`dispatch_runs_the_selected_x86_kernel` asserts which kernel public dispatch
+runs for every batch width. The AVX-512 tests run on hosts that advertise
+AVX-512F and AVX-512VL and record a skip elsewhere. Valgrind does not
+emulate AVX-512, so under Memcheck dispatch reports AVX2 and only the AVX2,
+SSE2 and scalar kernels are instrumented; AddressSanitizer instruments the
+AVX-512 kernels' loads on runners that have them.
 
 BLAKE2sp's `crypto::` tests exercise the x86 kernels available on the host,
 including AVX-512VL, and the AArch64 whole-tree SVE2 bulk path when available.
@@ -87,11 +100,11 @@ checked against the matrix, and negative checker self-tests run in both jobs.
 | --- | --- |
 | Native default on both architectures | Native streaming test asserts the selected backend is assembly and a nonempty assembly execution counter increased; logs identify AArch64 baseline, x86 baseline, BMI1 or AVX-512VL |
 | Arbitrary-state differential | 20,480 state/length/alignment cases (16,384 nonempty assembly calls) compare against independent scalar MD5 and the Rust paired oracle, including all 64-by-64 input alignments |
-| x86 baseline, BMI1 and AVX-512VL | Baseline is called directly on every host, and BMI1 and AVX-512VL directly wherever runtime detection advertises them, so all three run whichever routine dispatch selects (AMD families 19h and 1Ah keep BMI1 selected). BMI1 and AVX-512VL must each execute when detected and remain unused otherwise. All three paths have counter assertions |
-| Bounds | Guard pages precede/follow readable pages; 384 paired cases vary boundaries, alignments and block lengths. Another 192 exact-sized heap cases give Memcheck byte-exact upper redzones for unaligned streams. Both compare scalar results and assert baseline/runtime execution |
+| x86 baseline, BMI1 and AVX-512VL | Baseline is called directly on every host, and BMI1 and AVX-512VL directly wherever runtime detection advertises them, so all three run whichever routine dispatch selects (AMD families 19h and 1Ah keep BMI1 selected). BMI1 and AVX-512VL must each execute when detected and remain unused otherwise. All three paths have counter assertions. The AVX-512VL single-stream routine is likewise called directly wherever detection advertises AVX-512VL, checked in 384 state/length/alignment cases against independent scalar MD5 and the scalar assembly, and must execute when detected; through dispatch it must run exactly where the AVX-512VL pair routine is selected and never elsewhere |
+| Bounds | Guard pages precede/follow readable pages; 384 paired cases vary boundaries, alignments and block lengths. Another 192 exact-sized heap cases give Memcheck byte-exact upper redzones for unaligned streams. Both compare scalar results and assert baseline/runtime execution, and run each stream through the single-stream scalar, dispatched and AVX-512VL routines too |
 | Actual Memcheck | `PAR2_CI_MD5_RUN=memcheck` makes the native streaming test require the Memcheck preload in its own Linux mappings. The preceding native pass requires its absence. These are test-only controls, with no production behavior switch |
 | Both features | Existing crypto-backend job requires the native and independent Rust differential tests, then runs them. The streaming assertion continues to require native selection |
-| Opt-in Rust-only | Existing crypto-backend job requires the Rust-only fallback test and absence of all native MD5 test cases. A dev LLVM IR audit requires RustCrypto evidence and rejects both handwritten MD5 module names |
+| Opt-in Rust-only | Existing crypto-backend job requires the Rust-only fallback test and absence of all native MD5 test cases. A dev LLVM IR audit requires RustCrypto evidence and rejects every handwritten MD5 module name |
 | ASan wrapper/fallback on x86 and ARM | Existing Rust-only sanitizer builds must list the fallback, verdict-differential and read-count tests, with native MD5/dispatch test cases absent, before the unchanged sanitizer pass runs |
 
 The native and Memcheck steps print successful test output, including selected
@@ -157,7 +170,9 @@ that the vector routine did not run; no additional hardware is provisioned.
 What no lane above runs, so that a pass is not read as more than it is:
 
 - The sanitizers cannot instrument assembly or C: AWS-LC, `par2-rs`'s
-  `md5_asm`, and `asm!` in the XOR-JIT trampoline. AWS-LC and `md5_asm` are
+  `md5_asm` and the SVE2 `xar`/`eor3` instructions of its AArch64
+  multi-buffer MD5 (built only with the assembly backend), and `asm!` in the
+  XOR-JIT trampoline. AWS-LC and `md5_asm` are
   under Memcheck only. JIT-generated code runs
   under Memcheck (anonymous mappings are re-translated) but no sanitizer.
 - Memcheck's CPUID hides AVX-512, so the AVX-512 and GFNI-with-AVX-512 tiers

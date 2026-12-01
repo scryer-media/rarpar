@@ -7,9 +7,16 @@
 //! slice digest is the BLAKE3 of the slice alone and the full-file digest is a
 //! keyed BLAKE3 of the file's slice digests in order. Either way creation hashes
 //! every source byte once.
+//!
+//! [`Blake3Verifier`] opens the index from parity file paths and holds them
+//! for recovery reads. [`Blake3IndexBuilder`] builds the same authenticated
+//! index, as a [`Blake3Index`], from packets the caller offers as bytes.
 
 mod capture;
 mod hashing;
+mod index;
+#[cfg(test)]
+mod index_tests;
 mod placement;
 mod scan;
 mod stream;
@@ -17,6 +24,10 @@ mod stream;
 mod tests;
 mod verify;
 pub(crate) use capture::Capture;
+pub use index::{
+    Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3RecoveryCheck,
+    PacketOffer,
+};
 pub use stream::Blake3IndexStream;
 pub use verify::RepairedFileCheck;
 
@@ -30,7 +41,7 @@ use crate::checksum::md5;
 #[cfg(test)]
 use crate::packet::PacketHeader;
 use crate::packet::header::TYPE_RECOVERY;
-use crate::packet::{PacketType, RecoverySliceData, parse_packet};
+use crate::packet::{PacketType, RecoverySliceData};
 use crate::{
     FileAccess, MAX_RECOVERY_EXPONENT, Par2Error, Par2FileSet, RecoverySetId, RecoverySlice,
     Result, VerificationResult,
@@ -272,8 +283,7 @@ struct RowLocation {
 
 /// Experimental digest extension bound to the current set's standard metadata.
 pub struct Blake3Verifier {
-    metadata: Par2FileSet,
-    index: Index,
+    core: Blake3Index,
     volumes: Vec<File>,
     rows: BTreeMap<u32, Vec<RowLocation>>,
 }
@@ -290,45 +300,24 @@ impl Blake3Verifier {
     /// a power of two of at least 1024 bytes; for other slice sizes it is a
     /// keyed BLAKE3 of the file's slice digests.
     pub fn file_hashes(&self, id: &crate::FileId) -> Option<([u8; 32], [u8; 32])> {
-        let index = self
-            .metadata
-            .recovery_file_ids
-            .iter()
-            .position(|file| file == id)?;
-        let hashes = self.index.files[index];
-        Some((hashes.full, hashes.prefix))
+        self.core.file_hashes(id)
     }
 
     /// Embedded slice digests for one protected file, in file order.
     pub fn file_digests(&self, id: &crate::FileId) -> Option<&[[u8; 32]]> {
-        let mut offset = 0;
-        for file_id in &self.metadata.recovery_file_ids {
-            let count = self.metadata.files[file_id]
-                .length
-                .div_ceil(self.metadata.slice_size) as usize;
-            if file_id == id {
-                return Some(&self.index.slices[offset..offset + count]);
-            }
-            offset += count;
-        }
-        None
+        self.core.file_digests(id)
     }
 
     /// Whether `bytes`, read as slice `index` of file `id`, match the
     /// embedded digest for that slice. `false` for an unknown file or slice.
     pub fn slice_matches(&self, id: &crate::FileId, index: usize, bytes: &[u8]) -> bool {
-        let (Some(desc), Some(digests)) = (self.metadata.files.get(id), self.file_digests(id))
-        else {
-            return false;
-        };
-        let Some(expected) = digests.get(index) else {
-            return false;
-        };
-        let slice_size = self.metadata.slice_size;
-        if bytes.is_empty() || bytes.len() as u64 > slice_size {
-            return false;
-        }
-        &slice_value(desc.length, slice_size, index as u64 * slice_size, bytes) == expected
+        self.core.slice_matches(id, index, bytes)
+    }
+
+    /// The authenticated index this verifier holds, for the checks that read
+    /// no files ([`Blake3Index::file_check`], [`Blake3Index::recovery_check`]).
+    pub fn index(&self) -> &Blake3Index {
+        &self.core
     }
 
     /// Open a pinned extension using the supplied parity files and source metadata.
@@ -371,12 +360,12 @@ impl Blake3Verifier {
             return Err(unavailable("at most 1024 parity inputs may be opened"));
         }
         let mut budget = MAX_PACKETS;
-        let mut critical_bytes = 0usize;
-        let mut critical_digests = BTreeSet::new();
-        let mut critical = Vec::new();
-        // The accepted extension copy: its header hash and length, decoded.
-        let mut chosen: Option<([u8; 16], u64, Index)> = None;
-        let (mut unpinned_copy, mut undecodable_copy) = (false, false);
+        // Copies are judged by the same rules as for callers that offer
+        // packets as bytes.
+        let mut builder = match pin {
+            Some(pin) => Blake3IndexBuilder::pinned(set.recovery_set_id, pin),
+            None => Blake3IndexBuilder::new(set.recovery_set_id),
+        };
         let mut rows: BTreeMap<u32, Vec<RowLocation>> = BTreeMap::new();
         let mut volumes = Vec::new();
         for path in paths {
@@ -400,10 +389,7 @@ impl Blake3Verifier {
                     _ if header.recovery_set_id != set.recovery_set_id => {}
                     // A copy whose header names the accepted copy's packet
                     // hash cannot add anything: it is not read.
-                    PacketType::Unknown(PACKET_TYPE)
-                        if chosen.as_ref().is_some_and(|(md5, length, _)| {
-                            *md5 == header.packet_hash && *length == header.length
-                        }) => {}
+                    PacketType::Unknown(PACKET_TYPE) if builder.repeats_extension(header) => {}
                     PacketType::Main
                     | PacketType::FileDescription
                     | PacketType::InputFileSliceChecksum
@@ -420,30 +406,8 @@ impl Blake3Verifier {
                         if !valid {
                             // A damaged copy: look for the next packet inside it.
                             next = offset + 1;
-                        } else if header.packet_type == PacketType::Unknown(PACKET_TYPE) {
-                            // Only a copy that matches the pin, when there is
-                            // one, and decodes is a candidate; any other copy
-                            // is damage another copy may replace.
-                            if pin.is_some_and(|pin| blake3::hash(&packet) != pin.0) {
-                                unpinned_copy = true;
-                            } else if let Ok(decoded) = Index::decode(&packet) {
-                                // Same bytes would have been skipped above,
-                                // so a second valid copy differs.
-                                if chosen.is_some() {
-                                    return Err(unavailable("conflicting extension packets"));
-                                }
-                                chosen = Some((header.packet_hash, header.length, decoded));
-                            } else {
-                                undecodable_copy = true;
-                            }
-                        } else if let Ok((parsed, _)) = parse_packet(&packet, offset)
-                            && critical_digests.insert(*blake3::hash(&packet).as_bytes())
-                        {
-                            critical_bytes += packet.len();
-                            if critical_bytes > MAX_CRITICAL_BYTES {
-                                return Err(unavailable("retained critical packets exceed 32 MiB"));
-                            }
-                            critical.push(parsed);
+                        } else {
+                            builder.offer_valid(header, &packet, offset)?;
                         }
                     }
                     PacketType::RecoverySlice => {
@@ -474,52 +438,25 @@ impl Blake3Verifier {
             }
             volumes.push(scan.into_file());
         }
-        let Some((_, _, decoded)) = chosen else {
-            return Err(unavailable(if unpinned_copy {
-                "extension differs from its trusted pin"
-            } else if undecodable_copy {
-                "no extension copy decodes"
-            } else {
-                "extension packet absent"
-            }));
-        };
-        if decoded.metadata != metadata_digest(&critical_digests) {
-            return Err(unavailable(
-                "legacy critical packets differ from the extension",
-            ));
-        }
-        let metadata = Par2FileSet::from_packets(critical)?;
-        if !same_metadata(&metadata, set) {
-            return Err(unavailable(
-                "loaded set does not match authenticated critical packets",
-            ));
-        }
+        let core = builder.finish(set)?;
         // Only a copy whose header names the extension's packet hash can be
         // the recovery packet the extension describes.
         rows.retain(|exponent, locations| {
-            let Some((md5, _)) = decoded.rows.get(exponent) else {
+            let Some(md5) = core.recovery_packet_hash(*exponent) else {
                 return false;
             };
-            locations.retain(|location| &location.md5 == md5);
+            locations.retain(|location| location.md5 == md5);
             !locations.is_empty()
         });
-        if decoded.files.len() != set.recovery_file_ids.len() {
-            return Err(unavailable("file digest count differs from Main"));
-        }
-        verify::validate_sources(set, decoded.slices.len())?;
         Ok(Self {
-            metadata,
-            index: decoded,
+            core,
             volumes,
             rows,
         })
     }
 
     fn verify_metadata(&self, set: &Par2FileSet) -> Result<()> {
-        if !same_metadata(&self.metadata, set) {
-            return Err(unavailable("source metadata changed"));
-        }
-        Ok(())
+        self.core.verify_metadata(set)
     }
 
     /// Replace the set's repair rows with an owned, BLAKE3-verified subset
@@ -633,7 +570,7 @@ impl Blake3Verifier {
     ) -> Result<u32> {
         use rayon::prelude::*;
 
-        let size = self.metadata.slice_size as usize;
+        let size = self.core.metadata.slice_size as usize;
         let stride = size + HEADER + 4;
         // Keep two workers available even for the largest supported slices.
         let capacity = (8 * 1024 * 1024 / stride)
@@ -677,8 +614,8 @@ impl Blake3Verifier {
 
             let verify = |(index, slot): (usize, &mut [u8])| -> (Option<usize>, u32) {
                 let (&exponent, copies) = batch[index];
-                let expected = self.index.rows[&exponent].1;
-                let prefix = recovery_prefix(self.metadata.recovery_set_id, exponent);
+                let expected = self.core.index.rows[&exponent].1;
+                let prefix = recovery_prefix(self.core.metadata.recovery_set_id, exponent);
                 let bytes = &mut slot[..size];
                 for (i, copy) in copies.iter().enumerate() {
                     if (i > 0 || !prefilled[index])
@@ -763,7 +700,7 @@ impl<'a> VerifiedRecovery<'a> {
             })?;
         if offset
             .checked_add(dst.len() as u64)
-            .is_none_or(|end| end > self.verifier.metadata.slice_size)
+            .is_none_or(|end| end > self.verifier.core.metadata.slice_size)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

@@ -18,6 +18,8 @@ documented in each crate's own changelog so those notes ship with the crate.
 - BLAKE3 verification hashes with at most four threads, which keeps its speed and uses less CPU on machines with many cores.
 - Sets without the packet pay no extra reads or opens: detection uses the packets the standard scan already validates.
 - On the BLAKE3 path, smart placement finds renamed files by BLAKE3 digest. A source longer than described is reported damaged and truncated on repair; a symlinked source is reported missing. Repair reads the verified recovery rows from the parity files in place instead of copying them to a temporary file.
+- `par repair` finds source slices that moved inside a damaged file, as after bytes were inserted or deleted, and moves them back into place before repairing, so only the slices that are really gone need recovery data. It reports `moved N displaced slice(s) into place`, or `would move N` under `--dry-run`.
+- On x86-64 processors with AVX-512, default PAR2 verification hashes up to 32 slices at once and uses a quarter to two thirds less processor time, depending on slice size, for up to 16 MiB more memory per thread.
 
 ## rarpar 0.10.0
 

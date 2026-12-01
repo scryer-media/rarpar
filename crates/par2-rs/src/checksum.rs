@@ -737,6 +737,7 @@ mod tests {
     #[test]
     fn paired_assembly_respects_exact_allocations() {
         let before = crate::md5_pair_asm::executions();
+        let before_single = single_executions();
         for offset in 0..64 {
             for len in [64, 128, 4096] {
                 let other_offset = 63 - offset;
@@ -755,9 +756,149 @@ mod tests {
                     crate::md5_pair_asm::compress_baseline(&mut left, &mut right, x, y);
                     assert_eq!((left, right), (expected_left, expected_right));
                 }
+                assert_single_matches([0x12345678; 4], x, expected_left);
+                assert_single_matches([0xfedcba98; 4], y, expected_right);
             }
         }
         assert_assembly_executions(before, true);
+        assert_single_executions(before_single);
+    }
+
+    /// Single-stream MD5 through the scalar assembly, through dispatch and,
+    /// where the CPU supports it, through the AVX-512VL routine directly.
+    #[cfg(par2_md5_asm)]
+    fn assert_single_matches(initial: [u32; 4], data: &[u8], expected: [u32; 4]) {
+        let mut scalar = initial;
+        crate::md5_asm::blocks_scalar(&mut scalar, data);
+        assert_eq!(scalar, expected, "scalar assembly, len {}", data.len());
+        let mut dispatched = initial;
+        crate::md5_asm::blocks(&mut dispatched, data);
+        assert_eq!(
+            dispatched,
+            expected,
+            "dispatched assembly, len {}",
+            data.len()
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut vector = initial;
+            if crate::md5_avx512_asm::blocks_if_supported(&mut vector, data) {
+                assert_eq!(vector, expected, "AVX-512VL assembly, len {}", data.len());
+            }
+        }
+    }
+
+    #[cfg(par2_md5_asm)]
+    fn single_executions() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::md5_avx512_asm::executions()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    #[cfg(par2_md5_asm)]
+    fn assert_single_executions(before: usize) {
+        let after = single_executions();
+        #[cfg(target_arch = "x86_64")]
+        if crate::md5_pair_asm::avx512vl_supported() {
+            assert!(
+                after > before,
+                "advertised AVX-512VL single-stream assembly must execute"
+            );
+        } else {
+            assert_eq!(
+                after, before,
+                "AVX-512VL single-stream assembly must not execute without detection"
+            );
+        }
+        eprintln!("MD5 single-stream AVX-512VL executions: before={before}, after={after}");
+    }
+
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn single_assembly_matches_scalar_states() {
+        let before = single_executions();
+        let mut seed = 0x3c5e_81a7_d204_9b6f;
+        let mut data = vec![0; 4096 + 64];
+        fill_pseudorandom(&mut data, &mut seed);
+        for offset in 0..64 {
+            for len in [0, 64, 128, 192, 1024, 4096] {
+                let initial = std::array::from_fn(|_| (next_pseudorandom(&mut seed) >> 16) as u32);
+                let input = &data[offset..offset + len];
+                let mut expected = initial;
+                crate::md5_simd::compress_scalar_state(&mut expected, input);
+                assert_single_matches(initial, input, expected);
+            }
+        }
+        assert_single_executions(before);
+    }
+
+    /// Dispatch runs the AVX-512VL single-stream routine exactly where it
+    /// selects the AVX-512VL pair routine, and never elsewhere.
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn single_native_streaming_uses_selected_assembly() {
+        use md5::Digest as _;
+        let before = single_executions();
+        let data = [0x5a; 1000];
+        let mut state = Md5State::new_with_backend(Par2Md5Backend::Native);
+        state.update(&data);
+        assert_eq!(state.finalize(), <[u8; 16]>::from(md5::Md5::digest(data)));
+        let after = single_executions();
+        #[cfg(target_arch = "x86_64")]
+        if crate::md5_pair_asm::avx512vl_selected() {
+            assert!(after > before, "selected AVX-512VL assembly must execute");
+        } else {
+            assert_eq!(
+                after, before,
+                "unselected AVX-512VL assembly must not execute"
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(after, before);
+    }
+
+    /// The public streaming states and the one-shot digest, fed irregular
+    /// chunks, reach the selected single-stream routine.
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn public_streaming_states_use_selected_single_stream_assembly() {
+        use md5::Digest as _;
+        let chunks = [1, 63, 64, 65, 4096, 700_000, 1, 64, 127];
+        let mut data = vec![0; chunks.iter().sum()];
+        fill_pseudorandom(&mut data, &mut 0x5eed_0f_c4a2_17b3);
+        let expected = <[u8; 16]>::from(md5::Md5::digest(&data));
+        let before = single_executions();
+        let (mut file, mut slice) = (FileHashState::new(), SliceChecksumState::new());
+        let mut at = 0;
+        for len in chunks {
+            file.update(&data[at..at + len]);
+            slice.update(&data[at..at + len]);
+            at += len;
+        }
+        assert_eq!(file.bytes_fed(), data.len() as u64);
+        assert_eq!(file.finalize(), expected);
+        assert_eq!(slice.finalize(None), (crc32(&data), expected));
+        assert_eq!(md5(&data), expected);
+        let after = single_executions();
+        #[cfg(target_arch = "x86_64")]
+        if crate::md5_pair_asm::avx512vl_selected() {
+            assert!(after > before, "selected AVX-512VL assembly must execute");
+        } else {
+            assert_eq!(
+                after, before,
+                "unselected AVX-512VL assembly must not execute"
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(after, before);
+        eprintln!(
+            "MD5 public streaming states: single-stream AVX-512VL executions {before} -> {after}"
+        );
     }
 
     #[cfg(par2_md5_asm)]
@@ -857,6 +998,7 @@ mod tests {
             }
         }
         let before = crate::md5_pair_asm::executions();
+        let before_single = single_executions();
         let (x, y) = (Guard::new(0x39), Guard::new(0xa7));
         for at_end in [false, true] {
             for offset in 0..64 {
@@ -877,10 +1019,13 @@ mod tests {
                         crate::md5_pair_asm::compress_baseline(&mut left, &mut right, x, y);
                         assert_eq!((left, right), (expected_left, expected_right));
                     }
+                    assert_single_matches([0x12345678; 4], x, expected_left);
+                    assert_single_matches([0xfedcba98; 4], y, expected_right);
                 }
             }
         }
         assert_assembly_executions(before, true);
+        assert_single_executions(before_single);
     }
 
     #[cfg(par2_md5_asm)]

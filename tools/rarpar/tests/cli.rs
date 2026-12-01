@@ -497,6 +497,163 @@ fn par_repair_without_the_index_truncates_a_source_longer_than_described() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
 }
 
+/// Bytes inserted into or deleted from a source shift every later slice. A
+/// repair finds those slices at their new offsets, moves them back, and
+/// rebuilds only the slices the edit itself destroyed, with and without the
+/// BLAKE3 index.
+#[test]
+fn par_repair_moves_displaced_slices_back_into_place() {
+    const SLICE: usize = 65536;
+    let mut state = 0x9e37_79b9u32;
+    let original: Vec<u8> = (0..40 * SLICE + 3000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let edit = |offset: usize, delete: usize, insert: &[u8]| {
+        let mut bytes = original.clone();
+        bytes.splice(offset..offset + delete, insert.iter().copied());
+        bytes
+    };
+    // (case, damaged bytes, displaced slices, rebuilt slices)
+    let cases = [
+        ("insert", edit(10 * SLICE + 5, 0, &[0xa5; 1000]), 30, 1),
+        ("delete", edit(10 * SLICE + 5, 1000, &[]), 30, 1),
+        ("insert at 0", edit(0, 0, &[0x11; 1000]), 41, 0),
+    ];
+    for index in [true, false] {
+        for (case, damaged, moved, rebuilt) in &cases {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            std::fs::write(dir.join("data.bin"), &original).unwrap();
+            std::fs::write(dir.join("other.bin"), &original[..5 * SLICE]).unwrap();
+            let invoke = |args: &[&str]| {
+                Command::new(bin())
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            let mut create = vec!["par", "create", "--quiet", "-s", "65536"];
+            create.extend_from_slice(&["--recovery-count", "2"]);
+            if !index {
+                create.push("--no-blake3");
+            }
+            create.extend_from_slice(&["set.par2", "data.bin", "other.bin"]);
+            assert_success(&invoke(&create), "create");
+            std::fs::write(dir.join("data.bin"), damaged).unwrap();
+            let label = format!("{case}, index {index}");
+
+            let dry = invoke(&["par", "repair", "--dry-run", "set.par2"]);
+            assert_success(&dry, &label);
+            let stdout = String::from_utf8_lossy(&dry.stdout);
+            assert!(
+                stdout.contains(&format!("would move {moved} displaced slice(s)")),
+                "{label}: {stdout}"
+            );
+            assert_eq!(&std::fs::read(dir.join("data.bin")).unwrap(), damaged);
+
+            let output = invoke(&["par", "repair", "set.par2"]);
+            assert_success(&output, &label);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("moved {moved} displaced slice(s) into place")),
+                "{label}: {stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("repairing {rebuilt} slice(s)")),
+                "{label}: {stdout}"
+            );
+            assert!(
+                std::fs::read(dir.join("data.bin")).unwrap() == original,
+                "{label}"
+            );
+            assert_success(&invoke(&["par", "verify", "--strict", "set.par2"]), &label);
+            let leftovers: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".weaver-par2-repair"))
+                .collect();
+            assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
+        }
+    }
+}
+
+/// Displaced slices count towards what a repair has, but slices that are
+/// truly damaged still have to fit the recovery data: past it the repair
+/// reports the deficit and writes nothing.
+#[test]
+fn par_repair_counts_displaced_slices_against_corruption() {
+    const SLICE: usize = 65536;
+    let mut state = 0x2545_f491u32;
+    let original: Vec<u8> = (0..30 * SLICE)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    // 50 bytes inserted into slice 3, then slices 12 and 20 (and 25)
+    // corrupted at their displaced offsets.
+    let damage = |corrupt: &[usize]| {
+        let mut bytes = original.clone();
+        bytes.splice(3 * SLICE + 100..3 * SLICE + 100, [0x77; 50]);
+        for slice in corrupt {
+            bytes[slice * SLICE + 500] ^= 0xff;
+        }
+        bytes
+    };
+    for (corrupt, success) in [(&[12usize, 20][..], true), (&[12, 20, 25][..], false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+        let invoke = |args: &[&str]| {
+            Command::new(bin())
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert_success(
+            &invoke(&[
+                "par",
+                "create",
+                "--quiet",
+                "--no-blake3",
+                "-s",
+                "65536",
+                "--recovery-count",
+                "3",
+                "set.par2",
+                "data.bin",
+            ]),
+            "create",
+        );
+        let damaged = damage(corrupt);
+        std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+        let output = invoke(&["par", "repair", "set.par2"]);
+        assert_eq!(output.status.success(), success, "{corrupt:?}");
+        if success {
+            assert!(std::fs::read(dir.join("data.bin")).unwrap() == original);
+        } else {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                text.contains("repairability: insufficient (need 4, have 3, deficit 1)"),
+                "{text}"
+            );
+            assert!(std::fs::read(dir.join("data.bin")).unwrap() == damaged);
+        }
+    }
+}
+
 /// A BLAKE3 set of `data.bin` and `tail.bin` in `dir`, with its index and
 /// recovery volumes. Returns the original `data.bin` bytes.
 fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
@@ -1512,7 +1669,17 @@ fn par2cmdline_stdout_contract() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let source = root.join("data.bin");
-        let data = vec![0x61; slice_size + 128];
+        // Bytes that do not repeat: a damaged slice of uniform bytes would be
+        // found again one byte further on, and need no recovery data.
+        let mut state = 0x6a09_e667u32;
+        let data: Vec<u8> = (0..slice_size + 128)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
         std::fs::write(&source, &data).unwrap();
         let run = |args: &[&str]| {
             Command::new(bin())

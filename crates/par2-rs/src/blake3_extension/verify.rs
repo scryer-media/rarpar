@@ -102,6 +102,7 @@ impl Blake3Verifier {
         check_cancel(options)?;
         let id = &verified.file_id;
         let desc = self
+            .core
             .metadata
             .files
             .get(id)
@@ -116,7 +117,7 @@ impl Blake3Verifier {
             .file_hashes(id)
             .ok_or_else(|| unavailable("missing file digest"))?
             .0;
-        let slice_size = self.metadata.slice_size;
+        let slice_size = self.core.metadata.slice_size;
         let mut check = RepairedFileCheck {
             matches: false,
             bytes_read: 0,
@@ -184,6 +185,7 @@ impl Blake3Verifier {
     ) -> Result<bool> {
         check_cancel(options)?;
         let desc = self
+            .core
             .metadata
             .files
             .get(id)
@@ -201,7 +203,7 @@ impl Blake3Verifier {
         let actual = file_digest(
             &mut file,
             before.length(),
-            self.metadata.slice_size,
+            self.core.metadata.slice_size,
             options,
         )?;
         Ok(actual == expected
@@ -339,7 +341,7 @@ impl Blake3Verifier {
         options: &VerifyOptions,
     ) -> Result<VerificationResult> {
         self.check_verification_options(set, options)?;
-        let mut buffer = vec![0; self.metadata.slice_size as usize];
+        let mut buffer = vec![0; self.core.metadata.slice_size as usize];
         self.verify_sources(set, options, |desc, digests| {
             if !access.file_exists(&desc.file_id) {
                 return Ok(file_verification(desc, vec![false; digests.len()], true));
@@ -412,7 +414,7 @@ impl Blake3Verifier {
             check_cancel(options)?;
             let desc = &set.files[id];
             let end = start + desc.length.div_ceil(set.slice_size) as usize;
-            files.push(verify_file(desc, &self.index.slices[start..end])?);
+            files.push(verify_file(desc, &self.core.index.slices[start..end])?);
             start = end;
             bytes_processed += desc.length;
             if let Some(progress) = &options.progress {

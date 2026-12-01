@@ -3666,6 +3666,28 @@ impl RepairState {
         Ok(diagnostics)
     }
 
+    /// Scan exactly `paths` as canonical candidates, and nothing else: no
+    /// extra-candidate walk and no file-state refresh. Used by
+    /// [`crate::locate_displaced_slices`], whose caller has already verified
+    /// every other file.
+    pub(crate) fn scan_canonical_paths(
+        &mut self,
+        options: &Par2RepairerOptions,
+        paths: &[PathBuf],
+        trust: &EvidenceScanTrust,
+    ) -> Result<ScanDiagnostics> {
+        let mut diagnostics = ScanDiagnostics::default();
+        let candidates: Vec<_> = paths
+            .iter()
+            .map(|path| ScanCandidate {
+                path: path.clone(),
+                kind: BlockLocationKind::Canonical,
+            })
+            .collect();
+        self.scan_candidates(options, &candidates, &mut diagnostics, trust)?;
+        Ok(diagnostics)
+    }
+
     fn scan(&mut self, options: &Par2RepairerOptions) -> Result<ScanDiagnostics> {
         let mut diagnostics = ScanDiagnostics::default();
         let mut canonical_candidates = self
@@ -8062,8 +8084,9 @@ fn can_record_block_location(
 
 /// Candidate blocks batched per multi-buffer MD5 call while scanning.
 ///
-/// The kernel width comes from the ISA ([`md5_simd::max_lanes`]: 8 on AVX2, 4
-/// on NEON/SSE2/simd128, 1 scalar); the memory budget caps how many
+/// The kernel width comes from the ISA ([`md5_simd::max_lanes`]: 32 on
+/// AVX-512, 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar); the memory budget
+/// caps how many
 /// slice-sized candidates may be held at once on top of that.
 fn scanner_md5_batch_lanes(slice_size: usize) -> usize {
     if slice_size == 0 {
@@ -8862,7 +8885,7 @@ where
     }
 }
 
-fn padded_crc(data: &[u8], pad_to: u64) -> u32 {
+pub(crate) fn padded_crc(data: &[u8], pad_to: u64) -> u32 {
     let mut hasher = Crc32Hasher::new();
     hasher.update(data);
     update_crc_zeros(&mut hasher, pad_to.saturating_sub(data.len() as u64));

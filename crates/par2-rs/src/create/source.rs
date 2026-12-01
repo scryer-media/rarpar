@@ -49,7 +49,8 @@ pub(crate) fn create_hash_window_bytes(block_size: usize) -> usize {
 ///
 /// Consecutive slices are independent messages, so they lane directly. The
 /// width is the narrower of what the kernel offers ([`md5_simd::max_lanes`]:
-/// 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and what the staging budget
+/// 32 on AVX-512, 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and what the
+/// staging budget
 /// affords. A block size large enough to leave only one lane falls back to the
 /// streaming scan, which needs just one [`create_hash_window_bytes`] chunk.
 pub(crate) fn create_md5_batch_lanes(block_size: usize) -> usize {
