@@ -11,6 +11,9 @@
 //! stripe the memory budget allows, whole slices when they fit. The packed
 //! XOR-JIT in its SSE2 width takes whole slices under either policy when they
 //! fit, and works each input batch in chunk rounds over every recovery row.
+//! When whole slices do not fit, the default policy takes the folded shuffle
+//! in cache-sized stripes where the host has it, and the longest piece of
+//! every slice the budget holds otherwise.
 //!
 //! Accumulation and output finishing split each stripe between worker
 //! threads: into contiguous bands of recovery rows, or into byte ranges of
@@ -103,19 +106,54 @@ const SINGLE_PASS_HEADROOM: usize = LARGE_SLICE_BUFFER_LIMIT / 8;
 /// [`BufferPlan`] and the encoder, so the memory a plan admits is the memory
 /// the pass allocates.
 fn configured_staging_areas(stripe_len: usize) -> usize {
+    staging_areas_override().unwrap_or(if stripe_len >= LARGE_SLICE_BYTES {
+        2
+    } else {
+        DEFAULT_STAGING_AREA_COUNT
+    })
+}
+
+fn staging_areas_override() -> Option<usize> {
     static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    CONFIGURED
-        .get_or_init(|| {
-            std::env::var("RARPAR_PAR2_CREATE_AREAS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                .filter(|&areas| (2..=MAX_STAGING_AREA_COUNT).contains(&areas))
-        })
-        .unwrap_or(if stripe_len >= LARGE_SLICE_BYTES {
-            2
-        } else {
-            DEFAULT_STAGING_AREA_COUNT
-        })
+    *CONFIGURED.get_or_init(|| {
+        std::env::var("RARPAR_PAR2_CREATE_AREAS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|&areas| (2..=MAX_STAGING_AREA_COUNT).contains(&areas))
+    })
+}
+
+/// Depth of the staging ring for a pass under `contract`: two areas for the
+/// packed XOR-JIT in its SSE2 width, as the reference's CPU backend holds
+/// (`PAR2ProcCPU(stagingAreas = 2)`), whose producer reads, hashes and
+/// stages each batch on its own thread; [`configured_staging_areas`] for
+/// every other family. The same override pins both.
+fn staging_areas_for(contract: KernelContract, stripe_len: usize) -> usize {
+    if contract.packed_rounds {
+        staging_areas_override().unwrap_or(2)
+    } else {
+        configured_staging_areas(stripe_len)
+    }
+}
+
+/// Whether the producer stages each input batch a few sources at a time
+/// through one transfer slot and hashes each run before reading the next:
+/// the packed XOR-JIT in its SSE2 width with a producer thread beside the
+/// bands, where the bands never read the raw bytes. The slot then holds one
+/// multi-buffer digest run of slices, not a whole batch per ring area, as
+/// the reference reads one slice at a time into its two transfer buffers.
+fn stages_in_lane_runs(contract: KernelContract) -> bool {
+    contract.packed_rounds && reedsolomon_rs::threading::parallel_enabled()
+}
+
+/// Source slots in each transfer buffer, and how many transfer buffers a
+/// pass with `areas` staging areas holds.
+fn transfer_shape(contract: KernelContract, areas: usize) -> (usize, usize) {
+    if stages_in_lane_runs(contract) {
+        (transfer_group_lanes().min(contract.input_grouping), 1)
+    } else {
+        (contract.input_grouping, areas)
+    }
 }
 
 /// Consecutive sources staged into the transfer buffer at once, and therefore
@@ -361,8 +399,12 @@ pub enum StripePolicy {
     ///
     /// Where the packed XOR-JIT runs in its SSE2 width (x86-64 without AVX2),
     /// this policy takes whole slices whenever every recovery row fits the
-    /// memory budget, reading the sources once as [`Self::SinglePass`] does,
-    /// and cache-sized stripes otherwise.
+    /// memory budget, reading the sources once as [`Self::SinglePass`] does.
+    /// Otherwise the automatic kernel choice takes the folded shuffle (SSSE3)
+    /// in cache-sized stripes; without it, or when the XOR-JIT was requested,
+    /// it takes the longest piece of every slice the budget holds, read in one
+    /// positioned read per slice per piece, with a hashing read in file order
+    /// beside the encode.
     #[default]
     CacheSized,
     /// Encode as much of every slice at a time as the memory budget allows,
@@ -391,6 +433,10 @@ pub struct ForwardEncoderOptions {
     /// [`super::transform`]). Creation resolves it from the environment once
     /// per process; tests set it directly so they never race a global.
     pub(crate) transform: TransformPolicy,
+    /// Bytes a file-order hashing read holds beside this pass, taken out of
+    /// the memory limit before the pass plans its stripes (see
+    /// [`plan_beside_hash`]). Zero when nothing runs beside the pass.
+    pub(crate) beside_hash_bytes: usize,
 }
 
 impl Default for ForwardEncoderOptions {
@@ -402,6 +448,7 @@ impl Default for ForwardEncoderOptions {
             kernel: ForwardKernel::Auto,
             stripe: StripePolicy::default(),
             transform: TransformPolicy::default(),
+            beside_hash_bytes: 0,
         }
     }
 }
@@ -714,7 +761,14 @@ impl ForwardEncoder {
             return Ok(EncodeAttempt::Complete);
         }
 
-        let memory_limit = options.memory_limit.unwrap_or_else(default_memory_limit);
+        let full_limit = options.memory_limit.unwrap_or_else(default_memory_limit);
+        // The dense stripes plan within what the hashing read beside the pass
+        // leaves; the transform is admitted on the whole limit, as the
+        // creation plan that chose this feed admitted it.
+        let memory_limit = full_limit
+            .checked_sub(options.beside_hash_bytes)
+            .filter(|&rest| rest > 0)
+            .ok_or_else(|| resource_limit("the hashing read leaves the encoder no memory"))?;
         let (kernel, buffers) = select_kernel_for_memory(
             self.slice_size,
             self.recovery_exponents.len(),
@@ -729,7 +783,7 @@ impl ForwardEncoder {
             self.slice_size,
             provider.source_count(),
             &self.recovery_exponents,
-            memory_limit,
+            full_limit,
             options.memory_limit.is_some(),
             options.transform,
         ) && (observer.is_none() || arm.shape().passes == 1)
@@ -778,17 +832,20 @@ impl ForwardEncoder {
         // worker for the duration of a batch and reclaimed for refilling by
         // `Arc::get_mut` once they have all let go — the hand-off is the
         // ownership, with no aliasing of a mutable buffer anywhere.
-        let staging_areas = configured_staging_areas(buffers.shape_len);
+        let staging_areas = staging_areas_for(contract, buffers.shape_len);
         let mut staging: Vec<std::sync::Arc<AlignedBuffer>> = (0..staging_areas)
             .map(|_| std::sync::Arc::new(AlignedBuffer::new(buffers.staging_bytes)))
             .collect();
         // One raw batch per ring slot, reclaimed by the same `Arc::get_mut`
         // proof the staged areas use: a slot must stay live until its batch
         // has been both accumulated and hashed, which is exactly when every
-        // band has dropped that batch's ticket.
-        let mut transfers: Vec<std::sync::Arc<TransferSlot>> = (0..staging_areas)
-            .map(|_| std::sync::Arc::new(TransferSlot::new(buffers.transfer_bytes)))
-            .collect();
+        // band has dropped that batch's ticket. A producer that stages in
+        // lane runs hashes each run itself before reading the next, so it
+        // holds one slot of one run (see [`transfer_shape`]).
+        let mut transfers: Vec<std::sync::Arc<TransferSlot>> =
+            (0..transfer_shape(contract, staging_areas).1)
+                .map(|_| std::sync::Arc::new(TransferSlot::new(buffers.transfer_bytes)))
+                .collect();
         let mut output = AlignedBuffer::new(buffers.output_bytes);
 
         let (band_size, band_count) = create_band_shape(self.recovery_exponents.len());
@@ -1051,7 +1108,9 @@ impl TransferSlot {
 #[derive(Clone)]
 struct BatchTicket {
     staging: std::sync::Arc<AlignedBuffer>,
-    transfer: std::sync::Arc<TransferSlot>,
+    /// The batch's raw bytes, for a band that hashes them; `None` when the
+    /// producer staged the batch in lane runs and hashed it itself.
+    transfer: Option<std::sync::Arc<TransferSlot>>,
     source_start: usize,
     live_inputs: usize,
 }
@@ -1409,6 +1468,7 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
     feed: &StripeFeed,
 ) -> Result<()> {
     let slot_stride = transfer_slot_stride(geometry.aligned_len)?;
+    let lane_runs = stages_in_lane_runs(contract);
     for (batch_index, &source_start) in batch_starts.iter().enumerate() {
         check_cancel(options)?;
         if !feed.wait_for_area(batch_index) {
@@ -1418,6 +1478,59 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
         let area = batch_index % feed.areas;
         let staged = std::sync::Arc::get_mut(&mut staging[area])
             .ok_or_else(|| resource_limit("staging area is still in use"))?;
+        let live_inputs = live_batch_inputs(source_count, source_start, contract);
+        if lane_runs {
+            // Read, stage and hash one multi-buffer digest run of sources at
+            // a time through the one slot, so the raw batch is never held
+            // whole; the bands get the staged area alone.
+            let slot = std::sync::Arc::get_mut(&mut transfers[0])
+                .ok_or_else(|| resource_limit("transfer slot is still in use"))?;
+            slot.slot_stride = slot_stride;
+            let run = transfer_shape(contract, feed.areas).0;
+            for first in (0..contract.input_grouping).step_by(run) {
+                let lanes = first..(first + run).min(contract.input_grouping);
+                fill_staging_lanes(
+                    kernel,
+                    staged,
+                    &mut slot.buffer,
+                    provider,
+                    source_start,
+                    geometry.stripe_offset,
+                    geometry.actual_len,
+                    geometry.aligned_len,
+                    contract,
+                    &mut slot.slice_lens,
+                    lanes.clone(),
+                )?;
+                let live = live_inputs.saturating_sub(first).min(lanes.len());
+                if live > 0
+                    && let Some(observer) = slice_hashes.as_deref_mut()
+                {
+                    let mut run_lens = [0usize; MAX_INPUT_GROUPING];
+                    run_lens[..lanes.len()].copy_from_slice(&slot.slice_lens[lanes]);
+                    observe_batch(
+                        observer,
+                        slot.buffer.as_bytes(),
+                        source_start + first,
+                        live,
+                        slot_stride,
+                        &run_lens,
+                    )?;
+                    #[cfg(test)]
+                    producer_hash_probe::record();
+                }
+            }
+            feed.publish(
+                batch_index,
+                BatchTicket {
+                    staging: std::sync::Arc::clone(&staging[area]),
+                    transfer: None,
+                    source_start,
+                    live_inputs,
+                },
+            );
+            continue;
+        }
         let slot = std::sync::Arc::get_mut(&mut transfers[area])
             .ok_or_else(|| resource_limit("transfer slot is still in use"))?;
         slot.slot_stride = slot_stride;
@@ -1433,7 +1546,6 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
             contract,
             &mut slot.slice_lens,
         )?;
-        let live_inputs = live_batch_inputs(source_count, source_start, contract);
         if !hash_after_publish && let Some(observer) = slice_hashes.as_deref_mut() {
             observe_batch(
                 observer,
@@ -1448,7 +1560,7 @@ fn produce_stripe<P: ForwardSourceProvider + ?Sized>(
             batch_index,
             BatchTicket {
                 staging: std::sync::Arc::clone(&staging[area]),
-                transfer: std::sync::Arc::clone(&transfers[area]),
+                transfer: Some(std::sync::Arc::clone(&transfers[area])),
                 source_start,
                 live_inputs,
             },
@@ -1573,16 +1685,21 @@ fn hash_batch_if_owned(
     }
     // The turn is the exclusion; the lock only expresses it to the compiler,
     // so it is never contended by a second hasher.
+    let Some(transfer) = ticket.transfer.as_ref() else {
+        return Some(Err(resource_limit(
+            "a band was asked to hash a batch whose raw bytes it does not hold",
+        )));
+    };
     let mut observer = observer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Some(observe_batch(
         &mut **observer,
-        ticket.transfer.buffer.as_bytes(),
+        transfer.buffer.as_bytes(),
         ticket.source_start,
         ticket.live_inputs,
-        ticket.transfer.slot_stride,
-        &ticket.transfer.slice_lens,
+        transfer.slot_stride,
+        &transfer.slice_lens,
     ))
 }
 
@@ -2701,15 +2818,19 @@ impl BufferPlan {
             )?;
             // One transfer buffer per ring slot, each holding a whole input
             // batch of raw source bytes: the producer fills one while the
-            // source hasher still holds the ones behind it.
+            // source hasher still holds the ones behind it. A producer that
+            // stages in lane runs holds one run instead (see
+            // [`stages_in_lane_runs`]).
+            let areas = staging_areas_for(contract, shape_len);
+            let (transfer_lanes, transfer_count) = transfer_shape(contract, areas);
             let transfer_bytes = checked_mul(
-                contract.input_grouping,
+                transfer_lanes,
                 aligned_allocation_bytes,
                 "transfer allocation overflow",
             )?;
             let data_bytes = checked_add(
                 checked_mul(
-                    configured_staging_areas(shape_len),
+                    areas,
                     checked_mul(
                         contract.input_grouping,
                         skewed_allocation_bytes,
@@ -2727,7 +2848,7 @@ impl BufferPlan {
                         )?,
                     },
                     checked_mul(
-                        configured_staging_areas(shape_len),
+                        transfer_count,
                         transfer_bytes,
                         "transfer allocation overflow",
                     )?,
@@ -2902,17 +3023,35 @@ fn select_kernel_with_stripe_cap(
                 }
             })
         };
-        // The round-major packed family holds whole slices when the budget
-        // admits every output row at full size, as the reference does: each
-        // source byte is then read once, in file order, and hashed on the way.
-        // Otherwise it takes the stripe the caller's policy gives.
+        // The round-major packed family plans against the memory budget
+        // alone, as the reference does (`CalculateProcessBlockSize`): whole
+        // slices when every output row fits at full size, so each source byte
+        // is read once, in file order, and hashed on the way; otherwise the
+        // longest piece of every slice the budget holds, one pass per piece,
+        // each reading that piece of every slice in one read. The cache-sized
+        // stripe stays the fallback for a budget that holds no piece at all.
+        //
+        // Pieces cost the JIT its advantage: every piece reads every slice
+        // again beside a separate hashing read, and the code built per input
+        // batch is spent on a shorter run. So when the automatic choice can
+        // fall back to the folded shuffle, a budget that does not hold whole
+        // slices takes the shuffle's cache-sized stripes instead, which read
+        // the sources twice in a fraction of the memory. Without the shuffle
+        // (or under an explicit kernel request) the JIT keeps its pieces.
         let planned = if stripe_cap.is_some()
             && configured_stripe_override().is_none()
             && KernelContract::for_kernel(kernel, slice_size).packed_rounds
         {
+            let shuffle_follows = requested == ForwardKernel::Auto && capabilities.folded;
             match shaped(None) {
                 Ok(whole) if whole.chunk_len == slice_size => Ok(whole),
-                _ => shaped(stripe_cap),
+                _ if shuffle_follows => {
+                    last_error = Some(resource_limit(
+                        "the packed XOR-JIT needs whole slices within the memory limit",
+                    ));
+                    continue;
+                }
+                pieces => pieces.or_else(|_| shaped(stripe_cap)),
             }
         } else {
             shaped(stripe_cap)
@@ -3072,6 +3211,126 @@ pub(crate) fn forward_feed_shape(
     })
 }
 
+/// The feed creation takes, and how the file-order hashing read beside it is
+/// staged when the feed cannot hash the sources itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlannedFeed {
+    pub(crate) shape: ForwardFeedShape,
+    /// The hashing read beside a dense pass that walks each slice more than
+    /// once; its windows come out of the encoder's memory limit.
+    pub(crate) beside: Option<super::source::HashReads>,
+}
+
+/// [`forward_feed_shape`] for creation, with the memory limit covering the
+/// hashing read that runs beside a multi-pass dense encode: the read's
+/// windows are taken out of the limit and the encoder plans within the rest
+/// (see [`plan_beside_hash`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_creation_feed(
+    slice_size: u64,
+    source_count: usize,
+    exponents: &[RecoveryExponent],
+    input_count: usize,
+    memory_limit: usize,
+    explicit_memory_limit: bool,
+    requested_kernel: ForwardKernel,
+    stripe: StripePolicy,
+    transform_policy: TransformPolicy,
+) -> Result<PlannedFeed> {
+    let shape = forward_feed_shape(
+        slice_size,
+        source_count,
+        exponents,
+        memory_limit,
+        explicit_memory_limit,
+        requested_kernel,
+        stripe,
+        transform_policy,
+    )?;
+    if shape.transform || shape.passes <= 1 {
+        return Ok(PlannedFeed {
+            shape,
+            beside: None,
+        });
+    }
+    let slice_size = usize::try_from(slice_size)
+        .map_err(|_| resource_limit("slice size exceeds addressable memory"))?;
+    match plan_beside_hash(
+        slice_size,
+        source_count,
+        exponents.len(),
+        input_count,
+        memory_limit,
+        explicit_memory_limit,
+        requested_kernel,
+        stripe,
+    )? {
+        Some((reads, _, buffers)) => Ok(PlannedFeed {
+            shape: ForwardFeedShape {
+                passes: slice_size.div_ceil(buffers.chunk_len),
+                transform: false,
+            },
+            beside: Some(reads),
+        }),
+        None => Ok(PlannedFeed {
+            shape,
+            beside: None,
+        }),
+    }
+}
+
+/// The dense plan when the hashing read runs beside it, or `None` when whole
+/// slices fit and the pass hashes the sources itself.
+///
+/// The read's windows come out of the memory limit and the encoder plans
+/// within the rest. The windows take the first shape of
+/// [`super::source::beside_hash_ladder`] that leaves the encoder a plan, so
+/// they shrink, down to one 64 KiB streaming window, before the encoder is
+/// refused; when even that leaves no plan the limit is refused as the
+/// encoder's own plan would be.
+#[allow(clippy::too_many_arguments)]
+fn plan_beside_hash(
+    slice_size: usize,
+    source_count: usize,
+    output_count: usize,
+    input_count: usize,
+    memory_limit: usize,
+    explicit_memory_limit: bool,
+    requested_kernel: ForwardKernel,
+    stripe: StripePolicy,
+) -> Result<Option<(super::source::HashReads, ResolvedKernel, BufferPlan)>> {
+    let plan = |limit| {
+        select_kernel_for_memory(
+            slice_size,
+            output_count,
+            source_count,
+            limit,
+            explicit_memory_limit,
+            requested_kernel,
+            stripe,
+        )
+    };
+    if plan(memory_limit)?.1.chunk_len >= slice_size {
+        return Ok(None);
+    }
+    let mut last_error = None;
+    for reads in super::source::beside_hash_ladder(input_count, slice_size) {
+        let Some(rest) = memory_limit
+            .checked_sub(reads.window_bytes())
+            .filter(|&rest| rest > 0)
+        else {
+            continue;
+        };
+        match plan(rest) {
+            Ok((kernel, buffers)) => return Ok(Some((reads, kernel, buffers))),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        resource_limit("the memory limit cannot hold the hashing read beside the encode")
+    }))
+}
+
 /// The one place the transform arm's admission is resolved, for the pass and
 /// for the planning question that must agree with it.
 ///
@@ -3101,10 +3360,15 @@ fn admit_transform(
     transform::admit(slice_size, source_count, exponents, budget, policy)
 }
 
+/// The forward pass's memory under `memory_limit`. A dense pass that walks
+/// each slice more than once counts the hashing read beside it (see
+/// [`plan_beside_hash`]) and plans its stripes within what that read leaves.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn estimate_forward_memory(
     slice_size: u64,
     source_count: usize,
     exponents: &[RecoveryExponent],
+    input_count: usize,
     memory_limit: usize,
     explicit_memory_limit: bool,
     requested_kernel: ForwardKernel,
@@ -3121,15 +3385,46 @@ pub(crate) fn estimate_forward_memory(
     }
     let slice_size = usize::try_from(slice_size)
         .map_err(|_| resource_limit("slice size exceeds addressable memory"))?;
-    let (kernel, buffers) = select_kernel_for_memory(
+    // The hashing read runs beside the dense pass only; a pass the transform
+    // takes hashes in its first band (see `plan_creation_feed`).
+    let transform_runs = admit_transform(
         slice_size,
-        output_count,
         source_count,
+        exponents,
         memory_limit,
         explicit_memory_limit,
-        requested_kernel,
-        stripe,
-    )?;
+        transform::policy_from_env(),
+    )
+    .is_some();
+    let beside = if transform_runs {
+        None
+    } else {
+        plan_beside_hash(
+            slice_size,
+            source_count,
+            output_count,
+            input_count,
+            memory_limit,
+            explicit_memory_limit,
+            requested_kernel,
+            stripe,
+        )?
+    };
+    let (kernel, buffers, beside_bytes) = match beside {
+        Some((reads, kernel, buffers)) => (kernel, buffers, reads.window_bytes()),
+        None => {
+            let (kernel, buffers) = select_kernel_for_memory(
+                slice_size,
+                output_count,
+                source_count,
+                memory_limit,
+                explicit_memory_limit,
+                requested_kernel,
+                stripe,
+            )?;
+            (kernel, buffers, 0)
+        }
+    };
     let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count, buffers.shape_len)?;
     let jit_workspace_bytes = buffers.jit_workspace_bytes;
     let transform_peak = admit_transform(
@@ -3147,7 +3442,7 @@ pub(crate) fn estimate_forward_memory(
         factor_workspace_bytes,
         jit_workspace_bytes,
         stripe_buffer_bytes: buffers.data_bytes,
-        processing_peak_bytes: buffers.memory_bytes.max(transform_peak),
+        processing_peak_bytes: (buffers.memory_bytes + beside_bytes).max(transform_peak),
     })
 }
 
@@ -3172,6 +3467,10 @@ pub(super) struct AlignedBuffer {
 
 impl AlignedBuffer {
     pub(super) fn new(len: usize) -> Self {
+        #[cfg(test)]
+        aligned_buffer_probe::allocated(len.div_ceil(64) * 64);
+        #[cfg(test)]
+        phase_probe::allocated(len.div_ceil(64) * 64);
         Self {
             cells: vec![AlignedCell([0; 64]); len.div_ceil(64)],
             len,
@@ -3196,6 +3495,95 @@ impl AlignedBuffer {
     }
 }
 
+#[cfg(test)]
+impl Drop for AlignedBuffer {
+    fn drop(&mut self) {
+        aligned_buffer_probe::released(self.cells.len() * 64);
+        phase_probe::released(self.cells.len() * 64);
+    }
+}
+
+/// Test-only count of the [`AlignedBuffer`] bytes the current thread holds,
+/// and their peak, so a test can hold a pass's allocations to its plan
+/// without reading RSS. The encoder allocates every stripe buffer on the
+/// calling thread before any worker starts.
+#[cfg(test)]
+pub(crate) mod aligned_buffer_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn allocated(bytes: usize) {
+        LIVE.with(|live| {
+            let now = live.get() + bytes;
+            live.set(now);
+            PEAK.with(|peak| peak.set(peak.get().max(now)));
+        });
+    }
+
+    pub(super) fn released(bytes: usize) {
+        LIVE.with(|live| live.set(live.get().saturating_sub(bytes)));
+    }
+
+    /// Run `body` and return its result with the peak bytes it held above
+    /// what was live when it started.
+    pub(crate) fn peak_during<T>(body: impl FnOnce() -> T) -> (T, usize) {
+        let base = LIVE.with(Cell::get);
+        PEAK.with(|peak| peak.set(base));
+        let result = body();
+        (result, PEAK.with(Cell::get) - base)
+    }
+}
+
+/// Test-only process-wide count of the bytes a creation pass holds in
+/// [`AlignedBuffer`]s and in the hashing read windows beside them, and their
+/// peak. Unlike [`aligned_buffer_probe`] it sees every thread, so a test that
+/// runs alone in its process can hold the whole create phase to its plan.
+#[cfg(test)]
+pub(crate) mod phase_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn allocated(bytes: usize) {
+        let now = LIVE.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        PEAK.fetch_max(now, Ordering::SeqCst);
+    }
+
+    pub(crate) fn released(bytes: usize) {
+        LIVE.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    /// A hashing read window, counted while it lives.
+    pub(crate) struct Held(usize);
+
+    impl Held {
+        pub(crate) fn new(bytes: usize) -> Self {
+            allocated(bytes);
+            Self(bytes)
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            released(self.0);
+        }
+    }
+
+    /// Run `body` and return its result with the peak bytes held, on any
+    /// thread, above what was live when it started.
+    pub(crate) fn peak_during<T>(body: impl FnOnce() -> T) -> (T, usize) {
+        let base = LIVE.load(Ordering::SeqCst);
+        PEAK.store(base, Ordering::SeqCst);
+        let result = body();
+        (result, PEAK.load(Ordering::SeqCst) - base)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_staging<P: ForwardSourceProvider + ?Sized>(
     kernel: ResolvedKernel,
@@ -3209,18 +3597,54 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
     contract: KernelContract,
     slice_lens: &mut [usize; MAX_INPUT_GROUPING],
 ) -> Result<()> {
+    fill_staging_lanes(
+        kernel,
+        staging,
+        transfer,
+        provider,
+        source_start,
+        stripe_offset,
+        actual_len,
+        aligned_len,
+        contract,
+        slice_lens,
+        0..contract.input_grouping,
+    )
+}
+
+/// Stage the batch lanes in `lanes` (a run starting the batch clears and
+/// resets what the whole batch needs). Lane `l` is read into transfer slot
+/// `l - lanes.start`, so the transfer buffer need hold only the run.
+#[allow(clippy::too_many_arguments)]
+fn fill_staging_lanes<P: ForwardSourceProvider + ?Sized>(
+    kernel: ResolvedKernel,
+    staging: &mut AlignedBuffer,
+    transfer: &mut AlignedBuffer,
+    provider: &mut P,
+    source_start: usize,
+    stripe_offset: usize,
+    actual_len: usize,
+    aligned_len: usize,
+    contract: KernelContract,
+    slice_lens: &mut [usize; MAX_INPUT_GROUPING],
+    lanes: std::ops::Range<usize>,
+) -> Result<()> {
     let staging_bytes = staging.as_bytes_mut();
-    // The transfer buffer holds the whole batch in its raw, unconverted form,
-    // one 64-byte-aligned slot per source, so it can be handed to the source
-    // hasher after the batch is staged instead of being hashed on this thread.
+    // The transfer buffer holds the staged lanes in their raw, unconverted
+    // form, one 64-byte-aligned slot per source, so they can be handed to the
+    // source hasher after they are staged (for a whole batch, instead of being
+    // hashed on this thread).
     // The staged layouts are no help to a hasher: the folded family scatters
     // six lanes into one interleaved stream and the packed family rewrites
     // every block, so only the transfer buffer still holds PAR2's own bytes.
     let slot_stride = transfer_slot_stride(aligned_len)?;
     let transfer_bytes = transfer.as_bytes_mut();
-    if transfer_bytes.len() < contract.input_grouping.saturating_mul(slot_stride) {
+    if lanes.start >= lanes.end
+        || lanes.end > contract.input_grouping
+        || transfer_bytes.len() < lanes.len().saturating_mul(slot_stride)
+    {
         return Err(resource_limit(
-            "transfer buffer is shorter than one input batch",
+            "transfer buffer is shorter than the staged run of the batch",
         ));
     }
     let lane_stride = lane_stride(contract, aligned_len);
@@ -3253,14 +3677,18 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
         #[cfg(target_arch = "x86_64")]
         ResolvedKernel::XorJitAvx2 => aligned_len.is_multiple_of(packed_jit_width().block_bytes()),
     };
-    if !covered {
+    if !covered && lanes.start == 0 {
         staging_bytes.fill(0);
     }
     let source_count = provider.source_count();
-    *slice_lens = [0; MAX_INPUT_GROUPING];
+    if lanes.start == 0 {
+        *slice_lens = [0; MAX_INPUT_GROUPING];
+    }
 
-    for (lane, slice_len) in slice_lens[..contract.input_grouping].iter_mut().enumerate() {
-        let slot_start = lane * slot_stride;
+    let first_lane = lanes.start;
+    for (lane, slice_len) in slice_lens[lanes].iter_mut().enumerate() {
+        let lane = first_lane + lane;
+        let slot_start = (lane - first_lane) * slot_stride;
         let source_index = source_start + lane;
         if source_index < source_count {
             *slice_len = provider.read_source_chunk(
@@ -4229,6 +4657,7 @@ mod tests {
                 65_536,
                 4_096,
                 &exponents,
+                1,
                 limit,
                 explicit,
                 ForwardKernel::Auto,
@@ -4262,6 +4691,7 @@ mod tests {
                 4096,
                 16,
                 &[0, 1],
+                1,
                 limit,
                 explicit,
                 ForwardKernel::Portable,
@@ -4465,7 +4895,7 @@ mod tests {
                                     note(format!("batch {batch}: the hashing turn never came"));
                                     return;
                                 }
-                                if ticket.transfer.buffer.as_bytes()[0] != stamp {
+                                if ticket.transfer.as_ref().unwrap().buffer.as_bytes()[0] != stamp {
                                     note(format!(
                                         "batch {batch}: transfer slot was refilled while a band still held it"
                                     ));
@@ -4491,7 +4921,7 @@ mod tests {
                         batch,
                         BatchTicket {
                             staging: std::sync::Arc::clone(&areas[area]),
-                            transfer: std::sync::Arc::clone(&slots[area]),
+                            transfer: Some(std::sync::Arc::clone(&slots[area])),
                             source_start: batch * 7,
                             live_inputs: 1,
                         },
@@ -5398,15 +5828,15 @@ mod tests {
                         },
                     )
                     .unwrap();
-                // The 40 MiB budget cannot hold whole 1 MiB slices, so the
-                // cache-sized policy takes its stripes there. The single-pass
-                // policy at 24 MiB takes the longest piece of each slice the
-                // budget holds, the last piece shorter than the others, divided
-                // by byte range between the workers when there are several.
+                // The limited shapes cannot hold whole 1 MiB slices, so they
+                // take the longest piece of each slice the budget holds, the
+                // last piece shorter than the others, divided by byte range
+                // between the workers when there are several.
                 for (stripe, memory_limit) in [
                     (StripePolicy::SinglePass, None),
                     (StripePolicy::CacheSized, None),
                     (StripePolicy::CacheSized, Some(40 << 20)),
+                    (StripePolicy::CacheSized, Some(24 << 20)),
                     (StripePolicy::SinglePass, Some(24 << 20)),
                 ] {
                     let before = packed_round_probe::rounds();
@@ -5429,6 +5859,114 @@ mod tests {
                         actual, reference,
                         "slice {slice_size}, {stripe:?}, limit {memory_limit:?}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A pass allocates the stripe buffers its plan counted, to the byte when
+    /// the stripe is 64-byte aligned and never more otherwise, and the plan
+    /// with its reservations stays inside an explicit memory limit, at whole
+    /// slices and at budget-sized pieces of them. Where the packed XOR-JIT
+    /// runs in its SSE2 width beside the folded shuffle, the automatic choice
+    /// takes the shuffle once whole slices do not fit, an explicit XOR-JIT
+    /// request keeps the pieces, and both write the same bytes.
+    #[test]
+    fn stripe_buffers_match_the_memory_plan() {
+        let capabilities = runtime_kernel_capabilities();
+        let sse2_beside_shuffle = capabilities.folded
+            && capabilities.sse2_jit
+            && KernelContract::for_kernel(ResolvedKernel::XorJitAvx2, 1 << 20).packed_rounds;
+        for (slice_size, source_count, limit) in [
+            (1usize << 20, 30usize, None),
+            (1 << 20, 30, Some(24usize << 20)),
+            (768_000, 30, Some(16 << 20)),
+            (4 << 20, 14, Some(64 << 20)),
+        ] {
+            let rows = 10usize;
+            let sources = (0..source_count)
+                .map(|source| {
+                    (0..slice_size)
+                        .map(|index| (index.wrapping_mul(31) ^ (source * 101)) as u8)
+                        .collect()
+                })
+                .collect::<Vec<Vec<u8>>>();
+            let refs = sources.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let encoder = ForwardEncoder::new(slice_size, (0..rows as u32).collect()).unwrap();
+            let mut kernels = vec![ForwardKernel::Auto];
+            if capabilities.sse2_jit || capabilities.avx2_jit {
+                kernels.push(ForwardKernel::XorJitAvx2);
+            }
+            let mut written: Option<Vec<ForwardRecoveryBlock>> = None;
+            for requested in kernels {
+                let (kernel, plan) = select_kernel_for_memory(
+                    slice_size,
+                    rows,
+                    source_count,
+                    limit.unwrap_or_else(default_memory_limit),
+                    limit.is_some(),
+                    requested,
+                    StripePolicy::CacheSized,
+                )
+                .unwrap();
+                if let Some(limit) = limit {
+                    assert!(plan.memory_bytes <= limit, "plan exceeds {limit}");
+                    assert!(
+                        plan.chunk_len < slice_size,
+                        "limit {limit} should split slices"
+                    );
+                    if sse2_beside_shuffle {
+                        let expected = match requested {
+                            ForwardKernel::Auto => ResolvedKernel::Folded,
+                            _ => ResolvedKernel::XorJitAvx2,
+                        };
+                        assert_eq!(kernel, expected, "slice {slice_size}, limit {limit}");
+                    }
+                } else if sse2_beside_shuffle {
+                    assert_eq!(kernel, ResolvedKernel::XorJitAvx2);
+                    assert_eq!(plan.chunk_len, slice_size);
+                }
+                let (blocks, peak) = aligned_buffer_probe::peak_during(|| {
+                    encoder
+                        .encode(
+                            &refs,
+                            &ForwardEncoderOptions {
+                                memory_limit: limit,
+                                kernel: requested,
+                                transform: TransformPolicy::Never,
+                                ..ForwardEncoderOptions::default()
+                            },
+                        )
+                        .unwrap()
+                });
+                assert_eq!(blocks.len(), rows);
+                assert!(
+                    peak <= plan.data_bytes,
+                    "slice {slice_size}, limit {limit:?}, {kernel:?}: allocated {peak}, planned {}",
+                    plan.data_bytes
+                );
+                if plan.aligned_chunk_len % 64 == 0 {
+                    assert_eq!(
+                        peak, plan.data_bytes,
+                        "slice {slice_size}, limit {limit:?}, {kernel:?}: allocation differs from the plan"
+                    );
+                }
+                match &written {
+                    Some(first) => {
+                        for (block, expected) in blocks.iter().zip(first) {
+                            let differs = block
+                                .data
+                                .iter()
+                                .zip(&expected.data)
+                                .position(|(left, right)| left != right);
+                            assert!(
+                                block.exponent == expected.exponent && differs.is_none(),
+                                "slice {slice_size}, limit {limit:?}, {kernel:?}: exponent {} differs at byte {differs:?}",
+                                block.exponent
+                            );
+                        }
+                    }
+                    None => written = Some(blocks),
                 }
             }
         }
@@ -5533,6 +6071,182 @@ mod tests {
                 assert_eq!(threaded, single, "{threads} threads");
             }
             assert_eq!(many.len(), one.len(), "{threads} threads");
+        }
+    }
+
+    /// Environment variable that turns [`phase_memory_child`] on.
+    const PHASE_MEMORY_ENV: &str = "PAR2_RS_TEST_PHASE_MEMORY";
+
+    /// Child half of [`create_phase_memory_is_planned_within_the_limit`]:
+    /// creates sets whose limit splits each slice into several stripes, so
+    /// the file-order hashing read runs beside the encode, and holds what the
+    /// create phase allocates on every thread (stripe buffers and read
+    /// windows) to the plan, and the plan to the limit. It runs alone in its
+    /// process, where nothing else allocates. Prints one line per set.
+    #[test]
+    #[ignore = "run by create_phase_memory_is_planned_within_the_limit"]
+    fn phase_memory_child() {
+        use crate::create::{BlockSizing, Par2Creator, Par2CreatorOptions, RecoveryAmount};
+        if std::env::var_os(PHASE_MEMORY_ENV).is_none() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = (0..5usize)
+            .map(|file| {
+                let path = directory.path().join(format!("source{file}.bin"));
+                let len = (3 << 20) + file * 300_007;
+                let bytes = (0..len)
+                    .map(|index| (index.wrapping_mul(31) ^ (index >> 11) ^ (file * 77)) as u8)
+                    .collect::<Vec<_>>();
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let recovery = 12usize;
+        let mut ladder_steps = std::collections::BTreeSet::new();
+        let mut exact = 0usize;
+        for slice_size in [1usize << 20, 256 << 10] {
+            for stripe in [StripePolicy::CacheSized, StripePolicy::SinglePass] {
+                for limit in [12usize << 20, 6 << 20, 3 << 20, 1536 << 10, 640 << 10] {
+                    let name = format!("set-{slice_size}-{stripe:?}-{limit}.par2");
+                    let mut options = Par2CreatorOptions::new(
+                        Some(directory.path().to_path_buf()),
+                        inputs.clone(),
+                    );
+                    options.output = Some(directory.path().join(name));
+                    options.block_sizing = BlockSizing::Bytes(slice_size as u64);
+                    options.recovery_amount = RecoveryAmount::Count(recovery as u32);
+                    options.memory_limit = Some(limit);
+                    options.stripe = stripe;
+                    let creator = Par2Creator::new(options);
+                    let plan = match transform::test_policy::with(TransformPolicy::Never, || {
+                        creator.plan()
+                    }) {
+                        Ok(plan) => plan,
+                        // Nothing fits: refused while planning, as before.
+                        Err(Par2Error::ResourceLimitExceeded { .. }) => {
+                            println!("PHASE {slice_size} {stripe:?} {limit} refused");
+                            continue;
+                        }
+                        Err(error) => panic!("{slice_size} {stripe:?} {limit}: {error}"),
+                    };
+                    let source_count = plan.source_slice_count as usize;
+                    let feed = plan_creation_feed(
+                        plan.slice_size,
+                        source_count,
+                        &plan.recovery_exponents,
+                        plan.sources.len(),
+                        limit,
+                        true,
+                        ForwardKernel::Auto,
+                        stripe,
+                        TransformPolicy::Never,
+                    )
+                    .unwrap();
+                    let Some(reads) = feed.beside else {
+                        assert_eq!(feed.shape.passes, 1);
+                        continue;
+                    };
+                    let windows = reads.window_bytes();
+                    let (_, buffers) = select_kernel_for_memory(
+                        slice_size,
+                        recovery,
+                        source_count,
+                        limit - windows,
+                        true,
+                        ForwardKernel::Auto,
+                        stripe,
+                    )
+                    .unwrap();
+                    assert!(
+                        buffers.memory_bytes + windows <= limit,
+                        "{slice_size} {stripe:?} {limit}: planned {} + {windows}",
+                        buffers.memory_bytes
+                    );
+                    let estimate = estimate_forward_memory(
+                        plan.slice_size,
+                        source_count,
+                        &plan.recovery_exponents,
+                        plan.sources.len(),
+                        limit,
+                        true,
+                        ForwardKernel::Auto,
+                        stripe,
+                    )
+                    .unwrap();
+                    assert!(estimate.processing_peak_bytes >= buffers.memory_bytes + windows);
+                    let planned = buffers.data_bytes + windows;
+                    let (created, peak) = phase_probe::peak_during(|| {
+                        transform::test_policy::with(TransformPolicy::Never, || {
+                            creator.create(&plan)
+                        })
+                    });
+                    created.unwrap();
+                    assert!(
+                        peak <= planned,
+                        "{slice_size} {stripe:?} {limit}: create phase allocated {peak}, \
+                         planned {} stripe + {windows} hashing ({reads:?})",
+                        buffers.data_bytes
+                    );
+                    // The plan rounds each staged lane up to 64 bytes, a buffer
+                    // rounds once: they meet when the stripe is on that grid.
+                    if buffers.aligned_chunk_len % 64 == 0 {
+                        assert_eq!(
+                            peak, planned,
+                            "{slice_size} {stripe:?} {limit}: create phase allocated {peak}, \
+                             planned {} stripe + {windows} hashing ({reads:?})",
+                            buffers.data_bytes
+                        );
+                        exact += 1;
+                    }
+                    ladder_steps.insert((reads.tasks, reads.window.bytes));
+                    println!(
+                        "PHASE {slice_size} {stripe:?} {limit} held {peak} of {} + {} x {} (stripe {})",
+                        buffers.data_bytes,
+                        reads.tasks,
+                        reads.window.bytes,
+                        buffers.aligned_chunk_len
+                    );
+                }
+            }
+        }
+        // The limits reach past the default windows into the smaller ones.
+        assert!(
+            ladder_steps.len() >= 2,
+            "windows never shrank: {ladder_steps:?}"
+        );
+        assert!(exact > 0, "no set held its stripe on the 64-byte grid");
+    }
+
+    /// The memory limit covers the whole create phase, the hashing read beside
+    /// a multi-pass encode included, at one and at several threads.
+    #[test]
+    fn create_phase_memory_is_planned_within_the_limit() {
+        let exe = std::env::current_exe().unwrap();
+        for threads in [1, 4] {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "create::encode::tests::phase_memory_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("RARPAR_PAR2_CREATE_THREADS", threads.to_string())
+                .env(PHASE_MEMORY_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{threads}-thread child failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                stdout.lines().any(|line| line.contains(" held ")),
+                "{threads}-thread child checked no set:\n{stdout}"
+            );
         }
     }
 
@@ -5791,6 +6505,7 @@ mod tests {
             4,
             MAX_TOTAL_INPUT_SLICES,
             &[0],
+            1,
             3 * 1024 * 1024,
             true,
             ForwardKernel::Portable,
@@ -5801,6 +6516,7 @@ mod tests {
             4,
             MAX_TOTAL_INPUT_SLICES,
             &(0..MAX_TOTAL_INPUT_SLICES as u32).collect::<Vec<_>>(),
+            1,
             3 * 1024 * 1024,
             true,
             ForwardKernel::Portable,
@@ -5818,6 +6534,7 @@ mod tests {
             4096,
             MAX_TOTAL_INPUT_SLICES,
             &(0..MAX_TOTAL_INPUT_SLICES as u32).collect::<Vec<_>>(),
+            1,
             64 * 1024,
             true,
             ForwardKernel::Portable,

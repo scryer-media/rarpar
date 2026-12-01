@@ -79,7 +79,9 @@ pub struct Par2CreatorOptions {
     pub volume_scheme: VolumeScheme,
     /// Explicit recovery-volume count, or automatic when absent.
     pub volume_count: Option<u32>,
-    /// Optional bounded forward-processing buffer budget in bytes.
+    /// Optional bounded forward-processing buffer budget in bytes. It covers
+    /// the hashing read that runs beside a multi-stripe encode as well as the
+    /// stripe buffers.
     pub memory_limit: Option<usize>,
     /// Arithmetic path requested for forward recovery encoding.
     pub forward_kernel: ForwardKernel,

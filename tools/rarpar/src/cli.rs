@@ -819,7 +819,9 @@ pub struct ParCreateArgs {
     )]
     pub volume_count: Option<u32>,
 
-    /// Processing-buffer budget for forward encoding, in MiB; metadata and packet storage are reported separately.
+    /// Processing-buffer budget for forward encoding, in MiB, including the
+    /// hashing read beside a multi-stripe encode; metadata and packet storage
+    /// are reported separately.
     #[arg(
         long,
         value_name = "MIB",
@@ -833,7 +835,7 @@ pub struct ParCreateArgs {
     /// time in many short positioned reads; choose this when the sources are
     /// on storage where that is slow. On x86-64 processors without AVX2 the
     /// default already reads them once when the recovery fits the memory
-    /// budget.
+    /// budget (--memory-mib), and otherwise uses cache-sized stripes.
     #[arg(long)]
     pub single_pass: bool,
 

@@ -539,11 +539,14 @@ fn creation_uses_bounded_disk_backed_stripes_for_large_sources() {
     assert!(plan.memory.packet_build_workspace_bytes > 0);
     assert_eq!(plan.memory.validation_workspace_bytes, 0);
     assert!(plan.memory.processing_peak_bytes <= plan.memory.processing_buffer_limit_bytes);
+    // A slice encoded in several stripes is hashed by a read beside the
+    // encode; its window (one 4 KiB slice here) is part of the peak.
     assert_eq!(
         plan.memory.processing_peak_bytes,
         plan.memory.factor_workspace_bytes
             + plan.memory.jit_workspace_bytes
             + plan.memory.stripe_buffer_bytes
+            + 4096
     );
     assert!(
         plan.memory.total_creation_peak_bytes

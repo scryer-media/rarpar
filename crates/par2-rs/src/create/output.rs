@@ -1555,10 +1555,11 @@ pub(crate) fn write_outputs(
         // their first band (see `DiskSourceProvider::hash_during_first_band`).
         // Other feeds need a separate file-order scan.
         let feed = if plan.recovery_count > 0 && matches!(backend, SelectedBackend::Cpu) {
-            Some(super::encode::forward_feed_shape(
+            Some(super::encode::plan_creation_feed(
                 plan.slice_size,
                 plan.source_slice_count as usize,
                 &plan.recovery_exponents,
+                sources.len(),
                 options
                     .memory_limit
                     .unwrap_or_else(super::plan::default_memory_limit),
@@ -1570,14 +1571,17 @@ pub(crate) fn write_outputs(
         } else {
             None
         };
+        let beside = feed.and_then(|feed| feed.beside);
+        let feed = feed.map(|feed| feed.shape);
         let fuse_source_hashing = feed.is_some_and(|feed| !feed.transform && feed.passes == 1);
         let hash_during_first_band = !hydrated && feed.is_some_and(|feed| feed.transform);
         // A stripe-major dense encode cannot feed the ordered file digests, so
         // the file-order hashing read runs on its own thread beside it, as
         // the reference runs its reader and hasher beside the compute
-        // threads (one compute thread at `-t1`), rather than before it.
-        let hash_beside_encode =
-            !hydrated && feed.is_some_and(|feed| !feed.transform && feed.passes > 1);
+        // threads (one compute thread at `-t1`), rather than before it. Its
+        // read windows come out of the memory limit (see `plan_creation_feed`).
+        let hash_beside = beside.filter(|_| !hydrated);
+        let hash_beside_encode = hash_beside.is_some();
         if let Some(observer) = observer {
             observer.begin_attempt()?;
         }
@@ -1623,6 +1627,8 @@ pub(crate) fn write_outputs(
                             kernel: options.forward_kernel,
                             stripe: options.stripe,
                             transform: transform_policy,
+                            beside_hash_bytes: hash_beside
+                                .map_or(0, super::source::HashReads::window_bytes),
                         };
                         if fuse_source_hashing {
                             let mut hasher =
@@ -1647,7 +1653,7 @@ pub(crate) fn write_outputs(
                                     None,
                                 )
                             };
-                            if hash_beside_encode {
+                            if let Some(reads) = hash_beside {
                                 // A scoped OS thread rather than `rayon::join`:
                                 // with a one-thread pool the join would run the
                                 // two halves one after the other.
@@ -1657,6 +1663,7 @@ pub(crate) fn write_outputs(
                                             &sources,
                                             identities,
                                             plan.slice_size,
+                                            reads,
                                             &options.cancellation,
                                             observer,
                                         )

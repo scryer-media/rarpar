@@ -469,6 +469,7 @@ impl Par2StreamCreator {
                 kernel: forward_kernel,
                 stripe: StripePolicy::SinglePass,
                 transform: TransformPolicy::Never,
+                beside_hash_bytes: 0,
             },
             #[cfg(feature = "blake3")]
             capture,

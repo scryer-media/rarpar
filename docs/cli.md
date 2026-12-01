@@ -245,16 +245,20 @@ sizing, then select recovery with `--recovery-percent` or the exact, long-only
 `--recovery-count`. Recovery blocks begin at `--first-exponent`; volumes use the
 variable scheme by default and can be selected as `uniform` with
 `--volume-scheme`, then split with `--volume-count`. `--memory-mib` sets the
-creator's bounded planning/working budget.
+encoder's memory budget, which also covers the read windows of the hashing
+read that runs beside a multi-stripe encode; a budget too small for both is
+refused before anything is written.
 
 Creation encodes each slice in stripes sized to the processor's cache and
 reads the sources twice: once in file order to hash them, on a thread beside
 the encode, and once in short positioned reads, one per slice per stripe. On
 x86-64 processors without AVX2, creation instead holds whole slices when the
-recovery fits the memory budget and reads the sources once. `--single-pass` reads them once, in
-order, in slice-sized reads, and uses more memory and processor time; use it
-when the sources are on storage where extra or scattered reads are slow. Both
-write the same bytes.
+recovery fits the memory budget and reads the sources once; when it does not,
+it uses the cache-sized stripes with the SSSE3 shuffle, or, without SSSE3,
+encodes the longest piece of every slice that `--memory-mib` allows.
+`--single-pass` reads them once, in order, in slice-sized reads, and uses more
+memory and processor time; use it when the sources are on storage where extra
+or scattered reads are slow. Both write the same bytes.
 
 Each volume is staged beside its target and checked against the layout it was
 written from before the set is installed; volumes are not read back. `par

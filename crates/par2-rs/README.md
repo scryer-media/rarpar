@@ -202,13 +202,18 @@ thread. This uses the least processor time and memory. The sources are read
 once in file order to hash them, on a thread of its own beside the encode,
 and once more in pieces: each stripe reads its part of every slice with a
 short positioned read. Worker threads split a stripe's recovery rows between
-them, except on x86-64 processors with AVX2, where they divide the stripe by
+them, except with the folded kernels on x86-64, which divide the stripe by
 byte range whenever it holds at least one kernel tile per worker, so each
 keeps a small part of every row in its own core's cache. On x86-64 processors
-without AVX2 the default instead
-holds whole slices whenever every recovery row fits the memory budget, reads
-the sources once, and works each input batch in 64 KiB chunk rounds over every
-recovery row.
+without AVX2 the default instead holds whole slices whenever every recovery
+row fits the memory budget, reads the sources once, and works each input batch
+in 64 KiB chunk rounds over every recovery row. When the rows do not fit, the
+automatic kernel choice takes the SSSE3 folded shuffle in cache-sized stripes
+instead; a processor without SSSE3, or an explicit XOR-JIT request, encodes the
+longest piece of every slice the budget holds, as `StripePolicy::SinglePass`
+does, with the hashing read beside it. The whole-slice plan's memory is the
+recovery rows plus two staged input batches of 12 slices and the raw bytes of
+one multi-buffer hashing run.
 
 `StripePolicy::SinglePass` (`rarpar par create --single-pass`) takes the
 longest stripe the memory budget allows, whole slices when they fit. The
@@ -221,7 +226,13 @@ When the recovery rows exceed the budget, each slice is encoded in several
 stripes.
 
 Both policies write the same bytes. Callers can set an explicit memory limit
-under either. Peak process RSS also includes allocations outside the encoder.
+under either. It covers the stripe buffers and, when slices are encoded in
+several stripes, the read windows of the hashing read beside the encode: those
+come out of the limit first and the stripes are planned within the rest; the
+windows shrink to one file at a time, then to one streaming window, only when
+the rest would not hold a stripe. A limit that cannot hold a stripe beside the
+smallest window is refused when the set is planned. Peak process RSS also
+includes allocations outside the encoder.
 
 ## Creation outputs
 

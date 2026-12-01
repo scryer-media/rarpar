@@ -321,7 +321,8 @@ pub struct Par2MemoryPlan {
     pub validation_workspace_bytes: usize,
     /// Processing-buffer budget passed to the forward encoder.
     pub processing_buffer_limit_bytes: usize,
-    /// Conservative peak working-set bound for the forward processing buffers.
+    /// Conservative peak working-set bound for the forward processing buffers,
+    /// including the read windows of a hashing read beside the encode.
     pub processing_peak_bytes: usize,
     /// Conservative peak bound for the complete creation operation.
     pub total_creation_peak_bytes: usize,
@@ -459,6 +460,7 @@ impl Par2CreatePlan {
             self.slice_size,
             self.source_slice_count as usize,
             &self.recovery_exponents,
+            self.sources.len(),
             self.memory.processing_buffer_limit_bytes,
             self.explicit_memory_limit,
             self.forward_kernel,
@@ -869,6 +871,7 @@ pub(crate) fn build_plan_with_identities(
         block_size,
         source_slice_count as usize,
         &recovery_exponents,
+        sources.len(),
         forward_memory_limit,
         options.memory_limit.is_some(),
         options.forward_kernel,

@@ -60,6 +60,88 @@ pub(crate) fn create_md5_batch_lanes(block_size: usize) -> usize {
     (CREATE_MD5_BATCH_MEMORY_BYTES / block_size).clamp(1, md5_simd::max_lanes())
 }
 
+/// The read window one sequential source-hashing task stages: whole slices
+/// for the multi-buffer slice-hash kernel (`batched`), or a chunk of one slice
+/// at a time for the streaming scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashWindow {
+    pub(crate) bytes: usize,
+    pub(crate) batched: bool,
+}
+
+impl HashWindow {
+    /// The window every hashing pass stages by default; see
+    /// [`create_hash_window_bytes`].
+    pub(crate) fn for_block(block_size: usize) -> Self {
+        Self {
+            bytes: create_hash_window_bytes(block_size),
+            batched: create_md5_batch_lanes(block_size) >= 2,
+        }
+    }
+
+    /// A streaming window of at most `bytes`, never longer than a slice.
+    fn streaming(block_size: usize, bytes: usize) -> Self {
+        Self {
+            bytes: block_size.min(bytes).max(1),
+            batched: false,
+        }
+    }
+}
+
+/// How a file-order hashing read is staged: `tasks` files at once, each with
+/// one `window`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashReads {
+    pub(crate) tasks: usize,
+    pub(crate) window: HashWindow,
+}
+
+impl HashReads {
+    /// Bytes the read windows hold while the read runs.
+    pub(crate) fn window_bytes(self) -> usize {
+        self.tasks.saturating_mul(self.window.bytes)
+    }
+}
+
+/// Smallest streaming window a hashing read beside the encode is cut to.
+const BESIDE_HASH_MIN_WINDOW_BYTES: usize = 64 * 1024;
+
+/// The shapes a file-order hashing read beside a multi-pass encode may take,
+/// largest first: the default width and window, one file at a time, then one
+/// streaming window of a read window and of 64 KiB. Creation takes the first
+/// one that leaves the encoder a plan within the memory limit, so the windows
+/// shrink before the encoder is refused.
+pub(crate) fn beside_hash_ladder(input_count: usize, block_size: usize) -> Vec<HashReads> {
+    let default = HashWindow::for_block(block_size);
+    let mut ladder: Vec<HashReads> = Vec::with_capacity(4);
+    for reads in [
+        HashReads {
+            tasks: concurrent_hash_reads(input_count),
+            window: default,
+        },
+        HashReads {
+            tasks: 1,
+            window: default,
+        },
+        HashReads {
+            tasks: 1,
+            window: HashWindow::streaming(block_size, CREATE_READ_WINDOW_BYTES),
+        },
+        HashReads {
+            tasks: 1,
+            window: HashWindow::streaming(block_size, BESIDE_HASH_MIN_WINDOW_BYTES),
+        },
+    ] {
+        if ladder
+            .last()
+            .is_none_or(|last| reads.window_bytes() < last.window_bytes())
+        {
+            ladder.push(reads);
+        }
+    }
+    ladder
+}
+
 /// A validated explicit source file and the metadata needed by critical PAR2
 /// packets.
 ///
@@ -683,6 +765,7 @@ impl<'a> DiskSourceProvider<'a> {
                 source.file_length,
                 block_size as u64,
                 lens.len(),
+                None,
                 cancellation,
                 |slice, at, bytes| {
                     if let Some(observer) = observer {
@@ -1112,6 +1195,7 @@ fn hash_source_contents(
     file_length: u64,
     block_size: u64,
     slice_count: usize,
+    window: Option<HashWindow>,
     cancellation: &CancellationToken,
     mut on_bytes: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<SourceContentHashes> {
@@ -1119,6 +1203,7 @@ fn hash_source_contents(
         usize::try_from(block_size).map_err(|_| Par2Error::ResourceLimitExceeded {
             reason: format!("source block size {block_size} exceeds addressable memory"),
         })?;
+    let window = window.unwrap_or_else(|| HashWindow::for_block(block_size_usize));
     // One read window is staged for the whole scan, whichever arm runs.
     #[cfg(test)]
     let _window = test_probe::window_staged(input);
@@ -1143,8 +1228,8 @@ fn hash_source_contents(
     };
 
     let lanes = create_md5_batch_lanes(block_size_usize);
-    let window_bytes = create_hash_window_bytes(block_size_usize);
-    if lanes >= 2 {
+    let window_bytes = window.bytes;
+    if window.batched && lanes >= 2 {
         // Batched scan. One positional read fills a window of whole slices
         // (at least `CREATE_READ_WINDOW_BYTES`, at least one lane batch), and
         // the window is hashed one lane batch at a time: consecutive slices are
@@ -1157,6 +1242,8 @@ fn hash_source_contents(
         // through the paired kernel, and the multi-buffer pass is skipped.
         let window_slices = window_bytes / block_size_usize;
         let mut window = vec![0u8; window_slices * block_size_usize];
+        #[cfg(test)]
+        let _phase = super::encode::phase_probe::Held::new(window.len());
         let mut digests = vec![[0u8; 16]; lanes];
         let md5_paired = checksum::paired_slice_md5(block_size);
         let mut lens = vec![0usize; lanes];
@@ -1237,6 +1324,8 @@ fn hash_source_contents(
         // Selected when one block already fills the staging budget, so there
         // is no second lane to fill anyway.
         let mut buffer = vec![0u8; window_bytes.max(1)];
+        #[cfg(test)]
+        let _phase = super::encode::phase_probe::Held::new(buffer.len());
         let mut file_offset = 0u64;
         for slice_index in 0..slice_count {
             let actual_len = slice_len(slice_index)?;
@@ -1361,6 +1450,7 @@ pub(super) fn hash_identified_source(
     source: &CreationSource,
     identities: &SourceIdentities,
     block_size: u64,
+    window: Option<HashWindow>,
     cancellation: &CancellationToken,
     observer: Option<(&dyn super::CreateByteObserver, usize)>,
 ) -> Result<SourceContentHashes> {
@@ -1376,6 +1466,7 @@ pub(super) fn hash_identified_source(
         source.file_length,
         block_size,
         source.slice_checksums.len(),
+        window,
         cancellation,
         |slice, offset, bytes| {
             if let Some((observer, first)) = observer {
@@ -1408,6 +1499,7 @@ pub(crate) fn hydrate_source_hashes(
             source,
             identities,
             block_size,
+            None,
             cancellation,
             observer.map(|observer| (observer, first)),
         )?;
@@ -1437,11 +1529,12 @@ pub(crate) fn hydrate_source_hashes(
 
 /// Reads every source for its content hashes, as [`hydrate_source_hashes`]
 /// does, but hands them back instead of storing them, so the read can run
-/// beside an encode that still borrows the sources.
+/// beside an encode that still borrows the sources, staged as `reads` says.
 pub(crate) fn hash_identified_sources(
     sources: &[CreationSource],
     identities: &SourceIdentities,
     block_size: u64,
+    reads: HashReads,
     cancellation: &CancellationToken,
     observer: Option<&dyn super::CreateByteObserver>,
 ) -> Result<FusedSourceHashes> {
@@ -1450,11 +1543,12 @@ pub(crate) fn hash_identified_sources(
             source,
             identities,
             block_size,
+            Some(reads.window),
             cancellation,
             observer.map(|observer| (observer, first)),
         )
     };
-    let width = concurrent_hash_reads(sources.len());
+    let width = reads.tasks.min(sources.len()).max(1);
     let tasks = sources.iter().scan(0, |first, source| {
         let start = *first;
         *first += source.slice_checksums.len();
