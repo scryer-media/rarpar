@@ -191,7 +191,7 @@ sources are then read once, in order, in slice-sized reads, and hashed from the
 same bytes; worker threads divide each stripe by byte range. Prefer it when the
 sources are on storage where extra or scattered reads are slow. Its default
 processing budget is 512 MiB, with up to 64 MiB of headroom to finish in one
-pass, and for slices of 1 MiB or larger it keeps two input batches in flight.
+pass, and for stripes of 1 MiB or longer it keeps two input batches in flight.
 When the recovery rows exceed the budget, each slice is encoded in several
 stripes.
 

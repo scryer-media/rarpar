@@ -82,8 +82,10 @@ const MAX_STAGING_AREA_COUNT: usize = 8;
 const _: () = assert!(DEFAULT_STAGING_AREA_COUNT >= 2);
 const _: () = assert!(DEFAULT_STAGING_AREA_COUNT <= MAX_STAGING_AREA_COUNT);
 
-// At a MiB per slice, both copies of a 16-lane, four-slot input ring alone
-// cost 128 MiB. Keep producer/consumer overlap with two narrower slots.
+// A stripe of a MiB or more is staged four lanes wide in two slots: at that
+// length both copies of a 16-lane, four-slot input ring alone cost 128 MiB.
+// Shorter stripes, including cache-sized stripes of large slices, keep the
+// family grouping and the default ring depth.
 const LARGE_SLICE_BYTES: usize = 1024 * 1024;
 const LARGE_SLICE_BUFFER_LIMIT: usize = 512 * 1024 * 1024;
 const SINGLE_PASS_HEADROOM: usize = LARGE_SLICE_BUFFER_LIMIT / 8;
@@ -91,12 +93,13 @@ const SINGLE_PASS_HEADROOM: usize = LARGE_SLICE_BUFFER_LIMIT / 8;
 /// Depth of the staging hand-off ring. `RARPAR_PAR2_CREATE_AREAS=N` (2..=8)
 /// pins it so the depths can be A/B'd from one binary (same escape-hatch
 /// pattern as `RARPAR_PAR2_CREATE_THREADS`); unset, `0`, or out of range means
-/// two slots for large slices and [`DEFAULT_STAGING_AREA_COUNT`] otherwise.
+/// two slots for stripes of [`LARGE_SLICE_BYTES`] or more and
+/// [`DEFAULT_STAGING_AREA_COUNT`] otherwise.
 ///
 /// Process-stable by construction, and read through this one function by both
 /// [`BufferPlan`] and the encoder, so the memory a plan admits is the memory
 /// the pass allocates.
-fn configured_staging_areas(slice_size: usize) -> usize {
+fn configured_staging_areas(stripe_len: usize) -> usize {
     static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     CONFIGURED
         .get_or_init(|| {
@@ -105,7 +108,7 @@ fn configured_staging_areas(slice_size: usize) -> usize {
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|&areas| (2..=MAX_STAGING_AREA_COUNT).contains(&areas))
         })
-        .unwrap_or(if slice_size >= LARGE_SLICE_BYTES {
+        .unwrap_or(if stripe_len >= LARGE_SLICE_BYTES {
             2
         } else {
             DEFAULT_STAGING_AREA_COUNT
@@ -184,9 +187,10 @@ pub(crate) fn configured_create_threads() -> usize {
 /// elsewhere. `RARPAR_PAR2_CREATE_GROUPING=N` (1..=16) pins it so the two
 /// batch shapes can be A/B'd from one binary (same escape-hatch pattern as
 /// `RARPAR_PAR2_CREATE_THREADS`); unset, `0`, or out of range means the
-/// family default. Process-stable by construction: the staging plan and the
+/// family default, or four for stripes of [`LARGE_SLICE_BYTES`] or more.
+/// Process-stable by construction: the staging plan and the
 /// batch loop must agree.
-fn configured_input_grouping(slice_size: usize) -> usize {
+fn configured_input_grouping(stripe_len: usize) -> usize {
     #[cfg(target_arch = "aarch64")]
     let family_default = CLMUL_INPUT_GROUPING;
     #[cfg(not(target_arch = "aarch64"))]
@@ -199,7 +203,7 @@ fn configured_input_grouping(slice_size: usize) -> usize {
                 .and_then(|value| value.trim().parse::<usize>().ok())
                 .filter(|&grouping| (1..=MAX_INPUT_GROUPING).contains(&grouping))
         })
-        .unwrap_or(if slice_size >= LARGE_SLICE_BYTES {
+        .unwrap_or(if stripe_len >= LARGE_SLICE_BYTES {
             4
         } else {
             family_default
@@ -737,7 +741,7 @@ impl ForwardEncoder {
             );
         }
 
-        let contract = KernelContract::for_kernel(kernel, self.slice_size);
+        let contract = KernelContract::for_kernel(kernel, buffers.shape_len);
 
         let factors = match provider.input_constants() {
             Some(constants) if constants.len() == provider.source_count() => {
@@ -756,7 +760,7 @@ impl ForwardEncoder {
         // worker for the duration of a batch and reclaimed for refilling by
         // `Arc::get_mut` once they have all let go — the hand-off is the
         // ownership, with no aliasing of a mutable buffer anywhere.
-        let staging_areas = configured_staging_areas(self.slice_size);
+        let staging_areas = configured_staging_areas(buffers.shape_len);
         let mut staging: Vec<std::sync::Arc<AlignedBuffer>> = (0..staging_areas)
             .map(|_| std::sync::Arc::new(AlignedBuffer::new(buffers.staging_bytes)))
             .collect();
@@ -1881,21 +1885,23 @@ struct KernelContract {
 }
 
 impl KernelContract {
-    fn for_kernel(kernel: ResolvedKernel, slice_size: usize) -> Self {
+    /// `stripe_len` is the staged stripe length the shape is chosen for; see
+    /// [`configured_input_grouping`].
+    fn for_kernel(kernel: ResolvedKernel, stripe_len: usize) -> Self {
         match kernel {
             // The word-wise reference walks one source at a time, so it wants
             // lanes it can address with a plain stride and a granularity of one
             // GF word — the layout this family has always had.
             ResolvedKernel::Portable => Self {
                 stride: 2,
-                input_grouping: configured_input_grouping(slice_size),
+                input_grouping: configured_input_grouping(stripe_len),
                 tile_bytes: family_tile_bytes(TABLE_TILE_BYTES, 2),
                 skewed_lanes: true,
                 interleave_lanes: 1,
             },
             ResolvedKernel::Simd => Self {
                 stride: simd_stride(),
-                input_grouping: configured_input_grouping(slice_size),
+                input_grouping: configured_input_grouping(stripe_len),
                 tile_bytes: family_tile_bytes(TABLE_TILE_BYTES, simd_stride()),
                 // With an interleave the skew separates whole groups rather
                 // than single lanes; one rule, either way.
@@ -1949,7 +1955,7 @@ impl KernelContract {
 fn factor_workspace_bytes(
     kernel: ResolvedKernel,
     source_count: usize,
-    slice_size: usize,
+    stripe_len: usize,
 ) -> Result<usize> {
     let constants = checked_mul(
         source_count,
@@ -1958,7 +1964,7 @@ fn factor_workspace_bytes(
     )?;
     // The per-row arrays are sized for the widest grouping; the per-chunk
     // vectors below follow the family's actual grouping.
-    let grouping = KernelContract::for_kernel(kernel, slice_size).input_grouping;
+    let grouping = KernelContract::for_kernel(kernel, stripe_len).input_grouping;
     let row = checked_mul(
         MAX_INPUT_GROUPING,
         size_of::<u16>(),
@@ -2240,6 +2246,10 @@ struct BufferPlan {
     /// bands: the output buffer then holds `count` columns, each with every
     /// row `row_stride` (the column's stride) apart.
     columns: Option<ColumnPlan>,
+    /// The stripe length the input grouping and ring depth were chosen for:
+    /// the encoder and the factor workspace build their shape from it, so the
+    /// pass allocates what the plan admitted.
+    shape_len: usize,
     staging_bytes: usize,
     output_bytes: usize,
     /// One staged source group, held once (the producer is a single thread).
@@ -2253,8 +2263,37 @@ struct BufferPlan {
 }
 
 impl BufferPlan {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn new_with_reserved(
         slice_size: usize,
+        output_count: usize,
+        contract: KernelContract,
+        memory_limit: usize,
+        factor_workspace_bytes: usize,
+        jit_workspace_bytes: usize,
+        jit_build_limit_bytes: usize,
+        stripe_cap: Option<usize>,
+    ) -> Result<Self> {
+        Self::new_shaped(
+            slice_size,
+            slice_size,
+            output_count,
+            contract,
+            memory_limit,
+            factor_workspace_bytes,
+            jit_workspace_bytes,
+            jit_build_limit_bytes,
+            stripe_cap,
+        )
+    }
+
+    /// `contract` must be the one [`KernelContract::for_kernel`] builds for
+    /// `shape_len`, which also sets the ring depth.
+    #[allow(clippy::too_many_arguments)]
+    fn new_shaped(
+        slice_size: usize,
+        shape_len: usize,
         output_count: usize,
         contract: KernelContract,
         memory_limit: usize,
@@ -2339,7 +2378,7 @@ impl BufferPlan {
             )?;
             let data_bytes = checked_add(
                 checked_mul(
-                    configured_staging_areas(slice_size),
+                    configured_staging_areas(shape_len),
                     checked_mul(
                         contract.input_grouping,
                         skewed_allocation_bytes,
@@ -2357,7 +2396,7 @@ impl BufferPlan {
                         )?,
                     },
                     checked_mul(
-                        configured_staging_areas(slice_size),
+                        configured_staging_areas(shape_len),
                         transfer_bytes,
                         "transfer allocation overflow",
                     )?,
@@ -2376,6 +2415,7 @@ impl BufferPlan {
                     aligned_chunk_len,
                     row_stride,
                     columns,
+                    shape_len,
                     staging_bytes,
                     output_bytes,
                     transfer_bytes,
@@ -2498,22 +2538,36 @@ fn select_kernel_with_stripe_cap(
     };
     let mut last_error = None;
     for kernel in candidates {
-        let contract = KernelContract::for_kernel(kernel, slice_size);
-        let factor_bytes = factor_workspace_bytes(kernel, source_count, slice_size)?;
-        // One active multi-row batch per band, recycled between input batches:
-        // admission reserves one band-sized arena per band, and the build
-        // limit is the largest band's arena bound.
-        let (jit_bytes, jit_arena_bytes) = jit_workspace_bytes(kernel, output_count)?;
-        match BufferPlan::new_with_reserved(
-            slice_size,
-            output_count,
-            contract,
-            memory_limit,
-            factor_bytes,
-            jit_bytes,
-            jit_arena_bytes,
-            stripe_cap,
-        ) {
+        let plan = |shape_len| -> Result<BufferPlan> {
+            let contract = KernelContract::for_kernel(kernel, shape_len);
+            let factor_bytes = factor_workspace_bytes(kernel, source_count, shape_len)?;
+            // One active multi-row batch per band, recycled between input
+            // batches: admission reserves one band-sized arena per band, and
+            // the build limit is the largest band's arena bound.
+            let (jit_bytes, jit_arena_bytes) = jit_workspace_bytes(kernel, output_count)?;
+            BufferPlan::new_shaped(
+                slice_size,
+                shape_len,
+                output_count,
+                contract,
+                memory_limit,
+                factor_bytes,
+                jit_bytes,
+                jit_arena_bytes,
+                stripe_cap,
+            )
+        };
+        // The narrow large-slice shape is planned first; when the stripe it
+        // admits is shorter than a large slice, the stripe is replanned with
+        // the family grouping and ring depth, which can only shorten it.
+        let planned = plan(slice_size).map(|narrow| {
+            if slice_size < LARGE_SLICE_BYTES || narrow.chunk_len >= LARGE_SLICE_BYTES {
+                narrow
+            } else {
+                plan(narrow.chunk_len).unwrap_or(narrow)
+            }
+        });
+        match planned {
             Ok(buffers) => return Ok((kernel, buffers)),
             Err(error) => last_error = Some(error),
         }
@@ -2724,7 +2778,7 @@ pub(crate) fn estimate_forward_memory(
         requested_kernel,
         stripe,
     )?;
-    let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count, slice_size)?;
+    let factor_workspace_bytes = factor_workspace_bytes(kernel, source_count, buffers.shape_len)?;
     let (jit_workspace_bytes, _) = jit_workspace_bytes(kernel, output_count)?;
     let transform_peak = admit_transform(
         slice_size,
@@ -4698,6 +4752,43 @@ mod tests {
                 1 << 20
             ),
             None
+        );
+    }
+
+    #[test]
+    fn large_slices_keep_the_family_shape_in_short_stripes() {
+        let plan = |cap| {
+            select_kernel_with_stripe_cap(
+                LARGE_SLICE_BYTES,
+                205,
+                64,
+                usize::MAX,
+                ForwardKernel::Simd,
+                runtime_kernel_capabilities(),
+                cap,
+            )
+            .unwrap()
+        };
+        // A cache-sized stripe of a large slice is staged at the family shape.
+        let (kernel, capped) = plan(Some(8 << 20));
+        assert!(capped.chunk_len < LARGE_SLICE_BYTES);
+        let contract = KernelContract::for_kernel(kernel, capped.shape_len);
+        assert_eq!(contract.input_grouping, configured_input_grouping(0));
+        assert_eq!(
+            configured_staging_areas(capped.shape_len),
+            configured_staging_areas(0)
+        );
+        // A whole large slice keeps the narrow shape.
+        let (kernel, whole) = plan(None);
+        assert_eq!(whole.chunk_len, LARGE_SLICE_BYTES);
+        let contract = KernelContract::for_kernel(kernel, whole.shape_len);
+        assert_eq!(
+            contract.input_grouping,
+            configured_input_grouping(LARGE_SLICE_BYTES)
+        );
+        assert_eq!(
+            configured_staging_areas(whole.shape_len),
+            configured_staging_areas(LARGE_SLICE_BYTES)
         );
     }
 

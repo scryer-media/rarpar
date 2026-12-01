@@ -52,6 +52,20 @@ Each entry says what was tried, where it was measured, the numbers, and what wou
 - **Why it lost:** the same work in twice the instructions; the 512-bit form halves the instruction count at equal port pressure.
 - **Try again if:** a core splits 512-bit operations into two 256-bit ones or lowers its clock for them enough that the `zmm` kernel loses. Not measured on AMD Zen 4.
 
+### BLAKE3 beside the MD5 and CRC chain in creation
+
+- **Tried:** in striped creation, handing each read window's slices to the BLAKE3 observer on a second thread, beside the file's MD5 and CRC chain, with the scope closed before the next read so file order and the single read held. A `--single-pass` variant ran the slice hashes beside the serial file chain.
+- **Measured:** Intel Sapphire Rapids, 2 GiB in four files, BLAKE3 index on, medians of three, slices of 1 MiB / 768,000 bytes / 4 MiB.
+
+| Threads | Wall before → after | Cycles before → after |
+|---|---|---|
+| 16 | 2.53 / 2.54 / 2.41 → 2.44 / 2.51 / 2.39 s | 50.1 / 63.2 / 26.6G → 50.5 / 63.6 / 27.4G |
+| 8 | 2.57 / 2.63 / 2.38 → 2.49 / 2.53 / 2.32 s | 34.0 / 40.3 / 22.5G → 34.2 / 40.4 / 23.1G |
+
+`--single-pass` showed no wall change. Output was byte-identical.
+- **Why it lost:** creation's hashing time is MD5, not BLAKE3; the overlap bought 1 to 4% of wall for 1 to 3% more cycles.
+- **Try again if:** the MD5 chain gets fast enough that BLAKE3 becomes a visible share of the hashing pass.
+
 ### A 16 MiB multi-buffer MD5 batch budget
 
 - **Tried:** raising the batch budget for multi-buffer slice hashing from 4 MiB to 16 MiB, together with growing fast-verify read spans to fill the kernel's lanes.
@@ -173,3 +187,19 @@ All rows: `par create --no-blake3 -s 1048576 -r 10`, four 512 MiB files, page-ca
 One CPU, 256 MiB: 11.17 s wall, 0.60 s sys, 258 MB, against 10.84 s, 0.48 s, 22 MB without.
 - **Why it lost:** the window costs source_count × window bytes, so for 2048 slices even 64 MiB is under two stripes per slice. A positioned read from the page cache costs little next to the copy it does, and the window adds a second copy on the producer thread. Fewer syscalls, the same or more CPU, and several times the memory.
 - **Try again if:** sources sit on storage where each read has a high fixed cost (network filesystems), measured there with I/O call counts as the primary axis.
+
+### SVE2 carry-less-multiply input-batch kernels on Neoverse V2
+
+- **Tried:** two SVE2 forms of the AArch64 CLMul input-batch kernel, using `PMULLB`/`PMULLT` on byte lanes through inline `asm!` in the low 128 bits of each register. The first was a faithful port of the reference's SVE2 CLMul kernel, which the reference selects on AWS Graviton4. It keeps the reference's `LD2` byte planes, six even/odd products with a Karatsuba middle term, eight sources per pass with `EOR3` merges, and a `TRN1`/`TRN2` Barrett reduction. The second was a word-layout form: plain loads with no deinterleave, four products per register (low, high and two cross terms), and the cross sum turned into the middle term once per block, run in the sixteen-wide grouping. Both were built in full and matched the scalar and NEON kernels bit for bit.
+- **Measured:** AWS Graviton4 (Neoverse V2, SVE2 at 128-bit vectors), one core. This is a kernel microbenchmark, not a create run: the interleaved create layout with 16 lanes, 8 GiB of source per row, in cycles per source byte.
+
+| Live sources, lane size | NEON EOR3 (shipped) | Reference SVE2 port | SVE2 word layout |
+|---|---|---|---|
+| 16, 64 KiB | 0.145 | 0.174 | 0.151 |
+| 8, 64 KiB | 0.168 | 0.177 | 0.169 |
+| 16, 1 MiB | 0.157 | 0.225 | 0.164 |
+| 8, 1 MiB | 0.233 | 0.215 | 0.188 |
+
+- **Create, reference port against the NEON kernel:** `--no-blake3`, page-cached, byte-identical output that the reference verifies. One thread: 1 MiB slices 100.4G → 101.8G cycles with 1.4 times the L2 refills, 4 MiB slices 35.9G → 36.4G. Sixteen threads: equal within 0.6%. Staged sixteen sources wide, the port loses more: one thread, 1 MiB slices 82.1G → 97.4G cycles, 4 MiB slices 31.7G → 35.8G.
+- **Why they lost:** the port retires about the same number of instructions as the NEON kernel and takes 6 to 43% more cycles. Its eight-source rows are the like-for-like comparison, and there SVE `PMULLB`/`PMULLT` issue more slowly than NEON `PMULL`/`PMULL2` on this core. The word layout saves the `LD2` deinterleave and the per-source middle operand, but it needs eight products per block where NEON needs six, so it is 1 to 4% slower with all lanes live. The only wins are with eight live sources in a sixteen-lane stream, which create never stages.
+- **Try again if:** a core issues SVE2 polynomial multiplies at the NEON rate, or a core has SVE vectors wider than 128 bits, where one `PMULLB` covers more words than one `PMULL`.
