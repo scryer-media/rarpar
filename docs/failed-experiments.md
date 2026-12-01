@@ -144,6 +144,13 @@ All rows: `par create --no-blake3 -s 1048576 -r 10`, four 512 MiB files, page-ca
 - **Why they lost:** the destination is already cache-resident and prefetched, so fewer passes over it save nothing; larger tiles push the staged sources out of the near caches.
 - **Try again if:** destination traffic becomes memory-bound, as in single-pass mode, or the loop nest changes.
 
+### A bit-plane (planar) GFNI and AVX-512 kernel for dense creation
+
+- **Tried:** staging sources as bit planes and multiplying with a planar AVX-512 kernel in place of the split-table and folded GFNI kernels, for creation and repair.
+- **Measured:** Sapphire Rapids and Zen 4, one and 16 threads. Sapphire Rapids gained a few percent of cycles. Zen 4 lost: creation with 4 MiB slices at 16 threads took 25.4G cycles and 2.75 s against 23.9G and 2.31 s, and one-thread repair used 6% more cycles.
+- **Why it lost:** the plane transform costs more than the multiply saves where 512-bit operations are split into two halves, and a kernel chosen per processor family is not something this code does.
+- **Try again if:** a planar form wins on every AVX-512 class measured, AMD included.
+
 ### A fixed 8 MiB encode stripe
 
 - **Tried:** capping the cache-sized stripe at 8 MiB for every thread count. At one thread it puts the recovery rows in L2 and saves 7 to 11% of cycles.

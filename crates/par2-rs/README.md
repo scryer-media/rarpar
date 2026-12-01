@@ -180,10 +180,10 @@ paths. `select_repair_rows`, `prepare_repair`, `visit_verified_rows` and
 Dense creation encodes each slice in stripes. By default
 (`StripePolicy::CacheSized`) a stripe is sized so that its recovery rows and
 staged sources fit about two thirds of the processor's last-level cache, as
-the host reports it (8 MiB when it does not). This uses the least processor
-time and memory. The sources are read once in file order to hash them, then
-once more in pieces: each stripe reads its part of every slice with a short
-positioned read.
+the host reports it (8 MiB when it does not), and at most 8 MiB per worker
+thread. This uses the least processor time and memory. The sources are read
+once in file order to hash them, then once more in pieces: each stripe reads
+its part of every slice with a short positioned read.
 
 `StripePolicy::SinglePass` (`rarpar par create --single-pass`) takes the
 longest stripe the memory budget allows, whole slices when they fit. The
@@ -311,9 +311,15 @@ and smaller ones an 8-lane kernel), 8 on AVX2 and AArch64 (two interleaved
 WebAssembly simd128. These kernels are Rust intrinsics selected at
 runtime and run under either crypto backend. Fast verification reads each
 file in spans of at least 4 MiB, grown to as many slices as the kernel has
-lanes while the span stays within 16 MiB. With the native backend on x86-64
-and AArch64, a batch of one or two slices, as slices over 4 MiB give, runs on the
-single-stream or paired assembly instead.
+lanes at every slice size. A span that fits in 16 MiB is read whole; a larger
+one hashes its slices side by side in pieces of 16 MiB divided by its slice
+count, carrying each lane's MD5 state between pieces, so large slices keep
+every lane busy without holding more than 16 MiB. When a lone file's spans
+are the parallel axis, a span grows past what fits whole only while every
+worker still gets one. Verification of caller-chosen slices batches by lane
+width the same way within 4 MiB. With the native backend on x86-64 and
+AArch64, a batch of one or two slices runs on the single-stream or paired
+assembly instead.
 
 To compile without any handwritten MD5 assembly module:
 

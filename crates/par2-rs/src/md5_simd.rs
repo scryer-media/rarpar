@@ -65,6 +65,16 @@
 //! longer read). PAR2's own batches are uniform — `pad_to` lifts a short final
 //! slice to the full slice size — so the ragged path costs the common case
 //! nothing.
+//!
+//! ## Messages fed in pieces
+//!
+//! A lane may start from a carried chaining value instead of the MD5 initial
+//! state, and a middle piece of whole blocks ends without MD5 padding, its
+//! extracted "digest" being the chaining value to carry on. The kernel loads
+//! carried values through its own block load, laid out as the first four
+//! words of a 64-byte block per lane. `Md5MultiStream` builds on this so a
+//! caller can hash many large messages side by side while holding only a
+//! piece of each.
 
 #[cfg(test)]
 use md5::{Digest, Md5};
@@ -112,15 +122,51 @@ struct LanePlan<'a> {
     /// Total blocks in the padded message. Blocks at or above this index are
     /// zero filler for a finished lane.
     total_blocks: u64,
+    /// Chaining value the lane starts from, or `None` for the MD5 initial
+    /// state. Set when earlier pieces of the message were already compressed
+    /// (see [`Md5MultiStream`]).
+    init: Option<[u32; 4]>,
 }
 
 impl<'a> LanePlan<'a> {
     /// Plan `data`, logically zero-extended to `pad_to` bytes when that is
     /// longer (PAR2 short-final-slice semantics).
     fn new(data: &'a [u8], pad_to: Option<u64>) -> Self {
+        Self::last_piece(data, None, 0, pad_to)
+    }
+
+    /// Plan a middle piece of a message: whole blocks compressed from `init`
+    /// with no MD5 padding, so the lane's extracted "digest" is its chaining
+    /// value afterwards. `data` is a non-zero whole number of blocks.
+    fn piece(data: &'a [u8], init: Option<[u32; 4]>) -> Self {
+        debug_assert!(!data.is_empty() && data.len().is_multiple_of(BLOCK));
+        let blocks = (data.len() / BLOCK) as u64;
+        Self {
+            data,
+            data_full_blocks: blocks,
+            straddle_index: u64::MAX,
+            straddle: [0u8; BLOCK],
+            tail_start: blocks,
+            tail: [0u8; TAIL_BLOCKS * BLOCK],
+            total_blocks: blocks,
+            init,
+        }
+    }
+
+    /// Plan the final piece of a message whose first `prefix` bytes, a whole
+    /// number of blocks, are already compressed into `init`. `pad_to` is the
+    /// padded length of the whole message, and the MD5 length field counts
+    /// the prefix.
+    fn last_piece(
+        data: &'a [u8],
+        init: Option<[u32; 4]>,
+        prefix: u64,
+        pad_to: Option<u64>,
+    ) -> Self {
+        debug_assert!(prefix.is_multiple_of(BLOCK as u64));
         let raw = data.len() as u64;
         let effective_len = match pad_to {
-            Some(target) if target > raw => target,
+            Some(target) if target > prefix + raw => target - prefix,
             _ => raw,
         };
 
@@ -138,6 +184,7 @@ impl<'a> LanePlan<'a> {
             tail_start,
             tail: [0u8; TAIL_BLOCKS * BLOCK],
             total_blocks,
+            init,
         };
 
         // Tail scratch: real bytes that reach into the tail region, then the
@@ -155,7 +202,8 @@ impl<'a> LanePlan<'a> {
         plan.tail[(effective_len - tail_start_byte) as usize] = 0x80;
         let tail_len_blocks = (total_blocks - tail_start) as usize;
         let length_at = tail_len_blocks * BLOCK - 8;
-        plan.tail[length_at..length_at + 8].copy_from_slice(&(effective_len * 8).to_le_bytes());
+        plan.tail[length_at..length_at + 8]
+            .copy_from_slice(&((prefix + effective_len) * 8).to_le_bytes());
 
         // Straddle scratch: only needed when the end of the real data falls in
         // a block the tail scratch does not already cover.
@@ -379,10 +427,34 @@ macro_rules! md5_multi_kernel {
                 .unwrap_or(0);
 
             unsafe {
-                let mut a = $op!(splat, MD5_A0);
-                let mut b = $op!(splat, MD5_B0);
-                let mut c = $op!(splat, MD5_C0);
-                let mut d = $op!(splat, MD5_D0);
+                let (mut a, mut b, mut c, mut d);
+                if plans.iter().all(|plan| plan.init.is_none()) {
+                    a = $op!(splat, MD5_A0);
+                    b = $op!(splat, MD5_B0);
+                    c = $op!(splat, MD5_C0);
+                    d = $op!(splat, MD5_D0);
+                } else {
+                    // Resumed lanes: lay each chaining value out as the
+                    // first four words of a block, so the ISA's own
+                    // load-and-transpose puts lane `i`'s `a..d` in slot
+                    // `i` of `m[0..4]`. Spare slots load the zero block.
+                    let mut words = [[0u8; BLOCK]; LANES];
+                    let mut sources: [*const u8; LANES] = [ZERO_BLOCK.as_ptr(); LANES];
+                    for ((block, source), plan) in
+                        words.iter_mut().zip(sources.iter_mut()).zip(plans)
+                    {
+                        let state = plan.init.unwrap_or([MD5_A0, MD5_B0, MD5_C0, MD5_D0]);
+                        for (word, value) in block.chunks_exact_mut(4).zip(state) {
+                            word.copy_from_slice(&value.to_le_bytes());
+                        }
+                        *source = block.as_ptr();
+                    }
+                    let m: [$vec; 16] = $load!(sources);
+                    a = m[0];
+                    b = m[1];
+                    c = m[2];
+                    d = m[3];
+                }
 
                 // A batch narrower than the vector leaves the spare slots
                 // pointing at the shared zero block for the whole run: they
@@ -1718,6 +1790,157 @@ pub fn md5_multi_into(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]
     }
 }
 
+/// [`md5_multi`] over messages too long to hold at once, fed a piece at a
+/// time with every message advancing together.
+///
+/// A caller holding `n` messages of `L` bytes needs `n * L` bytes resident
+/// for one [`md5_multi`] call. Feeding equal pieces instead bounds that by
+/// `n` times the piece size while keeping every lane of the kernel busy, so
+/// a memory budget no longer forces a large message onto a narrow batch.
+/// Each lane's chaining value is carried between calls; the digests equal
+/// [`md5_multi`]'s over the concatenated pieces.
+pub(crate) struct Md5MultiStream {
+    chains: Chains,
+    /// Bytes fed to every message so far, a whole number of blocks.
+    fed: u64,
+}
+
+enum Chains {
+    /// One or two messages ride the stream assembly, as in [`md5_multi`].
+    #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    Short(Vec<crate::checksum::Md5State>),
+    /// Chaining values in digest byte order, one per message.
+    Lanes(Vec<[u8; 16]>),
+}
+
+impl Md5MultiStream {
+    /// A stream of `messages` independent messages, none fed yet.
+    pub(crate) fn new(messages: usize) -> Self {
+        #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+        if (1..=2).contains(&messages) {
+            return Self {
+                chains: Chains::Short(
+                    (0..messages)
+                        .map(|_| crate::checksum::Md5State::new())
+                        .collect(),
+                ),
+                fed: 0,
+            };
+        }
+        Self {
+            chains: Chains::Lanes(vec![[0u8; 16]; messages]),
+            fed: 0,
+        }
+    }
+
+    /// Feed the next piece of every message, `pieces[i]` to message `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is one piece per message and every piece has the
+    /// same non-zero length, a multiple of 64 bytes.
+    pub(crate) fn update(&mut self, pieces: &[&[u8]]) {
+        let len = pieces.first().map_or(0, |piece| piece.len());
+        assert!(
+            len > 0 && len.is_multiple_of(BLOCK) && pieces.iter().all(|p| p.len() == len),
+            "every piece is the same whole number of blocks"
+        );
+        match &mut self.chains {
+            #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+            Chains::Short(states) => {
+                assert_eq!(states.len(), pieces.len(), "one piece per message");
+                match states.as_mut_slice() {
+                    [one] => one.update(pieces[0]),
+                    [left, right] => left.update_two(right, pieces[0], pieces[1]),
+                    _ => unreachable!("short chains hold one or two messages"),
+                }
+            }
+            Chains::Lanes(states) => {
+                assert_eq!(states.len(), pieces.len(), "one piece per message");
+                let resumed = self.fed > 0;
+                let lanes = max_lanes();
+                let mut plans: Vec<LanePlan<'_>> = Vec::with_capacity(lanes.min(pieces.len()));
+                for (chunk, states) in pieces.chunks(lanes).zip(states.chunks_mut(lanes)) {
+                    plans.clear();
+                    plans.extend(chunk.iter().zip(states.iter()).map(|(piece, state)| {
+                        LanePlan::piece(piece, resumed.then(|| chaining_words(state)))
+                    }));
+                    md5_batch(&plans, states);
+                }
+            }
+        }
+        self.fed += len as u64;
+    }
+
+    /// Feed the last piece of every message and write the digests to `out`.
+    ///
+    /// Last pieces may have any length, and may differ. When `pad_to` is
+    /// `Some(n)`, a message shorter than `n` bytes in total is zero-extended
+    /// to `n` before finalizing, as in [`md5_multi`].
+    ///
+    /// # Panics
+    ///
+    /// Panics unless there is one last piece and one output slot per message.
+    pub(crate) fn finish(self, last: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]]) {
+        assert_eq!(last.len(), out.len(), "one output slot per message");
+        let fed = self.fed;
+        match self.chains {
+            #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+            Chains::Short(mut states) => {
+                assert_eq!(states.len(), last.len(), "one last piece per message");
+                if let ([left, right], [x, y]) = (states.as_mut_slice(), last)
+                    && x.len() == y.len()
+                {
+                    left.update_two(right, x, y);
+                } else {
+                    for (state, piece) in states.iter_mut().zip(last) {
+                        state.update(piece);
+                    }
+                }
+                for ((mut state, piece), digest) in states.into_iter().zip(last).zip(out) {
+                    let total = fed + piece.len() as u64;
+                    let mut zeros = pad_to.map_or(0, |pad| pad.saturating_sub(total));
+                    while zeros > 0 {
+                        let take = zeros.min(ZERO_PAD.len() as u64) as usize;
+                        state.update(&ZERO_PAD[..take]);
+                        zeros -= take as u64;
+                    }
+                    *digest = state.finalize();
+                }
+            }
+            Chains::Lanes(states) => {
+                assert_eq!(states.len(), last.len(), "one last piece per message");
+                let lanes = max_lanes();
+                let mut plans: Vec<LanePlan<'_>> = Vec::with_capacity(lanes.min(last.len()));
+                for ((chunk, states), digests) in last
+                    .chunks(lanes)
+                    .zip(states.chunks(lanes))
+                    .zip(out.chunks_mut(lanes))
+                {
+                    plans.clear();
+                    plans.extend(chunk.iter().zip(states).map(|(piece, state)| {
+                        let init = (fed > 0).then(|| chaining_words(state));
+                        LanePlan::last_piece(piece, init, fed, pad_to)
+                    }));
+                    md5_batch(&plans, digests);
+                }
+            }
+        }
+    }
+}
+
+/// A chaining value stored in digest byte order, as the kernel's `a..d`.
+fn chaining_words(state: &[u8; 16]) -> [u32; 4] {
+    std::array::from_fn(|word| {
+        u32::from_le_bytes([
+            state[word * 4],
+            state[word * 4 + 1],
+            state[word * 4 + 2],
+            state[word * 4 + 3],
+        ])
+    })
+}
+
 /// Zeros fed to the stream routines for PAR2 padding, a segment at a time.
 #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
 static ZERO_PAD: [u8; 64 * 1024] = [0u8; 64 * 1024];
@@ -2728,6 +2951,142 @@ mod tests {
                 row += &format!(" {name} {ms:.3}");
             }
             eprintln!("{row} (ms)");
+        }
+    }
+
+    type Kernel = unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]);
+
+    /// Every lane kernel the host can run, with its width.
+    fn host_kernels() -> Vec<(&'static str, usize, Kernel)> {
+        #[allow(unused_mut)]
+        let mut kernels: Vec<(&'static str, usize, Kernel)> =
+            vec![("md5_multi_scalar_kernel", 1, md5_multi_scalar_kernel)];
+        #[cfg(all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_endian = "little"
+        ))]
+        {
+            kernels.push(("md5_multi_sse2", 4, md5_multi_sse2));
+            if std::is_x86_feature_detected!("avx2") {
+                kernels.push(("md5_multi_avx2", 8, md5_multi_avx2));
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+        if avx512_available() {
+            kernels.push(("md5_multi_avx512vl", 8, md5_multi_avx512vl));
+            kernels.push(("md5_multi_avx512f", 16, md5_multi_avx512f));
+            kernels.push(("md5_multi_avx512f2", 32, md5_multi_avx512f2));
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            kernels.push(("md5_chains2", 2, md5_chains2));
+            kernels.push(("md5_chains3", 3, md5_chains3));
+            kernels.push(("md5_chains4", 4, md5_chains4));
+            kernels.push(("md5_neon_x2", 8, md5_neon_x2));
+            #[cfg(par2_md5_asm)]
+            if sve2_available() {
+                kernels.push(("md5_sve2_x2", 8, md5_sve2_x2));
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        kernels.push(("md5_multi_simd128", 4, md5_multi_simd128));
+        kernels
+    }
+
+    /// Each kernel resumed from carried chaining values — one middle piece
+    /// from the initial state, one from a carried state, then the last piece
+    /// with and without PAR2 padding — gives the reference digest of the
+    /// whole message at every batch size it takes.
+    #[test]
+    fn every_kernel_resumes_from_a_chaining_value() {
+        for (name, width, kernel) in host_kernels() {
+            let before = kernel_runs(name);
+            let mut rng = Xorshift(0xC0DE_5EED_0000_0001 ^ width as u64);
+            for count in 1..=width {
+                let inputs: Vec<Vec<u8>> = (0..count)
+                    .map(|lane| rng.bytes(64 * 5 + lane * 29))
+                    .collect();
+                let mut first = vec![[0u8; 16]; count];
+                let plans: Vec<LanePlan<'_>> = inputs
+                    .iter()
+                    .map(|input| LanePlan::piece(&input[..64], None))
+                    .collect();
+                // SAFETY: the list holds only kernels this host supports;
+                // `count <= width`.
+                unsafe { kernel(&plans, &mut first) };
+                let mut second = vec![[0u8; 16]; count];
+                let plans: Vec<LanePlan<'_>> = inputs
+                    .iter()
+                    .zip(&first)
+                    .map(|(input, state)| {
+                        LanePlan::piece(&input[64..192], Some(chaining_words(state)))
+                    })
+                    .collect();
+                // SAFETY: as above.
+                unsafe { kernel(&plans, &mut second) };
+                for pad in [None, Some(64 * 9 + 5)] {
+                    let plans: Vec<LanePlan<'_>> = inputs
+                        .iter()
+                        .zip(&second)
+                        .map(|(input, state)| {
+                            LanePlan::last_piece(
+                                &input[192..],
+                                Some(chaining_words(state)),
+                                192,
+                                pad,
+                            )
+                        })
+                        .collect();
+                    let mut out = vec![[0u8; 16]; count];
+                    // SAFETY: as above.
+                    unsafe { kernel(&plans, &mut out) };
+                    for (lane, input) in inputs.iter().enumerate() {
+                        let expected = match pad {
+                            Some(pad) => reference_md5_padded(input, pad),
+                            None => reference_md5(input),
+                        };
+                        assert_eq!(out[lane], expected, "{name} count={count} lane={lane}");
+                    }
+                }
+            }
+            assert!(kernel_runs(name) > before, "{name} did not run");
+        }
+    }
+
+    /// The stream over the dispatched kernels equals [`md5_multi`] over the
+    /// whole messages: one, two and many messages, more messages than the
+    /// kernel has lanes, any number of middle pieces, ragged last pieces and
+    /// padding.
+    #[test]
+    fn stream_matches_whole_messages() {
+        let mut rng = Xorshift(0x57EA_3A11_0B0B_0C0C);
+        for count in [1usize, 2, 3, 4, 5, max_lanes(), max_lanes() + 3] {
+            for (piece, pieces) in [(64usize, 1usize), (128, 3), (4096, 2), (192, 0)] {
+                let inputs: Vec<Vec<u8>> = (0..count)
+                    .map(|lane| rng.bytes(piece * pieces + lane * 41 % 300))
+                    .collect();
+                for pad in [None, Some((piece * pieces + 1000) as u64)] {
+                    let mut stream = Md5MultiStream::new(count);
+                    for round in 0..pieces {
+                        let at = round * piece;
+                        let parts: Vec<&[u8]> =
+                            inputs.iter().map(|input| &input[at..at + piece]).collect();
+                        stream.update(&parts);
+                    }
+                    let last: Vec<&[u8]> = inputs
+                        .iter()
+                        .map(|input| &input[piece * pieces..])
+                        .collect();
+                    let mut out = vec![[0u8; 16]; count];
+                    stream.finish(&last, pad, &mut out);
+                    let whole: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+                    assert_eq!(
+                        out,
+                        md5_multi(&whole, pad),
+                        "count={count} piece={piece} pieces={pieces} pad={pad:?}"
+                    );
+                }
+            }
         }
     }
 }

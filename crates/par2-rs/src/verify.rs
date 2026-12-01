@@ -21,8 +21,10 @@ const QUICK_CHECK_16K_BYTES: usize = 16 * 1024;
 const VERIFY_FULL_HASH_CHUNK_BYTES: usize = 1024 * 1024;
 /// Read span per task for slice-parallel staged-file verification.
 const VERIFY_SPAN_TARGET_BYTES: usize = 4 * 1024 * 1024;
-/// Ceiling on a span grown past [`VERIFY_SPAN_TARGET_BYTES`] so that its
-/// slices fill the multi-buffer MD5 kernel's lanes.
+/// Bytes one span holds at once. A span grows past
+/// [`VERIFY_SPAN_TARGET_BYTES`] until its slices fill the multi-buffer MD5
+/// kernel's lanes; one that then fits is read whole, and a larger one is
+/// hashed in lockstep pieces of this budget divided by its slice count.
 const VERIFY_SPAN_LANES_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Seekable reader used by repair streams that revisit many ranges in one
@@ -1848,10 +1850,14 @@ enum SlicedVerifyWork {
 /// one. `proven` must be `slice_count` long; callers reach this through
 /// [`VerifyOptions::proven_slices_for`], which drops any other shape, and it is
 /// re-checked here so no future caller can route around that.
+///
+/// `span_parallel` says the spans will be the parallel axis, which bounds how
+/// wide one may grow (see [`span_slices`]).
 fn sliced_verify_plan(
     par2: &Par2FileSet,
     access: &dyn FileAccess,
     file_id: &FileId,
+    span_parallel: bool,
     proven: Option<&[bool]>,
 ) -> Option<SlicedVerifyPlan> {
     let desc = par2.file_description(file_id)?;
@@ -1870,21 +1876,8 @@ fn sliced_verify_plan(
     let proven = proven.filter(|proven| proven.len() == expected_slices);
 
     let work = match proven {
-        mask if slice_size > VERIFY_SPAN_TARGET_BYTES as u64 => SlicedVerifyWork::Spans(
-            (0..expected_slices)
-                .filter(|&index| mask.is_none_or(|bits| !bits[index]))
-                .map(|index| (index, 1))
-                .collect(),
-        ),
         None => {
-            // At least the target span, and as many slices as the MD5 kernel
-            // has lanes while that stays within the lane ceiling: a 4 MiB span
-            // of 1 MiB slices would otherwise leave three quarters of a
-            // 16-lane kernel idle.
-            let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
-            let by_lanes =
-                (md5_simd::max_lanes() as u64).min(VERIFY_SPAN_LANES_MAX_BYTES as u64 / slice_size);
-            let span_slices = (by_target.max(by_lanes) as usize).min(expected_slices);
+            let span_slices = span_slices(slice_size, expected_slices, span_parallel);
             SlicedVerifyWork::Spans(
                 (0..expected_slices)
                     .step_by(span_slices)
@@ -1910,21 +1903,38 @@ fn sliced_verify_plan(
     })
 }
 
-/// How many slices one [`md5_simd::md5_multi`] call takes at this slice size:
-/// the narrower of what the kernel offers and what the batch memory budget
-/// affords, and never zero. Identical to the rule
-/// [`verify_slices_batched_md5`] uses, so a scattered evidence read and a
-/// whole-file read cost the same per slice and hold the same working set.
-fn slice_batch_lanes(slice_size: u64) -> usize {
-    let Ok(slice_size) = usize::try_from(slice_size) else {
-        return 1;
-    };
-    if slice_size == 0 {
-        return 1;
+/// Slices per span when a whole file is read for slice proof.
+///
+/// At least the target span, and as many slices as the MD5 kernel has lanes
+/// at every slice size: a span too large for [`VERIFY_SPAN_LANES_MAX_BYTES`]
+/// is hashed in lockstep pieces ([`check_slices_in_pieces`]), so filling the
+/// lanes costs no memory. Without that, a 4 MiB span of 4 MiB slices hashes
+/// one slice at a time, which costs as much CPU as strict verification.
+///
+/// When spans are the parallel axis, a span widened past what fits the
+/// budget whole is held to the file's share per worker, so widening never
+/// leaves workers without a span.
+fn span_slices(slice_size: u64, expected_slices: usize, span_parallel: bool) -> usize {
+    let lanes = md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES) as u64;
+    let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
+    let mut span = by_target.max(lanes);
+    if span_parallel {
+        let whole = by_target.max(lanes.min(VERIFY_SPAN_LANES_MAX_BYTES as u64 / slice_size));
+        let share = (expected_slices as u64).div_ceil(rayon::current_num_threads().max(1) as u64);
+        span = span.min(whole.max(share));
     }
-    (VERIFY_SIMD_BATCH_MEMORY_BYTES / slice_size)
-        .min(md5_simd::max_lanes())
-        .clamp(1, VERIFY_SIMD_MAX_LANES)
+    usize::try_from(span)
+        .unwrap_or(usize::MAX)
+        .clamp(1, expected_slices.max(1))
+}
+
+/// How many slices one lane batch of a scattered read takes: the kernel's
+/// width, never zero. A batch that does not fit
+/// [`VERIFY_SIMD_BATCH_MEMORY_BYTES`] whole is hashed in lockstep pieces
+/// ([`check_slices_in_pieces`]), so it holds the same working set as
+/// [`verify_slices_batched_md5`] while keeping every lane busy.
+fn slice_batch_lanes() -> usize {
+    md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES)
 }
 
 /// How many slices one parallel task takes, so a scattered read fans out in
@@ -1988,6 +1998,20 @@ fn check_slice_batch(
     let Ok(slice_len) = usize::try_from(slice_size) else {
         return vec![false; indices.len()];
     };
+    if indices.len() as u64 * slice_size > VERIFY_SIMD_BATCH_MEMORY_BYTES as u64 {
+        if buffers.is_empty() {
+            buffers.push(Vec::new());
+        }
+        return check_slices_in_pieces(
+            access,
+            file_id,
+            checksums,
+            plan,
+            indices,
+            VERIFY_SIMD_BATCH_MEMORY_BYTES,
+            &mut buffers[0],
+        );
+    }
     while buffers.len() < indices.len() {
         buffers.push(vec![0u8; slice_len]);
     }
@@ -2040,10 +2064,94 @@ fn check_slice_indices(
     indices: &[usize],
     buffers: &mut Vec<Vec<u8>>,
 ) -> Vec<bool> {
-    let lanes = slice_batch_lanes(plan.slice_size);
+    let lanes = slice_batch_lanes();
     indices
         .chunks(lanes)
         .flat_map(|batch| check_slice_batch(access, file_id, checksums, plan, batch, buffers))
+        .collect()
+}
+
+/// Verify slices too large to hold together in `budget` bytes, hashing them
+/// side by side a piece at a time.
+///
+/// Every slice in `indices` advances by the same piece per round: each is
+/// read into its own share of `scratch` and the round goes through one
+/// [`md5_simd::Md5MultiStream`], with CRC-32 from `crc-turbo` per slice. The
+/// kernel's lanes stay as full as for slices read whole, while `scratch` holds
+/// at most `budget` bytes. A slice's bytes past the end of the file are fed
+/// as zeros, which is PAR2's tail padding, so verdicts equal
+/// [`check_slice_span`]'s and [`check_slice_batch`]'s. A read error or a short
+/// read fails only its own slice.
+fn check_slices_in_pieces(
+    access: &dyn FileAccess,
+    file_id: &FileId,
+    checksums: &[SliceChecksum],
+    plan: &SlicedVerifyPlan,
+    indices: &[usize],
+    budget: usize,
+    scratch: &mut Vec<u8>,
+) -> Vec<bool> {
+    let slice_size = plan.slice_size;
+    let count = indices.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    // Whole pages, so every piece but a slice's last is whole MD5 blocks.
+    let piece = ((budget / count) as u64 / 4096).max(1) * 4096;
+    let Ok(piece_len) = usize::try_from(piece.min(slice_size)) else {
+        return vec![false; count];
+    };
+    if scratch.len() < count * piece_len {
+        scratch.resize(count * piece_len, 0);
+    }
+
+    let mut stream = md5_simd::Md5MultiStream::new(count);
+    let mut crcs = vec![checksum::Crc32Hasher::new(); count];
+    let mut complete = vec![true; count];
+    let mut md5s = vec![[0u8; 16]; count];
+    let mut at = 0u64;
+    loop {
+        let len = (slice_size - at).min(piece) as usize;
+        for (lane, (&index, buffer)) in indices
+            .iter()
+            .zip(scratch.chunks_exact_mut(piece_len))
+            .enumerate()
+        {
+            let buffer = &mut buffer[..len];
+            let offset = index as u64 * slice_size + at;
+            let want = plan.length.saturating_sub(offset).min(len as u64);
+            let read = match want {
+                0 => 0,
+                _ => read_file_slice_into(file_id, offset, want, access, buffer).unwrap_or(0),
+            };
+            if read as u64 != want {
+                complete[lane] = false;
+            }
+            buffer[read..].fill(0);
+            crcs[lane].update(buffer);
+        }
+        let pieces: Vec<&[u8]> = scratch
+            .chunks_exact(piece_len)
+            .take(count)
+            .map(|buffer| &buffer[..len])
+            .collect();
+        at += len as u64;
+        if at == slice_size {
+            stream.finish(&pieces, None, &mut md5s);
+            break;
+        }
+        stream.update(&pieces);
+    }
+
+    indices
+        .iter()
+        .zip(crcs)
+        .zip(complete)
+        .zip(md5s.iter())
+        .map(|(((&index, crc), complete), md5)| {
+            let expected = &checksums[index];
+            complete && crc.finalize() == expected.crc32 && *md5 == expected.md5
+        })
         .collect()
 }
 
@@ -2062,7 +2170,9 @@ fn check_slice_indices(
 /// [`verify_slices_batched_md5`]. Padding semantics are unchanged:
 /// `md5_multi(.., Some(slice_size))` and [`checksum::crc32_padded`] zero-pad a
 /// short tail slice exactly as `SliceChecksumState::finalize(Some(slice_size))`
-/// did.
+/// did. A span larger than [`VERIFY_SPAN_LANES_MAX_BYTES`] is not read whole:
+/// its slices are hashed together in lockstep pieces
+/// ([`check_slices_in_pieces`]).
 fn check_slice_span(
     access: &dyn FileAccess,
     file_id: &FileId,
@@ -2075,12 +2185,17 @@ fn check_slice_span(
     let slice_size = plan.slice_size;
     let offset = start as u64 * slice_size;
     let want = (plan.length - offset).min(count as u64 * slice_size);
-    if slice_size > VERIFY_SPAN_TARGET_BYTES as u64 {
-        debug_assert_eq!(count, 1);
-        scratch.resize(want.min(VERIFY_SPAN_TARGET_BYTES as u64) as usize, 0);
-        let valid = checksum_file_slice_padded(file_id, offset, want, slice_size, access, scratch)
-            .is_ok_and(|(sum, read)| read == want && sum == checksums[start]);
-        return vec![valid];
+    if want > VERIFY_SPAN_LANES_MAX_BYTES as u64 {
+        let indices: Vec<usize> = (start..start + count).collect();
+        return check_slices_in_pieces(
+            access,
+            file_id,
+            checksums,
+            plan,
+            &indices,
+            VERIFY_SPAN_LANES_MAX_BYTES,
+            scratch,
+        );
     }
     let Ok(want_len) = usize::try_from(want) else {
         return vec![false; count];
@@ -2222,7 +2337,7 @@ fn verify_file_sliced_with_evidence(
     proven: Option<&[bool]>,
 ) -> Option<FileVerification> {
     use rayon::prelude::*;
-    let plan = sliced_verify_plan(par2, access, file_id, proven)?;
+    let plan = sliced_verify_plan(par2, access, file_id, span_parallel, proven)?;
     let checksums = par2.file_checksums(file_id)?;
     let results: Vec<Vec<bool>> = match (&plan.work, span_parallel) {
         // `map_init` hands each rayon job its own read buffer, reused across
@@ -2251,7 +2366,7 @@ fn verify_file_sliced_with_evidence(
                 .collect()
         }
         (SlicedVerifyWork::Slices(indices), true) => {
-            let lanes = slice_batch_lanes(plan.slice_size);
+            let lanes = slice_batch_lanes();
             indices
                 .par_chunks(slice_task_slices(plan.slice_size, lanes))
                 .map_init(Vec::new, |buffers, chunk| {
@@ -2298,7 +2413,7 @@ fn verify_file_sliced_serial_with_evidence(
     file_id: &FileId,
     proven: Option<&[bool]>,
 ) -> Option<FileVerification> {
-    let plan = sliced_verify_plan(par2, access, file_id, proven)?;
+    let plan = sliced_verify_plan(par2, access, file_id, false, proven)?;
     let checksums = par2.file_checksums(file_id)?;
     let results: Vec<Vec<bool>> = match &plan.work {
         SlicedVerifyWork::Spans(spans) => {
@@ -4698,7 +4813,7 @@ mod tests {
         let data = deterministic_bytes(size as usize * 2 + 19, 3);
         let (set, memory, id) = setup_test_set_with_full_hash(&data, size, Some([0; 16]));
         let mut access = CountingAccess::new(memory);
-        assert!(sliced_verify_plan(&set, &access, &id, None).is_some());
+        assert!(sliced_verify_plan(&set, &access, &id, false, None).is_some());
         for run in [false, true] {
             let verify = |access: &CountingAccess, opts: &VerifyOptions| {
                 if run {
@@ -4747,7 +4862,7 @@ mod tests {
         let (set, access, ids) = setup_test_set_multi(&[(&data, "planned.bin")], slice_size);
         let file_id = ids[0];
 
-        let full = sliced_verify_plan(&set, &access, &file_id, None).expect("plan");
+        let full = sliced_verify_plan(&set, &access, &file_id, false, None).expect("plan");
         match full.work {
             SlicedVerifyWork::Spans(spans) => {
                 let covered: usize = spans.iter().map(|(_, count)| count).sum();
@@ -4764,7 +4879,8 @@ mod tests {
             vec![true, true, false, false, false, true],
             vec![true; 6],
         ] {
-            let plan = sliced_verify_plan(&set, &access, &file_id, Some(&mask)).expect("plan");
+            let plan =
+                sliced_verify_plan(&set, &access, &file_id, false, Some(&mask)).expect("plan");
             let expected: Vec<usize> = mask
                 .iter()
                 .enumerate()
@@ -4854,6 +4970,99 @@ mod tests {
             "a short read must condemn only the slices it actually cut short"
         );
         assert_eq!(result.files[0].missing_slice_count, 2);
+    }
+
+    /// Slices hashed side by side in pieces get the verdicts a whole read
+    /// gives: adjacent and scattered slices, one or two (the stream
+    /// assembly) or more than a kernel's width, a short tail slice, damage in
+    /// a first and a later piece, and a file that ends early. The scratch
+    /// never outgrows the budget.
+    #[test]
+    fn pieces_give_the_verdicts_of_whole_reads() {
+        let slice_size = 3 * 4096u64;
+        let slice_count = 9usize;
+        let len = (slice_count - 1) * slice_size as usize + 1000;
+        let data = deterministic_bytes(len, 17);
+        let (set, mut access, ids) = setup_test_set_multi(&[(&data, "pieces.bin")], slice_size);
+        let file_id = ids[0];
+        for offset in [2 * slice_size + 5000, 5 * slice_size + 7] {
+            let byte = data[offset as usize] ^ 0x5a;
+            access.write_file_range(&file_id, offset, &[byte]).unwrap();
+        }
+        let plan = sliced_verify_plan(&set, &access, &file_id, false, None).expect("plan");
+        let checksums = set.file_checksums(&file_id).expect("checksums");
+        let whole = check_slice_span(
+            &access,
+            &file_id,
+            checksums,
+            &plan,
+            0,
+            slice_count,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            whole,
+            [true, true, false, true, true, false, true, true, true]
+        );
+
+        let mut cut = MemoryFileAccess::new();
+        cut.add_file(file_id, data[..6 * slice_size as usize + 100].to_vec());
+        let all: Vec<usize> = (0..slice_count).collect();
+        for indices in [all, vec![8], vec![1, 2], vec![0, 2, 5, 8], vec![3, 4, 5]] {
+            for piece in [4096usize, 8192, 3 * 4096] {
+                let budget = piece * indices.len();
+                let mut scratch = Vec::new();
+                let got = check_slices_in_pieces(
+                    &access,
+                    &file_id,
+                    checksums,
+                    &plan,
+                    &indices,
+                    budget,
+                    &mut scratch,
+                );
+                let expected: Vec<bool> = indices.iter().map(|&index| whole[index]).collect();
+                assert_eq!(got, expected, "indices={indices:?} piece={piece}");
+                assert!(scratch.len() <= budget);
+
+                let got = check_slices_in_pieces(
+                    &cut,
+                    &file_id,
+                    checksums,
+                    &plan,
+                    &indices,
+                    budget,
+                    &mut scratch,
+                );
+                let expected: Vec<bool> = indices.iter().map(|&index| index < 6).collect();
+                assert_eq!(
+                    got, expected,
+                    "cut short: indices={indices:?} piece={piece}"
+                );
+            }
+        }
+    }
+
+    /// Without evidence a span holds as many slices as the MD5 kernel has
+    /// lanes at every slice size, so large slices no longer hash one at a
+    /// time; as the parallel axis it never narrows below the spans that fit
+    /// the budget whole.
+    #[test]
+    fn spans_fill_the_kernel_lanes_at_every_slice_size() {
+        let lanes = md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES);
+        for slice_size in [256u64 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20, 64 << 20] {
+            let serial = span_slices(slice_size, 4096, false);
+            assert!(
+                serial >= lanes,
+                "slice_size={slice_size}: {serial} < {lanes}"
+            );
+            assert_eq!(span_slices(slice_size, 3, false), serial.min(3));
+            let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
+            let whole =
+                by_target.max((lanes as u64).min(VERIFY_SPAN_LANES_MAX_BYTES as u64 / slice_size));
+            let parallel = span_slices(slice_size, 4096, true);
+            assert!(parallel <= serial && parallel as u64 >= whole);
+        }
     }
 
     // --- Single-read strict pass -------------------------------------------

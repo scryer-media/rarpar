@@ -21,6 +21,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - On the BLAKE3 path, smart placement finds renamed files by BLAKE3 digest. A source longer than described is reported damaged and truncated on repair; a symlinked source is reported missing. Repair reads the verified recovery rows from the parity files in place instead of copying them to a temporary file.
 - `par repair` finds source slices that moved inside a damaged file, as after bytes were inserted or deleted, and moves them back into place before repairing, so only the slices that are really gone need recovery data. It reports `moved N displaced slice(s) into place`, or `would move N` under `--dry-run`.
 - On x86-64 processors with AVX-512, default PAR2 verification hashes up to 32 slices at once and uses a quarter to two thirds less processor time, depending on slice size, for up to 16 MiB more memory per thread.
+- Default PAR2 verification of sets with slices over 2 MiB hashes as many slices at once as smaller slices do, and uses up to two thirds less processor time there.
 
 ## rarpar 0.10.0
 

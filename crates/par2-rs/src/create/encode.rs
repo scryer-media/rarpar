@@ -2116,6 +2116,9 @@ const CACHE_STRIPE_FALLBACK_BYTES: usize = 8 * 1024 * 1024;
 /// Bounds on the cache-sized stripe working set, whatever the host reports.
 const CACHE_STRIPE_MIN_BYTES: usize = 2 * 1024 * 1024;
 const CACHE_STRIPE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The stripe working set each configured worker thread is given before the
+/// cache bound applies: the stripe is at most this many bytes per worker.
+const CACHE_STRIPE_PER_WORKER_BYTES: usize = 8 * 1024 * 1024;
 /// The shortest chunk the cache-sized policy cuts a slice into while the
 /// memory budget allows a longer one. With many recovery rows the working set
 /// cannot fit the cache at any useful chunk length; below this the extra read
@@ -2123,7 +2126,8 @@ const CACHE_STRIPE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_STRIPE_MIN_CHUNK_BYTES: usize = 16 * 1024;
 
 /// The working set [`StripePolicy::CacheSized`] aims for: two thirds of the
-/// host's last-level cache.
+/// host's last-level cache, and at most [`CACHE_STRIPE_PER_WORKER_BYTES`] per
+/// configured worker thread.
 ///
 /// The recovery rows of a stripe are read and written once per input batch,
 /// and the staged batch once per group of rows. Larger than the last-level
@@ -2131,10 +2135,25 @@ const CACHE_STRIPE_MIN_CHUNK_BYTES: usize = 16 * 1024;
 /// 12 MiB L3 (2 GiB of sources, 1 MiB slices, 205 recovery rows, GFNI): the
 /// whole-slice stripe took 104.5G cycles and 267 MB, a 12 MiB working set
 /// 71.3G, 8 MiB 70.4G and 43 MB, 4 MiB 69.9G, and 24 MiB 87.8G.
+///
+/// The workers split the stripe's recovery rows, so each one keeps its share
+/// of them close to the core only while that share is small; on a large
+/// last-level cache few workers otherwise get a stripe far larger than they
+/// can keep there. On a 105 MiB L3 (Sapphire Rapids, same sources, 205 rows),
+/// one thread took 31.2G cycles and 70 MiB peak at the 64 MiB cache bound and
+/// 29.4G and 20 MiB at 8 MiB; 768,000-byte slices 37.2G against 35.2G, and
+/// 4 MiB slices 19.7G against 18.6G. On a 32 MiB L3 (Zen 4) one thread went
+/// from 32.3G cycles and 29 MiB to 31.7G and 21 MiB. From 8 workers up the
+/// per-worker bound is above the cache bound and nothing changes; a smaller
+/// per-worker share there (2 MiB at 16 workers) cost more system time for the
+/// extra, shorter reads.
 fn cache_stripe_bytes() -> usize {
-    crate::host_cache::last_level_cache_bytes().map_or(CACHE_STRIPE_FALLBACK_BYTES, |cache| {
-        (cache / 3 * 2).clamp(CACHE_STRIPE_MIN_BYTES, CACHE_STRIPE_MAX_BYTES)
-    })
+    let cache_bound = crate::host_cache::last_level_cache_bytes()
+        .map_or(CACHE_STRIPE_FALLBACK_BYTES, |cache| {
+            (cache / 3 * 2).clamp(CACHE_STRIPE_MIN_BYTES, CACHE_STRIPE_MAX_BYTES)
+        });
+    let worker_bound = configured_create_threads().saturating_mul(CACHE_STRIPE_PER_WORKER_BYTES);
+    cache_bound.min(worker_bound)
 }
 
 /// `RARPAR_PAR2_CREATE_STRIPE_MIB`: a stripe working set in MiB that replaces
