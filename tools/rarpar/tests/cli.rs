@@ -456,6 +456,47 @@ fn par_create_embeds_the_blake3_index_unless_disabled() {
     assert!(!output.status.success());
 }
 
+/// A source that grew is damage on a set without the BLAKE3 index too:
+/// repair rebuilds its damaged slices and trims it to the described length.
+#[test]
+fn par_repair_without_the_index_truncates_a_source_longer_than_described() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--quiet",
+        "--no-blake3",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "4",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create without the index");
+
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    grown[100] ^= 1;
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert!(!verify.status.success());
+    let output = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&output, "repair of an oversized, damaged source");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
 /// A BLAKE3 set of `data.bin` and `tail.bin` in `dir`, with its index and
 /// recovery volumes. Returns the original `data.bin` bytes.
 fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
@@ -584,8 +625,8 @@ fn experimental_blake3_cli_keeps_blake3_through_parity_and_source_damage() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
 
     // Every recovery volume carries the index: a damaged copy in the index
-    // file, or no index file at all, keeps the BLAKE3 path, which alone
-    // truncates a source longer than described.
+    // file, or no index file at all, keeps the BLAKE3 path, which repairs a
+    // source that is only longer than described.
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     let original = experimental_blake3_set(dir);

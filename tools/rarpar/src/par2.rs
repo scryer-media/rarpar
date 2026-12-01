@@ -887,11 +887,12 @@ fn run_flow(
             )?,
         };
     }
-    if accelerated.is_some() {
-        let truncated = truncate_to_described(&resolved.primary_dir, &par2_set, &verification)?;
-        if truncated > 0 && !quiet {
-            safe_println!("truncated {truncated} file(s) to their described length");
-        }
+    // Slice repair writes inside the described length only, so a source that
+    // grew keeps its extra bytes until it is trimmed here. Without the trim
+    // the check below reads it as still damaged.
+    let truncated = truncate_to_described(&resolved.primary_dir, &par2_set, &verification)?;
+    if truncated > 0 && !quiet {
+        safe_println!("truncated {truncated} file(s) to their described length");
     }
     info!(
         elapsed_ms = execute_started.elapsed().as_secs_f64() * 1_000.0,
@@ -1897,8 +1898,8 @@ fn verify_blake3(
 }
 
 /// Truncate each damaged regular file in `dir` that is longer than its
-/// description. The BLAKE3 path verifies and repairs a file over its described
-/// length, and its post-repair check requires the described length.
+/// description. Repair rewrites slices inside the described length, and the
+/// post-repair check requires the described length.
 fn truncate_to_described(
     dir: &Path,
     set: &par2_rs::Par2FileSet,
