@@ -13,6 +13,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - `par create` encodes each slice in stripes sized to the processor's cache, which uses less processor time and memory. The sources are read once to hash them and once more in short positioned reads. `--single-pass` reads them once, in order, in slice-sized reads, for sources on storage where the extra reads are slow. Both write the same bytes.
 - On Intel x86-64 processors with AVX-512, `par create` and strict verification compute their paired MD5 hashes with AVX-512 instructions, which uses less processor time. AMD Zen 4 and Zen 5 keep the existing routine, which is faster there.
 - `par repair` on a set without the BLAKE3 index trims a repaired file that is longer than described. Before, it rebuilt the damaged slices, left the extra bytes in place and reported the repair as failed.
+- Scanning a PAR2 set no longer drops its recovery volumes from the page cache, so a repair that follows in the same run reads them from memory instead of from storage.
 - PAR2 repair no longer drops the set's files from the page cache when it finishes, so reading them again right after a repair does not go back to storage.
 - BLAKE3 verification hashes with at most four threads, which keeps its speed and uses less CPU on machines with many cores.
 - Sets without the packet pay no extra reads or opens: detection uses the packets the standard scan already validates.

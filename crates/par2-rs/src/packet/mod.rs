@@ -993,13 +993,8 @@ pub(crate) fn scan_path_packets(
         }
     }
 
-    crate::file_cache::drop_touched_file_cache(
-        reader.get_ref(),
-        path,
-        file_len,
-        0,
-        offset.min(file_len),
-    );
+    // The volume stays in the page cache: this scan is discovery, and a
+    // repair reads the recovery payloads it recorded straight afterwards.
     Ok(())
 }
 
