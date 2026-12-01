@@ -27,6 +27,7 @@
 - Add `Blake3Verifier::scan_placement` and `verify_placement` to find renamed sources by BLAKE3 digest.
 - Add `Blake3Verifier::select_repair_rows`, `VerifiedRecovery` and `VerifiedRecoveryAccess`: verify only the rows a repair needs and read them from the parity files in place.
 - The `blake3` feature is on by default. A dependency declared with `default-features = false` gets the BLAKE3 extension only by naming the feature.
+- The `blake3` feature turns on the `blake3` crate's `rayon` feature itself, and `Blake3IndexStream::finish` hashes the recovery rows across the current rayon pool.
 - Add `FileChecksumStream` and `FileChecksumVerdict`: check a file's slices, first-16-KiB MD5 and whole-file MD5 in one pass over bytes fed in order, in pieces of any size, using the paired MD5 routine where it is selected.
 - Add `check_slices` and `check_slices_into`: check a batch of slices against their slice checksums with the multi-buffer MD5 kernel.
 - Add `Blake3IndexBuilder`, `PacketOffer`, `Blake3Index`, `Blake3FileCheck`, `Blake3FileVerdict`, `Blake3RecoveryCheck`, `Blake3Index::select_repair_rows_from` and `Blake3Verifier::index`: build and use the authenticated BLAKE3 index from packet bytes as a caller meets them, without parity file paths. The builder keeps the critical packets and the decoded index and never holds recovery payloads.

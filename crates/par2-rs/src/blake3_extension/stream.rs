@@ -106,15 +106,21 @@ impl Blake3IndexStream {
             self.close(whole_file);
         }
         super::hashing::validate_source_work(self.slice_size as usize, std::iter::once(self.len))?;
-        let rows: std::collections::BTreeMap<_, _> = rows
-            .into_iter()
-            .map(|(exponent, md5, data)| {
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(&recovery_prefix(set_id, exponent));
-                hasher.update(data);
-                (exponent, (md5, *hasher.finalize().as_bytes()))
-            })
-            .collect();
+        let row = |(exponent, md5, data): (u32, [u8; 16], &[u8])| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&recovery_prefix(set_id, exponent));
+            hasher.update(data);
+            (exponent, (md5, *hasher.finalize().as_bytes()))
+        };
+        // Rows are independent messages: hash them across the current pool.
+        let rows: Vec<_> = rows.into_iter().collect();
+        let rows: std::collections::BTreeMap<_, _> =
+            if rows.len() > 1 && reedsolomon_rs::threading::parallel_enabled() {
+                use rayon::prelude::*;
+                rows.into_par_iter().map(row).collect()
+            } else {
+                rows.into_iter().map(row).collect()
+            };
         packet_size(self.slices.len(), rows.len(), 1)?;
         let mut metadata_bytes = 0;
         let mut digests = BTreeSet::new();

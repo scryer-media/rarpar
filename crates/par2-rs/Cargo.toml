@@ -42,7 +42,7 @@ native-crypto = ["crypto-aws-lc", "crypto-native"]
 slow-tests = []
 # Experimental PAR2 BLAKE3 digest extension. On by default; a consumer that
 # sets `default-features = false` gets it only by naming this feature.
-blake3 = ["dep:blake3"]
+blake3 = ["dep:blake3", "blake3/rayon"]
 # Opt-in Apple-GPU (Metal) acceleration for repair and creation. Off by
 # default: repair may fall back to CPU, while creation follows its explicit
 # backend policy and admits Metal only when this feature is enabled on Apple

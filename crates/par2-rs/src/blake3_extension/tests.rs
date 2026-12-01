@@ -1204,3 +1204,60 @@ fn a_layout_past_the_packet_limit_is_not_covered() {
     ));
     assert!(!directory.path().join("set.par2").exists());
 }
+
+/// The stream hashes its recovery rows across the current pool; every row's
+/// digest is still the BLAKE3 of its prefix and payload, and the packet is
+/// the one a one-thread pool produces, for odd row and file lengths.
+#[test]
+fn stream_rows_hashed_across_the_pool_match_one_at_a_time() {
+    let set_id = RecoverySetId::from_bytes([7; 16]);
+    for (slice_size, len) in [
+        (1024u64, 0usize),
+        (1024, 1),
+        (1024, 1025),
+        (768_000, 1_536_017),
+    ] {
+        let data: Vec<u8> = (0..len).map(|i| (i ^ (i >> 5)) as u8).collect();
+        let rows: Vec<(u32, [u8; 16], Vec<u8>)> = (0..9u32)
+            .map(|exponent| {
+                let payload = (0..slice_size as usize)
+                    .map(|i| (i as u32 ^ exponent) as u8)
+                    .collect();
+                (exponent * 3, [exponent as u8; 16], payload)
+            })
+            .collect();
+        let packet = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut stream = Blake3IndexStream::new(slice_size).unwrap();
+                for piece in data.chunks(1023) {
+                    stream.update(piece);
+                }
+                let critical: [&[u8]; 1] = [b"critical"];
+                stream
+                    .finish(
+                        set_id,
+                        critical,
+                        rows.iter()
+                            .map(|(e, md5, payload)| (*e, *md5, payload.as_slice())),
+                    )
+                    .unwrap()
+            })
+        };
+        let wide = packet(4);
+        assert_eq!(wide, packet(1), "slice {slice_size}, len {len}");
+        let index = Index::decode(&wide).unwrap();
+        for (exponent, md5, payload) in &rows {
+            let mut expected = blake3::Hasher::new();
+            expected.update(&recovery_prefix(set_id, *exponent));
+            expected.update(payload);
+            assert_eq!(
+                index.rows[exponent],
+                (*md5, *expected.finalize().as_bytes())
+            );
+        }
+    }
+}
