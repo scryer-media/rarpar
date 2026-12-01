@@ -156,9 +156,12 @@ par2-rs = { version = "0.14", default-features = false, features = ["crypto-rust
 ```
 
 Strict single-read verification interleaves the independent file and slice
-MD5 chains using ParPar's paired scalar assembly when verification is confined
-to one worker, on x86-64 and little-endian AArch64. x86 selects BMI1 rounds only after runtime detection; the baseline
-x86 and ARM compressors need no optional instructions.
+MD5 chains using ParPar's paired assembly when verification is confined
+to one worker, on x86-64 and little-endian AArch64. x86 selects the AVX-512VL
+two-chain routine or the scalar BMI1 rounds only after runtime detection; the
+baseline x86 and ARM compressors need no optional instructions. AMD families
+19h and 1Ah (Zen 4 and Zen 5) keep the BMI1 rounds, because their two-cycle
+vector rotate makes the AVX-512VL routine slower there.
 The 16 KiB identity hash snapshots the file chain. Slice zero padding never
 enters the file hash. Unequal block offsets and single-stream hashing keep
 the assembly fallback; once damage is found, remaining slices use the

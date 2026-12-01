@@ -81,8 +81,8 @@
 //! - `crypto-native` *(default)*: AWS-LC single-stream MD5 and ParPar paired
 //!   MD5 assembly on x86-64 and little-endian AArch64, carried into `asm!`;
 //!   see `md5_asm.rs` and `md5_pair_asm.rs` for origin and licences. Paired
-//!   x86 BMI1 rounds require runtime detection; baseline x86 and ARM rounds
-//!   use no optional instructions. No C toolchain or crypto library is
+//!   x86 BMI1 rounds and the AVX-512VL two-chain routine require runtime
+//!   detection; baseline x86 and ARM rounds use no optional instructions. No C toolchain or crypto library is
 //!   needed. Every other target uses RustCrypto `md-5`.
 //! - `crypto-rust`: the portable RustCrypto (`md-5`) MD5 backend on every
 //!   target. Select it with `default-features = false, features =

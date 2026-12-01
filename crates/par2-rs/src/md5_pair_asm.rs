@@ -1,8 +1,9 @@
-//! ParPar's paired scalar MD5 assembly (Public Domain/CC0), ported to `asm!`.
+//! ParPar's paired MD5 assembly (Public Domain/CC0), ported to `asm!`.
 //!
 //! Instruction sources, pinned to the reference used for this port:
 //! <https://github.com/animetosho/par2cmdline-turbo/tree/3e60f6fcfed52bf257e79c46deae616cb6135d59/parpar/hasher>
-//! `md5x2-x86-asm.h` and `md5x2-arm-asm.h`; upstream licensing:
+//! `md5x2-x86-asm.h`, `md5x2-arm-asm.h` and the AVX-512VL routine of
+//! `md5x2-sse-asm.h`; upstream licensing:
 //! <https://github.com/animetosho/ParPar#license>.
 //!
 //! The instruction streams retain the two-chain scheduling and preloads.
@@ -10,7 +11,16 @@
 //! assembler conditionals select the original baseline or BMI1 G/I rounds at
 //! compile time. Only the BMI1 entry point needs an optional CPU feature;
 //! AArch64 uses baseline integer instructions, without CRC, SHA3 or NEON.
-//! SIMD x2 implementations and CPU-name heuristics are not part of dispatch.
+//!
+//! x86-64 hosts with AVX-512F and AVX-512VL run the vector routine instead:
+//! both chains share 128-bit registers (dwords 0 and 2), with `vpternlogd`
+//! round functions and `vprord` rotates. It stays in `xmm0`-`xmm15`, so it
+//! needs no 256- or 512-bit state. MD5 is one serial dependency chain per
+//! stream, so the routine is only as fast as its rotate: AMD families 19h and
+//! 1Ah execute vector rotates with two cycles of latency, and there the BMI1
+//! routine stays selected, as in the reference (see
+//! [`vector_rotate_is_slow`]). The SSE and AVX x2 routines are not part of
+//! dispatch.
 
 use core::arch::asm;
 
@@ -22,7 +32,11 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("bmi1") {
+    if avx512vl_selected() {
+        // SAFETY: CPU detection establishes AVX2, AVX-512F and AVX-512VL;
+        // slices establish the exact readable bounds.
+        unsafe { blocks_avx512vl(left, right, x, y) };
+    } else if std::is_x86_feature_detected!("bmi1") {
         // SAFETY: CPU detection establishes BMI1; slices establish the exact
         // readable bounds. Independent mutable states cannot alias inputs.
         unsafe { blocks_bmi1(left, right, x, y) };
@@ -94,6 +108,128 @@ unsafe fn blocks_x86<const BMI: bool>(
     *right = [a2, b2, c2, d2];
 }
 
+/// Whether the vector routine's instruction sets are all present.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn avx512vl_supported() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx2")
+}
+
+/// Whether dispatch runs the vector routine: its instruction sets are present
+/// and the CPU rotates vectors in one cycle.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn avx512vl_selected() -> bool {
+    static SELECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SELECTED.get_or_init(|| avx512vl_supported() && !vector_rotate_is_slow())
+}
+
+/// AMD families 19h and 1Ah (Zen 4 and Zen 5) give `vprord` two cycles of
+/// latency. Each MD5 step is rotate-bound, so the two-chain vector routine
+/// costs more cycles there than two scalar chains despite retiring fewer
+/// instructions. No CPUID feature bit reports this; the reference makes the
+/// same family test.
+#[cfg(target_arch = "x86_64")]
+fn vector_rotate_is_slow() -> bool {
+    let vendor = core::arch::x86_64::__cpuid(0);
+    // "AuthenticAMD" in EBX, EDX, ECX.
+    if (vendor.ebx, vendor.edx, vendor.ecx) != (0x6874_7541, 0x6974_6e65, 0x444d_4163) {
+        return false;
+    }
+    let signature = core::arch::x86_64::__cpuid(1).eax;
+    let family = ((signature >> 8) & 0xf) + ((signature >> 20) & 0xff);
+    matches!(family, 0x19 | 0x1a)
+}
+
+/// MD5's sine constants in round order.
+#[cfg(target_arch = "x86_64")]
+const K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+/// The constants as the vector routine adds them: two per 128-bit operand,
+/// each repeated for the second chain, in the dword order the routine shifts
+/// its message words out. Within a group of four steps `[p, q, r, s]` gives the
+/// constant indices of dwords 0 and 1 of the first operand, then of the second.
+#[cfg(target_arch = "x86_64")]
+static AVX512VL_CONSTANTS: [u32; 128] = {
+    const ORDER: [[usize; 4]; 4] = [[0, 1, 2, 3], [3, 0, 1, 2], [1, 0, 3, 2], [0, 1, 2, 3]];
+    let mut table = [0u32; 128];
+    let mut group = 0;
+    while group < 16 {
+        let order = ORDER[group / 4];
+        let mut operand = 0;
+        while operand < 2 {
+            let low = K[group * 4 + order[operand * 2]];
+            let high = K[group * 4 + order[operand * 2 + 1]];
+            let at = group * 8 + operand * 4;
+            table[at] = low;
+            table[at + 1] = high;
+            table[at + 2] = low;
+            table[at + 3] = high;
+            operand += 1;
+        }
+        group += 1;
+    }
+    table
+};
+
+/// # Safety
+/// Both slices must contain equally many complete blocks, and the CPU must
+/// support AVX2, AVX-512F and AVX-512VL. Unaligned is valid.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f,avx512vl")]
+#[inline(never)]
+unsafe fn blocks_avx512vl(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
+    use core::arch::x86_64::{_mm_add_epi32, _mm_cvtsi128_si32, _mm_extract_epi32, _mm_set_epi32};
+    #[cfg(test)]
+    if !x.is_empty() {
+        record_execution(3);
+    }
+    // Chain one in dword 0, chain two in dword 2; the odd dwords are scratch.
+    let pair = |one: u32, two: u32| _mm_set_epi32(0, two as i32, 0, one as i32);
+    let mut a = pair(left[0], right[0]);
+    let mut b = pair(left[1], right[1]);
+    let mut c = pair(left[2], right[2]);
+    let mut d = pair(left[3], right[3]);
+    for (x, y) in x.as_chunks::<64>().0.iter().zip(y.as_chunks::<64>().0) {
+        let previous = [a, b, c, d];
+        // SAFETY: only unaligned 128-bit loads at offsets 0, 16, 32 and 48 of
+        // both blocks and unaligned reads inside the 512-byte constant table.
+        // Every vector register the template names is declared, so Rust saves
+        // the callee-saved ones on Windows x64. The template touches no
+        // stack, flags or general register, calls nothing and writes no
+        // memory.
+        unsafe {
+            asm!(
+                include_str!("md5_pair_x86_avx512.inc"),
+                inout("xmm0") a, inout("xmm1") b, inout("xmm2") c, inout("xmm3") d,
+                out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
+                k = in(reg) AVX512VL_CONSTANTS.as_ptr(),
+                options(att_syntax, nostack, readonly, preserves_flags),
+            );
+        }
+        a = _mm_add_epi32(a, previous[0]);
+        b = _mm_add_epi32(b, previous[1]);
+        c = _mm_add_epi32(c, previous[2]);
+        d = _mm_add_epi32(d, previous[3]);
+    }
+    let one = |v| _mm_cvtsi128_si32(v) as u32;
+    let two = |v| _mm_extract_epi32::<2>(v) as u32;
+    *left = [one(a), one(b), one(c), one(d)];
+    *right = [two(a), two(b), two(c), two(d)];
+}
+
 /// # Safety
 /// Both slices must contain equally many complete blocks. Unaligned is valid.
 #[cfg(target_arch = "aarch64")]
@@ -143,7 +279,7 @@ unsafe fn blocks_aarch64(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y:
 
 #[cfg(test)]
 std::thread_local! {
-    static EXECUTIONS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static EXECUTIONS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
 
 #[cfg(test)]
@@ -156,15 +292,29 @@ fn record_execution(backend: usize) {
 }
 
 #[cfg(test)]
-pub(crate) fn executions() -> [usize; 3] {
+pub(crate) fn executions() -> [usize; 4] {
     EXECUTIONS.with(std::cell::Cell::get)
 }
 
-/// Exercise the baseline even when runtime detection selects BMI1.
+/// Exercise every routine the CPU can run, whichever one dispatch selects:
+/// always the baseline, and BMI1 and AVX-512VL where the CPU has them.
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) fn compress_baseline(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
     assert_eq!(x.len(), y.len());
     assert_eq!(x.len() % 64, 0);
+    let (mut bmi_left, mut bmi_right) = (*left, *right);
+    let (mut vl_left, mut vl_right) = (*left, *right);
     // SAFETY: checked whole-block bounds and baseline x86-64 instructions.
     unsafe { blocks_x86::<false>(left, right, x, y) };
+    if std::is_x86_feature_detected!("bmi1") {
+        // SAFETY: checked whole-block bounds; detection establishes BMI1.
+        unsafe { blocks_bmi1(&mut bmi_left, &mut bmi_right, x, y) };
+        assert_eq!((bmi_left, bmi_right), (*left, *right));
+    }
+    if avx512vl_supported() && !x.is_empty() {
+        // SAFETY: checked whole-block bounds; detection establishes AVX2,
+        // AVX-512F and AVX-512VL.
+        unsafe { blocks_avx512vl(&mut vl_left, &mut vl_right, x, y) };
+        assert_eq!((vl_left, vl_right), (*left, *right));
+    }
 }

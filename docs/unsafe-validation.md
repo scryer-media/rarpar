@@ -85,9 +85,9 @@ checked against the matrix, and negative checker self-tests run in both jobs.
 
 | Evidence | Durable gate |
 | --- | --- |
-| Native default on both architectures | Native streaming test asserts the selected backend is assembly and a nonempty assembly execution counter increased; logs identify AArch64 baseline, x86 baseline or BMI1 |
+| Native default on both architectures | Native streaming test asserts the selected backend is assembly and a nonempty assembly execution counter increased; logs identify AArch64 baseline, x86 baseline, BMI1 or AVX-512VL |
 | Arbitrary-state differential | 20,480 state/length/alignment cases (16,384 nonempty assembly calls) compare against independent scalar MD5 and the Rust paired oracle, including all 64-by-64 input alignments |
-| x86 baseline and BMI1 | Baseline is called directly even on BMI1 hosts. BMI1 must execute when runtime detection advertises it; it must remain unused otherwise. Both paths have counter assertions |
+| x86 baseline, BMI1 and AVX-512VL | Baseline is called directly on every host, and BMI1 and AVX-512VL directly wherever runtime detection advertises them, so all three run whichever routine dispatch selects (AMD families 19h and 1Ah keep BMI1 selected). BMI1 and AVX-512VL must each execute when detected and remain unused otherwise. All three paths have counter assertions |
 | Bounds | Guard pages precede/follow readable pages; 384 paired cases vary boundaries, alignments and block lengths. Another 192 exact-sized heap cases give Memcheck byte-exact upper redzones for unaligned streams. Both compare scalar results and assert baseline/runtime execution |
 | Actual Memcheck | `PAR2_CI_MD5_RUN=memcheck` makes the native streaming test require the Memcheck preload in its own Linux mappings. The preceding native pass requires its absence. These are test-only controls, with no production behavior switch |
 | Both features | Existing crypto-backend job requires the native and independent Rust differential tests, then runs them. The streaming assertion continues to require native selection |
@@ -111,7 +111,8 @@ Darwin and Windows retain their native platform unit tests. Unix guard pages
 also run on Darwin; this focused inventory/IR audit and native instrumentation
 are enforced on Linux. Windows guard pages and Windows native memory
 instrumentation are unsupported here. A BMI1-less runner proves baseline
-and records that BMI1 was unavailable; no additional hardware is provisioned.
+and records that BMI1 was unavailable, and a runner without AVX-512VL records
+that the vector routine did not run; no additional hardware is provisioned.
 
 ## Scoped out, and why
 

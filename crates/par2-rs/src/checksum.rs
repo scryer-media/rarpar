@@ -644,7 +644,9 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         let backend = 0;
         #[cfg(target_arch = "x86_64")]
-        let backend = if std::is_x86_feature_detected!("bmi1") {
+        let backend = if crate::md5_pair_asm::avx512vl_selected() {
+            3
+        } else if std::is_x86_feature_detected!("bmi1") {
             2
         } else {
             1
@@ -671,10 +673,10 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         let selected = "aarch64-baseline";
         #[cfg(target_arch = "x86_64")]
-        let selected = if backend == 2 {
-            "x86-bmi1"
-        } else {
-            "x86-baseline"
+        let selected = match backend {
+            3 => "x86-avx512vl",
+            2 => "x86-bmi1",
+            _ => "x86-baseline",
         };
         eprintln!(
             "MD5 assembly execution: arch={}, selected={selected}, counts={after:?}, memcheck={memcheck}",
@@ -759,7 +761,7 @@ mod tests {
     }
 
     #[cfg(par2_md5_asm)]
-    fn assert_assembly_executions(before: [usize; 3], baseline: bool) {
+    fn assert_assembly_executions(before: [usize; 4], baseline: bool) {
         let after = crate::md5_pair_asm::executions();
         #[cfg(target_arch = "aarch64")]
         assert!(after[0] > before[0], "AArch64 assembly must execute");
@@ -777,6 +779,17 @@ mod tests {
                 assert_eq!(
                     after[2], before[2],
                     "BMI1 must not execute without detection"
+                );
+            }
+            if crate::md5_pair_asm::avx512vl_supported() {
+                assert!(
+                    after[3] > before[3],
+                    "advertised AVX-512VL assembly must execute"
+                );
+            } else {
+                assert_eq!(
+                    after[3], before[3],
+                    "AVX-512VL must not execute without detection"
                 );
             }
         }
