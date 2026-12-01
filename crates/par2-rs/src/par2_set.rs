@@ -204,6 +204,9 @@ pub struct Par2FileSetScanner {
     /// Distinct `(set, type)` pairs of unknown packets met, capped, each with
     /// whether any copy passed its MD5 check.
     unknown_types: Vec<(RecoverySetId, [u8; 16], bool)>,
+    /// The recovery lookahead window's buffer, kept across volumes so a
+    /// set scan allocates it once instead of once per volume.
+    recovery_window: Vec<u8>,
 }
 
 /// Distinct unknown packet types a scan remembers; further ones are ignored.
@@ -250,6 +253,7 @@ impl Par2FileSetScanner {
             builder: Par2FileSetBuilder::new(),
             failed: false,
             unknown_types: Vec::new(),
+            recovery_window: Vec::new(),
         }
     }
 
@@ -282,6 +286,7 @@ impl Par2FileSetScanner {
             &self.budget,
             &mut sink,
             self.authenticate_recovery,
+            &mut self.recovery_window,
         )?;
         self.failed = false;
         Ok(())

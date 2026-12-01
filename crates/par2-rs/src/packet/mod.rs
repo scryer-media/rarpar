@@ -638,9 +638,10 @@ fn authenticated_recovery(
 /// Hash neighboring recovery packets together. Only the ordinary scanner
 /// accepts boundaries, charges the budget and delivers packets to the sink.
 /// A miss (including a bad hash) follows its usual streaming/resync path.
-#[derive(Default)]
-struct RecoveryHashWindow {
-    bytes: Vec<u8>,
+struct RecoveryHashWindow<'a> {
+    /// Borrowed from the caller so one allocation serves every volume of a
+    /// set scan rather than faulting in a fresh 8 MiB per volume.
+    bytes: &'a mut Vec<u8>,
     verified: std::collections::VecDeque<(u64, [u8; HEADER_SIZE], u32)>,
     next_window: u64,
     /// File offset of `bytes[0]`, and the end of the run of whole packets
@@ -649,8 +650,19 @@ struct RecoveryHashWindow {
     parsed_end: u64,
 }
 
-impl RecoveryHashWindow {
+impl<'a> RecoveryHashWindow<'a> {
     const WINDOW: usize = 8 * 1024 * 1024;
+
+    fn new(bytes: &'a mut Vec<u8>) -> Self {
+        bytes.clear();
+        Self {
+            bytes,
+            verified: std::collections::VecDeque::new(),
+            next_window: 0,
+            start: 0,
+            parsed_end: 0,
+        }
+    }
 
     /// The window for a recovery packet of `length` at `offset`, when one
     /// is opened there: whole packets of that length, up to 8 MiB.
@@ -910,7 +922,13 @@ fn collect_packets_from_path(
     authenticate_recovery: bool,
 ) -> Result<Vec<ScannedPacket>> {
     let mut sink = CollectingSink::new(budget);
-    scan_path_packets(path, budget, &mut sink, authenticate_recovery)?;
+    scan_path_packets(
+        path,
+        budget,
+        &mut sink,
+        authenticate_recovery,
+        &mut Vec::new(),
+    )?;
     Ok(sink.packets)
 }
 
@@ -928,7 +946,7 @@ pub fn scan_packets_from_path_bounded(
     budget: &PacketScanBudget,
     sink: &mut dyn PacketSink,
 ) -> Result<()> {
-    scan_path_packets(path, budget, sink, true)
+    scan_path_packets(path, budget, sink, true, &mut Vec::new())
 }
 
 pub(crate) fn scan_path_packets(
@@ -936,6 +954,7 @@ pub(crate) fn scan_path_packets(
     budget: &PacketScanBudget,
     sink: &mut dyn PacketSink,
     authenticate_recovery: bool,
+    window: &mut Vec<u8>,
 ) -> Result<()> {
     // Fingerprinted before the open (see `settled_scan_fingerprint`), so the
     // fingerprint can only describe the bytes this scan reads or a state from
@@ -960,7 +979,7 @@ pub(crate) fn scan_path_packets(
     if let Some(fingerprint) = authenticated_at {
         budget.note_scan_fingerprint(&shared_path, fingerprint);
     }
-    let mut recovery_hashes = RecoveryHashWindow::default();
+    let mut recovery_hashes = RecoveryHashWindow::new(window);
     let mut interned_path_charged = false;
     let mut offset = 0u64;
     let mut rejected = budget::RejectedHashMeter::new(file_len);

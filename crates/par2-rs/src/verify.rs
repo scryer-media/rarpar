@@ -976,6 +976,89 @@ impl<'a> StitchedVerdictStream<'a> {
 /// buffer is the same size the two-pass path's second pass stages, and the
 /// single-read pass never runs that second pass, so peak memory for a damaged
 /// file does not grow.
+/// Read buffers of the strict single-read pass, kept while a parallel
+/// verification run is in flight so each file reuses one instead of faulting
+/// in a fresh multi-MiB allocation; the allocator returns a released buffer
+/// of that size to the kernel, and the next file pays a page fault per 4 KiB
+/// again. The pool holds at most one buffer per file being read at once and
+/// is emptied when the last run in flight ends.
+struct ReadBufferPool {
+    runs: usize,
+    free: Vec<Vec<u8>>,
+}
+
+static READ_BUFFERS: std::sync::Mutex<ReadBufferPool> = std::sync::Mutex::new(ReadBufferPool {
+    runs: 0,
+    free: Vec::new(),
+});
+
+fn read_buffers() -> std::sync::MutexGuard<'static, ReadBufferPool> {
+    READ_BUFFERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps released read buffers pooled for as long as it lives.
+struct ReadBufferRun;
+
+impl ReadBufferRun {
+    fn begin() -> Self {
+        read_buffers().runs += 1;
+        Self
+    }
+}
+
+impl Drop for ReadBufferRun {
+    fn drop(&mut self) {
+        let free = {
+            let mut pool = read_buffers();
+            pool.runs -= 1;
+            if pool.runs == 0 {
+                std::mem::take(&mut pool.free)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(free);
+    }
+}
+
+/// A read buffer of exactly the requested length, taken from the pool when
+/// a run is in flight and returned to it on drop. Its contents are
+/// unspecified: callers read into it before looking at it.
+struct PooledReadBuffer(Vec<u8>);
+
+impl PooledReadBuffer {
+    fn take(len: usize) -> Self {
+        let pooled = read_buffers().free.pop();
+        let mut buf = pooled.unwrap_or_default();
+        buf.resize(len, 0);
+        Self(buf)
+    }
+}
+
+impl std::ops::Deref for PooledReadBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PooledReadBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledReadBuffer {
+    fn drop(&mut self) {
+        let mut pool = read_buffers();
+        if pool.runs > 0 {
+            pool.free.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 fn single_read_chunk_bytes(slice_size: u64) -> usize {
     match usize::try_from(slice_size) {
         Ok(slice) if slice > 0 && slice <= VERIFY_SIMD_BATCH_MEMORY_BYTES => {
@@ -1067,7 +1150,7 @@ fn stream_strict_single_read(
     );
     let mut stitched =
         use_stitched.then(|| StitchedVerdictStream::new(checksums, slice_size, actual_len));
-    let mut buf = vec![0u8; chunk_bytes];
+    let mut buf = PooledReadBuffer::take(chunk_bytes);
     let mut total_read = 0u64;
     let Ok(mut reader) = access.open_sequential_reader(file_id) else {
         return failed;
@@ -1696,6 +1779,7 @@ pub fn verify_selected_file_ids_parallel_with_options(
 ) -> VerificationResult {
     use rayon::prelude::*;
     let fast_verify = options.fast_verify;
+    let _read_buffers = ReadBufferRun::begin();
     // When one file accounts for most of the data, verify it across spans
     // outside the file-parallel loop. This also covers a large survivor
     // alongside a smaller missing volume without nesting Rayon iterators.
