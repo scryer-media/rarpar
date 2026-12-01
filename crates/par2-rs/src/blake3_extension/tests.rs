@@ -1435,7 +1435,10 @@ fn repair_checks_rebuilt_slices_against_their_blake3_digests() {
                 let (rows, _) = verifier.select_repair_rows(&mut set, &mut verdict).unwrap();
                 let mut disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
                 let plan = plan_repair(&set, &verdict).unwrap();
-                let repair_options = RepairOptions::default();
+                let repair_options = RepairOptions {
+                    rebuilt_check: crate::RebuiltCheckMode::Standard,
+                    ..RepairOptions::default()
+                };
                 if corrupt_digest {
                     let targets = build_write_targets(&plan, &set).unwrap();
                     let mut expected = rebuilt_slice_expectations(verifier.index(), &set, &targets);
@@ -1519,7 +1522,7 @@ fn repair_checks_rebuilt_slices_against_their_blake3_digests() {
                     continue;
                 }
                 let indexed = RepairOptions {
-                    blake3_index: Some(verifier.index().clone()),
+                    rebuilt_check: crate::RebuiltCheckMode::Blake3(verifier.index().clone()),
                     ..RepairOptions::default()
                 };
                 crate::execute_repair_with_options(

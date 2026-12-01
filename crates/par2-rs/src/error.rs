@@ -144,9 +144,9 @@ pub enum RebuiltSliceCheck {
     /// The slice's MD5 from the set's IFSC packet.
     Md5,
     /// The slice's digest from the BLAKE3 index named by
-    /// [`RepairOptions::blake3_index`](crate::RepairOptions::blake3_index).
+    /// [`RebuiltCheckMode::Blake3`](crate::RebuiltCheckMode::Blake3).
     /// The standard checksums were not computed, so the index may be what is
-    /// wrong: the same plan can run again without the index.
+    /// wrong: the same plan can run again with [`RebuiltCheckMode::Standard`](crate::RebuiltCheckMode::Standard).
     Blake3,
     /// The slice's bytes were not written in order.
     WriteOrder,

@@ -339,7 +339,7 @@ impl RebuiltSliceChecker {
     }
 
     /// Slots checked by BLAKE3 and by IFSC.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "blake3"))]
     pub(crate) fn slots_by_check(&self) -> (usize, usize) {
         let ifsc = self
             .slots
@@ -732,6 +732,101 @@ mod tests {
         }
     }
 
+    fn standard_options() -> RepairOptions {
+        RepairOptions {
+            rebuilt_check: crate::RebuiltCheckMode::Standard,
+            ..RepairOptions::default()
+        }
+    }
+
+    /// The set with every recovery payload's byte 1000 flipped in memory,
+    /// served through [`FlippedRecovery`], and the plan for the damage.
+    fn flipped_recovery_set(
+        directory: &Path,
+    ) -> (
+        Par2FileSet,
+        crate::repair::RepairPlan,
+        HashMap<u32, Bytes>,
+        Vec<(PathBuf, Vec<u8>)>,
+    ) {
+        let (paths, sources) = make_set(directory);
+        damage(&sources);
+        let mut set = Par2FileSet::from_paths(&paths).unwrap();
+        let verification = verify_all(&set, &DiskFileAccess::new(directory.into(), &set));
+        let plan = plan_repair(&set, &verification).unwrap();
+        let mut payloads = HashMap::new();
+        for (&exponent, slice) in &mut set.recovery_slices {
+            let mut bytes = slice.data.to_vec().unwrap();
+            bytes[1000] ^= 0x10;
+            slice.data = crate::packet::RecoverySliceData::provided(bytes.len());
+            payloads.insert(exponent, Bytes::from(bytes));
+        }
+        (set, plan, payloads, sources)
+    }
+
+    /// With the default `RebuiltCheckMode::Off` nothing is checked: wrong
+    /// recovery data rebuilds wrong slices, and the repair writes them and
+    /// returns without error, on either repair arm.
+    #[test]
+    fn the_default_options_check_nothing() {
+        assert!(matches!(
+            RepairOptions::default().rebuilt_check,
+            crate::RebuiltCheckMode::Off
+        ));
+        for arm in [TransformArm::Off, TransformArm::On] {
+            let directory = tempfile::tempdir().unwrap();
+            let (set, plan, payloads, sources) = flipped_recovery_set(directory.path());
+            let mut access = FlippedRecovery {
+                disk: DiskFileAccess::new(directory.path().into(), &set),
+                payloads: &payloads,
+            };
+            set_transform_arm_override(Some(arm));
+            let result =
+                execute_repair_with_options(&plan, &set, &mut access, &RepairOptions::default());
+            set_transform_arm_override(None);
+            result.unwrap_or_else(|error| panic!("{arm:?}: {error}"));
+            drop(access);
+            // The deleted source was rebuilt in full, from the wrong rows.
+            let rebuilt = fs::read(&sources[1].0).unwrap();
+            assert_eq!(rebuilt.len(), sources[1].1.len(), "{arm:?}");
+            assert_ne!(rebuilt, sources[1].1, "{arm:?}");
+        }
+    }
+
+    /// `Par2Repairer` selects the standard check itself, so wrong recovery
+    /// data fails its repair with the typed error and installs nothing.
+    #[test]
+    fn the_repairer_checks_rebuilt_slices() {
+        let directory = tempfile::tempdir().unwrap();
+        let (paths, sources) = make_set(directory.path());
+        damage(&sources);
+        let mut set = Par2FileSet::from_paths(&paths).unwrap();
+        for slice in set.recovery_slices.values_mut() {
+            let mut bytes = slice.data.to_vec().unwrap();
+            bytes[1000] ^= 0x10;
+            slice.data = bytes.into();
+        }
+        let damaged = fs::read(&sources[0].0).unwrap();
+        let mut options =
+            crate::Par2RepairerOptions::new(directory.path().to_path_buf(), Vec::new());
+        options.file_set = Some(set);
+        let error = crate::Par2Repairer::new(options)
+            .verify_or_repair()
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Par2Error::RebuiltSliceCheckFailed {
+                    check: RebuiltSliceCheck::Crc32 | RebuiltSliceCheck::Md5,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert_eq!(fs::read(&sources[0].0).unwrap(), damaged);
+        assert!(!sources[1].0.exists());
+    }
+
     /// Wrong recovery data rebuilds wrong slices: the check catches the
     /// first one and the repair fails with the same error a failed
     /// post-repair verification gives, on either repair arm.
@@ -759,8 +854,7 @@ mod tests {
                 payloads: &payloads,
             };
             set_transform_arm_override(Some(arm));
-            let result =
-                execute_repair_with_options(&plan, &set, &mut access, &RepairOptions::default());
+            let result = execute_repair_with_options(&plan, &set, &mut access, &standard_options());
             set_transform_arm_override(None);
             match result {
                 Err(Par2Error::RebuiltSliceCheckFailed { check, .. }) => assert!(

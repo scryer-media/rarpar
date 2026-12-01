@@ -416,17 +416,10 @@ pub struct RepairOptions {
     ///
     /// If `None`, the crate default bounded repair budget is used.
     pub memory_limit: Option<usize>,
-    /// The set's BLAKE3 index, if the caller has one.
-    ///
-    /// With an index, [`execute_repair_with_options`] checks each rebuilt
-    /// slice the index covers against its BLAKE3 slice digest in place of its
-    /// CRC32 and MD5, and computes neither. A slice that fails returns
-    /// [`Par2Error::RebuiltSliceCheckFailed`] with
-    /// [`RebuiltSliceCheck::Blake3`](crate::RebuiltSliceCheck::Blake3); the
-    /// same plan can then run again with this field `None`. Get the index
-    /// from [`Blake3Verifier::index`](crate::Blake3Verifier::index).
-    #[cfg(feature = "blake3")]
-    pub blake3_index: Option<std::sync::Arc<crate::Blake3Index>>,
+    /// Whether, and against what, [`execute_repair_with_options`] checks each
+    /// slice it rebuilds as it writes it. The default,
+    /// [`RebuiltCheckMode::Off`], checks nothing and costs nothing.
+    pub rebuilt_check: RebuiltCheckMode,
 }
 
 impl Default for RepairOptions {
@@ -435,10 +428,42 @@ impl Default for RepairOptions {
             cancel: None,
             progress: None,
             memory_limit: Some(DEFAULT_REPAIR_MEMORY_LIMIT),
-            #[cfg(feature = "blake3")]
-            blake3_index: None,
+            rebuilt_check: RebuiltCheckMode::Off,
         }
     }
+}
+
+/// The in-memory check [`execute_repair_with_options`] makes on each slice it
+/// rebuilds, as the bytes are handed to [`FileAccess::write_file_range`].
+///
+/// A slice that fails stops the repair with
+/// [`Par2Error::RebuiltSliceCheckFailed`], naming the file, the slice and the
+/// [`RebuiltSliceCheck`](crate::RebuiltSliceCheck) that failed. The check
+/// covers the bytes the repair wrote, not what the storage kept: it does not
+/// read the file back. Durability and any read-back are the caller's concern.
+#[derive(Clone, Default)]
+pub enum RebuiltCheckMode {
+    /// No check: the repair writes the rebuilt slices and returns, with no
+    /// hashing, buffering or allocation for a check. For callers that verify
+    /// the output themselves.
+    #[default]
+    Off,
+    /// Each rebuilt slice's CRC32 and MD5, zero-padded to the slice size,
+    /// must match the set's IFSC entry.
+    Standard,
+    /// Each rebuilt slice the index covers must match its BLAKE3 slice
+    /// digest, in place of its CRC32 and MD5, neither of which is computed;
+    /// a slice the index does not cover gets the standard check. Get the
+    /// index from [`Blake3Verifier::index`](crate::Blake3Verifier::index).
+    ///
+    /// The repair writes only into the plan's missing slices and reads only
+    /// the slices the plan treats as present, so after a
+    /// [`RebuiltSliceCheck::Blake3`](crate::RebuiltSliceCheck::Blake3) failure
+    /// the caller can run the same plan again with
+    /// [`RebuiltCheckMode::Standard`]; if that passes, the index was wrong for
+    /// that slice, not the rebuilt data.
+    #[cfg(feature = "blake3")]
+    Blake3(std::sync::Arc<crate::Blake3Index>),
 }
 
 #[derive(Clone, Copy)]
@@ -6152,50 +6177,87 @@ pub fn execute_repair_with_solver<S: RepairSolver + ?Sized>(
 
 /// Execute a repair plan with cancellation, progress, and memory budget support.
 ///
-/// Every slice the repair rebuilds is checked in memory as it is written.
-/// Without [`RepairOptions::blake3_index`], its CRC32 and MD5, zero-padded to
-/// the slice size, must match the set's IFSC entry. With an index, a slice
-/// the index covers is checked against its BLAKE3 slice digest instead, and
-/// no CRC32 or MD5 is computed for it.
+/// [`RepairOptions::rebuilt_check`] selects the in-memory check made on each
+/// rebuilt slice as it is written. With the default,
+/// [`RebuiltCheckMode::Off`], nothing is checked: the caller verifies the
+/// output. With [`RebuiltCheckMode::Standard`] each slice's CRC32 and MD5
+/// must match the set's IFSC entry; with [`RebuiltCheckMode::Blake3`] each
+/// slice the index covers must match its BLAKE3 digest instead.
 ///
 /// A slice that fails stops the repair with
 /// [`Par2Error::RebuiltSliceCheckFailed`] naming the file, the slice and the
 /// check. Bytes already written stay where they are, so the caller discards
-/// the output as it does for any failed repair. The repair writes only into
-/// the plan's missing slices and reads only the slices the plan treats as
-/// present, so after a
-/// [`RebuiltSliceCheck::Blake3`](crate::RebuiltSliceCheck::Blake3) failure
-/// the caller can run the same plan again without the index; if that passes,
-/// the index was wrong for that slice, not the rebuilt data.
-///
-/// The check covers the bytes handed to [`FileAccess::write_file_range`]; it
-/// does not read the file back, so a write the storage stack loses or changes
-/// is not seen. Durability and any read-back are the caller's concern.
+/// the output as it does for any failed repair. The check covers the bytes
+/// handed to [`FileAccess::write_file_range`]; it does not read the file
+/// back, so a write the storage stack loses or changes is not seen.
+/// Durability and any read-back are the caller's concern.
 pub fn execute_repair_with_options(
     plan: &RepairPlan,
     par2_set: &Par2FileSet,
     file_access: &mut dyn FileAccess,
     options: &RepairOptions,
 ) -> Result<()> {
-    #[cfg(feature = "blake3")]
-    let expected = match options.blake3_index.as_deref() {
-        Some(index) => Some(crate::blake3_extension::rebuilt_slice_expectations(
-            index,
-            par2_set,
-            &build_write_targets(plan, par2_set)?,
-        )),
-        None => None,
+    let expected = match &options.rebuilt_check {
+        RebuiltCheckMode::Off => {
+            return execute_repair_unchecked(plan, par2_set, file_access, options);
+        }
+        RebuiltCheckMode::Standard => None,
+        #[cfg(feature = "blake3")]
+        RebuiltCheckMode::Blake3(index) => {
+            Some(crate::blake3_extension::rebuilt_slice_expectations(
+                index,
+                par2_set,
+                &build_write_targets(plan, par2_set)?,
+            ))
+        }
     };
-    #[cfg(not(feature = "blake3"))]
-    let expected = None;
     execute_repair_checked(plan, par2_set, file_access, options, expected.as_ref())?
         .map(drop)
         .map_err(crate::rebuilt_check::RebuiltSliceMismatch::into_error)
 }
 
-/// Run the repair with every rebuilt slice checked as it is written. The
-/// inner result is the slices checked, or the first slice that failed; the
-/// outer error is any other failure of the repair.
+/// The repair with no check of the rebuilt slices: no checker, no wrapper
+/// around `file_access`, no hashing.
+fn execute_repair_unchecked(
+    plan: &RepairPlan,
+    par2_set: &Par2FileSet,
+    file_access: &mut dyn FileAccess,
+    options: &RepairOptions,
+) -> Result<()> {
+    if plan.missing_slices.is_empty() {
+        return Ok(());
+    }
+
+    // Repair re-reads payload it already verified; evicting between those
+    // passes forces physical re-reads (dominant on network block storage).
+    let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
+
+    assert!(
+        plan.slice_size.is_multiple_of(2),
+        "PAR2 slice_size must be a multiple of 2"
+    );
+
+    let budget = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+
+    // See `execute_repair_checked` for the transform arm's outcomes.
+    match crate::repair_transform::try_execute(plan, par2_set, file_access, options, budget)? {
+        crate::repair_transform::TransformOutcome::Executed => return Ok(()),
+        crate::repair_transform::TransformOutcome::Declined(reason) => {
+            debug!(reason, "repair transform arm declined");
+        }
+        crate::repair_transform::TransformOutcome::Diverged => {
+            warn!("repair transform arm diverged; rerunning the repair on the dense path");
+        }
+    }
+
+    execute_repair_streaming(plan, par2_set, file_access, options, budget)
+}
+
+/// Run the repair with every rebuilt slice checked as it is written: against
+/// `blake3` where it covers the slice, otherwise CRC32 and MD5, regardless
+/// of `options.rebuilt_check`. The inner result is the slices
+/// checked, or the first slice that failed; the outer error is any other
+/// failure of the repair.
 pub(crate) fn execute_repair_checked(
     plan: &RepairPlan,
     par2_set: &Par2FileSet,

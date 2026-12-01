@@ -219,9 +219,10 @@ pub use rename::{
     identify_par2_files_for_set, scan_for_renames,
 };
 pub use repair::{
-    NativeRepairSolver, RepairOptions, RepairPlan, RepairProblem, RepairSolver, SolverError,
-    execute_repair, execute_repair_with_options, execute_repair_with_solver, plan_repair,
-    plan_repair_with_memory_limit, prepare_recovery_buffers, reconstruct_and_write, xor_out_slice,
+    NativeRepairSolver, RebuiltCheckMode, RepairOptions, RepairPlan, RepairProblem, RepairSolver,
+    SolverError, execute_repair, execute_repair_with_options, execute_repair_with_solver,
+    plan_repair, plan_repair_with_memory_limit, prepare_recovery_buffers, reconstruct_and_write,
+    xor_out_slice,
 };
 pub use repair_session::{
     DEFAULT_RETAINED_STATE_LIMIT, Par2RepairSession, Par2RepairSessionDiagnostics,

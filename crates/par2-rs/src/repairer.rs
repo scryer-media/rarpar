@@ -4841,7 +4841,9 @@ impl RepairState {
                     cancel: options.cancel.clone(),
                     progress: options.progress.clone(),
                     memory_limit: options.memory_limit,
-                    ..RepairOptions::default()
+                    // The repairer reads back only the slices the repair did not
+                    // rebuild, so the rebuilt ones are always checked.
+                    rebuilt_check: crate::repair::RebuiltCheckMode::Standard,
                 };
                 rebuilt =
                     execute_repair_checked(&plan, &self.set, &mut access, &repair_options, None)?;

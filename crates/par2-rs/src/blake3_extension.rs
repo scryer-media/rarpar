@@ -397,7 +397,7 @@ impl Blake3Verifier {
     /// no files ([`Blake3Index::file_check`], [`Blake3Index::recovery_check`]).
     ///
     /// Clone the [`Arc`](std::sync::Arc) into
-    /// [`RepairOptions::blake3_index`](crate::RepairOptions::blake3_index) to
+    /// [`RebuiltCheckMode::Blake3`](crate::RebuiltCheckMode::Blake3) to
     /// check rebuilt slices against it.
     pub fn index(&self) -> &std::sync::Arc<Blake3Index> {
         &self.core

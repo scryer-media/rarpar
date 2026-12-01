@@ -990,9 +990,12 @@ fn run_flow(
     // the index: the first attempt wrote only into missing slices.
     let mut index_disagreed = false;
     if let Some(repair_plan) = &repair_plan {
-        let standard_options = par2_rs::RepairOptions::default();
+        let standard_options = par2_rs::RepairOptions {
+            rebuilt_check: par2_rs::RebuiltCheckMode::Standard,
+            ..par2_rs::RepairOptions::default()
+        };
         let indexed_options = accelerated.as_ref().map(|verifier| par2_rs::RepairOptions {
-            blake3_index: Some(verifier.index().clone()),
+            rebuilt_check: par2_rs::RebuiltCheckMode::Blake3(verifier.index().clone()),
             ..par2_rs::RepairOptions::default()
         });
         let mut repair_access: Box<dyn par2_rs::FileAccess> =
