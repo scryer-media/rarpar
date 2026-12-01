@@ -1362,7 +1362,7 @@ pub fn verify_slices(
     for (i, result) in results.iter_mut().enumerate() {
         let offset = i as u64 * slice_size;
         let expected_data_len = desc.length.saturating_sub(offset).min(slice_size);
-        let (actual, _) = checksum_file_slice_padded(
+        let (actual, read_len) = checksum_file_slice_padded(
             file_id,
             offset,
             expected_data_len,
@@ -1371,7 +1371,12 @@ pub fn verify_slices(
             &mut buf,
         )
         .ok()?;
-        *result = actual.crc32 == checksums[i].crc32 && actual.md5 == checksums[i].md5;
+        // A slice the file ends before is damaged even when the bytes it lost
+        // were zeros: the padded checksum would match, but the bytes are not
+        // on disk for repair to read.
+        *result = read_len == expected_data_len
+            && actual.crc32 == checksums[i].crc32
+            && actual.md5 == checksums[i].md5;
     }
 
     Some(results)
@@ -1424,6 +1429,8 @@ fn verify_slices_batched_md5(
     while index < checksums.len() {
         let lanes = max_lanes.min(checksums.len() - index);
         let mut read_lens = Vec::with_capacity(lanes);
+        // See `verify_slices`: a slice the file ends before is damaged.
+        let mut read_complete = Vec::with_capacity(lanes);
         let mut crc32s = Vec::with_capacity(lanes);
 
         for (lane, buffer) in buffers.iter_mut().take(lanes).enumerate() {
@@ -1432,6 +1439,7 @@ fn verify_slices_batched_md5(
             let expected_data_len = file_len.saturating_sub(offset).min(slice_size);
             let read_len =
                 read_file_slice_into(file_id, offset, expected_data_len, access, buffer)?;
+            read_complete.push(read_len as u64 == expected_data_len);
             read_lens.push(read_len);
             crc32s.push(checksum::crc32_padded(&buffer[..read_len], slice_size));
         }
@@ -1446,7 +1454,9 @@ fn verify_slices_batched_md5(
 
         for lane in 0..lanes {
             let expected = checksums[index + lane];
-            results[index + lane] = crc32s[lane] == expected.crc32 && md5s[lane] == expected.md5;
+            results[index + lane] = read_complete[lane]
+                && crc32s[lane] == expected.crc32
+                && md5s[lane] == expected.md5;
         }
 
         index += lanes;
@@ -1469,6 +1479,8 @@ fn verify_slices_batched_md5_from_reader(
     while index < checksums.len() {
         let lanes = max_lanes.min(checksums.len() - index);
         let mut read_lens = Vec::with_capacity(lanes);
+        // See `verify_slices`: a slice the file ends before is damaged.
+        let mut read_complete = Vec::with_capacity(lanes);
         let mut crc32s = Vec::with_capacity(lanes);
 
         for (lane, buffer) in buffers.iter_mut().take(lanes).enumerate() {
@@ -1476,6 +1488,7 @@ fn verify_slices_batched_md5_from_reader(
             let offset = slice_index as u64 * slice_size;
             let expected_data_len = file_len.saturating_sub(offset).min(slice_size) as usize;
             let read_len = read_from_sequential_reader(reader, buffer, expected_data_len)?;
+            read_complete.push(read_len == expected_data_len);
             read_lens.push(read_len);
             crc32s.push(checksum::crc32_padded(&buffer[..read_len], slice_size));
         }
@@ -1490,7 +1503,9 @@ fn verify_slices_batched_md5_from_reader(
 
         for lane in 0..lanes {
             let expected = checksums[index + lane];
-            results[index + lane] = crc32s[lane] == expected.crc32 && md5s[lane] == expected.md5;
+            results[index + lane] = read_complete[lane]
+                && crc32s[lane] == expected.crc32
+                && md5s[lane] == expected.md5;
         }
 
         index += lanes;
@@ -3709,6 +3724,28 @@ mod tests {
         assert_eq!(slices.len(), 2);
         assert!(slices[0]);
         assert!(slices[1]); // Last partial slice should still verify with padding
+    }
+
+    /// A file cut short loses slices whose bytes were zeros. Zero padding
+    /// would reproduce their checksums from nothing, but repair reads a valid
+    /// slice from disk, so they must be reported damaged.
+    #[test]
+    fn truncated_file_does_not_keep_zero_slices_past_its_end() {
+        let mut file_data = vec![0xABu8; 16];
+        file_data.resize(33, 0);
+        let (set, _, file_id) = setup_test_set(&file_data, 8);
+        for kept in [12usize, 16, 24, 30, 32] {
+            let mut access = MemoryFileAccess::new();
+            access.add_file(file_id, file_data[..kept].to_vec());
+            let expected: Vec<bool> = (0..5).map(|slice| (slice + 1) * 8 <= kept).collect();
+            assert_eq!(
+                verify_slices(&set, &file_id, &access).unwrap(),
+                expected,
+                "kept {kept}"
+            );
+            let result = verify_all(&set, &access);
+            assert_eq!(result.files[0].valid_slices, expected, "kept {kept}");
+        }
     }
 
     #[test]
