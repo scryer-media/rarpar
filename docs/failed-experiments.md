@@ -20,6 +20,24 @@ Each entry says what was tried, where it was measured, the numbers, and what wou
 - **Outcome:** the routine ships and is selected on Intel cores with AVX-512VL, where it wins. AMD families 19h and 1Ah keep the scalar pair.
 - **Try again if:** a later AMD family has a one-cycle vector rotate. A design with more than two chains per vector is a different experiment and is not ruled out by this one.
 
+### Shorter scalar MD5 streams on AMD Zen 4
+
+- **Tried:** four rewrites of the scalar MD5 routines, to get under the current single-stream and BMI1 paired streams: a BMI1 single stream with the message word and round constant added in one `lea`; a paired stream that computes that sum once and feeds both chains; the same pair reading two separate inputs; and four chains in one routine with the message ring held in memory because the registers run out.
+- **Measured:** AMD EPYC 9R14 (Zen 4), 4 GiB per chain, one core. Cycles are per byte of one chain's input, for all the routine's chains together.
+
+| Routine | Chains | Cycles/byte | Against current |
+|---|---|---|---|
+| Single stream (current) | 1 | 4.52 | |
+| Single stream, BMI1, combined add | 1 | 4.52 | 0%, 15% fewer instructions |
+| Pair with BMI1 (current) | 2 | 4.62 | |
+| Pair, shared combined add | 2 | 4.72 | 2% slower |
+| Pair, combined add, two inputs | 2 | 4.90 | 6% slower |
+| Four chains, message ring in memory | 4 | 9.37 | 1% slower than two pairs (9.25) |
+
+- **Why they lost:** the current streams already sit at the latency floor of the MD5 step on this core, about 4.5 cycles. Removing instructions that are not on the dependency chain changes the instruction count and nothing else.
+- **What did win, and is not in the tree:** three independent chains in one routine cost 5.92 cycles per byte for all three, 35% less than a pair and a single run one after the other (9.14). Create has no caller that can feed three chains from one thread, so the routine was not kept.
+- **Try again if:** create or verify hashes several files on one thread (three-chain routine); or the target has more general registers, as with APX (four-chain routine). Not measured on Zen 5 or Intel.
+
 ### Folding source hashing into the striped encode read
 
 - **Tried:** computing the whole-file and slice MD5 from the buffers the cache-sized-stripe encoder already reads, to remove the separate hashing read of every source.
@@ -51,3 +69,44 @@ The transform arm of PAR2 repair treats a syndrome row as one output of a 65,535
 - **Why it lost:** the saved multiplies are paid back by converting sources into the tower basis per band and outputs back at the end. An early bench showed 2×; that was the order the two arms ran in, not the code.
 - **What the measurement showed instead:** repair wall time at these sizes is dominated by writing the repaired file, not by the field arithmetic.
 - **Try again if:** sources arrive already in the tower basis, so the conversion is not paid per band.
+
+## PAR2 creation arithmetic
+
+All rows: `par create --no-blake3 -s 1048576 -r 10`, four 512 MiB files, page-cached, unless a row says otherwise.
+
+### 512-bit XOR-JIT
+
+- **Tried:** a 512-bit width for the XOR-JIT create kernel: 1,024-byte blocks of 16 bit planes, source planes held in sixteen registers, three-way XOR folding two terms per instruction, the destination folded in as a memory operand. Built in full, byte-identical, differential tests passing.
+- **Measured:** Intel Skylake-SP (AVX-512 without GFNI, the class where a JIT could be selected) and Intel Sapphire Rapids (GFNI).
+
+| Host, threads | Selected today | AVX2-width JIT | 512-bit JIT |
+|---|---|---|---|
+| Skylake-SP, 1 | 17.6 s (512-bit shuffle) | 32.9 s | 34.7 s |
+| Skylake-SP, 16 | 3.90 s | 7.93 s | 8.26 s |
+| Sapphire Rapids, 1 | 8.8 s (GFNI) | 23.6 s | 23.8 s |
+| Sapphire Rapids, 16 | 2.41 s | 5.13 s | 5.23 s |
+
+- **Why it lost:** the JIT body streams the whole stripe once per source and output pair, so it is bound by L2 and L3 bandwidth. The 512-bit width retired 43% fewer instructions for the same cycles. This is the second 512-bit JIT measured and removed.
+- **Also seen:** the existing JIT path spends about 15 s of system time at 16 threads against about 1 s for the selected kernels. Not investigated; the JIT is not selected on either host.
+- **Try again if:** the JIT body is first changed to keep a destination block in registers across all sources. It then has to beat the shuffle kernel on Skylake-SP, not the AVX2-width JIT.
+
+### Column-tiled XOR-JIT dispatch
+
+- **Tried:** looping stripe tiles outside output rows, so source tiles stay in L2 across rows and the destination tile stays in L1 across sources, at both JIT widths.
+- **Measured:** one thread. Sapphire Rapids: 512-bit 23.6 → 14.4 s with a 16 KiB tile, AVX2 width 23.3 → 17.4 s with a 64 KiB tile. Skylake-SP: 34.7 → 29.1 s and 32.9 → 30.2 s with a 16 KiB tile; at 16 threads 8.26 → 7.69 s and 7.93 → 7.55 s.
+- **Why it lost:** a real gain of 6 to 40% on the JIT, still 1.65 times slower than the selected kernel at one thread and 1.97 times at 16 on the class where it would matter.
+- **Try again if:** a host class is found where the JIT is the selected kernel. Tiling is then the first thing to add.
+
+### Wider source batches and larger tiles for the folded GFNI kernel
+
+- **Tried:** 24 and 48 sources per destination pass in place of 12; destination tiles of 8, 16 and 32 KiB in place of 4 KiB.
+- **Measured:** Sapphire Rapids, one thread. Batches: 29.91G and 29.88G cycles against 29.89G, with 4 to 5 MB more memory. Tiles: 30.67G, 30.61G and 30.68G against 29.88G.
+- **Why they lost:** the destination is already cache-resident and prefetched, so fewer passes over it save nothing; larger tiles push the staged sources out of the near caches.
+- **Try again if:** destination traffic becomes memory-bound, as in single-pass mode, or the loop nest changes.
+
+### A fixed 8 MiB encode stripe
+
+- **Tried:** capping the cache-sized stripe at 8 MiB for every thread count. At one thread it puts the recovery rows in L2 and saves 7 to 11% of cycles.
+- **Measured:** Sapphire Rapids, 16 threads: wall 2.48 → 2.72 s, system time 1.11 → 3.66 s, source read calls 9.9K → 75K. The stripe is one working set shared by all workers, so 8 MiB across 16 threads is 512 KiB each.
+- **Outcome:** replaced by a bound of 8 MiB per configured worker thread on top of the cache rule, which keeps the one-thread gain and leaves 8 threads and up unchanged.
+- **Try again if:** never as a fixed size. Sizes per worker other than 8 MiB are open: 2 MiB per worker was 4% better at one thread with 4 MiB slices.
