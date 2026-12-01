@@ -418,12 +418,12 @@ pub(crate) fn append_muladd_body(out: &mut Vec<u8>, factor: u16) -> Result<usize
     out.extend_from_slice(&[0x0F, 0x18, (PREFETCH_T1 << 3) | SI]);
     out.extend_from_slice(&[0x0F, 0x18, 0x40 | (PREFETCH_T1 << 3) | SI, 64]);
 
-    for bit in 0..8usize {
+    for (bit, &word) in lumask.iter().enumerate() {
         let dest_offs = ((bit << 5) as i32 - 128) as u8;
         let dest_offs2 = dest_offs.wrapping_add(16);
         let mut mov_c = true;
         let mut pos_c: isize = 0;
-        let mut mask = u64::from(lumask[bit]);
+        let mut mask = u64::from(word);
         // movaps xmm0, [rdx + destOffs]; movdqa xmm1, [rdx + destOffs2]
         out.extend_from_slice(&[0x0F, 0x28, 0x40 | DX, dest_offs]);
         out.extend_from_slice(&[0x66, 0x0F, 0x6F, 0x40 | (1 << 3) | DX, dest_offs2]);

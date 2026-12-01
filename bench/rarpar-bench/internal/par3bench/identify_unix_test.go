@@ -212,14 +212,14 @@ func TestProbeBackupGivesEachRepairRowItsArgs(t *testing.T) {
 			t.Errorf("%s: repair commands\n%s\nwant\n%s", c.name, got, c.repair)
 		}
 		// Create and verify run every non-backup row with no backup switch.
-		wantCreate := "rarpar-w1: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3\n" +
-			"rarpar-w8: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3\n" +
-			"rarpar-w1-gfni-off: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3\n" +
-			"rarpar-w8-gfni-off: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3"
+		wantCreate := "rarpar-w1: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3 --codec cauchy\n" +
+			"rarpar-w8: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3 --codec cauchy\n" +
+			"rarpar-w1-gfni-off: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3 --codec cauchy\n" +
+			"rarpar-w8-gfni-off: par3 create /o/set.par3 --base-path /d -s 1048576 -c 3 --codec cauchy"
 		if got := commands(r, OpCreate); got != wantCreate {
 			t.Errorf("%s: create commands\n%s\nwant\n%s", c.name, got, wantCreate)
 		}
-		wantVerify := strings.ReplaceAll(wantCreate, "create /o/set.par3 --base-path /d -s 1048576 -c 3", "verify set.par3")
+		wantVerify := strings.ReplaceAll(wantCreate, "create /o/set.par3 --base-path /d -s 1048576 -c 3 --codec cauchy", "verify set.par3")
 		if got := commands(r, OpVerify); got != wantVerify {
 			t.Errorf("%s: verify commands\n%s\nwant\n%s", c.name, got, wantVerify)
 		}
