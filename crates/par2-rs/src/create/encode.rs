@@ -750,7 +750,16 @@ impl ForwardEncoder {
             );
         }
 
-        let contract = KernelContract::for_kernel(kernel, buffers.shape_len);
+        let mut contract = KernelContract::for_kernel(kernel, buffers.shape_len);
+        if contract.packed_rounds {
+            // Every stripe of the pass is cut into the planned stripe's
+            // rounds, which the column windows were planned on.
+            contract.packed_round_len = packed_round_len(
+                buffers.aligned_chunk_len,
+                contract.stride,
+                configured_create_threads(),
+            );
+        }
 
         let factors = match provider.input_constants() {
             Some(constants) if constants.len() == provider.source_count() => {
@@ -2026,6 +2035,16 @@ fn packed_round_len(aligned_len: usize, block: usize, workers: usize) -> usize {
         .max(block.max(1))
 }
 
+/// The chunk round length of a round-major stripe of `aligned_len` bytes: the
+/// pass's fixed length when the pass has set one, else the stripe's own.
+fn pass_round_len(contract: KernelContract, aligned_len: usize, block: usize) -> usize {
+    if contract.packed_round_len > 0 {
+        contract.packed_round_len
+    } else {
+        packed_round_len(aligned_len, block, configured_create_threads())
+    }
+}
+
 /// Chunk rounds of a round-major packed stripe that fall inside `window`:
 /// `(start, len)` in stripe bytes. Round `start / round_len` of a staged
 /// batch holds its regions back to back from `start * lanes`, each `len`
@@ -2103,6 +2122,12 @@ struct KernelContract {
     /// staged batch and keeps its rows of the whole stripe, which outgrows the
     /// core's L2 once the stripe is sized for the shared last-level cache.
     stripe_columns: bool,
+    /// The chunk round length every stripe of a round-major pass is cut
+    /// into, fixed from the planned stripe so a shorter final stripe keeps
+    /// the rounds its column windows were planned on (its last round is
+    /// short), as the reference keeps one chunk length per pass. `0` until a
+    /// pass fixes it; see [`pass_round_len`].
+    packed_round_len: usize,
 }
 
 impl KernelContract {
@@ -2121,6 +2146,7 @@ impl KernelContract {
                 interleave_lanes: 1,
                 packed_rounds: false,
                 stripe_columns: false,
+                packed_round_len: 0,
             },
             ResolvedKernel::Simd => Self {
                 stride: simd_stride(),
@@ -2132,6 +2158,7 @@ impl KernelContract {
                 interleave_lanes: configured_interleave_lanes(),
                 packed_rounds: false,
                 stripe_columns: false,
+                packed_round_len: 0,
             },
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::Folded => Self {
@@ -2159,6 +2186,7 @@ impl KernelContract {
                 interleave_lanes: 1,
                 packed_rounds: false,
                 stripe_columns: true,
+                packed_round_len: 0,
             },
             #[cfg(target_arch = "x86_64")]
             ResolvedKernel::XorJitAvx2 => Self {
@@ -2178,6 +2206,7 @@ impl KernelContract {
                 interleave_lanes: 1,
                 packed_rounds: packed_jit_width() == reedsolomon_rs::xor_jit::JitWidth::Sse2,
                 stripe_columns: false,
+                packed_round_len: 0,
             },
         }
     }
@@ -2489,7 +2518,7 @@ impl ColumnPlan {
             if workers <= 1 {
                 return None;
             }
-            let round = packed_round_len(aligned_len, contract.stride, workers);
+            let round = pass_round_len(contract, aligned_len, contract.stride);
             let len = aligned_len
                 .div_ceil(round)
                 .div_ceil(workers)
@@ -2525,9 +2554,9 @@ impl ColumnPlan {
 
 struct BufferPlan {
     chunk_len: usize,
-    /// The stride-aligned stripe length the buffers are sized for. Read by the
-    /// plan-shape tests; every runtime use derives its own from `chunk_len`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The stride-aligned stripe length the buffers are sized for. A
+    /// round-major pass cuts every stripe into this length's chunk rounds;
+    /// other runtime uses derive their own from `chunk_len`.
     aligned_chunk_len: usize,
     /// Distance between consecutive output rows in the output buffer:
     /// `aligned_chunk_len` plus the stripe skew (see [`SKEW_PERIOD_BYTES`]).
@@ -3302,8 +3331,7 @@ fn fill_staging<P: ForwardSourceProvider + ?Sized>(
                     // from `k * round_len * lanes`, so each round is one
                     // `PackedRun` over contiguous regions. Same total bytes as
                     // the lane-major layout.
-                    let round_len =
-                        packed_round_len(aligned_len, block, configured_create_threads());
+                    let round_len = pass_round_len(contract, aligned_len, block);
                     for (round_start, round_bytes) in
                         packed_round_spans(ByteWindow::whole(aligned_len), aligned_len, round_len)
                     {
@@ -3808,7 +3836,7 @@ fn accumulate_packed_rounds(
     contract: KernelContract,
 ) -> Result<()> {
     let lanes = contract.input_grouping;
-    let round_len = packed_round_len(aligned_len, contract.stride, configured_create_threads());
+    let round_len = pass_round_len(contract, aligned_len, contract.stride);
     debug_assert!(window.start.is_multiple_of(round_len));
     let staged_bytes = checked_mul(lanes, aligned_len, "packed staging range overflow")?;
     let output_bytes = checked_mul(rows, output_stride, "packed output range overflow")?;
@@ -5323,6 +5351,7 @@ mod tests {
             interleave_lanes: 1,
             packed_rounds: true,
             stripe_columns: false,
+            packed_round_len: 0,
         };
         for aligned_len in [256usize, 70_144, 768_000, 1 << 20, 4 << 20] {
             let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
@@ -5369,12 +5398,16 @@ mod tests {
                         },
                     )
                     .unwrap();
-                // The last shape's budget cannot hold whole slices, so it
-                // takes the cache-sized fallback stripes.
+                // The 40 MiB budget cannot hold whole 1 MiB slices, so the
+                // cache-sized policy takes its stripes there. The single-pass
+                // policy at 24 MiB takes the longest piece of each slice the
+                // budget holds, the last piece shorter than the others, divided
+                // by byte range between the workers when there are several.
                 for (stripe, memory_limit) in [
                     (StripePolicy::SinglePass, None),
                     (StripePolicy::CacheSized, None),
                     (StripePolicy::CacheSized, Some(40 << 20)),
+                    (StripePolicy::SinglePass, Some(24 << 20)),
                 ] {
                     let before = packed_round_probe::rounds();
                     let actual = encoder
@@ -5401,6 +5434,108 @@ mod tests {
         }
     }
 
+    /// Environment variable that turns [`thread_count_digest_child`] on.
+    const THREAD_DIGEST_ENV: &str = "PAR2_RS_TEST_THREAD_DIGEST";
+
+    /// Child half of [`recovery_bytes_do_not_depend_on_the_thread_count`]:
+    /// encodes stripes shorter than the slice (the last one shorter still)
+    /// and prints one digest line per shape. The thread count is fixed per
+    /// process, so the parent runs this once per count.
+    #[test]
+    #[ignore = "run by recovery_bytes_do_not_depend_on_the_thread_count"]
+    fn thread_count_digest_child() {
+        use std::hash::{Hash, Hasher};
+        if std::env::var_os(THREAD_DIGEST_ENV).is_none() {
+            return;
+        }
+        let mut kernels = vec![ForwardKernel::Auto, ForwardKernel::Portable];
+        #[cfg(target_arch = "x86_64")]
+        if ForwardEncoder::available_kernels().contains(&ForwardKernel::XorJitAvx2) {
+            kernels.push(ForwardKernel::XorJitAvx2);
+        }
+        for (slice_size, source_count) in [(1usize << 20, 30usize), (300_032, 13)] {
+            let sources = (0..source_count)
+                .map(|source| {
+                    (0..slice_size)
+                        .map(|index| (index.wrapping_mul(29) ^ (source * 97) ^ (index >> 9)) as u8)
+                        .collect()
+                })
+                .collect::<Vec<Vec<u8>>>();
+            let refs = sources.iter().map(Vec::as_slice).collect::<Vec<_>>();
+            let encoder =
+                ForwardEncoder::new(slice_size, vec![0, 1, 5, 6, 40, 41, 300, 2000, 9, 11])
+                    .unwrap();
+            for &kernel in &kernels {
+                for (stripe, memory_limit) in [
+                    (StripePolicy::SinglePass, 24usize << 20),
+                    (StripePolicy::SinglePass, 16 << 20),
+                    (StripePolicy::CacheSized, 24 << 20),
+                ] {
+                    let blocks = encoder
+                        .encode(
+                            &refs,
+                            &ForwardEncoderOptions {
+                                kernel,
+                                stripe,
+                                memory_limit: Some(memory_limit),
+                                transform: TransformPolicy::Never,
+                                ..ForwardEncoderOptions::default()
+                            },
+                        )
+                        .unwrap();
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    for block in &blocks {
+                        block.exponent.hash(&mut hasher);
+                        block.data.hash(&mut hasher);
+                    }
+                    println!(
+                        "DIGEST {slice_size} {kernel:?} {stripe:?} {memory_limit} {:016x}",
+                        hasher.finish()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Recovery bytes are the same at every create thread count when each
+    /// slice is encoded in several stripes and the last one is shorter. The
+    /// reference's verify does not read recovery data, so this compares the
+    /// bytes themselves against the one-thread output.
+    #[test]
+    fn recovery_bytes_do_not_depend_on_the_thread_count() {
+        let exe = std::env::current_exe().unwrap();
+        let digests = |threads: usize| {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "create::encode::tests::thread_count_digest_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("RARPAR_PAR2_CREATE_THREADS", threads.to_string())
+                .env(THREAD_DIGEST_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{threads}-thread child failed");
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.starts_with("DIGEST "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let one = digests(1);
+        assert!(!one.is_empty(), "the child printed no digests");
+        for threads in [2, 3, 4] {
+            let many = digests(threads);
+            for (single, threaded) in one.iter().zip(&many) {
+                assert_eq!(threaded, single, "{threads} threads");
+            }
+            assert_eq!(many.len(), one.len(), "{threads} threads");
+        }
+    }
+
     #[test]
     fn column_plan_covers_the_stripe_on_the_tile_grid() {
         let contract = KernelContract {
@@ -5411,6 +5546,7 @@ mod tests {
             interleave_lanes: 1,
             packed_rounds: false,
             stripe_columns: false,
+            packed_round_len: 0,
         };
         for aligned_len in [64usize, 4096, 4160, 70_016, 1 << 20, (1 << 22) + 128] {
             let Some(columns) = ColumnPlan::for_stripe(contract, aligned_len) else {
@@ -5483,6 +5619,7 @@ mod tests {
             interleave_lanes: 1,
             packed_rounds: false,
             stripe_columns: false,
+            packed_round_len: 0,
         };
         let plan = |rows, cap| {
             BufferPlan::new_with_reserved(1 << 20, rows, contract, usize::MAX, 0, 0, 0, cap)
@@ -5542,6 +5679,7 @@ mod tests {
             interleave_lanes: 1,
             packed_rounds: false,
             stripe_columns: false,
+            packed_round_len: 0,
         };
         let plan = |jit_bytes| {
             BufferPlan::new_with_reserved(
@@ -5633,6 +5771,7 @@ mod tests {
                 interleave_lanes: 1,
                 packed_rounds: false,
                 stripe_columns: false,
+                packed_round_len: 0,
             },
             1,
             0,
@@ -5714,6 +5853,7 @@ mod tests {
                 interleave_lanes: 1,
                 packed_rounds: false,
                 stripe_columns: false,
+                packed_round_len: 0,
             },
             &mut [0usize; MAX_INPUT_GROUPING],
         )
@@ -5815,6 +5955,7 @@ mod tests {
             interleave_lanes: 1,
             packed_rounds: false,
             stripe_columns: false,
+            packed_round_len: 0,
         };
         let plan =
             BufferPlan::new_with_reserved(65_536, 820, contract, usize::MAX, 0, 0, 0, ROW_BANDS)
@@ -5993,6 +6134,7 @@ mod tests {
                     interleave_lanes: 1,
                     packed_rounds: false,
                     stripe_columns: false,
+                    packed_round_len: 0,
                 };
                 let stride = lane_stride(base, aligned_len);
                 let planned = grouping * stride;
@@ -6045,6 +6187,7 @@ mod tests {
                 interleave_lanes: interleave,
                 packed_rounds: false,
                 stripe_columns: false,
+                packed_round_len: 0,
             };
             let stride = lane_stride(contract, 512);
             let needed = StagingLayout::new(contract, 512, stride)
