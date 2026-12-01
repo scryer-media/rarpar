@@ -9,7 +9,7 @@ memory budget.
 
 ```toml
 [dependencies]
-par3-rs = "0.8"
+par3-rs = "0.9"
 ```
 
 **Status:** a 0.x library, tested against the reference tool, par3cmdline.
@@ -26,7 +26,7 @@ independent, clean-room software, not official Parchive tooling.
   `ingest::PacketScanner` and `Par3RepairSession`, reading through your own
   `source::SourceAccess`.
 - **More control when creating** (codec, block layout, deduplication, volume
-  sizes): `creation::CreationPlan`.
+  sizes): `creation::CreationPlan`. It writes FFT sets by default.
 - **Protection embedded inside an archive:** `inside::{InsertionPlan,
   SelfRepairPlan}` for ZIP, ZIP64 and 7z, and `embedded` (experimental) for
   any container you frame yourself: you say where each carrier goes and
@@ -138,7 +138,7 @@ fn main() -> Result<()> {
 ```
 
 `create` picks a block size if you give none, reads each file once, and
-writes what the reference would write. With `CreationPlan`,
+writes what the reference would write by default: a Cauchy set. With `CreationPlan`,
 `requirements()` reports the block counts, output sizes and scratch space
 before anything is written.
 
@@ -171,8 +171,13 @@ shortfall, and how files are identified without rereading them.
 
 ## What it supports
 
-- Cauchy recovery over GF(2⁸) and GF(2¹⁶), and low-rate FFT recovery,
-  including sets of more than 65,536 blocks.
+- Cauchy and FFT recovery over GF(2⁸) and GF(2¹⁶). FFT is the
+  `CreationPlan` default: it takes the smallest geometry that holds the
+  requested recovery, and holds any amount up to 32,768 recovery blocks per
+  input block, below, equal to or above the input count. A set too large
+  for one FFT matrix (inputs plus power-of-two capacity over 65,536) is
+  split into interleaved cohorts. Cauchy holds up to 65,536 input and
+  recovery blocks in all.
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.
@@ -184,7 +189,7 @@ shortfall, and how files are identified without rereading them.
 
 Not supported:
 
-- Sparse matrices and high-rate FFT.
+- Sparse and explicit matrices.
 - Parent-set backups, restoring permissions or links, and protection nested
   inside protection.
 - Finding the source directory automatically.
@@ -228,7 +233,9 @@ par3cmdline:
 - **External Data:** full-size blocks only.
 - **FFT:** follows the pinned appendix; GF16 uses `0x1002D`, Cauchy
   `0x1100B`. A set with one recovery block or a capacity of one records no
-  field size.
+  field size. The reference writes only a non-negative capacity exponent; a
+  negative one names the "high-rate" encoder, a second formulation of the
+  same code that the reference does not implement, and is refused.
 - **ZIP64 embedding:** needs the ZIP size and offset sentinel fields set.
 
 Two differences of its own:

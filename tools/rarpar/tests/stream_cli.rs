@@ -161,8 +161,8 @@ fn par3_create_from_a_pipe_verifies_and_repairs_like_a_set_made_from_the_file() 
         let created = through_pipes(
             &piped,
             &[
-                "--json", "par3", "create", "set.par3", "--name", "data.bin", "-s", block, "-c",
-                rows,
+                "--json", "par3", "create", "--codec", "cauchy", "set.par3", "--name", "data.bin",
+                "-s", block, "-c", rows,
             ],
             data.clone(),
         );
@@ -178,7 +178,8 @@ fn par3_create_from_a_pipe_verifies_and_repairs_like_a_set_made_from_the_file() 
         ok(&rarpar(
             &from_file,
             &[
-                "par3", "create", "set.par3", "data.bin", "-s", block, "-c", rows,
+                "par3", "create", "--codec", "cauchy", "set.par3", "data.bin", "-s", block, "-c",
+                rows,
             ],
         ));
 
@@ -214,8 +215,8 @@ fn par3_create_from_a_pipe_too_short_for_a_block_still_makes_a_set() {
         let created = through_pipes(
             root,
             &[
-                "--json", "par3", "create", "set.par3", "--name", "tiny.bin", "-s", "40", "-c",
-                rows,
+                "--json", "par3", "create", "--codec", "cauchy", "set.par3", "--name", "tiny.bin",
+                "-s", "40", "-c", rows,
             ],
             data.clone(),
         );
@@ -238,6 +239,8 @@ fn par3_create_from_a_pipe_honours_dash_and_the_output_directory() {
     let args = [
         "par3",
         "create",
+        "--codec",
+        "cauchy",
         "sets",
         "-",
         "--name",
@@ -270,6 +273,8 @@ fn par3_create_from_a_pipe_honours_dash_and_the_output_directory() {
             "global",
             "par3",
             "create",
+            "--codec",
+            "cauchy",
             "inner",
             "-",
             "--name",
@@ -308,6 +313,8 @@ fn par3_create_from_a_pipe_honours_fsync() {
             "--json",
             "par3",
             "create",
+            "--codec",
+            "cauchy",
             "set.par3",
             "-",
             "--name",
@@ -356,6 +363,8 @@ fn par3_create_from_a_pipe_refuses_to_leave_obsolete_volumes_behind() {
         args.extend_from_slice(&[
             "par3",
             "create",
+            "--codec",
+            "cauchy",
             "sets/set.par3",
             "-",
             "--name",
@@ -412,7 +421,8 @@ fn par3_create_from_a_pipe_takes_a_par3_suffix_in_any_case_as_the_carrier() {
     std::fs::create_dir_all(&from_file).unwrap();
     let data = sample(5000, 23);
     let args = [
-        "par3", "create", "SET.PAR3", "-", "--name", "data", "-s", "1024", "-c", "1",
+        "par3", "create", "--codec", "cauchy", "SET.PAR3", "-", "--name", "data", "-s", "1024",
+        "-c", "1",
     ];
     // The set is named off `SET`, as `par3 create` over the file names it,
     // not `SET.PAR3.par3`.
@@ -422,7 +432,7 @@ fn par3_create_from_a_pipe_takes_a_par3_suffix_in_any_case_as_the_carrier() {
     ok(&rarpar(
         &from_file,
         &[
-            "par3", "create", "SET.PAR3", "data", "-s", "1024", "-c", "1",
+            "par3", "create", "--codec", "cauchy", "SET.PAR3", "data", "-s", "1024", "-c", "1",
         ],
     ));
     assert_eq!(listing(&from_file), ["SET.par3", "SET.vol0+1.par3", "data"]);
@@ -467,6 +477,8 @@ fn par3_create_from_a_pipe_too_short_for_a_block_leaves_no_volumes_behind() {
         args.extend_from_slice(&[
             "par3",
             "create",
+            "--codec",
+            "cauchy",
             output,
             "-",
             "--name",
@@ -516,7 +528,8 @@ fn par3_create_from_a_pipe_checks_its_directory_before_reading() {
     let data = sample(8 << 20, 9);
     let args = |output: &'static str| {
         vec![
-            "par3", "create", output, "-", "--name", "f", "-s", "4096", "-c", "1",
+            "par3", "create", "--codec", "cauchy", output, "-", "--name", "f", "-s", "4096", "-c",
+            "1",
         ]
     };
 
@@ -555,21 +568,28 @@ fn par3_create_from_a_pipe_needs_what_the_length_would_choose() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let data = sample(10_000, 5);
-    let missing = through_pipes(root, &["par3", "create", "set.par3", "-"], data.clone());
+    let missing = through_pipes(
+        root,
+        &["par3", "create", "--codec", "cauchy", "set.par3", "-"],
+        data.clone(),
+    );
     usage_error(
         &missing,
         &["--name", "-s/--block-size", "-c/--recovery-count"],
     );
     let only_count = through_pipes(
         root,
-        &["par3", "create", "set.par3", "-", "--name", "a", "-c", "1"],
+        &[
+            "par3", "create", "--codec", "cauchy", "set.par3", "-", "--name", "a", "-c", "1",
+        ],
         data.clone(),
     );
     usage_error(&only_count, &["-s/--block-size"]);
     let percent = through_pipes(
         root,
         &[
-            "par3", "create", "set.par3", "-", "--name", "a", "-s", "4096", "-r", "10",
+            "par3", "create", "--codec", "cauchy", "set.par3", "-", "--name", "a", "-s", "4096",
+            "-r", "10",
         ],
         data.clone(),
     );
@@ -577,7 +597,8 @@ fn par3_create_from_a_pipe_needs_what_the_length_would_choose() {
     let path_name = through_pipes(
         root,
         &[
-            "par3", "create", "set.par3", "-", "--name", "dir/a", "-s", "4096", "-c", "1",
+            "par3", "create", "--codec", "cauchy", "set.par3", "-", "--name", "dir/a", "-s",
+            "4096", "-c", "1",
         ],
         data.clone(),
     );
@@ -585,13 +606,17 @@ fn par3_create_from_a_pipe_needs_what_the_length_would_choose() {
     std::fs::write(root.join("a.bin"), &data).unwrap();
     let mixed = through_pipes(
         root,
-        &["par3", "create", "set.par3", "a.bin", "-"],
+        &[
+            "par3", "create", "--codec", "cauchy", "set.par3", "a.bin", "-",
+        ],
         data.clone(),
     );
     usage_error(&mixed, &["cannot be mixed"]);
     let name_without_stream = rarpar(
         root,
-        &["par3", "create", "set.par3", "a.bin", "--name", "a"],
+        &[
+            "par3", "create", "--codec", "cauchy", "set.par3", "a.bin", "--name", "a",
+        ],
     );
     usage_error(&name_without_stream, &["--name"]);
     assert!(!root.join("set.par3").exists());

@@ -1,8 +1,9 @@
 //! Read, verify, create, and repair PAR3 recovery sets.
 //!
-//! The convenience APIs handle default Cauchy sets on disk. The incremental
-//! engine adds low-rate FFT, virtual sources, streaming integrity evidence,
-//! and retained analysis as protected data and recovery packets arrive.
+//! The convenience APIs handle Cauchy sets on disk, par3cmdline's default. The
+//! incremental engine adds FFT recovery (its default for creation), virtual
+//! sources, streaming integrity evidence, and retained analysis as protected
+//! data and recovery packets arrive.
 //! Native verification/repair benchmarks exceed reference throughput aggregates
 //! on the measured x86-64 and ARM64 workloads. Default ARM64 FFT creation still
 //! falls short; see the
@@ -12,7 +13,7 @@
 //! # Choose an API
 //!
 //! - **Inspect or verify:** [`scan_packets_from_path`], [`Par3Set`], [`verify_set`].
-//! - **Default Cauchy creation and repair:** [`mod@create`] and [`repair`].
+//! - **Cauchy creation and repair on disk:** [`mod@create`] and [`repair`].
 //! - **Incremental or bounded execution:** [`ingest::PacketScanner`],
 //!   [`Par3RepairSession`], and [`source::SourceAccess`].
 //! - **Advanced creation:** [`creation::CreationPlan`].
@@ -68,10 +69,15 @@
 //!   unknown packet types verbatim ([`scan`], [`ingest`], [`packet`]).
 //! - Set resolution, shared block layouts, packed/inline tails, Data packets,
 //!   protected/unprotected extents, and verification ([`set`], [`layout`], [`evidence`]).
-//! - Cauchy and low-rate FFT recovery over GF(2⁸) and GF(2¹⁶), including interleaved
-//!   cohorts above 65,536 total blocks ([`cauchy`], [`fft`], [`Par3RepairSession`]).
-//! - Aligned/sliding deduplication, Data packets, and configurable volume layouts
-//!   during advanced creation ([`creation`]); [`mod@create`] preserves defaults.
+//! - Cauchy and FFT recovery over GF(2⁸) and GF(2¹⁶) ([`cauchy`], [`fft`],
+//!   [`Par3RepairSession`]). FFT holds any recovery amount up to 32,768
+//!   recovery blocks per input block, below, equal to or above the input
+//!   count; past 65,536 input and recovery blocks it splits the set into
+//!   interleaved cohorts.
+//! - FFT by default, with the smallest geometry that holds the requested
+//!   recovery, plus aligned/sliding deduplication, Data packets, and
+//!   configurable volume layouts during advanced creation ([`creation`]);
+//!   [`mod@create`] writes Cauchy sets as the reference does by default.
 //! - Explicit source candidates and CRC64 placement with BLAKE3 confirmation
 //!   ([`placement`]). Packed tails use their own fingerprints, not an invented
 //!   checksum for their shared block.
@@ -93,7 +99,7 @@
 //!   `inside::rar5` and `inside::rar4` modules and `RarCipher` were removed
 //!   in 0.8.0.
 //!
-//! - Sparse/explicit matrix execution, high-rate FFT, and parent-set backups.
+//! - Sparse/explicit matrix execution and parent-set backups.
 //! - Permission/link restoration, recursive PAR-inside, and automatic source
 //!   directory discovery.
 //! - Arbitrary unprotected creation layouts beyond supported container insertion.
@@ -162,7 +168,11 @@
 //! - **Chunks:** no per-chunk fingerprint from the draft layout.
 //! - **Cauchy matrix:** `x_I = I`, rather than interleaved `x` values.
 //! - **External Data:** full-size blocks only; packed tail blocks are omitted.
-//! - **FFT:** low-rate Cantor-field semantics follow the pinned appendix.
+//! - **FFT:** Cantor-field semantics follow the pinned appendix. The FFT
+//!   Matrix packet's capacity exponent is non-negative in every set the
+//!   reference writes; a negative one names the "high-rate" encoder, a second
+//!   formulation of the same code that the reference does not implement, and
+//!   is refused.
 //!   GF16 uses `0x1002D`, distinct from Cauchy's `0x1100B`.
 //! - **FFT field size zero:** the reference records no field for a set with one
 //!   recovery block or a capacity of one. The field still follows from the

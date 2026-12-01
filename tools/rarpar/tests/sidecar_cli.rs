@@ -656,6 +656,8 @@ fn a_sidecar_block_size_that_cannot_be_rounded_is_a_usage_error() {
             "--dry-run",
             "par3",
             "create",
+            "--codec",
+            "cauchy",
             "set.par3",
             "-",
             "--name",
@@ -721,7 +723,9 @@ fn a_sidecar_for_a_name_that_is_not_utf8_is_refused() {
         .current_dir(root)
         .args(["par3", "create"])
         .arg(OsStr::from_bytes(b"set\xff.par3"))
-        .args(["-", "--name", "piece", "-s", "4096", "-c", "2"])
+        .args([
+            "-", "--name", "piece", "--codec", "cauchy", "-s", "4096", "-c", "2",
+        ])
         .stdin(std::fs::File::open(root.join("data")).unwrap())
         .output()
         .unwrap();

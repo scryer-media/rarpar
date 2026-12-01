@@ -25,18 +25,94 @@ use crate::{
     TAIL_HASH_LEN,
 };
 
-/// Codec selection. Existing `create::create` defaults remain unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Codec selection. The default is [`CreationCodec::FftAuto`]. The simpler
+/// [`crate::create::create`] writes Cauchy sets, as the reference does by
+/// default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CreationCodec {
-    /// Default Cauchy matrix, with a field chosen from the required indices.
+    /// Cauchy matrix, with a field chosen from the required indices.
     Cauchy,
-    /// Reference-compatible low-rate FFT, optionally interleaved.
+    /// FFT Reed-Solomon with the smallest geometry that holds the requested
+    /// recovery: see [`fft_geometry_for`]. The plan resolves this to
+    /// [`CreationCodec::Fft`] once it has counted the blocks, rounds the
+    /// recovery count up to whole rows of the chosen cohort count, and
+    /// reports the result in [`CreationRequirements::codec`].
+    #[default]
+    FftAuto,
+    /// FFT Reed-Solomon with an explicit geometry, optionally interleaved.
     Fft {
         /// Log2 of recovery capacity per cohort, not the number being written.
+        /// The format reserves negative values for a second FFT encoder
+        /// formulation that the reference implementation never writes; a
+        /// plan refuses them.
         capacity_log2: i8,
         /// Extra cohorts; zero means one cohort.
         interleave: u64,
     },
+}
+
+/// The largest FFT recovery capacity of one cohort: a cohort of `n` inputs
+/// and capacity `2^k` needs `n + 2^k <= 65536`, the size of GF(2^16), and
+/// holds at least one input.
+pub const FFT_MAX_COHORT_CAPACITY: u64 = 1 << 15;
+
+/// The FFT geometry [`CreationCodec::FftAuto`] resolves to, for `blocks`
+/// input blocks and the recovery indices `first..first + count`.
+///
+/// It takes the fewest cohorts `C` that fit — one whenever it does — and
+/// then the smallest power-of-two capacity per cohort that holds every
+/// requested index. A cohort of `ceil(blocks / C)` inputs fits when its
+/// inputs plus its capacity are at most 65,536, so with one cohort any
+/// recovery count up to `65536 - blocks` rounded down to a power of two is
+/// held, and more inputs or recovery are split over more cohorts. `first`
+/// must start a row, a multiple of `C`. Returns the codec and `count`
+/// rounded up to whole rows (a multiple of `C`).
+///
+/// The request is refused only when no cohort count fits: with no input
+/// blocks, or, for `first == 0`, when `count` exceeds
+/// `FFT_MAX_COHORT_CAPACITY * blocks` (32,768 recovery blocks per input
+/// block). Cauchy holds `blocks + first + count <= 65536`.
+pub fn fft_geometry_for(blocks: u64, first: u64, count: u64) -> EngineResult<(CreationCodec, u64)> {
+    if blocks == 0 {
+        return Err(EngineError::Unsupported(
+            "an FFT set needs at least one input block",
+        ));
+    }
+    const REFUSED: EngineError = EngineError::Unsupported(
+        "requested recovery exceeds every FFT geometry (32768 recovery blocks per input block)",
+    );
+    let field = FFT_MAX_COHORT_CAPACITY * 2;
+    // Each cohort holds at most `field - 1` inputs.
+    let fewest = blocks.div_ceil(field - 1);
+    if first
+        .checked_add(count)
+        .is_none_or(|last| first == 0 && last > FFT_MAX_COHORT_CAPACITY.saturating_mul(blocks))
+    {
+        return Err(REFUSED);
+    }
+    for cohorts in fewest..=blocks {
+        if !first.is_multiple_of(cohorts) {
+            continue;
+        }
+        let inputs = blocks.div_ceil(cohorts);
+        let rows = count.div_ceil(cohorts);
+        let Some(capacity) = (first / cohorts + rows).max(1).checked_next_power_of_two() else {
+            continue;
+        };
+        if capacity <= FFT_MAX_COHORT_CAPACITY
+            && inputs + capacity <= field
+            && let Some(count) = rows.checked_mul(cohorts)
+        {
+            return Ok((
+                CreationCodec::Fft {
+                    capacity_log2: capacity.trailing_zeros() as i8,
+                    interleave: cohorts - 1,
+                },
+                count,
+            ));
+        }
+    }
+    Err(REFUSED)
 }
 
 /// Full-block deduplication policy.
@@ -94,7 +170,7 @@ impl Default for CreationOptions {
     fn default() -> Self {
         Self {
             block_size: 1 << 20,
-            codec: CreationCodec::Cauchy,
+            codec: CreationCodec::FftAuto,
             first_recovery: 0,
             recovery_count: 1,
             deduplication: Deduplication::None,
@@ -189,6 +265,12 @@ pub struct CreationRequirements {
     pub field: GaloisField,
     /// Number of cohorts, one for Cauchy.
     pub cohorts: u64,
+    /// The codec the set is written with: never [`CreationCodec::FftAuto`],
+    /// which the plan resolves to the FFT geometry it chose.
+    pub codec: CreationCodec,
+    /// Recovery packets the set will carry, after a percentage is applied
+    /// and a count is completed to whole rows.
+    pub recovery_count: u64,
 }
 
 /// Source bytes a plan kept from its hash pass, charged to the budget until
@@ -605,8 +687,43 @@ impl CreationPlan {
                 ancestor = parent(ancestor);
             }
         }
+        if options.codec == CreationCodec::FftAuto {
+            let wanted = match recovery_percent {
+                Some(percent) => (blocks.len() as u64)
+                    .checked_mul(u64::from(percent))
+                    .map(|n| n.div_ceil(100))
+                    .ok_or(EngineError::resource_limit("recovery percentage overflow"))?,
+                None => options.recovery_count,
+            };
+            let (codec, count) =
+                fft_geometry_for(blocks.len() as u64, options.first_recovery, wanted)?;
+            options.codec = codec;
+            // A count completed to whole rows keeps a little more recovery
+            // metadata than the estimate admitted; the percentage path
+            // below admits its own.
+            if recovery_percent.is_none() && count > options.recovery_count {
+                let extra = recovery_plan_bytes(count - options.recovery_count)
+                    .ok_or(EngineError::resource_limit("creation plan"))?;
+                estimate = estimate
+                    .checked_add(extra)
+                    .ok_or(EngineError::resource_limit("creation plan"))?;
+                if estimate > options.execution.retained_bytes {
+                    return Err(EngineError::budget_limit(
+                        "retained creation plan",
+                        estimate,
+                        options.execution.retained_bytes,
+                        options.execution.retained_bytes,
+                    ));
+                }
+                reservation.grow_by(extra)?;
+                options.recovery_count = count;
+            }
+        }
         let cohorts = match options.codec {
             CreationCodec::Cauchy => 1,
+            CreationCodec::FftAuto => {
+                return Err(EngineError::InvalidState("unresolved FFT geometry"));
+            }
             CreationCodec::Fft { interleave, .. } => interleave
                 .checked_add(1)
                 .ok_or(EngineError::InvalidState("creation cohort overflow"))?,
@@ -648,6 +765,9 @@ impl CreationPlan {
                 "creation recovery range overflow",
             ))?;
         let field = match options.codec {
+            CreationCodec::FftAuto => {
+                return Err(EngineError::InvalidState("unresolved FFT geometry"));
+            }
             CreationCodec::Cauchy => {
                 let total = (blocks.len() as u64)
                     .checked_add(last)
@@ -739,6 +859,8 @@ impl CreationPlan {
             output_sizes: Vec::new(),
             field,
             cohorts,
+            codec: options.codec,
+            recovery_count: options.recovery_count,
         };
         let mut plan = Self {
             access,
@@ -1285,6 +1407,9 @@ impl CreationPlan {
                         self.encode_cauchy(field, scratch_directory)?
                     }
                 }
+            }
+            CreationCodec::FftAuto => {
+                return Err(EngineError::InvalidState("unresolved FFT geometry"));
             }
             CreationCodec::Fft { capacity_log2, .. } => {
                 let cohorts = self.requirements.cohorts;
@@ -1968,6 +2093,9 @@ impl CreationPlan {
         ];
         if self.options.recovery_count != 0 {
             let body = match self.options.codec {
+                CreationCodec::FftAuto => {
+                    return Err(EngineError::InvalidState("unresolved FFT geometry"));
+                }
                 CreationCodec::Cauchy => PacketBody::CauchyMatrix(CauchyMatrixPacket {
                     range: BlockRange { first: 0, end: 0 },
                     recovery_block_hint: 0,
@@ -2878,6 +3006,103 @@ impl PlanningReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn geometry(blocks: u64, first: u64, count: u64) -> (i8, u64, u64) {
+        match fft_geometry_for(blocks, first, count).unwrap() {
+            (
+                CreationCodec::Fft {
+                    capacity_log2,
+                    interleave,
+                },
+                count,
+            ) => (capacity_log2, interleave, count),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn refused(blocks: u64, first: u64, count: u64) -> bool {
+        matches!(
+            fft_geometry_for(blocks, first, count),
+            Err(EngineError::Unsupported(_))
+        )
+    }
+
+    /// The automatic FFT geometry at its edges: the smallest capacity, one
+    /// cohort while the field holds it, and refusal only where no cohort
+    /// count does.
+    #[test]
+    fn automatic_fft_geometry_edges() {
+        // (blocks, first, count) -> (capacity_log2, interleave, count)
+        for (request, expected) in [
+            ((1024, 0, 0), (0, 0, 0)),
+            ((1024, 0, 1), (0, 0, 1)),
+            ((1024, 0, 103), (7, 0, 103)),
+            ((1024, 0, 128), (7, 0, 128)),
+            ((1024, 0, 129), (8, 0, 129)),
+            // Recovery equal to, and several times, the input count.
+            ((100, 0, 100), (7, 0, 100)),
+            ((4, 0, 12), (4, 0, 12)),
+            ((1, 0, 1000), (10, 0, 1000)),
+            // The largest one-cohort geometries.
+            ((32768, 0, 32768), (15, 0, 32768)),
+            ((1, 0, 32768), (15, 0, 32768)),
+            ((65535, 0, 1), (0, 0, 1)),
+            // Past the field, the fewest cohorts, completed to whole rows.
+            ((32769, 0, 32768), (14, 1, 32768)),
+            ((65536, 0, 1), (0, 1, 2)),
+            ((2, 0, 65536), (15, 1, 65536)),
+            ((131_072, 0, 13_108), (13, 2, 13_110)),
+            // A first index keeps to a row of the chosen cohort count.
+            ((32769, 4, 32760), (14, 1, 32760)),
+            ((1024, 1000, 24), (10, 0, 24)),
+        ] {
+            assert_eq!(
+                geometry(request.0, request.1, request.2),
+                expected,
+                "{request:?}"
+            );
+        }
+        assert!(refused(0, 0, 0));
+        assert!(refused(0, 0, 1));
+        assert!(refused(1, 0, 32769));
+        assert!(refused(2, 0, 65537));
+        assert!(refused(3, 0, u64::MAX));
+        assert!(refused(1, u64::MAX, 1));
+        // A first index inside every row the fitting cohort counts would cut.
+        assert!(refused(65536, 1, 1));
+    }
+
+    /// Whatever the request, the chosen geometry holds it, fits the field,
+    /// and one cohort fewer would not.
+    #[test]
+    fn automatic_fft_geometry_is_minimal() {
+        for blocks in [
+            1u64, 2, 3, 255, 256, 1000, 40_000, 65_535, 65_536, 200_001, 10_000_000,
+        ] {
+            for percent in [0u64, 1, 5, 10, 50, 100, 300] {
+                let count = (blocks * percent).div_ceil(100);
+                let (log2, interleave, rounded) = geometry(blocks, 0, count);
+                let cohorts = interleave + 1;
+                let capacity = 1u64 << log2;
+                let fits = |cohorts: u64, capacity: u64| {
+                    blocks.div_ceil(cohorts) + capacity <= 65536
+                        && capacity * cohorts >= count
+                        && capacity <= FFT_MAX_COHORT_CAPACITY
+                };
+                assert!(fits(cohorts, capacity), "{blocks} {percent}%");
+                assert!(rounded >= count && rounded - count < cohorts);
+                assert!(rounded.is_multiple_of(cohorts));
+                if log2 > 0 {
+                    assert!(capacity / 2 * cohorts < rounded, "{blocks} {percent}%");
+                }
+                if cohorts > 1 {
+                    let fewer = cohorts - 1;
+                    let rows = count.div_ceil(fewer).max(1).next_power_of_two();
+                    assert!(!fits(fewer, rows), "{blocks} {percent}%");
+                }
+            }
+        }
+    }
 
     /// A source that vanishes when its inline tail is read: the read fails
     /// with `NotFound` and the source has no snapshot from then on.

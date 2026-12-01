@@ -612,6 +612,19 @@ fn emit(cli: &Cli, report: &Value) -> Result<(), RarparError> {
                 report["cohorts"],
                 report["scratch_bytes"]
             );
+            match report["codec"].as_str() {
+                Some("fft") => safe_println!(
+                    "  FFT codec, capacity 2^{} per cohort, {} recovery block(s)",
+                    report["capacity_log2"],
+                    report["recovery_blocks"]
+                ),
+                Some(codec) => safe_println!(
+                    "  {} codec, {} recovery block(s)",
+                    if codec == "cauchy" { "Cauchy" } else { codec },
+                    report["recovery_blocks"]
+                ),
+                None => {}
+            }
             for (index, path) in outputs.iter().enumerate() {
                 safe_println!(
                     "  {}: {} bytes",
@@ -1093,9 +1106,12 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
     // An interleaved set is cut into rows, one recovery block per cohort, so
     // a count the operator states in blocks is taken as "at least this many"
     // and completed to the row that holds it.
-    let cohorts = match args.codec {
-        Par3Codec::Fft => args.interleave.checked_add(1),
-        Par3Codec::Cauchy => Some(1),
+    // Without --capacity-log2 the FFT geometry, cohorts included, is chosen
+    // by the plan once it has counted the blocks; it completes the count to
+    // whole rows itself and keeps the first index on a row.
+    let cohorts = match (args.codec, args.capacity_log2) {
+        (Par3Codec::Fft, Some(_)) => args.interleave.checked_add(1),
+        (Par3Codec::Fft, None) | (Par3Codec::Cauchy, _) => Some(1),
     }
     .ok_or_else(|| RarparError::Usage("--interleave is too large".into()))?;
     // No carrier name can describe a partial row, so the engine refuses a
@@ -1118,11 +1134,17 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
                 }
                 CreationCodec::Cauchy
             }
-            Par3Codec::Fft => CreationCodec::Fft {
-                capacity_log2: args.capacity_log2.ok_or_else(|| {
-                    RarparError::Usage("--codec fft requires --capacity-log2".into())
-                })?,
-                interleave: args.interleave,
+            Par3Codec::Fft => match args.capacity_log2 {
+                Some(capacity_log2) => CreationCodec::Fft {
+                    capacity_log2,
+                    interleave: args.interleave,
+                },
+                None if args.interleave != 0 => {
+                    return Err(RarparError::Usage(
+                        "--interleave requires --capacity-log2".into(),
+                    ));
+                }
+                None => CreationCodec::FftAuto,
             },
         },
         first_recovery: args.first_recovery,
@@ -1147,11 +1169,26 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
         ..CreationOptions::default()
     };
     let access: Arc<dyn SourceAccess> = Arc::new(disk);
+    let fft = args.codec == Par3Codec::Fft;
     let plan = match args.recovery_percent {
         Some(percent) => {
-            CreationPlan::build_with_recovery_percent(access, &sources, config, percent)?
+            CreationPlan::build_with_recovery_percent(access, &sources, config, percent)
         }
-        None => CreationPlan::build(access, &sources, config)?,
+        None => CreationPlan::build(access, &sources, config),
+    }
+    .map_err(|error| match error {
+        // FFT is the default, so name the way to the other codec.
+        EngineError::Unsupported(limit) if fft => {
+            RarparError::Usage(format!("{limit}; pass --codec cauchy for a Cauchy set"))
+        }
+        error => error.into(),
+    })?;
+    let (codec, capacity_log2, interleave) = match plan.requirements().codec {
+        CreationCodec::Fft {
+            capacity_log2,
+            interleave,
+        } => ("fft", Some(capacity_log2), interleave),
+        _ => ("cauchy", None, 0),
     };
     let output = cli.place_output(&args.output);
     let stem = if is_carrier(&output) {
@@ -1183,7 +1220,7 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
         }
     }
     let requirements = plan.requirements();
-    let report = json!({"operation":"par3_create", "success":true,"dry_run":cli.dry_run,"set_id":plan.input_set_id().to_string(),"outputs":outputs,"output_sizes":requirements.output_sizes,"blocks":requirements.blocks,"source_bytes":requirements.source_bytes,"reused_blocks":requirements.reused_blocks,"scratch_bytes":requirements.scratch_bytes,"metadata_bytes":requirements.metadata_bytes,"cohorts":requirements.cohorts,"field_bytes":requirements.field.size,"fsync":args.fsync});
+    let report = json!({"operation":"par3_create", "success":true,"dry_run":cli.dry_run,"set_id":plan.input_set_id().to_string(),"outputs":outputs,"output_sizes":requirements.output_sizes,"blocks":requirements.blocks,"source_bytes":requirements.source_bytes,"reused_blocks":requirements.reused_blocks,"scratch_bytes":requirements.scratch_bytes,"metadata_bytes":requirements.metadata_bytes,"cohorts":requirements.cohorts,"field_bytes":requirements.field.size,"codec":codec,"capacity_log2":capacity_log2,"interleave":interleave,"recovery_blocks":requirements.recovery_count,"fsync":args.fsync});
     if !cli.dry_run {
         let directory = parent(&stem);
         std::fs::create_dir_all(&directory)?;
@@ -1321,6 +1358,8 @@ mod tests {
                 CreationOptions {
                     block_size: 256,
                     recovery_count: 0,
+                    // A set of empty files has no block for an FFT matrix.
+                    codec: CreationCodec::Cauchy,
                     ..CreationOptions::default()
                 },
             )

@@ -1,4 +1,4 @@
-//! Low-rate FFT geometry and bounded stripe execution.
+//! FFT Reed-Solomon geometry and bounded stripe execution.
 
 use reedsolomon_rs::fft::{TransformError, TransformField};
 use reedsolomon_rs::gf_simd::LinearBackend;
@@ -16,12 +16,17 @@ pub struct FftGeometry {
 }
 
 impl FftGeometry {
-    /// Validate the actual low-rate field limits. The capacity exponent is part
-    /// of matrix identity and cannot be changed when more recovery arrives.
+    /// Validate a cohort against the field: its inputs plus its capacity
+    /// `2^capacity_log2` must fit in 65,536, so the capacity is at most
+    /// 32,768. The capacity may exceed the inputs. The capacity exponent is
+    /// part of matrix identity and cannot be changed when more recovery
+    /// arrives. A negative exponent names a second FFT encoder formulation
+    /// that the format reserves and the reference implementation never
+    /// writes; it is refused.
     pub fn new(inputs: u64, capacity_log2: i8) -> EngineResult<Self> {
         if !(0..=15).contains(&capacity_log2) {
             return Err(EngineError::Unsupported(
-                "high-rate or oversized FFT matrix",
+                "FFT capacity exponent outside 0..=15",
             ));
         }
         let inputs =

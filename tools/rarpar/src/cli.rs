@@ -533,12 +533,15 @@ pub struct Par3CreateArgs {
     /// Recovery percentage of logical blocks after deduplication, rounded up to whole rows when interleaved.
     #[arg(short = 'r', long, conflicts_with = "recovery_count")]
     pub recovery_percent: Option<u32>,
-    #[arg(long, value_enum, default_value_t = Par3Codec::Cauchy)]
+    /// Recovery codec. FFT, the default, takes the smallest geometry that holds the requested
+    /// recovery unless --capacity-log2 fixes it; Cauchy is par3cmdline's default.
+    #[arg(long, value_enum, default_value_t = Par3Codec::Fft)]
     pub codec: Par3Codec,
-    /// Log2 recovery capacity per FFT cohort; required with --codec fft.
+    /// Log2 recovery capacity per FFT cohort (0 to 15); omitted, the smallest that holds the
+    /// requested recovery. Fix it to add recovery to the set later.
     #[arg(long, value_parser = clap::value_parser!(i8).range(0..=15))]
     pub capacity_log2: Option<i8>,
-    /// Extra FFT cohorts; zero means one cohort.
+    /// Extra FFT cohorts, with --capacity-log2; zero means one cohort.
     #[arg(long, default_value_t = 0)]
     pub interleave: u64,
     /// First global recovery index; an interleaved set requires a multiple of the cohort count.

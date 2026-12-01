@@ -81,10 +81,13 @@ and copies only blocks referenced by the staged files.
 
 ## Creation and embedded protection
 
-`CreationPlan::build` accepts virtual sources, Cauchy or low-rate FFT options,
+`CreationPlan::build` accepts virtual sources, Cauchy or FFT options,
 interleaving, aligned/sliding deduplication, Data packets, and volume layout.
-Read `requirements()` before executing into an explicit output and scratch
-directory. Existing convenience creation defaults remain unchanged.
+Its default codec, `CreationCodec::FftAuto`, is FFT with the smallest geometry
+that holds the requested recovery; `requirements().codec` reports the geometry
+chosen. Read `requirements()` before executing into an explicit output and
+scratch directory. Convenience creation (`create::create`) still writes Cauchy
+sets.
 
 `CarrierPlan::capture` requires an ordered, complete authenticated carrier.
 It can restore the original packet bytes after source blocks are verified.

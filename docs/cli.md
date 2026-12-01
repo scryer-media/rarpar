@@ -342,6 +342,7 @@ and exits 2 when given `-` or `--name`.
 
 ```bash
 rarpar par3 create release.par3 part01.rar part02.rar -s 1048576 -r 5
+rarpar par3 create cauchy.par3 part01.rar -r 5 --codec cauchy
 rarpar par3 verify release.par3
 rarpar par3 repair release.par3
 rarpar auto release.par3
@@ -351,10 +352,22 @@ rarpar par3 create fft.par3 part01.rar --codec fft --capacity-log2 8 \
 
 PAR3 creation takes an output stem (or `.par3` path) and explicit files. Names
 are recorded relative to `--base-path`, which defaults to the current directory.
-The defaults are Cauchy, one recovery packet, 1 MiB blocks, no deduplication,
-and power-of-two recovery volumes. Opt into `--dedup aligned|sliding`,
-`--data-packets`, `--volume-blocks`, or `--volume-bytes` as needed. FFT requires
-`--capacity-log2`; `--interleave` counts extra cohorts and `--first-recovery`
+The defaults are the FFT codec, one recovery packet, 1 MiB blocks, no
+deduplication, and power-of-two recovery volumes. Opt into `--dedup
+aligned|sliding`, `--data-packets`, `--volume-blocks`, or `--volume-bytes` as
+needed. Without `--capacity-log2`, FFT takes the smallest geometry that holds
+the requested recovery: one matrix whenever the input blocks plus the recovery
+count rounded up to a power of two fit in 65,536, otherwise the fewest
+interleaved cohorts that do, with the count completed to whole rows. It holds
+any recovery below, equal to or above the input count, up to 32,768 recovery
+blocks per input block; a request beyond that, or a set with no input blocks,
+is a usage error that names `--codec cauchy`. Creation reports the `codec`,
+`capacity_log2`, `interleave` and `recovery_blocks` it used. The capacity is
+part of the set's identity, so a set that will get more recovery later (with
+`--first-recovery`) needs the same explicit `--capacity-log2` each time.
+`--codec cauchy` writes par3cmdline's default Cauchy set, up to 65,536 input
+and recovery blocks in all. `--capacity-log2` (0 to 15) fixes the FFT capacity
+per cohort; `--interleave`, with it, counts extra cohorts, and `--first-recovery`
 selects the first recovery index. An interleaved set is cut and named by row —
 one recovery index in each cohort — so `--first-recovery` takes a multiple of
 the cohort count and a recovery count or percentage is completed to the whole
@@ -366,11 +379,12 @@ makes a set for one file read from standard input:
 
 ```bash
 tar -c ./release | rarpar par3 create release.tar.par3 - \
-  --name release.tar -s 1048576 -c 16
+  --name release.tar -s 1048576 -c 16 --codec cauchy
 ```
 
 The stream's length is unknown until it ends, so `--name` (the file name the set
-records), `-s/--block-size` and `-c/--recovery-count` are required, and options
+records), `-s/--block-size`, `-c/--recovery-count` and `--codec cauchy` are
+required (the FFT geometry depends on the length), and options
 that depend on the length or on seeing the data twice (`-r`, FFT, interleave,
 `--first-recovery`, deduplication, data packets, volume sizing, `--base-path`,
 `--scratch-dir`) are refused. The data is read once as it arrives and never

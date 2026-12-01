@@ -144,7 +144,7 @@ cover them. Where the restore would fail, for too few usable `.rev` files or
 a file already in its way, the dry run fails the same way. It writes nothing.
 
 Pipes work without temporary files: `par verify --name` checks a file as it
-streams in, `par3 create -` and `xz compress --sidecar` make a recovery set
+streams in, `par3 create - --codec cauchy` and `xz compress --sidecar` make a recovery set
 from a stream, and `xz` reads and writes standard input and output.
 
 The [command reference](docs/cli.md) covers every command, including PAR3

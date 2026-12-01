@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+
+- `CreationOptions::default()` now creates FFT sets: its codec is the new
+  `CreationCodec::FftAuto`, which is also `CreationCodec::default()`. The
+  plan picks the smallest FFT geometry that holds the requested recovery:
+  one cohort whenever the inputs plus a power-of-two capacity fit in 65,536,
+  otherwise the fewest interleaved cohorts that do, with the recovery count
+  completed to whole rows. A request no FFT geometry holds (no input blocks,
+  or more than 32,768 recovery blocks per input block) is refused with
+  `EngineError::Unsupported`. Set `codec: CreationCodec::Cauchy` for a Cauchy
+  set; `create::create` still writes Cauchy sets.
+- `InsertionPlan::build` and `embedded::insert_set` still require Cauchy, so
+  their callers now set `codec: CreationCodec::Cauchy` instead of relying on
+  the default.
+- The error for an FFT capacity exponent outside 0 to 15 now says so
+  (`FFT capacity exponent outside 0..=15`).
+
+### Added
+
+- `creation::fft_geometry_for`, the geometry `FftAuto` resolves to, and
+  `FFT_MAX_COHORT_CAPACITY`.
+- `CreationRequirements::codec` (the codec the set is written with, never
+  `FftAuto`) and `CreationRequirements::recovery_count`.
+
 ## 0.8.6
 
 - The minimum supported Rust version is 1.94, down from 1.100.1.

@@ -1273,6 +1273,7 @@ fn create_gf16_under(budget: usize) -> Result<(), EngineError> {
     let mut options = CreationOptions {
         block_size: 64,
         recovery_count: 4,
+        codec: par3_rs::creation::CreationCodec::Cauchy,
         ..CreationOptions::default()
     };
     options.execution.workers = 1;

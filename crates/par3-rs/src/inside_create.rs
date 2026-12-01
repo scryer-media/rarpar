@@ -388,6 +388,7 @@ mod tests {
 
     fn options(block_size: u64) -> CreationOptions {
         CreationOptions {
+            codec: CreationCodec::Cauchy,
             block_size,
             recovery_count: 4,
             ..CreationOptions::default()
