@@ -87,6 +87,12 @@ impl Par2Creator {
     }
 
     /// Create the outputs described by a validated plan.
+    ///
+    /// Each volume is staged beside its target, checked against the layout
+    /// it was written from, and published only once every volume passes.
+    /// Nothing is read back and nothing is synced: callers that need the
+    /// outputs on stable storage sync them (and their directory) after this
+    /// returns.
     pub fn create(&self, plan: &Par2CreatePlan) -> Result<Par2CreateOutcome> {
         self.create_inner(plan, None)
     }
@@ -162,8 +168,8 @@ impl Par2Creator {
         }
         // No-op on native (rayon's default sizing is already right). On
         // `wasm32-wasip1-threads` this is what actually gives the banded
-        // accumulation, parallel source hashing, and parallel volume
-        // validation a pool wider than one worker — the guest cannot read the
+        // accumulation and parallel source hashing a pool wider than one
+        // worker — the guest cannot read the
         // host core count, so the width comes from the same process-stable
         // value the band shape uses. Placed on the execution entry point, never
         // on `plan()`, so plan-only callers still never spawn a pool.

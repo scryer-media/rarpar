@@ -12,7 +12,6 @@ use super::options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryA
 use super::output::{
     TargetSnapshot, capture_target_snapshot, estimate_critical_packet_bytes,
     estimate_packet_build_workspace_bytes, estimate_transaction_workspace_bytes,
-    estimate_validation_workspace_bytes,
 };
 use super::source::{CreationSource, InputLength, collect_input_lengths, collect_sources};
 use super::volume::{RecoveryVolumePlan, allocate_volumes};
@@ -316,8 +315,9 @@ pub struct Par2MemoryPlan {
     pub packet_build_workspace_bytes: usize,
     /// Transaction and provider bookkeeping retained beside critical packets.
     pub transaction_workspace_bytes: usize,
-    /// Scanner, parsed-packet, and file-backed recovery-hash workspace used
-    /// while one staged volume is validated.
+    /// Workspace used while the staged volumes are validated. Always zero:
+    /// each staged volume is checked against the layout it was written from,
+    /// and nothing is read back.
     pub validation_workspace_bytes: usize,
     /// Processing-buffer budget passed to the forward encoder.
     pub processing_buffer_limit_bytes: usize,
@@ -608,12 +608,9 @@ fn memory_plan_for(
                 reason: "recovery volume count estimate overflows".to_string(),
             })?,
     )?;
-    let validation_workspace_bytes = estimate_validation_workspace_bytes(
-        sources,
-        paths.output_paths,
-        volumes,
-        critical_packet_bytes,
-    )?;
+    // Staged volumes are checked against their in-memory layout, never read
+    // back, so validation needs no workspace of its own.
+    let validation_workspace_bytes = 0;
     let plan_phase = checked_memory_add(
         source_metadata_bytes,
         source_hash_workspace_bytes,

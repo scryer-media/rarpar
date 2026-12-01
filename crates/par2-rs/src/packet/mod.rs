@@ -19,7 +19,7 @@ use tracing::{debug, trace, warn};
 use crate::checksum::Md5State;
 use crate::error::{Par2Error, Result};
 use crate::evidence::FileStatFingerprint;
-use crate::types::{CancellationToken, MAX_FILES_PER_SET, RecoverySetId};
+use crate::types::{MAX_FILES_PER_SET, RecoverySetId};
 
 pub use budget::{
     DEFAULT_MAX_EXAMINED_PACKETS, DEFAULT_MAX_RETAINED_METADATA_BYTES,
@@ -110,8 +110,6 @@ where
 struct CollectingSink<'a> {
     budget: &'a PacketScanBudget,
     packets: Vec<ScannedPacket>,
-    /// Also list validated unknown packets, without their bodies.
-    keep_unknown: bool,
 }
 
 impl<'a> CollectingSink<'a> {
@@ -119,7 +117,6 @@ impl<'a> CollectingSink<'a> {
         Self {
             budget,
             packets: Vec::new(),
-            keep_unknown: false,
         }
     }
 }
@@ -147,29 +144,6 @@ impl PacketSink for CollectingSink<'_> {
             admission.record();
         }
         Ok(())
-    }
-
-    fn note_unknown(
-        &mut self,
-        packet_type: [u8; 16],
-        offset: u64,
-        recovery_set_id: RecoverySetId,
-        authenticated: bool,
-    ) {
-        // The examined-packet meter bounds how many of these one scan sees.
-        if self.keep_unknown
-            && authenticated
-            && budget::reserve_fallible(&mut self.packets, 1).is_ok()
-        {
-            self.packets.push(ScannedPacket {
-                packet: Packet::Unknown {
-                    packet_type,
-                    body: Vec::new(),
-                },
-                offset,
-                recovery_set_id,
-            });
-        }
     }
 }
 
@@ -802,20 +776,6 @@ pub fn scan_packets_from_path_with_set_ids_limited(
     collect_packets_from_path(path, &budget, true)
 }
 
-pub(crate) fn scan_packets_from_path_with_set_ids_cancellable(
-    path: &Path,
-    limits: PacketScanLimits,
-    cancellation: &CancellationToken,
-) -> Result<Vec<ScannedPacket>> {
-    let budget = PacketScanBudget::with_cancellation(limits, Some(cancellation.clone()));
-    // Creation validates every packet it staged, including any extension of
-    // an unknown type, so those are listed (MD5-checked, body dropped).
-    let mut sink = CollectingSink::new(&budget);
-    sink.keep_unknown = true;
-    scan_path_packets(path, &budget, &mut sink, true)?;
-    Ok(sink.packets)
-}
-
 /// Read authenticated metadata packets for discovery without reading recovery payloads.
 pub fn scan_metadata_from_path(path: &Path) -> Result<Vec<ScannedPacket>> {
     collect_packets_from_path(
@@ -1033,6 +993,7 @@ pub fn find_recovery_set_id(packets: &[(Packet, u64)]) -> Option<RecoverySetId> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::CancellationToken;
     use md5::{Digest, Md5};
     use std::io::Write;
     use tempfile::NamedTempFile;

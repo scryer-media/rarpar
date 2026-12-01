@@ -815,7 +815,7 @@ fn run_worker(shared: &Shared, job: Job) -> Result<()> {
                 .map(|(expected, bytes)| {
                     let kind = match expected {
                         ExpectedPacket::Main => PacketKind::Main,
-                        ExpectedPacket::FileDescription(_) => PacketKind::FileDescription,
+                        ExpectedPacket::FileDescription => PacketKind::FileDescription,
                         _ => PacketKind::SliceChecksums,
                     };
                     (kind, bytes)

@@ -537,7 +537,7 @@ fn creation_uses_bounded_disk_backed_stripes_for_large_sources() {
     assert!(plan.memory.main_file_id_workspace_bytes > 0);
     assert!(plan.memory.critical_packet_bytes > 0);
     assert!(plan.memory.packet_build_workspace_bytes > 0);
-    assert!(plan.memory.validation_workspace_bytes >= 512 * 1024);
+    assert_eq!(plan.memory.validation_workspace_bytes, 0);
     assert!(plan.memory.processing_peak_bytes <= plan.memory.processing_buffer_limit_bytes);
     assert_eq!(
         plan.memory.processing_peak_bytes,

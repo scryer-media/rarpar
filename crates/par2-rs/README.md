@@ -198,6 +198,15 @@ stripes.
 Both policies write the same bytes. Callers can set an explicit memory limit
 under either. Peak process RSS also includes allocations outside the encoder.
 
+## Creation outputs
+
+`Par2Creator::create` writes each volume to a stage file beside its target,
+checks it against the layout it was written from (every recovery payload
+complete, the file exactly as long as its packets), and only then publishes
+the set, removing the stage files if anything fails. It never reads a volume
+back and never syncs: a caller that needs the set on stable storage syncs the
+output files, and their directory, after `create` returns.
+
 ## Streaming creation
 
 `Par2StreamCreator` creates a set from bytes that arrive once, in order, with

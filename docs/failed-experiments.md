@@ -150,3 +150,19 @@ All rows: `par create --no-blake3 -s 1048576 -r 10`, four 512 MiB files, page-ca
 - **Measured:** Sapphire Rapids, 16 threads: wall 2.48 → 2.72 s, system time 1.11 → 3.66 s, source read calls 9.9K → 75K. The stripe is one working set shared by all workers, so 8 MiB across 16 threads is 512 KiB each.
 - **Outcome:** replaced by a bound of 8 MiB per configured worker thread on top of the cache rule, which keeps the one-thread gain and leaves 8 threads and up unchanged.
 - **Try again if:** never as a fixed size. Sizes per worker other than 8 MiB are open: 2 MiB per worker was 4% better at one thread with 4 MiB slices.
+
+### A per-slice read window for the cache-sized stripe feed
+
+- **Tried:** reading several stripes of each source slice in one positioned read into a per-slice window, and serving the following stripes of that slice from memory, to cut the stripe feed's preads (one per slice per stripe).
+- **Measured:** Intel 12th-generation mobile processor (12 MiB L3, 29760-byte stripes, 36 per 1 MiB slice), `par create -s 1048576 -r 10`, four 512 MiB files, page-cached.
+
+| Window budget | preads | 16 threads wall / user / sys | Peak RSS |
+|---|---|---|---|
+| none | 74246 | 3.88 / 24.7 / 1.19 s | 47 MB |
+| 128 MiB | 37382 | 3.51 / 24.6 / 1.24 s | 137 MB |
+| 256 MiB | 18950 | 3.49 / 24.1 / 1.24 s | 256 MB |
+| 512 MiB | 10758 | 3.71 / 24.5 / 1.46 s | 494 MB |
+
+One CPU, 256 MiB: 11.17 s wall, 0.60 s sys, 258 MB, against 10.84 s, 0.48 s, 22 MB without.
+- **Why it lost:** the window costs source_count × window bytes, so for 2048 slices even 64 MiB is under two stripes per slice. A positioned read from the page cache costs little next to the copy it does, and the window adds a second copy on the producer thread. Fewer syscalls, the same or more CPU, and several times the memory.
+- **Try again if:** sources sit on storage where each read has a high fixed cost (network filesystems), measured there with I/O call counts as the primary axis.

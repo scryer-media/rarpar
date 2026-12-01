@@ -243,6 +243,11 @@ order, in slice-sized reads, and uses more memory and processor time; use it
 when the sources are on storage where extra or scattered reads are slow. Both
 write the same bytes.
 
+Each volume is staged beside its target and checked against the layout it was
+written from before the set is installed; volumes are not read back. `par
+create` issues no storage barrier: sync the outputs afterwards if they must
+survive a crash.
+
 With the global `-o DIR`, a relative OUTPUT is written under DIR (an absolute
 OUTPUT wins), but `--base-path` still defaults to the parent of OUTPUT as typed,
 so the inputs are found where they were and an explicit `--base-path` is used
