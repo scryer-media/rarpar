@@ -17,6 +17,8 @@
 //! - `--dry-run`: stop after planning.
 //! - `--batch-sources <n>`: cap the sources a read batch of the per-row
 //!   accumulation holds (`ColumnRepairPlan::limit_batch_sources`).
+//! - `--strategy <accumulate|transform|split>`: force how the syndromes are
+//!   computed (`ColumnRepairPlan::force_strategy`).
 //! - `--ordinary`: run ordinary repair instead, through the same counting
 //!   file access, treating every slice with any reported damage as missing
 //!   and checking each rebuilt slice as it is written.
@@ -40,8 +42,8 @@ use std::time::Instant;
 
 use par2_rs::verify::FileRangeReader;
 use par2_rs::{
-    DamageMap, DiskFileAccess, FileAccess, FileId, Par2FileSet, RepairOptions, column_repair_need,
-    execute_column_repair, plan_column_repair,
+    ColumnRepairStrategy, DamageMap, DiskFileAccess, FileAccess, FileId, Par2FileSet,
+    RepairOptions, column_repair_need, execute_column_repair, plan_column_repair,
 };
 
 /// The system allocator, counting the bytes live on the heap and their peak
@@ -241,12 +243,20 @@ fn run() -> Result<(), String> {
     let mut dry_run = false;
     let mut ordinary = false;
     let mut batch_sources: Option<usize> = None;
+    let mut strategy: Option<ColumnRepairStrategy> = None;
     let mut par2_files: Vec<PathBuf> = Vec::new();
     let mut rest = args[4..].iter();
     while let Some(a) = rest.next() {
         if a == "--batch-sources" {
             let n = rest.next().ok_or("--batch-sources needs a count")?;
             batch_sources = Some(n.parse().map_err(|_| "bad --batch-sources")?);
+        } else if a == "--strategy" {
+            strategy = Some(match rest.next().map(String::as_str) {
+                Some("accumulate") => ColumnRepairStrategy::Accumulate,
+                Some("transform") => ColumnRepairStrategy::Transform,
+                Some("split") => ColumnRepairStrategy::Split,
+                _ => return Err("--strategy needs accumulate, transform or split".into()),
+            });
         } else if a == "--dry-run" {
             dry_run = true;
         } else if a == "--ordinary" {
@@ -366,6 +376,9 @@ fn run() -> Result<(), String> {
         if let Some(n) = batch_sources {
             plan.limit_batch_sources(n);
         }
+        if strategy.is_some() {
+            plan.force_strategy(strategy);
+        }
         let (after_plan, plan_peak) = heap_mark();
         println!("  heap: {before_plan} MiB before planning, {after_plan} MiB after (peak {plan_peak} MiB)");
         println!(
@@ -375,6 +388,22 @@ fn run() -> Result<(), String> {
             plan.singular_retries(),
             plan.memory_bytes(limit),
             t.elapsed().as_secs_f64()
+        );
+        let regions: Vec<String> = plan
+            .regions(limit)
+            .iter()
+            .map(|r| {
+                format!(
+                    "{:?} rows {} syndrome_bytes {} folds {}",
+                    r.method, r.rows, r.syndrome_bytes, r.folds
+                )
+            })
+            .collect();
+        println!(
+            "hybrid: {:?}{} [{}]",
+            plan.strategy(limit),
+            if strategy.is_some() { " forced" } else { "" },
+            regions.join("; ")
         );
         if dry_run {
             println!("dry run: nothing executed");

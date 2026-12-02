@@ -275,15 +275,24 @@ fn repair_known_damage(set: &Par2FileSet, file: FileId) -> Result<(), Box<dyn st
   checked against the set's MD5 and CRC32 before any byte is written; if
   unreported damage makes one fail, the repair returns
   `Par2Error::DamageNotCovered` and writes nothing.
-- Each source slice is read once as an input, and only at the columns the
-  damaged columns depend on; gaps shorter than 64 KiB are read through.
-  The damaged ranges are written once each, in pieces of at most 16 MiB.
-  The work runs on the current rayon pool.
-- When many recovery blocks serve the same columns and the multiplicative
-  transform of ordinary repair needs at least four times fewer
-  multiplications, those columns are read from every source at once, in
-  bands that fit the memory limit, and transformed. Damaged slices are then
-  read a second time to be checked.
+- Source slices are read only at the columns the damaged columns depend
+  on; gaps shorter than 64 KiB are read through. The damaged ranges are
+  written once each, in pieces of at most 16 MiB. The work runs on the
+  current rayon pool.
+- The plan chooses how the syndromes are computed, before any read
+  (`ColumnRepairPlan::strategy`, with each set of rows, its method and its
+  estimated cost from `ColumnRepairPlan::regions`). By default every source
+  is read once, in batches multiplied into every recovery row. When many
+  recovery blocks serve the same columns and the multiplicative transform
+  of ordinary repair needs at least four times fewer multiplications, those
+  columns are read from every source at once and transformed instead, in
+  bands that fit the memory limit; the transform is used only when that
+  makes at most twice the read calls of the batches, and damaged slices are
+  then read a second time to be checked. When some rows cover whole slices
+  and many others cover a few columns, the two are weighed separately: the
+  wide rows are batched, and the narrow rows transformed from copies of the
+  same reads, as many columns as the memory limit holds, the rest read once
+  more. `ColumnRepairPlan::force_strategy` overrides the choice.
 - Every rebuilt byte is held until it is checked, and the syndromes it is
   solved from until the solve, so the memory limit must cover about twice
   `ColumnRepairNeed::rebuilt_bytes` plus a working area of a few slices; a

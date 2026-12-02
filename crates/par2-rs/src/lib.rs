@@ -197,8 +197,9 @@ pub use blake3_extension::{
 };
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use column_repair::{
-    ColumnRepairNeed, ColumnRepairOutcome, ColumnRepairPlan, DamageMap, column_repair_need,
-    execute_column_repair, plan_column_repair,
+    ColumnRepairNeed, ColumnRepairOutcome, ColumnRepairPlan, ColumnRepairRegion,
+    ColumnRepairStrategy, DamageMap, SyndromeMethod, column_repair_need, execute_column_repair,
+    plan_column_repair,
 };
 pub use create::{
     BlockSizing, CreationBackend, CreationSource, ForwardKernel, PacketKind, Par2CreateOutcome,
