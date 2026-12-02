@@ -2,8 +2,6 @@
 
 use std::collections::BTreeSet;
 
-use blake3::hazmat::HasherExt;
-
 use crate::{RecoverySetId, Result};
 
 use super::{
@@ -29,7 +27,7 @@ pub struct Blake3IndexStream {
     /// See [`tree_layout`].
     tree: bool,
     slices: Vec<Digest>,
-    current: Box<blake3::Hasher>,
+    current: Box<super::wide::Stream>,
     /// Bytes of the slice `current` holds; zero before its first byte.
     filled: u64,
     prefix: blake3::Hasher,
@@ -65,11 +63,11 @@ impl Blake3IndexStream {
                 self.close(false);
             }
             if self.filled == 0 {
-                *self.current = blake3::Hasher::new();
-                if self.tree {
-                    self.current
-                        .set_input_offset(self.slices.len() as u64 * self.slice_size);
-                }
+                *self.current = if self.tree {
+                    super::wide::Stream::at(self.slices.len() as u64 * self.slice_size)
+                } else {
+                    super::wide::Stream::new()
+                };
             }
             let take = ((self.slice_size - self.filled).min(bytes.len() as u64)) as usize;
             self.current.update(&bytes[..take]);
@@ -84,7 +82,7 @@ impl Blake3IndexStream {
         let digest = if self.tree && !whole_file {
             self.current.finalize_non_root()
         } else {
-            *self.current.finalize().as_bytes()
+            self.current.finalize()
         };
         self.slices.push(digest);
         self.filled = 0;
@@ -109,10 +107,10 @@ impl Blake3IndexStream {
         }
         super::hashing::validate_source_work(self.slice_size as usize, std::iter::once(self.len))?;
         let row = |(exponent, md5, data): (u32, [u8; 16], &[u8])| {
-            let mut hasher = blake3::Hasher::new();
+            let mut hasher = super::wide::Stream::new();
             hasher.update(&recovery_prefix(set_id, exponent));
             hasher.update(data);
-            (exponent, (md5, *hasher.finalize().as_bytes()))
+            (exponent, (md5, hasher.finalize()))
         };
         // Rows are independent messages: hash them across the current pool.
         let rows: Vec<_> = rows.into_iter().collect();

@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use blake3::hazmat::{HasherExt, Mode, merge_subtrees_root};
+use blake3::hazmat::{Mode, merge_subtrees_root};
 
 use crate::create::CreateByteObserver;
 use crate::{Par2CreatePlan, RecoverySetId, Result};
@@ -16,7 +16,7 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 #[derive(Default)]
 struct State {
     consumed: u64,
-    hasher: Option<Box<blake3::Hasher>>,
+    hasher: Option<Box<super::wide::Stream>>,
     digest: Option<Digest>,
     md5: Option<[u8; 16]>,
 }
@@ -46,13 +46,13 @@ impl Slot {
         }
         state.consumed = end;
         let hasher = state.hasher.get_or_insert_with(|| {
-            let mut hasher = blake3::Hasher::new();
+            let mut hasher = super::wide::Stream::new();
             hasher.update(prefix);
             Box::new(hasher)
         });
         hasher.update(bytes);
         if end == self.size {
-            state.digest = Some(*hasher.finalize().as_bytes());
+            state.digest = Some(hasher.finalize());
             state.hasher = None;
         }
         Ok(())
@@ -310,18 +310,17 @@ impl CreateByteObserver for Capture {
             return Ok(());
         }
         let hasher = state.hasher.get_or_insert_with(|| {
-            let mut hasher = blake3::Hasher::new();
-            if let Some(start) = position {
-                hasher.set_input_offset(start);
-            }
-            Box::new(hasher)
+            Box::new(match position {
+                Some(start) => super::wide::Stream::at(start),
+                None => super::wide::Stream::new(),
+            })
         });
         hasher.update(bytes);
         if end == slice.size {
             state.digest = Some(if position.is_some() {
                 hasher.finalize_non_root()
             } else {
-                *hasher.finalize().as_bytes()
+                hasher.finalize()
             });
             state.hasher = None;
         }

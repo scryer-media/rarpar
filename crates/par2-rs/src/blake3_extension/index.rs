@@ -323,7 +323,7 @@ impl Blake3Index {
     /// pieces of any size and is never held whole.
     pub fn recovery_check(&self, exponent: u32) -> Option<Blake3RecoveryCheck> {
         let (_, expected) = self.index.rows.get(&exponent)?;
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = super::wide::Stream::new();
         hasher.update(&recovery_prefix(self.metadata.recovery_set_id, exponent));
         Some(Blake3RecoveryCheck {
             hasher,
@@ -492,7 +492,7 @@ impl Blake3Index {
 
 /// Recovery payload check from [`Blake3Index::recovery_check`].
 pub struct Blake3RecoveryCheck {
-    hasher: blake3::Hasher,
+    hasher: super::wide::Stream,
     expected: Digest,
     fed: u64,
     size: u64,
@@ -513,7 +513,7 @@ impl Blake3RecoveryCheck {
 
     /// Whether exactly one slice of payload was fed and it matches the index.
     pub fn matches(self) -> bool {
-        self.fed == self.size && self.hasher.finalize().as_bytes() == &self.expected
+        self.fed == self.size && self.hasher.finalize() == self.expected
     }
 }
 
@@ -532,7 +532,7 @@ pub struct Blake3FileCheck<'a> {
     length: u64,
     slice_size: u64,
     tree: bool,
-    current: Box<blake3::Hasher>,
+    current: Box<super::wide::Stream>,
     /// Bytes of the slice `current` holds; zero before its first byte.
     filled: u64,
     computed: Vec<Digest>,
@@ -571,12 +571,11 @@ impl Blake3FileCheck<'_> {
         let whole_file = self.length <= self.slice_size;
         while !bytes.is_empty() {
             if self.filled == 0 {
-                *self.current = blake3::Hasher::new();
-                if self.tree && !whole_file {
-                    use blake3::hazmat::HasherExt;
-                    self.current
-                        .set_input_offset(self.computed.len() as u64 * self.slice_size);
-                }
+                *self.current = if self.tree && !whole_file {
+                    super::wide::Stream::at(self.computed.len() as u64 * self.slice_size)
+                } else {
+                    super::wide::Stream::new()
+                };
             }
             let start = self.computed.len() as u64 * self.slice_size;
             let slice_len = (self.length - start).min(self.slice_size);
@@ -586,10 +585,9 @@ impl Blake3FileCheck<'_> {
             bytes = &bytes[take..];
             if self.filled == slice_len {
                 let digest = if self.tree && !whole_file {
-                    use blake3::hazmat::HasherExt;
                     self.current.finalize_non_root()
                 } else {
-                    *self.current.finalize().as_bytes()
+                    self.current.finalize()
                 };
                 self.valid
                     .push(self.digests.get(self.computed.len()) == Some(&digest));

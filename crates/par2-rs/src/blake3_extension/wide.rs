@@ -1,4 +1,4 @@
-//! One-shot BLAKE3 over a whole buffer.
+//! BLAKE3 over a whole buffer, and over a stream of pieces ([`Stream`]).
 //!
 //! On little-endian AArch64 this runs its own NEON kernel, which compresses
 //! sixteen chunks at a time as four interleaved four-lane states. One
@@ -37,6 +37,182 @@ pub(crate) fn subtree(start: u64, bytes: &[u8]) -> Digest {
     let mut hasher = blake3::Hasher::new();
     hasher.set_input_offset(start).update(bytes);
     hasher.finalize_non_root()
+}
+
+/// BLAKE3 fed a piece at a time, as one message or as the subtree at a byte
+/// offset of a longer one.
+///
+/// On little-endian AArch64 it cuts the input into the complete subtrees of
+/// the BLAKE3 tree, hashes each with [`subtree`], and merges their chaining
+/// values, so input that arrives in large pieces runs on the wide kernel.
+/// Every other target wraps the `blake3` crate's hasher.
+#[derive(Clone)]
+pub(crate) struct Stream {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    tree: stream::Tree,
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    hasher: blake3::Hasher,
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Stream {
+    /// A hasher for a whole message.
+    pub(crate) fn new() -> Self {
+        Self::at(0)
+    }
+
+    /// A hasher for the subtree at byte offset `start` of a longer message.
+    /// The same conditions as [`HasherExt::set_input_offset`] apply.
+    pub(crate) fn at(start: u64) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            Self {
+                tree: stream::Tree::new(start),
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut hasher = blake3::Hasher::new();
+            hasher.set_input_offset(start);
+            Self { hasher }
+        }
+    }
+
+    pub(crate) fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        self.tree.update(bytes);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        self.hasher.update(bytes);
+        self
+    }
+
+    /// The BLAKE3 hash of the bytes fed, as a whole message.
+    pub(crate) fn finalize(&self) -> Digest {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            self.tree.finalize(true)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            *self.hasher.finalize().as_bytes()
+        }
+    }
+
+    /// The chaining value of the bytes fed, as a subtree of a longer message.
+    pub(crate) fn finalize_non_root(&self) -> Digest {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            self.tree.finalize(false)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            self.hasher.finalize_non_root()
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod stream {
+    use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
+
+    use super::Digest;
+
+    const CHUNK: usize = 1024;
+
+    /// The incremental BLAKE3 tree. `stack` holds the chaining values of the
+    /// complete subtrees consumed so far, one per set bit of `chunks`, largest
+    /// first. `tail` holds the last bytes fed, one to [`CHUNK`] of them once
+    /// anything has been fed: the final chunk is only known at `finalize`.
+    #[derive(Clone)]
+    pub(super) struct Tree {
+        start: u64,
+        chunks: u64,
+        stack: Vec<Digest>,
+        tail: Vec<u8>,
+    }
+
+    impl Tree {
+        pub(super) fn new(start: u64) -> Self {
+            Self {
+                start,
+                chunks: 0,
+                stack: Vec::new(),
+                tail: Vec::with_capacity(CHUNK),
+            }
+        }
+
+        fn offset(&self) -> u64 {
+            self.start + self.chunks * CHUNK as u64
+        }
+
+        /// Add the chaining value of the next `count` chunks, a complete
+        /// subtree, and merge every pair of finished siblings.
+        fn push(&mut self, value: Digest, count: u64) {
+            self.stack.push(value);
+            self.chunks += count;
+            while self.stack.len() > self.chunks.count_ones() as usize {
+                let right = self.stack.pop().unwrap();
+                let left = self.stack.pop().unwrap();
+                self.stack
+                    .push(merge_subtrees_non_root(&left, &right, Mode::Hash));
+            }
+        }
+
+        pub(super) fn update(&mut self, mut bytes: &[u8]) {
+            if !self.tail.is_empty() {
+                if self.tail.len() + bytes.len() <= CHUNK {
+                    self.tail.extend_from_slice(bytes);
+                    return;
+                }
+                let take = CHUNK - self.tail.len();
+                self.tail.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                let value = super::subtree(self.offset(), &self.tail);
+                self.tail.clear();
+                self.push(value, 1);
+            }
+            // Keep at least one byte back. The largest subtree that may
+            // follow `chunks` chunks is as long as their lowest set bit.
+            while bytes.len() > CHUNK {
+                let fits = ((bytes.len() - 1) / CHUNK) as u64;
+                let mut count = 1u64 << fits.ilog2();
+                if self.chunks != 0 {
+                    count = count.min(1 << self.chunks.trailing_zeros());
+                }
+                let len = count as usize * CHUNK;
+                let value = super::subtree(self.offset(), &bytes[..len]);
+                self.push(value, count);
+                bytes = &bytes[len..];
+            }
+            self.tail.extend_from_slice(bytes);
+        }
+
+        pub(super) fn finalize(&self, root: bool) -> Digest {
+            let mut last = blake3::Hasher::new();
+            last.set_input_offset(self.offset()).update(&self.tail);
+            let Some((first, rest)) = self.stack.split_first() else {
+                return if root {
+                    *last.finalize().as_bytes()
+                } else {
+                    last.finalize_non_root()
+                };
+            };
+            let mut value = last.finalize_non_root();
+            for left in rest.iter().rev() {
+                value = merge_subtrees_non_root(left, &value, Mode::Hash);
+            }
+            if root {
+                *merge_subtrees_root(first, &value, Mode::Hash).as_bytes()
+            } else {
+                merge_subtrees_non_root(first, &value, Mode::Hash)
+            }
+        }
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
@@ -478,6 +654,77 @@ mod tests {
     fn hash_matches_blake3_at_the_headline_slice_size() {
         let bytes = pattern(716_800);
         assert_eq!(hash(&bytes), *blake3::hash(&bytes).as_bytes());
+    }
+
+    #[test]
+    fn stream_matches_blake3_for_any_piece_sizes() {
+        let bytes = pattern(300 * 1024 + 7);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % limit as u64) as usize
+        };
+        for len in [
+            0usize,
+            1,
+            1023,
+            1024,
+            1025,
+            2048,
+            16 * 1024,
+            16 * 1024 + 36,
+            65 * 1024,
+            256 * 1024,
+            bytes.len(),
+        ] {
+            let expected = *blake3::hash(&bytes[..len]).as_bytes();
+            for limit in [1usize, 37, 1024, 5000, 70_000, 400_000] {
+                let mut stream = Stream::new();
+                let mut fed = 0;
+                while fed < len {
+                    let take = (next(limit) + 1).min(len - fed);
+                    stream.update(&bytes[fed..fed + take]);
+                    fed += take;
+                }
+                assert_eq!(stream.finalize(), expected, "length {len} limit {limit}");
+                assert_eq!(stream.clone().finalize(), expected);
+            }
+            let mut whole = Stream::new();
+            whole.update(&bytes[..len]);
+            assert_eq!(whole.finalize(), expected, "length {len} whole");
+        }
+    }
+
+    #[test]
+    fn stream_matches_blake3_as_a_subtree() {
+        let bytes = pattern(1024 * 1024);
+        for (size, len) in [
+            (1024usize, 700usize),
+            (64 * 1024, 64 * 1024),
+            (64 * 1024, 40 * 1024 + 5),
+            (1024 * 1024, 1024 * 1024),
+            (1024 * 1024, 700 * 1024 + 1),
+        ] {
+            for position in [0u64, 3, (1 << 32) + 5] {
+                let start = position * size as u64;
+                let mut hasher = blake3::Hasher::new();
+                hasher.set_input_offset(start).update(&bytes[..len]);
+                let expected = hasher.finalize_non_root();
+                for piece in [len.max(1), 100_000, 4097, 333] {
+                    let mut stream = Stream::at(start);
+                    for part in bytes[..len].chunks(piece) {
+                        stream.update(part);
+                    }
+                    assert_eq!(
+                        stream.finalize_non_root(),
+                        expected,
+                        "size {size} length {len} at {start} in pieces of {piece}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

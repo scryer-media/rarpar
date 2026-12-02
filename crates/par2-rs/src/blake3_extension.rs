@@ -168,19 +168,18 @@ fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> D
 /// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
 #[derive(Clone)]
 pub(crate) struct SliceHasher {
-    hasher: blake3::Hasher,
+    hasher: wide::Stream,
     root: bool,
 }
 
 impl SliceHasher {
     pub(crate) fn new(file_length: u64, slice_size: u64, start: u64) -> Self {
-        use blake3::hazmat::HasherExt;
-
         let root = !tree_layout(slice_size) || file_length <= slice_size;
-        let mut hasher = blake3::Hasher::new();
-        if !root {
-            hasher.set_input_offset(start);
-        }
+        let hasher = if root {
+            wide::Stream::new()
+        } else {
+            wide::Stream::at(start)
+        };
         Self { hasher, root }
     }
 
@@ -189,10 +188,8 @@ impl SliceHasher {
     }
 
     pub(crate) fn finalize(&self) -> Digest {
-        use blake3::hazmat::HasherExt;
-
         if self.root {
-            *self.hasher.finalize().as_bytes()
+            self.hasher.finalize()
         } else {
             self.hasher.finalize_non_root()
         }
@@ -754,8 +751,8 @@ impl Blake3Verifier {
                     {
                         continue;
                     }
-                    let mut hash = blake3::Hasher::new();
-                    if hash.update(&prefix).update(bytes).finalize().as_bytes() == &expected {
+                    let mut hash = wide::Stream::new();
+                    if hash.update(&prefix).update(bytes).finalize() == expected {
                         return (Some(i), i as u32);
                     }
                 }
