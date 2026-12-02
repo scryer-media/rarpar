@@ -21,8 +21,8 @@
 //! 3. [`plan_column_repair`] chooses recovery blocks from those the set
 //!    holds, or fails with [`Par2Error::InsufficientRecoveryData`] naming how
 //!    many are needed and how many are held.
-//! 4. [`execute_column_repair`] reads every source slice it needs once,
-//!    rebuilds the damaged columns, checks every rebuilt slice against the
+//! 4. [`execute_column_repair`] reads once, from every source slice, only
+//!    the columns the damaged columns depend on, rebuilds the damaged columns, checks every rebuilt slice against the
 //!    set's MD5 and CRC32, and only then writes the rebuilt ranges, one write
 //!    per damaged range.
 //!
@@ -65,8 +65,9 @@
 //! Column repair does not lift PAR2's limit of 32,768 source slices, and it
 //! helps only when the damage locations are known: a slice whose damage is
 //! not located is a whole-slice erasure, exactly as in ordinary repair. Every
-//! rebuilt byte is held in memory until all of them are checked, so the
-//! repair memory limit must cover the damaged bytes (see
+//! rebuilt byte is held in memory until all of them are checked, and the
+//! syndromes they are solved from are held until the solve, so the repair
+//! memory limit must cover about twice the damaged bytes (see
 //! [`ColumnRepairNeed::rebuilt_bytes`]) plus a working area of a few slices.
 //! Column repair writes the damaged ranges in place; it does not truncate a
 //! file longer than its description.
@@ -102,6 +103,13 @@ const FOLDED_UNIT: u64 = 16 * 1024;
 const PREPARED_UNIT: u64 = 32 * 1024;
 /// Rebuilt slices checked per verification batch when they are read again.
 const VERIFY_BATCH: usize = 32;
+/// Columns no unit needs are skipped when reading a slice only when the gap
+/// is at least this long; shorter gaps are read through, one read instead of
+/// two.
+const READ_GAP: u64 = 64 * 1024;
+/// Columns one solve step covers: the syndromes of every row of a class over
+/// this many columns stay in cache while one output row is computed.
+const SOLVE_TILE: usize = 4 * 1024;
 /// The largest single write; longer damaged ranges are written in pieces of
 /// this size.
 const WRITE_PIECE: u64 = 16 * 1024 * 1024;
@@ -190,7 +198,8 @@ pub struct ColumnRepairOutcome {
     pub bytes_written: u64,
     /// Calls to [`FileAccess::write_file_range`].
     pub writes: u32,
-    /// Source slices read as inputs, each once.
+    /// Source slices read as inputs, each once and only at the columns the
+    /// rebuilt columns depend on.
     pub source_slices_read: u32,
     /// Damaged slices read a second time to be checked, because holding them
     /// from the first read did not fit the memory limit.
@@ -508,19 +517,23 @@ struct Sizes {
     kernel: Kernel,
     slice_alloc: u64,
     rebuilt_alloc: u64,
+    syndrome_alloc: u64,
     max_rows: usize,
     rows_used: usize,
-    max_window: u64,
     retained: u64,
 }
 
 impl Sizes {
     fn shape(&self, limit: usize, threads: usize) -> Option<Shape> {
         let limit = limit as u64;
-        let solve = threads as u64 * self.max_rows as u64 * self.max_window * 2;
-        // The rebuilt columns, the solve's scratch, one read buffer and the
-        // factor tables of the largest batch.
+        // Each solving worker prepares one row of its class's inverse.
+        let solve =
+            (threads * self.max_rows * std::mem::size_of::<gf_simd::PreparedInputFactor>()) as u64;
+        // The rebuilt columns, the syndromes they are solved from, the
+        // solve's factors, one read buffer and the factor tables of the
+        // largest batch.
         let base = self.rebuilt_alloc
+            + self.syndrome_alloc
             + solve
             + self.slice_alloc
             + (self.rows_used * self.kernel.batch() * self.kernel.table_bytes()) as u64;
@@ -586,6 +599,36 @@ impl Unit {
     }
 }
 
+/// A run of columns whose syndromes one recovery row holds, at `offset` in
+/// that row's syndrome buffer.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    lo: u64,
+    hi: u64,
+    offset: usize,
+}
+
+/// A piece of one row's syndrome run computed as one unit of work.
+#[derive(Debug, Clone, Copy)]
+struct Chunk {
+    slot: usize,
+    lo: u64,
+    hi: u64,
+}
+
+/// Merge column windows that overlap or touch, in order.
+fn merge_windows(mut windows: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
+    windows.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(windows.len());
+    for (lo, hi) in windows {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 + gap => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    merged
+}
+
 /// A column repair from [`plan_column_repair`], ready to execute.
 #[derive(Debug, Clone)]
 pub struct ColumnRepairPlan {
@@ -595,12 +638,20 @@ pub struct ColumnRepairPlan {
     classes: Vec<Class>,
     units: Vec<Unit>,
     rows_used: Vec<u32>,
+    /// Per row of `rows_used`: the columns whose syndromes it computes, the
+    /// windows of every unit whose class uses the row, merged.
+    runs: Vec<Vec<Run>>,
+    /// The runs cut into units of work, in row order.
+    chunks: Vec<Chunk>,
+    /// The columns read from each source slice: every run, merged across
+    /// gaps shorter than [`READ_GAP`].
+    reads: Vec<(u64, u64)>,
     need: ColumnRepairNeed,
     kernel: Kernel,
     singular_retries: u32,
     rebuilt_alloc: u64,
+    syndrome_alloc: u64,
     max_rows: usize,
-    max_window: u64,
 }
 
 impl ColumnRepairPlan {
@@ -677,9 +728,9 @@ impl ColumnRepairPlan {
             kernel: self.kernel,
             slice_alloc,
             rebuilt_alloc: self.rebuilt_alloc,
+            syndrome_alloc: self.syndrome_alloc,
             max_rows: self.max_rows,
             rows_used: self.rows_used.len(),
-            max_window: self.max_window,
             retained,
         }
     }
@@ -740,6 +791,20 @@ fn decode_matrix(columns: &[u16], rows: &[u32]) -> Matrix {
         cols: k,
         data,
     }
+}
+
+/// The inverse of the decode matrix of `rows` over the `erased` slices, or
+/// `None` when it is singular. Tries ordinary repair's eliminator first: it
+/// runs on the SIMD region kernels, in parallel for large matrices, but does
+/// not pivot, so a zero pivot falls back to the pivoting elimination before
+/// the choice counts as singular.
+fn invert(erased: &[usize], rows: &[u32], constants: &[u16]) -> Option<Matrix> {
+    crate::matrix::build_decode_matrix(erased, rows, constants)
+        .ok()
+        .or_else(|| {
+            let columns: Vec<u16> = erased.iter().map(|&g| constants[g]).collect();
+            decode_matrix(&columns, rows).invert().ok()
+        })
 }
 
 /// Rows chosen greedily in `candidates` order, each kept when it is
@@ -844,10 +909,7 @@ fn plan_with_kernel(
         .par_iter()
         .map(|erased| {
             let rows = first[..erased.len()].to_vec();
-            decode_matrix(&columns(erased), &rows)
-                .invert()
-                .ok()
-                .map(|inverse| (rows, inverse))
+            invert(erased, &rows, &constants).map(|inverse| (rows, inverse))
         })
         .collect();
     let mut singular_retries = 0u32;
@@ -934,7 +996,42 @@ fn plan_with_kernel(
         .map(|u| u.window() as u64 * classes[u.class].rows.len() as u64)
         .sum();
     let max_rows = classes.iter().map(|c| c.rows.len()).max().unwrap_or(0);
-    let max_window = units.iter().map(|u| u.window() as u64).max().unwrap_or(0);
+
+    // Each row computes its syndromes over the columns of every unit whose
+    // class uses it, and nowhere else.
+    let mut windows: Vec<Vec<(u64, u64)>> = vec![Vec::new(); rows_used.len()];
+    for unit in &units {
+        for &slot in &classes[unit.class].slots {
+            windows[slot].push((unit.lo, unit.hi));
+        }
+    }
+    let mut syndrome_alloc = 0u64;
+    let mut runs = Vec::with_capacity(rows_used.len());
+    let mut chunks = Vec::new();
+    for (slot, windows) in windows.into_iter().enumerate() {
+        let mut offset = 0usize;
+        let mut row_runs = Vec::new();
+        for (lo, hi) in merge_windows(windows, 0) {
+            row_runs.push(Run { lo, hi, offset });
+            offset += (hi - lo) as usize;
+            let mut from = lo;
+            while from < hi {
+                let to = hi.min((from / unit_len + 1) * unit_len);
+                chunks.push(Chunk {
+                    slot,
+                    lo: from,
+                    hi: to,
+                });
+                from = to;
+            }
+        }
+        syndrome_alloc += offset as u64;
+        runs.push(row_runs);
+    }
+    let reads = merge_windows(
+        runs.iter().flatten().map(|r| (r.lo, r.hi)).collect(),
+        READ_GAP,
+    );
     let plan = ColumnRepairPlan {
         recovery_set_id: set.recovery_set_id,
         layout,
@@ -942,18 +1039,21 @@ fn plan_with_kernel(
         classes,
         units,
         rows_used,
+        runs,
+        chunks,
+        reads,
         need,
         kernel,
         singular_retries,
         rebuilt_alloc,
+        syndrome_alloc,
         max_rows,
-        max_window,
     };
     let limit = memory_limit.unwrap_or_else(default_repair_memory_limit);
     if plan.memory_bytes(Some(limit)).is_none() {
         return Err(Par2Error::ResourceLimitExceeded {
             reason: format!(
-                "column repair rebuilds {} bytes, held until checked, and needs a working area of at least two slices of {} bytes; the memory limit is {limit} bytes",
+                "column repair rebuilds {} bytes, held until checked alongside their syndromes, and needs a working area of at least two slices of {} bytes; the memory limit is {limit} bytes",
                 plan.need.rebuilt_bytes, plan.layout.slice
             ),
         });
@@ -1014,7 +1114,56 @@ impl SourceReader {
         span: &Span,
         dst: &mut [u8],
     ) -> io::Result<usize> {
-        let want = span.len as usize;
+        let got = self.read_columns(access, id, span, 0, span.len, dst)?;
+        dst[got..].fill(0);
+        Ok(got)
+    }
+
+    /// Fill columns `windows` of `dst` from the slice, zeroing what lies past
+    /// the file's end; returns the first column the file did not hold, or
+    /// `None` when it held every column asked for. Other columns of `dst`
+    /// are left as they were.
+    fn read_windows(
+        &mut self,
+        access: &dyn FileAccess,
+        id: &FileId,
+        span: &Span,
+        windows: &[(u64, u64)],
+        dst: &mut [u8],
+    ) -> io::Result<Option<u64>> {
+        let mut short = None;
+        for &(lo, hi) in windows {
+            let hi = hi.min(dst.len() as u64);
+            let end = hi.min(span.len);
+            let mut got = 0;
+            if lo < end {
+                got = self.read_columns(access, id, span, lo, end, dst)?;
+            }
+            let read_to = lo + got as u64;
+            if read_to < end && short.is_none() {
+                short = Some(read_to);
+            }
+            if read_to < hi {
+                dst[read_to as usize..hi as usize].fill(0);
+            }
+        }
+        Ok(short)
+    }
+
+    /// Read columns `from..to` of the slice into the same columns of `dst`;
+    /// returns the bytes read, short only at the file's end.
+    fn read_columns(
+        &mut self,
+        access: &dyn FileAccess,
+        id: &FileId,
+        span: &Span,
+        from: u64,
+        to: u64,
+        dst: &mut [u8],
+    ) -> io::Result<usize> {
+        let dst = &mut dst[from as usize..to as usize];
+        let start = span.start + from;
+        let want = dst.len();
         if self
             .open
             .as_ref()
@@ -1030,8 +1179,8 @@ impl SourceReader {
         let mut got = 0;
         let (_, reader, position) = self.open.as_mut().expect("opened above");
         if let Some(reader) = reader {
-            if *position != Some(span.start) {
-                reader.seek(SeekFrom::Start(span.start))?;
+            if *position != Some(start) {
+                reader.seek(SeekFrom::Start(start))?;
             }
             while got < want {
                 match reader.read(&mut dst[got..want]) {
@@ -1041,12 +1190,12 @@ impl SourceReader {
                     Err(error) => return Err(error),
                 }
             }
-            *position = Some(span.start + got as u64);
+            *position = Some(start + got as u64);
         } else {
             while got < want {
                 let n = match access.read_file_range_into(
                     id,
-                    span.start + got as u64,
+                    start + got as u64,
                     &mut dst[got..want],
                 ) {
                     Ok(n) => n,
@@ -1059,7 +1208,6 @@ impl SourceReader {
                 got += n;
             }
         }
-        dst[got..].fill(0);
         Ok(got)
     }
 }
@@ -1080,13 +1228,22 @@ fn overlap<R>(background: impl FnOnce() + Send, foreground: impl FnOnce() -> R) 
     foreground()
 }
 
-enum Tables {
-    Affine(Vec<gf_simd::AffineMulMatrices>),
-    Shuffle(Vec<gf_simd::Shuffle2xTables>),
-    Prepared(Vec<gf_simd::PreparedInputFactor>),
+/// Split each row's syndrome buffer into the plan's chunks, in chunk order.
+fn chunk_views<'a>(plan: &ColumnRepairPlan, syndromes: &'a mut [Vec<u8>]) -> Vec<&'a mut [u8]> {
+    let mut views = Vec::with_capacity(plan.chunks.len());
+    let mut rest: Vec<&'a mut [u8]> = syndromes.iter_mut().map(|s| s.as_mut_slice()).collect();
+    for chunk in &plan.chunks {
+        let buf = std::mem::take(&mut rest[chunk.slot]);
+        let (head, tail) = buf.split_at_mut((chunk.hi - chunk.lo) as usize);
+        rest[chunk.slot] = tail;
+        views.push(head);
+    }
+    views
 }
 
-/// Multiply one batch of sources into every unit's syndromes.
+/// Multiply one batch of sources into every row's syndromes. Damaged
+/// columns of a source are zero in its buffer, so every source is multiplied
+/// into every column: at a column where it is erased, it adds nothing.
 fn accumulate(
     plan: &ColumnRepairPlan,
     constants: &[u16],
@@ -1100,9 +1257,12 @@ fn accumulate(
     }
     let factor = |slot: usize, b: usize| gf::pow(constants[batch.globals[b]], plan.rows_used[slot]);
     let slots = plan.rows_used.len();
-    let tables = match plan.kernel {
-        Kernel::Folded { gfni: true } => Tables::Affine(
-            (0..slots * width)
+    let group = gf_simd::FOLDED_GROUP;
+    let groups = sources.div_ceil(group);
+    let views = chunk_views(plan, syndromes);
+    match plan.kernel {
+        Kernel::Folded { gfni: true } => {
+            let tables: Vec<gf_simd::AffineMulMatrices> = (0..slots * width)
                 .into_par_iter()
                 .map(|i| {
                     let (slot, b) = (i / width, i % width);
@@ -1112,10 +1272,29 @@ fn accumulate(
                         gf_simd::ZERO_AFFINE
                     }
                 })
-                .collect(),
-        ),
-        Kernel::Folded { gfni: false } => Tables::Shuffle(
-            (0..slots * width)
+                .collect();
+            plan.chunks.par_iter().zip(views).for_each(|(chunk, dst)| {
+                let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
+                let stagings: Vec<&[u8]> = (0..groups)
+                    .map(|q| &batch.staging[q][lo * group..hi * group])
+                    .collect();
+                let sets: Vec<[&gf_simd::AffineMulMatrices; 6]> = (0..groups)
+                    .map(|q| {
+                        std::array::from_fn(|lane| {
+                            let b = q * group + lane;
+                            if b < sources {
+                                &tables[chunk.slot * width + b]
+                            } else {
+                                &gf_simd::ZERO_AFFINE
+                            }
+                        })
+                    })
+                    .collect();
+                gf_simd::mul_acc_folded_batch(dst, &stagings, &sets);
+            });
+        }
+        Kernel::Folded { gfni: false } => {
+            let tables: Vec<gf_simd::Shuffle2xTables> = (0..slots * width)
                 .into_par_iter()
                 .map(|i| {
                     let (slot, b) = (i / width, i % width);
@@ -1125,132 +1304,111 @@ fn accumulate(
                         gf_simd::ZERO_SHUFFLE2X
                     }
                 })
-                .collect(),
-        ),
-        Kernel::Prepared => Tables::Prepared(
-            (0..slots * width)
-                .into_par_iter()
-                .map(|i| {
-                    let (slot, b) = (i / width, i % width);
-                    gf_simd::prepare_input_factor(if b < sources { factor(slot, b) } else { 0 })
-                })
-                .collect(),
-        ),
-    };
-    let group = gf_simd::FOLDED_GROUP;
-    plan.units
-        .par_iter()
-        .zip(syndromes.par_iter_mut())
-        .for_each(|(unit, syndrome)| {
-            let class = &plan.classes[unit.class];
-            let live: Vec<bool> = (0..width)
-                .map(|b| b < sources && class.erased.binary_search(&batch.globals[b]).is_err())
                 .collect();
-            if !live.iter().any(|&l| l) {
-                return;
-            }
-            let (lo, hi, w) = (unit.lo as usize, unit.hi as usize, unit.window());
-            match &tables {
-                Tables::Affine(_) | Tables::Shuffle(_) => {
-                    let groups: Vec<usize> = (0..width.div_ceil(group))
-                        .filter(|&q| {
-                            live[q * group..((q + 1) * group).min(width)]
-                                .iter()
-                                .any(|&l| l)
+            plan.chunks.par_iter().zip(views).for_each(|(chunk, dst)| {
+                let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
+                let stagings: Vec<&[u8]> = (0..groups)
+                    .map(|q| &batch.staging[q][lo * group..hi * group])
+                    .collect();
+                let sets: Vec<[&gf_simd::Shuffle2xTables; 6]> = (0..groups)
+                    .map(|q| {
+                        std::array::from_fn(|lane| {
+                            let b = q * group + lane;
+                            if b < sources {
+                                &tables[chunk.slot * width + b]
+                            } else {
+                                &gf_simd::ZERO_SHUFFLE2X
+                            }
                         })
-                        .collect();
-                    let stagings: Vec<&[u8]> = groups
-                        .iter()
-                        .map(|&q| &batch.staging[q][lo * group..hi * group])
-                        .collect();
-                    for (row, &slot) in class.slots.iter().enumerate() {
-                        let dst = &mut syndrome[row * w..(row + 1) * w];
-                        match &tables {
-                            Tables::Affine(t) => {
-                                let sets: Vec<[&gf_simd::AffineMulMatrices; 6]> = groups
-                                    .iter()
-                                    .map(|&q| {
-                                        std::array::from_fn(|lane| {
-                                            let b = q * group + lane;
-                                            if b < width && live[b] {
-                                                &t[slot * width + b]
-                                            } else {
-                                                &gf_simd::ZERO_AFFINE
-                                            }
-                                        })
-                                    })
-                                    .collect();
-                                gf_simd::mul_acc_folded_batch(dst, &stagings, &sets);
-                            }
-                            Tables::Shuffle(t) => {
-                                let sets: Vec<[&gf_simd::Shuffle2xTables; 6]> = groups
-                                    .iter()
-                                    .map(|&q| {
-                                        std::array::from_fn(|lane| {
-                                            let b = q * group + lane;
-                                            if b < width && live[b] {
-                                                &t[slot * width + b]
-                                            } else {
-                                                &gf_simd::ZERO_SHUFFLE2X
-                                            }
-                                        })
-                                    })
-                                    .collect();
-                                gf_simd::mul_acc_shuffle2x_batch(dst, &stagings, &sets);
-                            }
-                            Tables::Prepared(_) => unreachable!(),
-                        }
-                    }
-                }
-                Tables::Prepared(t) => {
-                    for (row, &slot) in class.slots.iter().enumerate() {
-                        let srcs: Vec<gf_simd::PreparedFactorSrc<'_>> = (0..sources)
-                            .filter(|&b| live[b])
-                            .map(|b| gf_simd::PreparedFactorSrc {
-                                prepared: &t[slot * width + b],
-                                src: &batch.raw[b][lo..hi],
-                            })
-                            .collect();
-                        gf_simd::mul_acc_input_batch_prepared(
-                            &mut syndrome[row * w..(row + 1) * w],
-                            &srcs,
-                        );
-                    }
-                }
-            }
-        });
-}
-
-/// Turn each unit's syndromes into the erased slices' columns.
-fn solve(plan: &ColumnRepairPlan, syndromes: &mut [Vec<u8>]) {
-    plan.units
-        .par_iter()
-        .zip(syndromes.par_iter_mut())
-        .for_each(|(unit, syndrome)| {
-            let class = &plan.classes[unit.class];
-            let k = class.rows.len();
-            let w = unit.window();
-            let prepared: Vec<gf_simd::PreparedInputFactor> = class
-                .inverse
-                .data
-                .iter()
-                .map(|&f| gf_simd::prepare_input_factor(f))
-                .collect();
-            let mut out = vec![0u8; k * w];
-            for (i, dst) in out.chunks_exact_mut(w).enumerate() {
-                let srcs: Vec<gf_simd::PreparedFactorSrc<'_>> = (0..k)
-                    .filter(|&r| class.inverse.data[i * k + r] != 0)
-                    .map(|r| gf_simd::PreparedFactorSrc {
-                        prepared: &prepared[i * k + r],
-                        src: &syndrome[r * w..(r + 1) * w],
                     })
                     .collect();
-                for chunk in srcs.chunks(PREPARED_BATCH) {
-                    gf_simd::mul_acc_input_batch_prepared(dst, chunk);
+                gf_simd::mul_acc_shuffle2x_batch(dst, &stagings, &sets);
+            });
+        }
+        Kernel::Prepared => {
+            let tables: Vec<gf_simd::PreparedInputFactor> = (0..slots * sources)
+                .into_par_iter()
+                .map(|i| gf_simd::prepare_input_factor(factor(i / sources, i % sources)))
+                .collect();
+            plan.chunks.par_iter().zip(views).for_each(|(chunk, dst)| {
+                let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
+                let srcs: Vec<gf_simd::PreparedFactorSrc<'_>> = (0..sources)
+                    .map(|b| gf_simd::PreparedFactorSrc {
+                        prepared: &tables[chunk.slot * sources + b],
+                        src: &batch.raw[b][lo..hi],
+                    })
+                    .collect();
+                gf_simd::mul_acc_input_batch_prepared(dst, &srcs);
+            });
+        }
+    }
+}
+
+/// The syndromes of row `slot` over a unit's window.
+fn syndrome_view<'a>(
+    plan: &ColumnRepairPlan,
+    syndromes: &'a [Vec<u8>],
+    slot: usize,
+    unit: &Unit,
+) -> &'a [u8] {
+    let runs = &plan.runs[slot];
+    let run = &runs[runs.partition_point(|r| r.hi <= unit.lo)];
+    debug_assert!(run.lo <= unit.lo && unit.hi <= run.hi);
+    let at = run.offset + (unit.lo - run.lo) as usize;
+    &syndromes[slot][at..at + unit.window()]
+}
+
+/// Turn the syndromes into each unit's erased columns: row `i` of a unit's
+/// output is row `i` of its class's inverse applied to the syndromes of the
+/// class's rows.
+fn solve(plan: &ColumnRepairPlan, syndromes: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut rebuilt: Vec<Vec<u8>> = plan
+        .units
+        .iter()
+        .map(|u| vec![0u8; u.window() * plan.classes[u.class].rows.len()])
+        .collect();
+    rebuilt
+        .par_iter_mut()
+        .zip(plan.units.par_iter())
+        .flat_map(|(out, unit)| {
+            let w = unit.window();
+            out.par_chunks_mut(w)
+                .enumerate()
+                .map(move |(i, dst)| (unit, i, dst))
+        })
+        .for_each(|(unit, i, dst)| {
+            let class = &plan.classes[unit.class];
+            let k = class.rows.len();
+            let row = &class.inverse.data[i * k..(i + 1) * k];
+            let terms: Vec<(gf_simd::PreparedInputFactor, &[u8])> = row
+                .iter()
+                .zip(&class.slots)
+                .filter(|(f, _)| **f != 0)
+                .map(|(&f, &slot)| {
+                    (
+                        gf_simd::prepare_input_factor(f),
+                        syndrome_view(plan, syndromes, slot, unit),
+                    )
+                })
+                .collect();
+            let w = unit.window();
+            let mut at = 0;
+            while at < w {
+                let end = w.min(at + SOLVE_TILE);
+                let srcs: Vec<gf_simd::PreparedFactorSrc<'_>> = terms
+                    .iter()
+                    .map(|(prepared, src)| gf_simd::PreparedFactorSrc {
+                        prepared,
+                        src: &src[at..end],
+                    })
+                    .collect();
+                for batch in srcs.chunks(PREPARED_BATCH) {
+                    gf_simd::mul_acc_input_batch_prepared(&mut dst[at..end], batch);
                 }
+                at = end;
             }
-            *syndrome = out;
         });
+    rebuilt
 }
 
 fn progress(options: &RepairOptions, stage: ProgressStage, current: u32, total: u32, bytes: u64) {
@@ -1317,17 +1475,17 @@ pub fn execute_column_repair(
                 plan.need.rebuilt_bytes
             ),
         })?;
-    let slice = plan.layout.slice as usize;
     let slice_alloc = sizes.slice_alloc as usize;
     let constants = gf::input_slice_constants(plan.layout.spans.len());
     let ids = &set.recovery_file_ids;
     let mut syndromes: Vec<Vec<u8>> = plan
-        .units
+        .runs
         .iter()
-        .map(|u| vec![0u8; u.window() * plan.classes[u.class].rows.len()])
+        .map(|runs| vec![0u8; runs.last().map_or(0, |r| r.offset + (r.hi - r.lo) as usize)])
         .collect();
 
-    // Recovery blocks: each starts the syndromes of the rows it is.
+    // Recovery blocks: each starts the syndromes of the row it is, over that
+    // row's columns only.
     let mut recovery_files: HashMap<PathBuf, File> = HashMap::new();
     let mut buffer = vec![0u8; slice_alloc];
     for (index, &exponent) in plan.rows_used.iter().enumerate() {
@@ -1338,25 +1496,24 @@ pub fn execute_column_repair(
                 .ok_or_else(|| Par2Error::ReedSolomonError {
                     reason: format!("recovery block {exponent} is not in the set"),
                 })?;
-        fill_recovery_chunk(
-            &recovery.data,
-            exponent,
-            0,
-            &mut buffer[..slice],
-            &mut recovery_files,
-            &*file_access,
-        )?;
-        plan.units
-            .par_iter()
-            .zip(syndromes.par_iter_mut())
-            .for_each(|(unit, syndrome)| {
-                let class = &plan.classes[unit.class];
-                if let Some(row) = class.slots.iter().position(|&s| s == index) {
-                    let w = unit.window();
-                    syndrome[row * w..(row + 1) * w]
-                        .copy_from_slice(&buffer[unit.lo as usize..unit.hi as usize]);
-                }
-            });
+        let runs = &plan.runs[index];
+        for (lo, hi) in merge_windows(runs.iter().map(|r| (r.lo, r.hi)).collect(), READ_GAP) {
+            let (lo, hi) = (lo as usize, (hi as usize).min(slice_alloc));
+            fill_recovery_chunk(
+                &recovery.data,
+                exponent,
+                lo,
+                &mut buffer[lo..hi],
+                &mut recovery_files,
+                &*file_access,
+            )?;
+        }
+        let syndrome = &mut syndromes[index];
+        for run in runs {
+            let len = (run.hi - run.lo) as usize;
+            syndrome[run.offset..run.offset + len]
+                .copy_from_slice(&buffer[run.lo as usize..run.hi as usize]);
+        }
         progress(
             options,
             ProgressStage::ReadingRecovery,
@@ -1410,27 +1567,50 @@ pub fn execute_column_repair(
                 Kernel::Folded { .. } => &mut buffer,
                 Kernel::Prepared => &mut into.raw[b],
             };
-            let got = reader.read(&*file_access, &ids[span.file], &span, dst)? as u64;
-            if got < span.len {
+            let damaged = partial.get(&g).map(|&i| &plan.damaged[i]);
+            // A damaged slice kept for its check is read whole; every other
+            // source only at the columns some row computes.
+            let whole_read = shape.retain && damaged.is_some();
+            let short = if whole_read {
+                let got = reader.read(&*file_access, &ids[span.file], &span, dst)? as u64;
+                (got < span.len).then_some(got)
+            } else {
+                reader.read_windows(&*file_access, &ids[span.file], &span, &plan.reads, dst)?
+            };
+            if let Some(got) = short {
                 // A source that ends early is fine only inside its reported
                 // damage.
                 let from = got & !1;
-                let covered = partial.get(&g).is_some_and(|&i| {
-                    plan.damaged[i]
-                        .cols
-                        .iter()
-                        .any(|&(a, b)| a <= from && span.width() <= b)
-                });
+                let covered = damaged
+                    .is_some_and(|d| d.cols.iter().any(|&(a, b)| a <= from && span.width() <= b));
                 if !covered {
                     uncovered.insert(g);
                 }
             }
-            if shape.retain && partial.contains_key(&g) {
-                retained.insert(g, dst.to_vec());
+            if let Some(d) = damaged {
+                // Erased columns contribute nothing to the syndromes.
+                for &(a, b) in &d.cols {
+                    dst[a as usize..b as usize].fill(0);
+                }
+                if whole_read {
+                    retained.insert(g, dst.to_vec());
+                }
             }
             if let Kernel::Folded { .. } = plan.kernel {
                 let group = gf_simd::FOLDED_GROUP;
-                gf_simd::split_encode_scatter(dst, &mut into.staging[b / group], b % group);
+                let staging = &mut into.staging[b / group];
+                if whole_read {
+                    gf_simd::split_encode_scatter(dst, staging, b % group);
+                } else {
+                    for &(lo, hi) in &plan.reads {
+                        let (lo, hi) = (lo as usize, (hi as usize).min(slice_alloc));
+                        gf_simd::split_encode_scatter(
+                            &dst[lo..hi],
+                            &mut staging[lo * group..hi * group],
+                            b % group,
+                        );
+                    }
+                }
             }
             into.globals.push(g);
         }
@@ -1478,7 +1658,8 @@ pub fn execute_column_repair(
             .par_iter_mut()
             .for_each(|s| gf_simd::altmap_decode(s));
     }
-    solve(plan, &mut syndromes);
+    let rebuilt = solve(plan, &syndromes);
+    drop(syndromes);
 
     // Where each damaged slice's rebuilt columns are: (unit, row).
     let mut pieces: Vec<Vec<(usize, usize)>> = vec![Vec::new(); plan.damaged.len()];
@@ -1503,7 +1684,7 @@ pub fn execute_column_repair(
             let base = row * w;
             let (from, to) = (unit.from as usize, unit.to as usize);
             let lo = unit.lo as usize;
-            dst[from..to].copy_from_slice(&syndromes[u][base + from - lo..base + to - lo]);
+            dst[from..to].copy_from_slice(&rebuilt[u][base + from - lo..base + to - lo]);
         }
     };
 
@@ -1623,7 +1804,7 @@ pub fn execute_column_repair(
                     let w = unit.window();
                     let src = row * w + (x - span.start - unit.lo) as usize;
                     piece[(x - at) as usize..(y - at) as usize]
-                        .copy_from_slice(&syndromes[u][src..src + (y - x) as usize]);
+                        .copy_from_slice(&rebuilt[u][src..src + (y - x) as usize]);
                 }
             }
             pos = (span.start + plan.layout.slice).min(stop);
@@ -1812,7 +1993,7 @@ mod tests {
             rebuilt_alloc: 10_000,
             max_rows: 4,
             rows_used: 4,
-            max_window: 1024,
+            syndrome_alloc: 4096,
             retained: 1 << 20,
         };
         let roomy = sizes.shape(64 << 20, 1).unwrap();

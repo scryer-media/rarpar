@@ -275,11 +275,14 @@ fn repair_known_damage(set: &Par2FileSet, file: FileId) -> Result<(), Box<dyn st
   checked against the set's MD5 and CRC32 before any byte is written; if
   unreported damage makes one fail, the repair returns
   `Par2Error::DamageNotCovered` and writes nothing.
-- Each source slice is read once as an input. The damaged ranges are written once
-  each, in pieces of at most 16 MiB. The work runs on the current rayon pool.
-- Every rebuilt byte is held until it is checked, so the memory limit must
-  cover `ColumnRepairNeed::rebuilt_bytes` plus a working area of a few
-  slices; a smaller limit is refused at planning. Damaged slices are kept
+- Each source slice is read once as an input, and only at the columns the
+  damaged columns depend on; gaps shorter than 64 KiB are read through.
+  The damaged ranges are written once each, in pieces of at most 16 MiB.
+  The work runs on the current rayon pool.
+- Every rebuilt byte is held until it is checked, and the syndromes it is
+  solved from until the solve, so the memory limit must cover about twice
+  `ColumnRepairNeed::rebuilt_bytes` plus a working area of a few slices; a
+  smaller limit is refused at planning. Damaged slices are kept
   from their first read for the check when they fit the limit, and read
   again when they do not.
 
