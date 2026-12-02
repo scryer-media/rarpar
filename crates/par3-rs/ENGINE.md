@@ -471,8 +471,9 @@ at about 1.06x the CPU of the serial run. A 64 MiB set spread over 64 files is
 are the serial ones (1.00x). These are measurements on one host, not a promise
 about any other.
 
-FFT repair chooses a decoder independently for each damaged cohort. With 1–24
-missing input blocks, the matrix decoder reserves 64 bytes per domain point
+FFT repair handles a single-input cohort by copying and a capacity-one cohort
+by XOR. For other geometries it chooses a decoder independently for each
+damaged cohort. With 1–24 missing input blocks, the matrix decoder reserves 64 bytes per domain point
 plus one bank alignment for its plan. It admits two input banks of up to 16
 rows each and one output row per loss. In single-stripe units the charge is
 `(2 × batch + losses) × stripes_per_group` rows, plus bank overhead.
