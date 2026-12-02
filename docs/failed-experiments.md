@@ -266,6 +266,7 @@ On Zen 4 at eight threads it took 1.12 s against 0.81 s at 1 MiB and 1.66 s agai
 | Core | 1 state | 2 states | 3 states | 4 states |
 |---|---|---|---|---|
 | Apple M5 Max | 2.41 | 3.81 | 3.90 | 4.03 |
+| Apple M1 Max | 1.80 | 2.90 | 2.96 | 3.05 |
 | Graviton4 | 1.47 | 2.08 | 2.00 | 1.97 |
 | Graviton3 | 1.27 | 1.80 | 1.69 | 1.66 |
 | Graviton2 | 0.93 | 0.99 | 0.89 | 0.88 |
@@ -275,9 +276,10 @@ Round forms, at two states:
 | Core | Looped | Unrolled |
 |---|---|---|
 | Apple M5 Max | 3.89 | 3.44 |
+| Apple M1 Max | 2.90 | 2.45 |
 | Graviton4 | 2.11 | 2.23 |
 | Graviton2 | 0.98 | 1.07 |
 
-- **Why it lost:** every choice that helps one family costs the other. Four states hold 64 state vectors against 32 registers, so the compiler spills them: Apple's cores absorb the spills and gain 5% over two states, the Neoverse cores lose 5 to 11%. Unrolled rounds gain 6 to 9% on Neoverse and lose 12% on Apple.
+- **Why it lost:** every choice that helps one family costs the other. Four states hold 64 state vectors against 32 registers, so the compiler spills them: Apple's cores absorb the spills and gain 5% over two states, the Neoverse cores lose 5 to 11%. Unrolled rounds gain 6 to 9% on Neoverse and lose 12 to 16% on Apple.
 - **Shipped instead:** the shape is picked per target at compile time. Apple targets run four states with looped rounds; other AArch64 targets run two states with unrolled rounds.
 - **Try again if:** a wider form is written that does not spill.
