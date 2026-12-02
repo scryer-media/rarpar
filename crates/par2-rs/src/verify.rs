@@ -26,6 +26,30 @@ const VERIFY_SPAN_TARGET_BYTES: usize = 4 * 1024 * 1024;
 /// kernel's lanes; one that then fits is read whole, and a larger one is
 /// hashed in lockstep pieces of this budget divided by its slice count.
 const VERIFY_SPAN_LANES_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// The least one worker stages however small its share of the budget: a 16 KiB
+/// piece for each of sixteen lanes.
+const VERIFY_STAGING_MIN_BYTES: usize = 256 * 1024;
+
+/// What one worker may stage for slice proof, at most `cap` bytes.
+///
+/// Every pool thread can hold a staging buffer at once, so each gets an equal
+/// share of the default repair memory budget
+/// ([`crate::repair::default_repair_memory_limit`]): the staging of a whole
+/// verification stays inside the budget a repair of the same set works in,
+/// however many threads the pool has. A share smaller than the cap narrows
+/// the spans, and below that the slices are hashed in lockstep pieces, so
+/// every worker keeps running.
+fn worker_staging_bytes(cap: usize) -> usize {
+    staging_share(
+        crate::repair::default_repair_memory_limit(),
+        rayon::current_num_threads(),
+        cap,
+    )
+}
+
+fn staging_share(budget: usize, workers: usize, cap: usize) -> usize {
+    (budget / workers.max(1)).clamp(VERIFY_STAGING_MIN_BYTES.min(cap), cap)
+}
 
 /// Seekable reader used by repair streams that revisit many ranges in one
 /// source file. Implementations may return one to avoid reopening per slice.
@@ -1666,7 +1690,17 @@ pub struct VerifyOptions {
     pub proven_slices: HashMap<FileId, Vec<bool>>,
     /// Verify matching-length files against complete IFSC checksums at every slice size.
     /// Slices larger than 4 MiB are streamed through bounded worker buffers.
-    /// Set to false to also require the file description's prefix and whole-file MD5.
+    ///
+    /// Set to false for full verification, which also checks each file's
+    /// whole-file and first-16-KiB digests. On the standard path these are the
+    /// File Description's MD5 hashes, read from the file. In
+    /// [`Blake3Verifier`](crate::Blake3Verifier) verification they are the
+    /// index's full-file and 16 KiB BLAKE3 digests: the full-file digest must
+    /// be the one the slice digests determine, and a file whose first 16 KiB
+    /// match their slice digests must match the 16 KiB digest, or
+    /// [`Par2Error::Blake3IndexInconsistent`](crate::Par2Error::Blake3IndexInconsistent)
+    /// is returned. BLAKE3 verification checks every slice of every file either way and
+    /// computes no MD5 for a slice that matches its digest.
     pub fast_verify: bool,
     /// Read a damaged file once on the strict path (default `true`).
     ///
@@ -2043,7 +2077,8 @@ fn span_slices(slice_size: u64, expected_slices: usize, span_parallel: bool) -> 
     let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
     let mut span = by_target.max(lanes);
     if span_parallel {
-        let whole = by_target.max(lanes.min(VERIFY_SPAN_LANES_MAX_BYTES as u64 / slice_size));
+        let staging = worker_staging_bytes(VERIFY_SPAN_LANES_MAX_BYTES) as u64;
+        let whole = by_target.max(lanes.min(staging / slice_size));
         let share = (expected_slices as u64).div_ceil(rayon::current_num_threads().max(1) as u64);
         span = span.min(whole.max(share));
     }
@@ -2122,7 +2157,8 @@ fn check_slice_batch(
     let Ok(slice_len) = usize::try_from(slice_size) else {
         return vec![false; indices.len()];
     };
-    if indices.len() as u64 * slice_size > VERIFY_SIMD_BATCH_MEMORY_BYTES as u64 {
+    let staging = worker_staging_bytes(VERIFY_SIMD_BATCH_MEMORY_BYTES);
+    if indices.len() as u64 * slice_size > staging as u64 {
         if buffers.is_empty() {
             buffers.push(Vec::new());
         }
@@ -2132,7 +2168,7 @@ fn check_slice_batch(
             checksums,
             plan,
             indices,
-            VERIFY_SIMD_BATCH_MEMORY_BYTES,
+            staging,
             &mut buffers[0],
         );
     }
@@ -2309,16 +2345,11 @@ fn check_slice_span(
     let slice_size = plan.slice_size;
     let offset = start as u64 * slice_size;
     let want = (plan.length - offset).min(count as u64 * slice_size);
-    if want > VERIFY_SPAN_LANES_MAX_BYTES as u64 {
+    let staging = worker_staging_bytes(VERIFY_SPAN_LANES_MAX_BYTES);
+    if want > staging as u64 {
         let indices: Vec<usize> = (start..start + count).collect();
         return check_slices_in_pieces(
-            access,
-            file_id,
-            checksums,
-            plan,
-            &indices,
-            VERIFY_SPAN_LANES_MAX_BYTES,
-            scratch,
+            access, file_id, checksums, plan, &indices, staging, scratch,
         );
     }
     let Ok(want_len) = usize::try_from(want) else {
@@ -5188,10 +5219,33 @@ mod tests {
             assert_eq!(span_slices(slice_size, 3, false), serial.min(3));
             let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
             let whole =
-                by_target.max((lanes as u64).min(VERIFY_SPAN_LANES_MAX_BYTES as u64 / slice_size));
+                by_target
+                    .max((lanes as u64).min(
+                        worker_staging_bytes(VERIFY_SPAN_LANES_MAX_BYTES) as u64 / slice_size,
+                    ));
             let parallel = span_slices(slice_size, 4096, true);
             assert!(parallel <= serial && parallel as u64 >= whole);
         }
+    }
+
+    #[test]
+    fn a_workers_staging_is_its_share_of_the_budget() {
+        const MIB: usize = 1024 * 1024;
+        let cap = VERIFY_SPAN_LANES_MAX_BYTES;
+        // Sixteen workers under 512 MiB each have room for the whole cap.
+        assert_eq!(staging_share(512 * MIB, 16, cap), cap);
+        // More workers, or a smaller budget, divide it: all of them together
+        // stay inside the budget.
+        assert_eq!(staging_share(512 * MIB, 64, cap), 8 * MIB);
+        assert_eq!(staging_share(128 * MIB, 16, cap), 8 * MIB);
+        assert!(staging_share(128 * MIB, 96, cap) * 96 <= 128 * MIB);
+        // A share never falls below what sixteen lanes need to advance.
+        assert_eq!(
+            staging_share(128 * MIB, 4096, cap),
+            VERIFY_STAGING_MIN_BYTES
+        );
+        assert_eq!(staging_share(0, 0, cap), VERIFY_STAGING_MIN_BYTES);
+        assert_eq!(staging_share(512 * MIB, 16, 4 * MIB), 4 * MIB);
     }
 
     // --- Single-read strict pass -------------------------------------------

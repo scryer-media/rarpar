@@ -11,7 +11,7 @@ and no `par2` program needed.
 par2-rs = "0.15"
 ```
 
-Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `VerifyOptions::fast_verify` to false for whole-file MD5 verification.
+Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `VerifyOptions::fast_verify` to false for full verification: whole-file MD5 on the standard path, the index's full-file and 16 KiB digests with `Blake3Verifier`.
 
 ## Usage
 
@@ -56,7 +56,16 @@ fails its BLAKE3 digest is checked against the set's IFSC MD5 and CRC32; when
 those accept it, verification returns `Par2Error::Blake3IndexDisagreement`
 instead of a verdict, and the caller verifies without the index. Checking
 stops once four failed slices fail the standard checksums too, so a heavily
-damaged set pays for at most four standard slice hashes. `scan_placement` and
+damaged set pays for at most four standard slice hashes. With
+`VerifyOptions::fast_verify` false, BLAKE3 verification is a full verify: it
+also checks each file's full-file digest against the slice digests and, when a
+file's first 16 KiB match their slice digests, those bytes against the 16 KiB
+digest, still without MD5. A mismatch returns
+`Par2Error::Blake3IndexInconsistent`, and the caller verifies without the index.
+`visit_verified_rows(usize::MAX, ..)` checks every recovery block against its
+BLAKE3 digest; `uncovered_recovery_exponents` lists recovery packets in the
+parity files that the index has no digest for, which only their packet MD5 can
+check. `scan_placement` and
 `verify_placement` find renamed sources by their BLAKE3 digests. Before
 reconstruction, `select_repair_rows` verifies only the rows a repair needs and
 returns a `VerifiedRecovery` whose `access` wrapper reads them from the parity

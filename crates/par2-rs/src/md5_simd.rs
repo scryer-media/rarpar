@@ -2001,7 +2001,7 @@ fn short_batch(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]]) -> b
     let padded = |data: &[u8]| pad_to.map_or(data.len() as u64, |n| n.max(data.len() as u64));
     // The message bytes from `at` on, or a run of padding zeros once the data
     // is spent. Never empty while `at < len`.
-    fn segment<'a>(data: &'a [u8], len: u64, at: u64) -> &'a [u8] {
+    fn segment(data: &[u8], len: u64, at: u64) -> &[u8] {
         match usize::try_from(at) {
             Ok(at) if at < data.len() => &data[at..],
             _ => &ZERO_PAD[..(len - at).min(ZERO_PAD.len() as u64) as usize],
@@ -2802,8 +2802,7 @@ mod tests {
             .collect();
         let mut expected = vec![[0u8; 16]; 16];
         md5_batch_scalar(&plans, &mut expected);
-        let mut kernels: Vec<(&str, usize, unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]))> =
-            vec![("sse2", 4, md5_multi_sse2)];
+        let mut kernels: Vec<(&str, usize, Kernel)> = vec![("sse2", 4, md5_multi_sse2)];
         if std::is_x86_feature_detected!("avx2") {
             kernels.push(("avx2", 8, md5_multi_avx2));
         }
@@ -2879,7 +2878,7 @@ mod tests {
             .collect();
         let mut expected = vec![[0u8; 16]; 32];
         md5_batch_scalar(&plans, &mut expected);
-        let kernels: [(&str, usize, unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]])); 2] = [
+        let kernels: [(&str, usize, Kernel); 2] = [
             ("avx512f x16", 16, md5_multi_avx512f),
             ("avx512f2 x32", 32, md5_multi_avx512f2),
         ];
@@ -2969,8 +2968,7 @@ mod tests {
                 n,
             );
             row += &format!(" paired {paired:.3}");
-            let mut kernels: Vec<(&str, usize, unsafe fn(&[LanePlan<'_>], &mut [[u8; 16]]))> =
-                vec![("sse2", 4, md5_multi_sse2)];
+            let mut kernels: Vec<(&str, usize, Kernel)> = vec![("sse2", 4, md5_multi_sse2)];
             if avx2 {
                 kernels.push(("avx2", 8, md5_multi_avx2));
             }

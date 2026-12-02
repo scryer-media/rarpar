@@ -111,8 +111,9 @@ code of the first step that fails.
 
 `par create` embeds a BLAKE3 index, the `b3sumIDXv01` packet, by default. The `01` in the packet name is the format version. Verify and repair
 detect it automatically and use it in place of the MD5 checks. Pass
-`--no-blake3` at creation to write a set without it, and `--strict` on verify
-or repair to ignore an embedded index and run the standard MD5 checks.
+`--no-blake3` at creation to write a set without it. `--strict` on verify or
+repair runs a full verify with the index's BLAKE3 digests in place of MD5; see
+[Strict verification](#strict-verification).
 
 ```sh
 rarpar par create release.par2 part01.rar part02.rar
@@ -180,14 +181,47 @@ authenticated against it, the index disagrees with the standard checksums, or
 BLAKE3 verification runs out of file descriptors, a fallback notice is printed,
 suppressed under `--quiet` and `--json`. The same holds when the volumes read
 after damage is found carry a copy of the index that cannot be used.
-`--strict` explicitly selects standard MD5 verification. Source hashing uses
-every worker of the Rayon pool within a 32 MiB read-buffer budget.
+Source hashing uses every worker of the Rayon pool within a 32 MiB read-buffer
+budget.
 
 The index covers CPU creation with recovery rows, flat filenames, up to 1,024
 source files, slices up to 16 MiB, and an extension up to 8 MiB. A set outside
 those limits, and a `--dry-run`, is created as a standard PAR2 set without it.
 `--experimental-blake3`, the flag that requested the index before it became
 the default, is still accepted on `par create`, `par verify` and `par repair`.
+
+### Strict verification
+
+`--strict` is a full verify, not a promise to compute what other PAR2 tools
+compute. It checks every byte of every source file against a per-slice digest,
+each file's length, each file's whole-file and first-16-KiB digests, and every
+recovery block in the set, even when the sources are clean. All deferred
+sibling volumes are read first.
+
+With a valid BLAKE3 index every one of those checks uses the index: source
+slices against their BLAKE3 digests, the full-file digest against the slice
+digests, the first 16 KiB against their digest, and each recovery block's
+payload against its BLAKE3 digest, hashed in parallel batches. On a clean set
+no MD5 is computed over source or recovery data. The PAR2 metadata packets
+(Main, File Description, IFSC and the index packet itself) are still checked by
+their packet MD5 as they are read, and the index authenticates the metadata
+packets by a BLAKE3 digest over their bytes. As in the default mode, a source
+slice that fails its BLAKE3 digest is checked against its MD5 and CRC32 until
+four slices fail both, and when the index's recovery blocks cannot cover a
+repair, the blocks a standard scan finds are added after each is checked
+against its BLAKE3 digest. After repair, strict reads every repaired file in
+full and checks it against its full-file digest.
+
+Strict uses the standard MD5 checks of the next section instead, for the whole
+run, when the set has no valid index (absent, damaged, unreadable or not
+matching the standard packets), when the index disagrees with the standard
+slice checksums, when a file's full-file or 16 KiB digest contradicts the
+index's slice digests, when BLAKE3 verification runs out of file descriptors,
+and when the parity files hold a recovery block the index has no digest for.
+`par verify --name` checks standard input the same way, with the index when it
+is valid and with MD5 otherwise. It cannot read the stream twice, so there a
+full-file or 16 KiB digest that contradicts the index's slice digests fails the
+verify instead of falling back.
 
 ### Standard PAR2 commands
 
@@ -214,8 +248,8 @@ PAR2 verify and repair check matching-length files against their complete slice
 checksum tables by default at every slice size. Slices larger than 4 MiB
 are checked in chunks of up to 4 MiB per worker. Each slice must match both CRC32 and MD5. If the
 table is unavailable, verification falls back to the file description hashes.
-Pass `--strict` to also require the 16 KiB prefix and whole-file MD5 during
-verification and after repair. The flag applies to automatic PAR2 repair and
+Without a valid BLAKE3 index, pass `--strict` to also require the 16 KiB
+prefix and whole-file MD5 during verification and after repair. The flag applies to automatic PAR2 repair and
 verification from standard input as well. Clean default verification skips
 recovery payload hashes and reports their availability as unchecked. Strict
 verification authenticates recovery packets even for clean sources. When damage
@@ -224,7 +258,7 @@ blocks or starting repair. A clean non-strict stdin verify reports
 `stream.recovery_blocks_available: null` in JSON. Verify fails if any file
 is incomplete.
 
-On the standard path (no BLAKE3 index, or `--strict`), repair checks every
+On the standard path (no valid BLAKE3 index), repair checks every
 slice it rebuilds against its CRC32 and MD5 in memory as
 it is written, and fails if one does not match. By default a repaired file
 whose every damaged slice was rebuilt is then checked only for its described
@@ -250,8 +284,9 @@ search. A repair with search directories does not search either, and neither
 does a renamed file. Repair fails without rewriting a file when its description
 fails validation and it has zero damaged slices. The par2cmdline-style `r` command reports “All files are correct”
 for this case by default. Before source deletion,
-auto strictly verifies associated PAR2 sources, including their prefix and
-whole-file MD5. Explicit `rar extract --delete-sources` checks the archive
+auto strictly verifies associated PAR2 sets as `--strict` does, including each
+file's whole-file and 16 KiB digests and every recovery block: by BLAKE3 with
+a valid index, by MD5 otherwise. Explicit `rar extract --delete-sources` checks the archive
 during extraction and deletes its consumed volumes after successful extraction.
 
 PAR3 verification opens each supplied search directory before assessment.

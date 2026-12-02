@@ -126,11 +126,8 @@ fn embedded_verification_and_repair_work_with_short_range_reads_across_files() {
         );
         // 1 MiB + 4 is outside the tree layout: the full digest covers the
         // slice digests.
-        assert_eq!(full, expected_full(bytes, slice_size as u64));
-        assert_eq!(
-            full,
-            list_digest(&expected_slices(bytes, slice_size as u64))
-        );
+        assert_eq!(full, expected_full(bytes, slice_size));
+        assert_eq!(full, list_digest(&expected_slices(bytes, slice_size)));
         assert_eq!(&prefix, blake3::hash(&bytes[..16384]).as_bytes());
         access.0.add_file(id, bytes.clone());
         id
@@ -423,10 +420,13 @@ fn pinned_create_verifies_and_repairs_with_only_verified_rows() {
         verifier.file_hashes(&set.recovery_file_ids[0]),
         Some((digest, digest))
     );
+    // Full verification uses the index as well: every slice, the full-file
+    // digest and the 16 KiB digest.
     assert!(
-        verifier
+        !verifier
             .verify_directory(&set, directory.path(), &strict)
-            .is_err()
+            .unwrap()
+            .needs_repair()
     );
     assert!(
         !verifier
@@ -1395,6 +1395,173 @@ fn cross_checking_stops_after_four_confirmed_damaged_slices() {
         .verify_directory(&set, directory.path(), &options)
         .unwrap();
     assert!(matches!(verdict.files[0].status, FileStatus::Damaged(5)));
+}
+
+fn full_verification() -> VerifyOptions {
+    VerifyOptions {
+        fast_verify: false,
+        ..VerifyOptions::default()
+    }
+}
+
+/// Full verification also checks that each file's full-file and 16 KiB
+/// digests agree with its slice digests and bytes; the default check does not
+/// read them.
+#[test]
+fn full_verification_rejects_file_digests_that_contradict_the_slices() {
+    for (digest, name) in [(0, "full-file"), (1, "first-16-KiB")] {
+        let directory = tempfile::tempdir().unwrap();
+        let (set, mut verifier, _, _) = set_with_wrong_digests(directory.path(), &[]);
+        let core = std::sync::Arc::get_mut(&mut verifier.core).unwrap();
+        if digest == 0 {
+            core.index.files[0].full = [0x5a; 32];
+        } else {
+            core.index.files[0].prefix = [0x5a; 32];
+        }
+        let disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+        let default = VerifyOptions::default();
+        assert!(
+            !verifier
+                .verify_directory(&set, directory.path(), &default)
+                .unwrap()
+                .needs_repair()
+        );
+        assert!(
+            !verifier
+                .verify(&set, &disk, &default)
+                .unwrap()
+                .needs_repair()
+        );
+        let full = full_verification();
+        for result in [
+            verifier.verify_directory(&set, directory.path(), &full),
+            verifier.verify(&set, &disk, &full),
+        ] {
+            match result {
+                Err(Par2Error::Blake3IndexInconsistent {
+                    filename,
+                    digest: found,
+                    ..
+                }) => {
+                    assert_eq!(filename, "data.bin");
+                    assert_eq!(found, name);
+                }
+                other => panic!("expected an inconsistent {name} digest, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// Full verification with the index finds exactly the damage the default
+/// check finds: a flipped byte, a truncated file and an over-long one.
+#[test]
+fn full_verification_with_the_index_finds_the_damage_the_default_finds() {
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(&str, Damage); 4] = [
+        ("clean", |_| {}),
+        ("flipped byte", |bytes| bytes[5 * 4096 + 17] ^= 0x01),
+        ("truncated", |bytes| bytes.truncate(37_000)),
+        ("over-long", |bytes| bytes.extend_from_slice(&[7; 100])),
+    ];
+    for (name, damage) in damages {
+        let directory = tempfile::tempdir().unwrap();
+        let (set, verifier, source, bytes) = set_with_wrong_digests(directory.path(), &[]);
+        let mut damaged = bytes.clone();
+        damage(&mut damaged);
+        fs::write(&source, &damaged).unwrap();
+        let disk = DiskFileAccess::new(directory.path().to_path_buf(), &set);
+        let default = verifier
+            .verify_directory(&set, directory.path(), &VerifyOptions::default())
+            .unwrap();
+        let full = full_verification();
+        let standard = verify_all_with_options(&set, &disk, &full);
+        for verdict in [
+            verifier
+                .verify_directory(&set, directory.path(), &full)
+                .unwrap(),
+            verifier.verify(&set, &disk, &full).unwrap(),
+        ] {
+            assert_eq!(verdict.needs_repair(), name != "clean", "{name}");
+            assert_eq!(verdict.needs_repair(), standard.needs_repair(), "{name}");
+            assert_eq!(
+                verdict.files[0].valid_slices, default.files[0].valid_slices,
+                "{name}"
+            );
+            assert_eq!(
+                format!("{:?}", verdict.files[0].status),
+                format!("{:?}", default.files[0].status),
+                "{name}"
+            );
+            assert_eq!(
+                verdict.total_missing_blocks, standard.total_missing_blocks,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// An empty file has no slices and an empty 16 KiB prefix; full
+/// verification accepts it beside a file that has slices.
+#[test]
+fn full_verification_handles_an_empty_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = directory.path().join("empty.bin");
+    fs::write(&empty, b"").unwrap();
+    let data = directory.path().join("data.bin");
+    fs::write(&data, vec![0x42; 9000]).unwrap();
+    let (made, _) = create_set(directory.path(), vec![empty.clone(), data], 4096, 2);
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let full = full_verification();
+    assert!(
+        !verifier
+            .verify_directory(&set, directory.path(), &full)
+            .unwrap()
+            .needs_repair()
+    );
+}
+
+/// Every recovery block of a set created with the index has a digest in
+/// it, and visiting every row rejects the one whose payload has a flipped
+/// byte while accepting the rest.
+#[test]
+fn visiting_every_row_rejects_a_flipped_recovery_payload_byte() {
+    let directory = tempfile::tempdir().unwrap();
+    let (made, _, _) = create(directory.path());
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    assert!(verifier.uncovered_recovery_exponents().is_empty());
+    let mut clean = Vec::new();
+    assert_eq!(
+        verifier
+            .visit_verified_rows(usize::MAX, |exponent, _| {
+                clean.push(exponent);
+                Ok(())
+            })
+            .unwrap(),
+        0
+    );
+    assert_eq!(clean, (0..8).collect::<Vec<_>>());
+
+    let volume = &made.volume_paths[0];
+    let mut bytes = fs::read(volume).unwrap();
+    let (at, header) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
+    let exponent = u32::from_le_bytes(bytes[at + HEADER..at + HEADER + 4].try_into().unwrap());
+    bytes[at + header.length as usize - 1] ^= 0x10;
+    fs::write(volume, bytes).unwrap();
+
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    assert!(verifier.uncovered_recovery_exponents().is_empty());
+    let mut accepted = Vec::new();
+    let rejected = verifier
+        .visit_verified_rows(usize::MAX, |exponent, _| {
+            accepted.push(exponent);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rejected, 1);
+    let expected: Vec<u32> = (0..8).filter(|&row| row != exponent).collect();
+    assert_eq!(accepted, expected);
 }
 
 /// Each rebuilt slice is checked against its BLAKE3 slice digest as the

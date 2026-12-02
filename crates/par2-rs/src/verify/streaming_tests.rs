@@ -72,7 +72,7 @@ fn make_set(
 /// whole-file pass.
 fn single_stream(set: &Par2FileSet, id: &FileId, data: &[u8]) -> (Vec<bool>, bool) {
     let desc = set.file_description(id).unwrap();
-    let checksums = set.file_checksums(id).map(|c| &c[..]).unwrap_or(&[]);
+    let checksums = set.file_checksums(id).unwrap_or(&[]);
     let valid = data
         .chunks(set.slice_size as usize)
         .zip(checksums)

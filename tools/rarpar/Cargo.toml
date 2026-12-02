@@ -76,7 +76,7 @@ sevenz = [
 # `cfg(target_env = "musl")` target table, so enabling this feature is a
 # provable no-op for every non-musl target: glibc, macOS and Windows builds
 # never see the crate, never link it, and keep the system allocator.
-musl-allocator = ["dep:mimalloc"]
+musl-allocator = ["dep:mimalloc", "dep:libmimalloc-sys", "dep:rayon"]
 
 [dependencies]
 par2-rs = { path = "../../crates/par2-rs", version = "0.15.0", default-features = false, optional = true }
@@ -130,3 +130,7 @@ libc = { workspace = true, optional = true }
 # replacement.
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
+# `mi_collect`, to hand verification's freed buffers back before a repair
+# allocates its workspace; rayon to reach each pool thread's heap.
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }
+rayon = { workspace = true, default-features = false, optional = true }

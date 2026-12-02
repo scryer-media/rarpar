@@ -84,7 +84,7 @@ use crate::gf;
 use crate::gf_simd;
 use crate::matrix::Matrix;
 use crate::par2_set::Par2FileSet;
-use crate::repair::{DEFAULT_REPAIR_MEMORY_LIMIT, RepairOptions, fill_recovery_chunk};
+use crate::repair::{RepairOptions, default_repair_memory_limit, fill_recovery_chunk};
 use crate::types::{
     FileId, MAX_TOTAL_INPUT_SLICES, ProgressPhase, ProgressStage, ProgressUpdate, RecoverySetId,
 };
@@ -652,7 +652,7 @@ impl ColumnRepairPlan {
     pub fn memory_bytes(&self, memory_limit: Option<usize>) -> Option<u64> {
         self.sizes()
             .shape(
-                memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT),
+                memory_limit.unwrap_or_else(default_repair_memory_limit),
                 rayon::current_num_threads().max(1),
             )
             .map(|s| s.bytes)
@@ -949,7 +949,7 @@ fn plan_with_kernel(
         max_rows,
         max_window,
     };
-    let limit = memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let limit = memory_limit.unwrap_or_else(default_repair_memory_limit);
     if plan.memory_bytes(Some(limit)).is_none() {
         return Err(Par2Error::ResourceLimitExceeded {
             reason: format!(
@@ -998,8 +998,11 @@ impl Batch {
 struct SourceReader {
     /// The file in use, its reader (`None` when the access offers none or
     /// the file is absent) and where the reader stands.
-    open: Option<(usize, Option<Box<dyn FileRangeReader>>, Option<u64>)>,
+    open: Option<OpenSource>,
 }
+
+/// A file's index, its reader if any, and where the reader stands.
+type OpenSource = (usize, Option<Box<dyn FileRangeReader>>, Option<u64>);
 
 impl SourceReader {
     /// Fill `dst[..span.len]` from the file and zero the rest; returns the
@@ -1303,7 +1306,9 @@ pub fn execute_column_repair(
     cancelled(options)?;
     let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
     let sizes = plan.sizes();
-    let limit = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let limit = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
     let shape = sizes
         .shape(limit, rayon::current_num_threads().max(1))
         .ok_or_else(|| Par2Error::ResourceLimitExceeded {

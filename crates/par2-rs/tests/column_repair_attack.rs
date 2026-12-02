@@ -437,7 +437,7 @@ fn damage_op(rng: &mut Rng, cur: &mut [Option<Vec<u8>>], slice: u64, know: &mut 
         2 => {
             // One byte, odd offsets favoured.
             let mut at = rng.below(len);
-            if rng.chance(2, 3) && at % 2 == 0 && at + 1 < len {
+            if rng.chance(2, 3) && at.is_multiple_of(2) && at + 1 < len {
                 at += 1;
             }
             apply(rng, cur, at..at + 1, know);
@@ -993,10 +993,11 @@ fn run_case(seed: u64, scale: Scale, ctx: &Ctx) -> CaseResult {
             continue;
         }
         // A deleted empty file is named only half the time.
-        if let Know::Missing(f) = k {
-            if data[*f].is_empty() && rng.chance(1, 2) {
-                continue;
-            }
+        if let Know::Missing(f) = k
+            && data[*f].is_empty()
+            && rng.chance(1, 2)
+        {
+            continue;
         }
         entries.push(entries_from_know(k));
     }
@@ -1279,15 +1280,15 @@ fn run_case(seed: u64, scale: Scale, ctx: &Ctx) -> CaseResult {
             }
             other => other,
         }?;
-        if let Ok(n) = &need {
-            if plan.need() != *n {
-                res.tag("plan-need-differs");
-                res.hard.push(format!(
-                    "{header}: plan.need() {:?} != column_repair_need {:?}",
-                    plan.need(),
-                    n
-                ));
-            }
+        if let Ok(n) = &need
+            && plan.need() != *n
+        {
+            res.tag("plan-need-differs");
+            res.hard.push(format!(
+                "{header}: plan.need() {:?} != column_repair_need {:?}",
+                plan.need(),
+                n
+            ));
         }
         let mut access = DiskFileAccess::new(dir.path().to_path_buf(), &set);
         let options = RepairOptions {
@@ -1335,25 +1336,24 @@ fn run_case(seed: u64, scale: Scale, ctx: &Ctx) -> CaseResult {
             // Expectations.
             let enough = api_need.is_some_and(|n| n <= held)
                 && need.as_ref().is_ok_and(|n| n.damaged_slices > 0);
-            if !foreign && m.class == Class::Covered && enough {
-                if !matches!(e, Par2Error::ReedSolomonError { .. })
-                    || !e.to_string().contains("no choice")
-                {
-                    if !(names_empty_file
-                        && matches!(e, Par2Error::InsufficientCriticalData { .. }))
-                    {
-                        res.tag("unexpected-err:covered");
-                        res.soft
-                            .push(format!("{header}: covered and enough blocks, but Err({e})"));
-                    }
-                }
+            if !foreign
+                && m.class == Class::Covered
+                && enough
+                && (!matches!(e, Par2Error::ReedSolomonError { .. })
+                    || !e.to_string().contains("no choice"))
+                && !(names_empty_file && matches!(e, Par2Error::InsufficientCriticalData { .. }))
+            {
+                res.tag("unexpected-err:covered");
+                res.soft
+                    .push(format!("{header}: covered and enough blocks, but Err({e})"));
             }
-            if !foreign && m.class == Class::UnnamedIndependent {
-                if let Par2Error::DamageNotCovered { slices } = e {
-                    res.soft.push(format!(
-                        "{header}: independent unreported damage refused: DamageNotCovered {slices:?}"
-                    ));
-                }
+            if !foreign
+                && m.class == Class::UnnamedIndependent
+                && let Par2Error::DamageNotCovered { slices } = e
+            {
+                res.soft.push(format!(
+                    "{header}: independent unreported damage refused: DamageNotCovered {slices:?}"
+                ));
             }
             if !foreign
                 && matches!(m.class, Class::NamedSlice | Class::UnnamedDependent)
@@ -1742,7 +1742,7 @@ fn drive(scale: Scale, default_cases: u64, default_seed: u64, hang_secs: u64) {
                         }
                     }
                     let n = i + 1;
-                    if n % 1000 == 0 {
+                    if n.is_multiple_of(1000) {
                         println!(
                             "progress {n}/{} cases, {:?}",
                             seeds.len(),
@@ -1861,13 +1861,16 @@ impl FileAccess for FailingAccess {
     }
 }
 
+/// Builds a probe's damaged state and the map from the originals.
+type DamageFn = fn(&mut Rng, &mut [Option<Vec<u8>>], &[FileId], &mut DamageMap);
+
 struct ProbeCase {
     name: &'static str,
     sizes: Vec<usize>,
     slice: u64,
     recovery: u32,
     /// Builds the damaged state and the map from the originals.
-    damage: fn(&mut Rng, &mut [Option<Vec<u8>>], &[FileId], &mut DamageMap),
+    damage: DamageFn,
 }
 
 fn probe_cases() -> Vec<ProbeCase> {
@@ -2079,6 +2082,10 @@ fn drive_fixture() {
     fs::write(dir.join("damage.txt"), lines.join("\n") + "\n").unwrap();
 }
 
+/// A probe's name, file sizes, slice size, reported `(file, range)` and
+/// unreported `(file, byte)`.
+type UnreportedCase<'a> = (&'a str, Vec<usize>, u64, (usize, Range<u64>), (usize, u64));
+
 /// Unreported damage at a rebuilt column: full-size and short slices, as
 /// rebuilt slice and as unreported source. Prints each outcome.
 #[test]
@@ -2089,7 +2096,7 @@ fn unreported_source_probe() {
         .unwrap_or_else(|_| std::env::temp_dir());
     fs::create_dir_all(&base).unwrap();
     // (name, sizes, slice, reported (file, range), unreported (file, byte))
-    let cases: Vec<(&str, Vec<usize>, u64, (usize, Range<u64>), (usize, u64))> = vec![
+    let cases: Vec<UnreportedCase<'_>> = vec![
         (
             "full/full",
             vec![16 * 4096],

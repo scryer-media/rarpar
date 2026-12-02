@@ -34,6 +34,10 @@ use super::transform::TransformPolicy;
 const MAX_RECOVERY_EXPONENT: u32 = 65_535;
 const MAX_PAR2_NAME_BYTES: usize = 100_000;
 
+/// The set id and critical packets settled once the source hashes are in,
+/// filled by the hook before the rows reach the sink.
+type FinishedPackets = RefCell<Option<(RecoverySetId, Vec<(PacketKind, Vec<u8>)>)>>;
+
 /// One source file of a streamed set, declared before any byte is fed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamFile {
@@ -806,7 +810,7 @@ fn run_worker(shared: &Shared, job: Job) -> Result<()> {
             .as_ref()
             .map(|observer| observer as &dyn CreateByteObserver),
     );
-    let finished: RefCell<Option<(RecoverySetId, Vec<(PacketKind, Vec<u8>)>)>> = RefCell::new(None);
+    let finished: FinishedPackets = RefCell::new(None);
     let mut before_rows = |hasher: &mut FusedSourceHasher<'_>| -> Result<()> {
         let (hashes, prefixes) = hasher.take_hashes()?;
         let mut set = sources.clone();
@@ -926,7 +930,7 @@ impl ForwardSourceProvider for StreamProvider<'_> {
 /// lends the rows to the caller's `finish`; see [`RecoveryRow`].
 struct StreamSink<'a> {
     shared: &'a Shared,
-    finished: &'a RefCell<Option<(RecoverySetId, Vec<(PacketKind, Vec<u8>)>)>>,
+    finished: &'a FinishedPackets,
     slice_size: usize,
     #[cfg(feature = "blake3")]
     capture: Option<&'a crate::blake3_extension::Capture>,

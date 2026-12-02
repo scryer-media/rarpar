@@ -67,6 +67,23 @@ pub enum Par2Error {
         slice: u32,
     },
 
+    /// Full BLAKE3 verification ([`VerifyOptions::fast_verify`](crate::VerifyOptions::fast_verify)
+    /// off) found a file's full-file or first-16-KiB digest in the embedded
+    /// index at odds with the index's own slice digests: the full-file digest
+    /// is not the one the slice digests determine, or the file's first 16 KiB
+    /// match their slice digests but not the 16 KiB digest. The index does not
+    /// describe the file consistently. Verify the set without the index
+    /// instead.
+    #[error("BLAKE3 index is inconsistent: the {digest} digest of {filename}")]
+    Blake3IndexInconsistent {
+        /// The file whose digests disagree.
+        file_id: crate::FileId,
+        /// The file's described name.
+        filename: String,
+        /// Which digest disagrees: `"full-file"` or `"first-16-KiB"`.
+        digest: &'static str,
+    },
+
     // --- Repair errors ---
     #[error(
         "insufficient recovery data: need {needed} blocks, have {available} (deficit: {deficit})"

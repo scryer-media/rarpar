@@ -480,8 +480,8 @@ pub(crate) struct BandGeometry {
     pub(crate) arena_bytes: usize,
 }
 
-/// Solve the memory contract: the most workers, at the largest stripe and the
-/// largest band, that fit `budget` once every arena is summed.
+/// Solve the memory contract: the geometry that keeps the most workers busy
+/// within `budget` once every arena is summed.
 ///
 /// Returns `None` when no admissible geometry exists — the caller then either
 /// tries a solver with a smaller scratch or takes the dense path. `range_len`
@@ -503,6 +503,12 @@ pub(crate) fn plan_geometry(
     // hold one band's bytes.
     let per_band_byte = present.checked_add(rows)?.checked_add(2)?;
 
+    // Stripes are the unit of parallel work, so a band is only as parallel as
+    // the stripes it holds: one stripe as wide as the band runs on one thread
+    // however many workers there are. Among the geometries that fit, take the
+    // one that keeps the most workers busy; between equals, the larger stripe,
+    // then the larger band.
+    let mut best: Option<(usize, BandGeometry)> = None;
     let mut workers = max_workers.max(1);
     loop {
         let mut stripe = STRIPE_TARGET.min(slice_size.next_multiple_of(ALIGN));
@@ -524,13 +530,20 @@ pub(crate) fn plan_geometry(
                 if band >= stripe && band >= MIN_BAND.min(slice_size) {
                     let passes = slice_size.div_ceil(band);
                     if passes <= MAX_PASSES {
-                        return Some(BandGeometry {
+                        let busy = workers.min(band / stripe);
+                        let candidate = BandGeometry {
                             band,
                             stripe,
                             passes,
                             workers,
                             arena_bytes: plan_bytes + worker_total + band * per_band_byte,
+                        };
+                        let better = best.as_ref().is_none_or(|(best_busy, held)| {
+                            (busy, stripe, band) > (*best_busy, held.stripe, held.band)
                         });
+                        if better {
+                            best = Some((busy, candidate));
+                        }
                     }
                 }
             }
@@ -540,10 +553,11 @@ pub(crate) fn plan_geometry(
             stripe = (stripe / 2).next_multiple_of(ALIGN).max(STRIPE_FLOOR);
         }
         if workers == 1 {
-            return None;
+            break;
         }
         workers = (workers / 2).max(1);
     }
+    best.map(|(_, geometry)| geometry)
 }
 
 /// Pick the solver and the geometry together: the two are one decision,
@@ -751,12 +765,32 @@ pub(crate) fn try_execute(
     )
 }
 
-/// One worker's private buffers. Sized once from the geometry; the short tail
-/// stripe is the only case that reallocates, and only its DFT scratch.
+/// One worker's private buffers. Sized once from the geometry and kept for
+/// every band of the repair; the short tail stripe is the only case that
+/// reallocates, and only its scratch.
 struct Worker {
     syndromes: Vec<u8>,
     scratch: DftScratch,
     solve_scratch: Vec<u8>,
+}
+
+/// `count` sets of worker buffers for stripes of `stripe` bytes.
+fn worker_buffers(
+    dft: &DftPlan,
+    solver: &dyn StripeSolver,
+    range_len: usize,
+    stripe: usize,
+    count: usize,
+) -> Vec<std::sync::Mutex<Worker>> {
+    (0..count)
+        .map(|_| {
+            std::sync::Mutex::new(Worker {
+                syndromes: vec![0u8; range_len * stripe],
+                scratch: DftScratch::new(dft, stripe),
+                solve_scratch: vec![0u8; solver.scratch_bytes(stripe)],
+            })
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -793,6 +827,10 @@ fn run(
     let mut output = vec![0u8; rows.checked_mul(band).expect("band arena fits")];
     let mut probe_seen = vec![0u8; band];
     let mut probe_expect = vec![0u8; band];
+    // One set of worker buffers for the whole repair: a band is a few stripes
+    // of work, and allocating the buffers again for each would cost more than
+    // the stripes do at a small band.
+    let workers = worker_buffers(dft, solver, range_len, stripe, geometry.workers);
 
     let total_bytes = slice_size as u64;
     let mut band_index = 0usize;
@@ -843,6 +881,7 @@ fn run(
             dft,
             solver,
             options,
+            &workers,
             &staging,
             &mut output,
             &mut probe_seen[..band_len],
@@ -854,7 +893,6 @@ fn run(
                 band,
                 band_len,
                 stripe,
-                workers: geometry.workers,
                 probe,
             },
         )?;
@@ -966,7 +1004,6 @@ struct TransformBand {
     band: usize,
     band_len: usize,
     stripe: usize,
-    workers: usize,
     probe: usize,
 }
 
@@ -980,6 +1017,7 @@ fn transform_band(
     dft: &DftPlan,
     solver: &dyn StripeSolver,
     options: &RepairOptions,
+    workers: &[std::sync::Mutex<Worker>],
     staging: &[u8],
     output: &mut [u8],
     probe_seen: &mut [u8],
@@ -999,16 +1037,17 @@ fn transform_band(
     };
 
     rayon::scope(|scope| {
-        for _ in 0..shape.workers {
+        // No more tasks than stripes: a spare one would only find the queue
+        // empty.
+        for slot in workers.iter().take(stripes) {
             let next = &next;
             let failure = &failure;
             let cancelled = &cancelled;
             scope.spawn(move |_| {
-                let mut worker = Worker {
-                    syndromes: vec![0u8; shape.range_len * shape.stripe],
-                    scratch: DftScratch::new(dft, shape.stripe),
-                    solve_scratch: vec![0u8; solver.scratch_bytes(shape.stripe)],
-                };
+                // Each task holds its own slot for the whole band, so the lock
+                // is never contended.
+                let mut guard = slot.lock().expect("worker buffers lock");
+                let worker = &mut *guard;
                 let mut sources: Vec<&[u8]> = Vec::with_capacity(shape.present);
                 loop {
                     let stripe_index = next.fetch_add(1, Ordering::Relaxed);
@@ -1397,6 +1436,7 @@ mod tests {
             &dft,
             &solver,
             &options,
+            &worker_buffers(&dft, &solver, 4, 128, 2),
             &staging,
             &mut output,
             &mut probe,
@@ -1408,7 +1448,6 @@ mod tests {
                 band: 128,
                 band_len: 128,
                 stripe: 128,
-                workers: 2,
                 probe: 0,
             },
         )

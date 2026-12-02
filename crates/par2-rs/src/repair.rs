@@ -42,8 +42,32 @@ use crate::verify::{FileAccess, FileRangeReader, Repairability, VerificationResu
 /// at 64 MiB a 32768-slice set missing thousands of slices was down to a chunk
 /// of a few kilobytes, and the XOR-JIT tier's compile-once codebook — the
 /// shape that tier was tuned for — could not fit beside the data buffers at
-/// all.
-pub(crate) const DEFAULT_REPAIR_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+/// all. At 128 MiB the transform arm could keep only half the workers of a
+/// 16-thread pool busy on a 20 GiB set missing 9% of its slices; 512 MiB runs
+/// every worker and nearly halves that repair, and is where the gain per
+/// doubling flattens.
+///
+/// The default is an eighth of the host's memory (its cgroup limit when that
+/// is smaller), held between [`REPAIR_MEMORY_LIMIT_MIN`] and
+/// [`REPAIR_MEMORY_LIMIT_MAX`]: 512 MiB on a host with 4 GiB or more, 128 MiB
+/// on one with 1 GiB or less or whose memory cannot be read.
+pub(crate) fn default_repair_memory_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| repair_memory_limit_for(crate::create::host_memory()))
+}
+
+/// The smallest default repair budget, and the one a host of unknown size
+/// gets.
+pub(crate) const REPAIR_MEMORY_LIMIT_MIN: usize = 128 * 1024 * 1024;
+/// The largest default repair budget.
+pub(crate) const REPAIR_MEMORY_LIMIT_MAX: usize = 512 * 1024 * 1024;
+
+fn repair_memory_limit_for(host_memory: Option<u64>) -> usize {
+    host_memory
+        .map(|bytes| usize::try_from(bytes / 8).unwrap_or(usize::MAX))
+        .unwrap_or(REPAIR_MEMORY_LIMIT_MIN)
+        .clamp(REPAIR_MEMORY_LIMIT_MIN, REPAIR_MEMORY_LIMIT_MAX)
+}
 /// The decode matrix is a transient planning workspace whose size is set by
 /// the damage (missing^2 + missing*total words), not by streaming buffer
 /// tuning. Give it its own budget floor so tight slice-buffer limits do not
@@ -71,9 +95,9 @@ pub struct RepairPlan {
     pub recovery_exponents: Vec<u32>,
     /// The inverted decode matrix rows (each row has `missing_slices.len()` entries).
     pub decode_matrix: matrix::Matrix,
-    /// Full repair coefficients with columns ordered as
-    /// `available_input_global_indices` followed by `recovery_exponents`.
-    pub input_factors: matrix::Matrix,
+    /// Full repair coefficients, built on first use: see
+    /// [`RepairPlan::input_factors`].
+    input_factors: std::sync::OnceLock<matrix::Matrix>,
     /// The PAR2 slice size in bytes.
     pub slice_size: u64,
     /// Constants for all input slices (needed for XOR-out step).
@@ -84,6 +108,28 @@ pub struct RepairPlan {
     pub global_to_file: Vec<(FileId, u32)>,
 }
 
+impl RepairPlan {
+    /// Full repair coefficients, one row per missing slice, with columns
+    /// ordered as `available_input_global_indices` followed by
+    /// `recovery_exponents`.
+    ///
+    /// Only the dense executors read this matrix, and it is the plan's
+    /// largest allocation (missing slices times every input slice, two bytes
+    /// each), so it is built from `decode_matrix` on the first call rather
+    /// than by [`plan_repair`]. A repair the transform arm completes never
+    /// builds it.
+    pub fn input_factors(&self) -> &matrix::Matrix {
+        self.input_factors.get_or_init(|| {
+            matrix::expand_repair_factors(
+                &self.decode_matrix,
+                &self.available_input_global_indices,
+                &self.recovery_exponents,
+                &self.constants,
+            )
+        })
+    }
+}
+
 /// Plan a repair operation based on verification results.
 ///
 /// Examines the verification result to find missing/damaged slices, selects
@@ -92,7 +138,22 @@ pub fn plan_repair(
     par2_set: &Par2FileSet,
     verification: &VerificationResult,
 ) -> Result<RepairPlan> {
-    plan_repair_with_memory_limit(par2_set, verification, Some(DEFAULT_REPAIR_MEMORY_LIMIT))
+    plan_repair_with_memory_limit(par2_set, verification, Some(default_repair_memory_limit()))
+}
+
+/// Hands freed heap pages back to the system.
+///
+/// Verification's staging buffers are freed by the time a repair is planned,
+/// but glibc keeps the pages of large freed blocks in its arenas, so they
+/// would still count against the process while the repair workspace is
+/// allocated beside them. Other allocators return such pages on their own.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointers; it only returns free heap
+    // pages to the system and is safe to call from any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Plan a repair operation using an explicit repair workspace memory limit.
@@ -131,6 +192,9 @@ pub fn plan_repair_with_memory_limit(
         }
         Repairability::Repairable { .. } => {}
     }
+
+    // Verification is over and the repair workspace is not allocated yet.
+    release_freed_memory();
 
     // A file without a description has an unknown slice count, so every file
     // after it would land at the wrong global slice index. Refuse whatever
@@ -261,7 +325,7 @@ pub fn plan_repair_with_memory_limit(
     // each at most once, so undamaged repairs never pay for unused volumes.
     let mut skip_set: HashSet<usize> = HashSet::new();
     let mut validated_exponents: HashMap<u32, bool> = HashMap::new();
-    let (recovery_exponents, input_factors, decode) = loop {
+    let (recovery_exponents, decode) = loop {
         let selected_indices: Vec<usize> = all_exponents
             .iter()
             .enumerate()
@@ -314,13 +378,14 @@ pub fn plan_repair_with_memory_limit(
             continue;
         }
 
-        match matrix::build_repair_matrix_with_bad_row(
-            &available_input_global_indices,
+        // Only the inverse is built here. The wide coefficient matrix is
+        // expanded from it on demand: see `RepairPlan::input_factors`.
+        match matrix::build_decode_matrix_with_bad_row(
             &missing_global_indices,
             &selected,
             &constants,
         ) {
-            Ok((input_factors, decode)) => break (selected, input_factors, decode),
+            Ok(decode) => break (selected, decode),
             Err(matrix_error) => {
                 let mut skip_idx = matrix_error
                     .bad_row
@@ -337,8 +402,7 @@ pub fn plan_repair_with_memory_limit(
                         if trial.len() < missing_count {
                             continue;
                         }
-                        if matrix::build_repair_matrix_with_bad_row(
-                            &available_input_global_indices,
+                        if matrix::build_decode_matrix_with_bad_row(
                             &missing_global_indices,
                             &trial,
                             &constants,
@@ -376,7 +440,7 @@ pub fn plan_repair_with_memory_limit(
         available_input_global_indices,
         recovery_exponents,
         decode_matrix: decode,
-        input_factors,
+        input_factors: std::sync::OnceLock::new(),
         slice_size: par2_set.slice_size,
         constants,
         total_input_slices,
@@ -414,7 +478,8 @@ pub struct RepairOptions {
     /// Caller-provided solvers supplied through [`execute_repair_with_solver`]
     /// retain their explicit in-memory contract.
     ///
-    /// If `None`, the crate default bounded repair budget is used.
+    /// If `None`, the crate default is used: an eighth of the host's memory,
+    /// no less than 128 MiB and no more than 512 MiB.
     pub memory_limit: Option<usize>,
     /// Whether, and against what, [`execute_repair_with_options`] checks each
     /// slice it rebuilds as it writes it. The default,
@@ -427,7 +492,7 @@ impl Default for RepairOptions {
         Self {
             cancel: None,
             progress: None,
-            memory_limit: Some(DEFAULT_REPAIR_MEMORY_LIMIT),
+            memory_limit: Some(default_repair_memory_limit()),
             rebuilt_check: RebuiltCheckMode::Off,
         }
     }
@@ -519,7 +584,7 @@ fn estimated_repair_matrix_bytes(total_inputs: usize, missing_rows: usize) -> us
 }
 
 fn repair_memory_limit_bytes(memory_limit: Option<usize>) -> usize {
-    memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT)
+    memory_limit.unwrap_or_else(default_repair_memory_limit)
 }
 
 fn repair_matrix_limit_reason(
@@ -647,7 +712,9 @@ fn controller_execution_parameters(
     workers: usize,
 ) -> Result<(usize, usize, CpuControllerPlan)> {
     let word_count = (plan.slice_size as usize / 2).max(1);
-    let limit = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let limit = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
     let output_count = plan.missing_slices.len();
     let controller_budget = limit.checked_sub(persistent_bytes).ok_or_else(|| {
         Par2Error::ResourceLimitExceeded {
@@ -3162,8 +3229,8 @@ fn fill_gpu_stream_batch(
             &mut buffer.bytes[..byte_len],
         )?;
         buffer.bytes[byte_len..aligned_len].fill(0);
-        let coefficients = (0..plan.input_factors.rows)
-            .map(|output| plan.input_factors.get(output, batch_start + lane))
+        let coefficients = (0..plan.input_factors().rows)
+            .map(|output| plan.input_factors().get(output, batch_start + lane))
             .collect();
         preparer
             .send_command(PreparationMessage::Input {
@@ -3305,8 +3372,8 @@ fn queue_live_stream_input(
             ),
         });
     }
-    let coefficients = (0..plan.input_factors.rows)
-        .map(|output| plan.input_factors.get(output, source_index))
+    let coefficients = (0..plan.input_factors().rows)
+        .map(|output| plan.input_factors().get(output, source_index))
         .collect();
     preparer
         .send_command(PreparationMessage::Input {
@@ -4869,7 +4936,7 @@ impl GpuComputeArm {
                 .iter()
                 .map(|buf| &buf[.._byte_len])
                 .collect();
-            let matrix = &_plan.input_factors;
+            let matrix = _plan.input_factors();
             let start = _set.start;
             if let Err(reason) = session.accumulate(&srcs, |j, s| matrix.get(j, start + s)) {
                 warn!(reason, "gpu gf16 accumulate failed; redoing chunk on CPU");
@@ -5061,7 +5128,7 @@ fn execute_repair_streaming_with_trace(
             workers: jit_workers,
             budget,
         }
-        .select_memo(&plan.input_factors.data)?,
+        .select_memo(&plan.input_factors().data)?,
         None => None,
     };
     #[cfg(target_arch = "x86_64")]
@@ -5206,7 +5273,7 @@ fn execute_repair_streaming_with_trace(
     let max_aligned_len = max_controller.layout().aligned_len;
     let physical_row_len = max_controller.buffer_accounting().physical_row_len;
     let factor_setup_started = Instant::now();
-    let memo = PreparedFactorMemo::from_matrix(&plan.input_factors, use_folded);
+    let memo = PreparedFactorMemo::from_matrix(plan.input_factors(), use_folded);
     let factor_setup = factor_setup_started.elapsed();
     let buffer_setup_started = Instant::now();
     let mut batch_sets = [
@@ -6237,7 +6304,9 @@ fn execute_repair_unchecked(
         "PAR2 slice_size must be a multiple of 2"
     );
 
-    let budget = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let budget = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
 
     // See `execute_repair_checked` for the transform arm's outcomes.
     match crate::repair_transform::try_execute(plan, par2_set, file_access, options, budget)? {
@@ -6286,7 +6355,9 @@ pub(crate) fn execute_repair_checked(
         "PAR2 slice_size must be a multiple of 2"
     );
 
-    let budget = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let budget = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
     let targets = build_write_targets(plan, par2_set)?;
 
     // The transform arm is an alternative to the same CPU arithmetic the
@@ -7365,7 +7436,7 @@ pub(crate) mod tests {
 
         let verification = verify::verify_all(&par2_set, &access);
         let plan = plan_repair(&par2_set, &verification).unwrap();
-        assert_eq!(plan.input_factors.cols, 25);
+        assert_eq!(plan.input_factors().cols, 25);
         let trace = ControllerExecutionTrace::capture();
         execute_repair_streaming_with_trace(
             &plan,
@@ -8442,11 +8513,11 @@ pub(crate) mod tests {
                 cols: missing_slices,
                 data: vec![1; missing_slices.saturating_mul(missing_slices)],
             },
-            input_factors: matrix::Matrix {
+            input_factors: std::sync::OnceLock::from(matrix::Matrix {
                 rows: missing_slices,
                 cols: missing_slices,
                 data: vec![1; missing_slices.saturating_mul(missing_slices)],
-            },
+            }),
             slice_size,
             constants: vec![1; missing_slices],
             total_input_slices: missing_slices,
@@ -8483,7 +8554,7 @@ pub(crate) mod tests {
                 width,
                 kernel.method(),
                 plan.missing_slices.len(),
-                &plan.input_factors.data,
+                &plan.input_factors().data,
                 0,
                 usize::MAX,
             )
@@ -8655,9 +8726,9 @@ pub(crate) mod tests {
     #[test]
     fn xorjit_declines_when_its_active_arenas_cost_a_repair_chunk() {
         // The arena mode regenerates code every pass, so a chunk it shrinks is
-        // paid for twice over. 64 MiB is the old default, 128 MiB the current
-        // one; neither buys these shapes their chunk back.
-        for budget in [64 * 1024 * 1024, DEFAULT_REPAIR_MEMORY_LIMIT] {
+        // paid for twice over. 64 MiB is the old default, 128 MiB the smallest
+        // current one; neither buys these shapes their chunk back.
+        for budget in [64 * 1024 * 1024, REPAIR_MEMORY_LIMIT_MIN] {
             for output_count in [2048usize, 3000] {
                 let selection = xorjit_selection_for_test(output_count, budget);
                 let decision =
@@ -8673,7 +8744,7 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn xorjit_is_selected_when_its_reservation_costs_no_chunk() {
-        let selection = xorjit_selection_for_test(4, DEFAULT_REPAIR_MEMORY_LIMIT);
+        let selection = xorjit_selection_for_test(4, REPAIR_MEMORY_LIMIT_MIN);
         let decision = selection.budget_decision(active_arena_reservation_for_test(selection));
         assert!(decision.accepted(), "{decision:?}");
     }
@@ -8683,7 +8754,7 @@ pub(crate) mod tests {
     fn xorjit_capacity_shortfall_selects_the_non_jit_kernel() {
         // Past 5462 outputs the arena bound saturates at one body per distinct
         // factor, about 80 MiB an arena; two of them cannot fit 128 MiB.
-        let mut selection = xorjit_selection_for_test(8192, DEFAULT_REPAIR_MEMORY_LIMIT);
+        let mut selection = xorjit_selection_for_test(8192, REPAIR_MEMORY_LIMIT_MIN);
         assert!(active_arena_reservation_for_test(selection) > selection.budget);
         // Capacity is what this test exercises; the strict-W^X precondition is
         // a host capability `JitMemo::new` checks first, so pin it on.
@@ -8908,7 +8979,7 @@ pub(crate) mod tests {
         let mut padded = file_data.clone();
         padded.resize(num_slices * ss, 0);
         let sources = seam_sources(&plan, &par2_set, &padded, ss);
-        let expected = serial_reconstruct(&plan.input_factors, &sources, word_count);
+        let expected = serial_reconstruct(plan.input_factors(), &sources, word_count);
 
         let source_refs: Vec<&[u8]> = sources.iter().map(|s| s.as_slice()).collect();
         let mut outputs: Vec<Vec<u8>> = vec![vec![0u8; ss]; n];
@@ -8925,7 +8996,7 @@ pub(crate) mod tests {
                 sources: &source_refs,
                 outputs: &mut out_refs,
             };
-            NativeRepairSolver::new(&plan.input_factors, word_count)
+            NativeRepairSolver::new(plan.input_factors(), word_count)
                 .reconstruct(&mut problem)
                 .unwrap();
         }
@@ -9027,6 +9098,39 @@ pub(crate) mod tests {
         assert_eq!(
             weaver_repair.data, host.data,
             "host repair matrix must be byte-identical to par2-rs's"
+        );
+    }
+
+    #[test]
+    fn the_default_is_an_eighth_of_host_memory_between_its_bounds() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            super::repair_memory_limit_for(None),
+            REPAIR_MEMORY_LIMIT_MIN
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(GIB / 2)),
+            REPAIR_MEMORY_LIMIT_MIN
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(GIB)),
+            REPAIR_MEMORY_LIMIT_MIN
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(2 * GIB)),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(4 * GIB)),
+            super::REPAIR_MEMORY_LIMIT_MAX
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(64 * GIB)),
+            super::REPAIR_MEMORY_LIMIT_MAX
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(u64::MAX)),
+            super::REPAIR_MEMORY_LIMIT_MAX
         );
     }
 }

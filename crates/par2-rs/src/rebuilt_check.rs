@@ -87,6 +87,8 @@ enum Expect {
 }
 
 /// Running hash of one rebuilt slice.
+// A fresh lane is made per slice; boxing the BLAKE3 hasher would allocate each time.
+#[allow(clippy::large_enum_variant)]
 enum Lane {
     Ifsc {
         md5: [u8; 16],
@@ -158,6 +160,8 @@ struct JobDone {
 fn run_group(jobs: Vec<Job>, slice_size: u64) -> Vec<JobDone> {
     let mut chains: Vec<[u8; 16]> = Vec::new();
     {
+        // Without `blake3` every lane is IFSC, but the BLAKE3 arm filters.
+        #[cfg_attr(not(feature = "blake3"), allow(clippy::unnecessary_filter_map))]
         let steps: Vec<Md5LaneStep<'_>> = jobs
             .iter()
             .filter_map(|job| match &job.lane {
@@ -739,16 +743,17 @@ mod tests {
         }
     }
 
-    /// The set with every recovery payload's byte 1000 flipped in memory,
-    /// served through [`FlippedRecovery`], and the plan for the damage.
-    fn flipped_recovery_set(
-        directory: &Path,
-    ) -> (
+    /// A set, its repair plan, the flipped recovery payloads and the sources.
+    type FlippedSet = (
         Par2FileSet,
         crate::repair::RepairPlan,
         HashMap<u32, Bytes>,
         Vec<(PathBuf, Vec<u8>)>,
-    ) {
+    );
+
+    /// The set with every recovery payload's byte 1000 flipped in memory,
+    /// served through [`FlippedRecovery`], and the plan for the damage.
+    fn flipped_recovery_set(directory: &Path) -> FlippedSet {
         let (paths, sources) = make_set(directory);
         damage(&sources);
         let mut set = Par2FileSet::from_paths(&paths).unwrap();

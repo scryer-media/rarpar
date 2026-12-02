@@ -751,6 +751,9 @@ impl<'a> DiskSourceProvider<'a> {
         let cancellation = self.cancellation;
         let block_size = self.slice_size;
         let tasks = self.file_bands(arena, band_lens, band)?;
+        // Same split, and the same first-error-by-input-order rule, as
+        // `hydrate_source_hashes`.
+        let width = concurrent_hash_reads(sources.len());
         let sweep_one = |(file_index, slots, lens): (usize, &mut [u8], &mut [usize])| {
             let source = &sources[file_index];
             let mut remaining = source.file_length;
@@ -767,10 +770,9 @@ impl<'a> DiskSourceProvider<'a> {
                 lens.len(),
                 None,
                 cancellation,
+                observer
+                    .map(|observer| ScanObserver::new(observer, slice_starts[file_index], width)),
                 |slice, at, bytes| {
-                    if let Some(observer) = observer {
-                        observer.source_bytes(slice_starts[file_index] + slice, at, bytes)?;
-                    }
                     if at < band_len {
                         let take = bytes.len().min(band_len - at);
                         let start = slice * band + at;
@@ -789,9 +791,6 @@ impl<'a> DiskSourceProvider<'a> {
             }
             Ok(hashes)
         };
-        // Same split, and the same first-error-by-input-order rule, as
-        // `hydrate_source_hashes`.
-        let width = concurrent_hash_reads(sources.len());
         let results: Vec<Result<SourceContentHashes>> =
             if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
                 map_bounded(tasks, width, sweep_one)
@@ -1182,13 +1181,118 @@ pub(crate) struct SourceContentHashes {
     pub(crate) slice_checksums: Vec<SliceChecksum>,
 }
 
+/// The byte observer (the BLAKE3 index digests) of one source scan: `first`
+/// is the file's first slice in encoder source order. With `beside` set, the
+/// scan hands each read window to it on a helper thread while the ordered
+/// MD5 and CRC chain runs over the same window, so its digests add no time
+/// to that chain.
+#[derive(Clone, Copy)]
+pub(super) struct ScanObserver<'a> {
+    observer: &'a dyn super::CreateByteObserver,
+    first: usize,
+    beside: bool,
+}
+
+impl<'a> ScanObserver<'a> {
+    /// `beside` when the scan is one of `tasks` running at once and the
+    /// create width leaves a thread for each one's helper.
+    pub(super) fn new(
+        observer: &'a dyn super::CreateByteObserver,
+        first: usize,
+        tasks: usize,
+    ) -> Self {
+        Self {
+            observer,
+            first,
+            beside: reedsolomon_rs::threading::parallel_enabled()
+                && tasks.saturating_mul(2) <= hashing_threads(),
+        }
+    }
+
+    fn observe(&self, slice: usize, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.observer
+            .source_bytes(self.first + slice, offset, bytes)
+    }
+}
+
+/// One read window lent to the observer helper: `(slice, offset in slice,
+/// window range)` for each piece of it the observer takes.
+struct LentWindow {
+    window: std::sync::Arc<Vec<u8>>,
+    pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+}
+
+/// The helper thread of a [`ScanObserver`] with `beside` set. Windows are
+/// lent one at a time and in file order, so the observer sees exactly the
+/// calls an inline scan would make, in the same order; the window comes back
+/// before the next read, so the scan stages no extra memory.
+struct ObserverHelper {
+    lend: std::sync::mpsc::Sender<LentWindow>,
+    done: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+impl ObserverHelper {
+    fn spawn<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        observer: ScanObserver<'scope>,
+    ) -> Self {
+        let (lend, lent) = std::sync::mpsc::channel::<LentWindow>();
+        let (finished, done) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            for job in lent {
+                let result = job.pieces.iter().try_for_each(|(slice, offset, range)| {
+                    observer.observe(*slice, *offset, &job.window[range.clone()])
+                });
+                // The window goes back to the scan only once this thread no
+                // longer holds it.
+                drop(job);
+                if finished.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { lend, done }
+    }
+
+    /// Lend `window` for `pieces`; the scan reads it through the returned
+    /// handle until [`Self::reclaim`].
+    fn lend(
+        &self,
+        window: &mut Vec<u8>,
+        pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+    ) -> Result<std::sync::Arc<Vec<u8>>> {
+        let window = std::sync::Arc::new(std::mem::take(window));
+        self.lend
+            .send(LentWindow {
+                window: window.clone(),
+                pieces,
+            })
+            .map_err(|_| helper_stopped())?;
+        Ok(window)
+    }
+
+    /// Wait for the observer to finish the lent window and take it back.
+    fn reclaim(&self, lent: std::sync::Arc<Vec<u8>>, window: &mut Vec<u8>) -> Result<()> {
+        let result = self.done.recv().map_err(|_| helper_stopped())?;
+        *window = std::sync::Arc::try_unwrap(lent).map_err(|_| helper_stopped())?;
+        result
+    }
+}
+
+fn helper_stopped() -> Par2Error {
+    Par2Error::InvalidCreationOptions {
+        reason: "source digest helper stopped".to_string(),
+    }
+}
+
 /// Read one source file end to end, in file order, and produce its content
 /// hashes, handing every byte range read to `on_bytes(slice, offset_in_slice,
-/// bytes)` as it goes.
+/// bytes)` and to `observer` as it goes.
 ///
 /// A separate source scan uses this when the encoder cannot supply hashes in
 /// file order. The transform also uses it to fill its first band from the
 /// same read through `on_bytes`.
+#[allow(clippy::too_many_arguments)]
 fn hash_source_contents(
     file: &File,
     input: &Path,
@@ -1197,6 +1301,52 @@ fn hash_source_contents(
     slice_count: usize,
     window: Option<HashWindow>,
     cancellation: &CancellationToken,
+    observer: Option<ScanObserver<'_>>,
+    on_bytes: impl FnMut(usize, usize, &[u8]) -> Result<()>,
+) -> Result<SourceContentHashes> {
+    // A scope that spawns nothing costs nothing; the helper, when there is
+    // one, is joined when its queue closes at the end of the scan.
+    std::thread::scope(|scope| {
+        let helper;
+        let observing = match observer {
+            Some(scan) if scan.beside => {
+                helper = ObserverHelper::spawn(scope, scan);
+                Observing::Beside(&helper)
+            }
+            Some(scan) => Observing::Inline(scan),
+            None => Observing::None,
+        };
+        scan_source_contents(
+            file,
+            input,
+            file_length,
+            block_size,
+            slice_count,
+            window,
+            cancellation,
+            observing,
+            on_bytes,
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Observing<'a, 'o> {
+    None,
+    Inline(ScanObserver<'o>),
+    Beside(&'a ObserverHelper),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_source_contents(
+    file: &File,
+    input: &Path,
+    file_length: u64,
+    block_size: u64,
+    slice_count: usize,
+    window: Option<HashWindow>,
+    cancellation: &CancellationToken,
+    observing: Observing<'_, '_>,
     mut on_bytes: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<SourceContentHashes> {
     let block_size_usize =
@@ -1266,54 +1416,86 @@ fn hash_source_contents(
             })?;
             read_exact_at_or_changed(file, &mut window[..window_len], file_offset, input)?;
 
-            let mut batch_first = 0usize;
-            while batch_first < window_count {
-                let batch_slices = lanes.min(window_count - batch_first);
-                for lane in 0..batch_slices {
-                    let at = batch_first + lane;
-                    let actual_len = slice_len(slice_index + at)?;
-                    let start = at * block_size_usize;
-                    // Both single-stream digests run here, while this slice
-                    // is still in the cache, instead of after a second walk.
-                    // Only the file's final slice can be short, so slice order
-                    // within a window is file order.
-                    let slice = &window[start..start + actual_len];
-                    // The CRC advances with the file chain, chunk by chunk.
-                    // The caller takes the slice whole, so a digest of its
-                    // own can spread a large slice across the pool.
-                    let each = |_: usize, _: &[u8]| Ok::<(), Par2Error>(());
-                    if md5_paired {
-                        (crcs[lane], digests[lane]) =
-                            full_hash.update_with_slice_checksum(slice, block_size, each)?;
-                    } else {
-                        crcs[lane] = full_hash.update_with_slice_crc(slice, block_size, each)?;
-                    }
-                    on_bytes(slice_index + at, 0, slice)?;
-                    absorb_prefix(&mut first_hash, &mut first_bytes, slice);
-                    lens[lane] = actual_len;
-                }
-
-                if !md5_paired {
-                    let inputs = (0..batch_slices)
-                        .map(|lane| {
-                            let start = (batch_first + lane) * block_size_usize;
-                            &window[start..start + lens[lane]]
+            // The observer takes each slice whole, so a digest of its own can
+            // spread a large slice across the pool; beside, it does so on the
+            // helper while this thread runs the chain over the same window.
+            let lent = match observing {
+                Observing::Beside(helper) => {
+                    let pieces = (0..window_count)
+                        .map(|at| {
+                            let start = at * block_size_usize;
+                            Ok((
+                                slice_index + at,
+                                0,
+                                start..start + slice_len(slice_index + at)?,
+                            ))
                         })
-                        .collect::<Vec<_>>();
-                    md5_simd::md5_multi_into(
-                        &inputs,
-                        Some(block_size),
-                        &mut digests[..batch_slices],
-                    );
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(helper.lend(&mut window, pieces)?)
                 }
+                _ => None,
+            };
+            let view: &[u8] = lent.as_ref().map_or(&window[..], |lent| &lent[..]);
+            let chained = (|| -> Result<()> {
+                let mut batch_first = 0usize;
+                while batch_first < window_count {
+                    let batch_slices = lanes.min(window_count - batch_first);
+                    for lane in 0..batch_slices {
+                        let at = batch_first + lane;
+                        let actual_len = slice_len(slice_index + at)?;
+                        let start = at * block_size_usize;
+                        // Both single-stream digests run here, while this
+                        // slice is still in the cache, instead of after a
+                        // second walk. Only the file's final slice can be
+                        // short, so slice order within a window is file order.
+                        let slice = &view[start..start + actual_len];
+                        // The CRC advances with the file chain, chunk by chunk.
+                        let each = |_: usize, _: &[u8]| Ok::<(), Par2Error>(());
+                        if md5_paired {
+                            (crcs[lane], digests[lane]) =
+                                full_hash.update_with_slice_checksum(slice, block_size, each)?;
+                        } else {
+                            crcs[lane] =
+                                full_hash.update_with_slice_crc(slice, block_size, each)?;
+                        }
+                        if let Observing::Inline(scan) = observing {
+                            scan.observe(slice_index + at, 0, slice)?;
+                        }
+                        on_bytes(slice_index + at, 0, slice)?;
+                        absorb_prefix(&mut first_hash, &mut first_bytes, slice);
+                        lens[lane] = actual_len;
+                    }
 
-                for lane in 0..batch_slices {
-                    checksums.push(SliceChecksum {
-                        crc32: crcs[lane],
-                        md5: digests[lane],
-                    });
+                    if !md5_paired {
+                        let inputs = (0..batch_slices)
+                            .map(|lane| {
+                                let start = (batch_first + lane) * block_size_usize;
+                                &view[start..start + lens[lane]]
+                            })
+                            .collect::<Vec<_>>();
+                        md5_simd::md5_multi_into(
+                            &inputs,
+                            Some(block_size),
+                            &mut digests[..batch_slices],
+                        );
+                    }
+
+                    for lane in 0..batch_slices {
+                        checksums.push(SliceChecksum {
+                            crc32: crcs[lane],
+                            md5: digests[lane],
+                        });
+                    }
+                    batch_first += batch_slices;
                 }
-                batch_first += batch_slices;
+                Ok(())
+            })();
+            if let (Some(lent), Observing::Beside(helper)) = (lent, observing) {
+                let observed = helper.reclaim(lent, &mut window);
+                chained?;
+                observed?;
+            } else {
+                chained?;
             }
 
             slice_index += window_count;
@@ -1337,11 +1519,28 @@ fn hash_source_contents(
                 }
                 let take = (actual_len - done).min(buffer.len());
                 read_exact_at_or_changed(file, &mut buffer[..take], file_offset, input)?;
-                let chunk = &buffer[..take];
-                slice_hash.update_with_file_hash(&mut full_hash, chunk, |offset, part| {
-                    on_bytes(slice_index, done + offset, part)
-                })?;
+                let lent = match observing {
+                    Observing::Beside(helper) => {
+                        Some(helper.lend(&mut buffer, vec![(slice_index, done, 0..take)])?)
+                    }
+                    _ => None,
+                };
+                let chunk: &[u8] = &lent.as_ref().map_or(&buffer[..], |lent| &lent[..])[..take];
+                let chained =
+                    slice_hash.update_with_file_hash(&mut full_hash, chunk, |offset, part| {
+                        if let Observing::Inline(scan) = observing {
+                            scan.observe(slice_index, done + offset, part)?;
+                        }
+                        on_bytes(slice_index, done + offset, part)
+                    });
                 absorb_prefix(&mut first_hash, &mut first_bytes, chunk);
+                if let (Some(lent), Observing::Beside(helper)) = (lent, observing) {
+                    let observed = helper.reclaim(lent, &mut buffer);
+                    chained?;
+                    observed?;
+                } else {
+                    chained?;
+                }
                 done += take;
                 file_offset += take as u64;
             }
@@ -1452,7 +1651,7 @@ pub(super) fn hash_identified_source(
     block_size: u64,
     window: Option<HashWindow>,
     cancellation: &CancellationToken,
-    observer: Option<(&dyn super::CreateByteObserver, usize)>,
+    observer: Option<ScanObserver<'_>>,
 ) -> Result<SourceContentHashes> {
     if cancellation.is_cancelled() {
         return Err(Par2Error::Cancelled);
@@ -1468,12 +1667,8 @@ pub(super) fn hash_identified_source(
         source.slice_checksums.len(),
         window,
         cancellation,
-        |slice, offset, bytes| {
-            if let Some((observer, first)) = observer {
-                observer.source_bytes(first + slice, offset, bytes)?;
-            }
-            Ok(())
-        },
+        observer,
+        |_, _, _| Ok(()),
     )?;
     if hashes.hash_16k != source.hash_16k {
         return Err(Par2Error::CreationSourceChanged {
@@ -1494,6 +1689,9 @@ pub(crate) fn hydrate_source_hashes(
 ) -> Result<()> {
     #[cfg(test)]
     test_probe::record_hydrate();
+    // Same split, and the same first-error-by-input-order rule, as the
+    // identity scan above.
+    let width = concurrent_hash_reads(sources.len());
     let hash_one = |(source, first): (&mut CreationSource, usize)| -> Result<()> {
         let hashes = hash_identified_source(
             source,
@@ -1501,15 +1699,12 @@ pub(crate) fn hydrate_source_hashes(
             block_size,
             None,
             cancellation,
-            observer.map(|observer| (observer, first)),
+            observer.map(|observer| ScanObserver::new(observer, first, width)),
         )?;
         source.hash_full = hashes.hash_full;
         source.slice_checksums = hashes.slice_checksums;
         Ok(())
     };
-    // Same split, and the same first-error-by-input-order rule, as the
-    // identity scan above.
-    let width = concurrent_hash_reads(sources.len());
     let tasks = sources.iter_mut().scan(0, |first, source| {
         let start = *first;
         *first += source.slice_checksums.len();
@@ -1538,6 +1733,7 @@ pub(crate) fn hash_identified_sources(
     cancellation: &CancellationToken,
     observer: Option<&dyn super::CreateByteObserver>,
 ) -> Result<FusedSourceHashes> {
+    let width = reads.tasks.min(sources.len()).max(1);
     let hash_one = |(source, first): (&CreationSource, usize)| {
         hash_identified_source(
             source,
@@ -1545,10 +1741,9 @@ pub(crate) fn hash_identified_sources(
             block_size,
             Some(reads.window),
             cancellation,
-            observer.map(|observer| (observer, first)),
+            observer.map(|observer| ScanObserver::new(observer, first, width)),
         )
     };
-    let width = reads.tasks.min(sources.len()).max(1);
     let tasks = sources.iter().scan(0, |first, source| {
         let start = *first;
         *first += source.slice_checksums.len();
@@ -2217,6 +2412,202 @@ mod tests {
             hydrate_source_hashes(&mut sources, &identities, 16, &cancellation, None),
             Err(Par2Error::CreationSourceChanged { .. })
         ));
+    }
+
+    /// One observed call: source, offset, the bytes and the thread it ran on.
+    type ObservedCall = (usize, usize, Vec<u8>, std::thread::ThreadId);
+
+    /// Records every observed byte range and the thread it ran on; fails or
+    /// cancels at a chosen call.
+    #[derive(Default)]
+    struct ProbeObserver {
+        calls: std::sync::Mutex<Vec<ObservedCall>>,
+        fail_at: Option<usize>,
+        cancel_at: Option<(usize, CancellationToken)>,
+    }
+
+    impl super::super::CreateByteObserver for ProbeObserver {
+        fn begin_attempt(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn source_bytes(&self, source: usize, offset: usize, bytes: &[u8]) -> Result<()> {
+            let mut calls = self.calls.lock().unwrap();
+            let call = calls.len();
+            calls.push((source, offset, bytes.to_vec(), std::thread::current().id()));
+            if let Some((at, token)) = &self.cancel_at
+                && *at == call
+            {
+                token.cancel();
+            }
+            if self.fail_at == Some(call) {
+                return Err(Par2Error::InvalidCreationOptions {
+                    reason: "probe observer failed".to_string(),
+                });
+            }
+            Ok(())
+        }
+
+        fn recovery_bytes(&self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn recovery_header(&self, _: u32, _: [u8; 16]) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish_attempt(&self, _: &mut dyn Iterator<Item = &[u8]>) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Scan `path`, declared as `length` bytes, with `observer` first at
+    /// slice 3, beside the chain or inline.
+    fn scan_with(
+        path: &Path,
+        length: u64,
+        block: u64,
+        window: Option<HashWindow>,
+        cancellation: &CancellationToken,
+        observer: &ProbeObserver,
+        beside: bool,
+    ) -> Result<SourceContentHashes> {
+        let file = File::open(path).unwrap();
+        let mut band = Vec::new();
+        hash_source_contents(
+            &file,
+            path,
+            length,
+            block,
+            usize::try_from(length.div_ceil(block)).unwrap(),
+            window,
+            cancellation,
+            Some(ScanObserver {
+                observer,
+                first: 3,
+                beside,
+            }),
+            |slice, offset, bytes| {
+                band.push((slice, offset, bytes.len()));
+                Ok(())
+            },
+        )
+    }
+
+    /// Beside the chain, the observer sees the same bytes in the same order
+    /// as inline, on another thread, and the content hashes do not change;
+    /// both the batched and the streaming scan.
+    #[test]
+    fn the_observer_beside_the_chain_sees_what_an_inline_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let payload: Vec<u8> = (0..192 * 40 + 70).map(|i| (i * 31 + 7) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        let cancellation = CancellationToken::new();
+        let length = payload.len() as u64;
+        for window in [
+            Some(HashWindow {
+                bytes: 192 * 8,
+                batched: true,
+            }),
+            Some(HashWindow::streaming(192, 100)),
+        ] {
+            let inline = ProbeObserver::default();
+            let beside = ProbeObserver::default();
+            let a = scan_with(&path, length, 192, window, &cancellation, &inline, false).unwrap();
+            let b = scan_with(&path, length, 192, window, &cancellation, &beside, true).unwrap();
+            assert_eq!(a.hash_full, b.hash_full);
+            assert_eq!(a.hash_16k, b.hash_16k);
+            assert_eq!(a.slice_checksums, b.slice_checksums);
+            assert_eq!(a.hash_full, checksum::md5(&payload));
+            let flatten = |probe: &ProbeObserver| {
+                let calls = probe.calls.lock().unwrap();
+                let mut bytes = Vec::new();
+                let mut next = (3usize, 0usize);
+                for (slice, offset, chunk, _) in calls.iter() {
+                    if (*slice, *offset) != next {
+                        assert_eq!((*slice, *offset), (next.0 + 1, 0));
+                    }
+                    next = (*slice, offset + chunk.len());
+                    bytes.extend_from_slice(chunk);
+                }
+                bytes
+            };
+            assert_eq!(flatten(&inline), payload);
+            assert_eq!(flatten(&beside), payload);
+            let here = std::thread::current().id();
+            assert!(
+                inline
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| call.3 == here)
+            );
+            assert!(
+                beside
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| call.3 != here)
+            );
+        }
+    }
+
+    /// An observer error on the helper thread fails the scan with that
+    /// error, and cancellation and a short source stop it, without leaving
+    /// the helper behind.
+    #[test]
+    fn a_failing_or_cancelled_scan_beside_the_observer_stops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let payload: Vec<u8> = (0..192 * 40).map(|i| (i * 17 + 1) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        let length = payload.len() as u64;
+        for window in [
+            Some(HashWindow {
+                bytes: 192 * 8,
+                batched: true,
+            }),
+            Some(HashWindow::streaming(192, 100)),
+        ] {
+            let failing = ProbeObserver {
+                fail_at: Some(9),
+                ..ProbeObserver::default()
+            };
+            let cancellation = CancellationToken::new();
+            assert!(matches!(
+                scan_with(&path, length, 192, window, &cancellation, &failing, true),
+                Err(Par2Error::InvalidCreationOptions { reason }) if reason == "probe observer failed"
+            ));
+
+            let cancellation = CancellationToken::new();
+            let cancelling = ProbeObserver {
+                cancel_at: Some((2, cancellation.clone())),
+                ..ProbeObserver::default()
+            };
+            assert!(matches!(
+                scan_with(&path, length, 192, window, &cancellation, &cancelling, true),
+                Err(Par2Error::Cancelled)
+            ));
+
+            // Declared longer than the file: the read past its end fails.
+            let cancellation = CancellationToken::new();
+            let short = ProbeObserver::default();
+            assert!(matches!(
+                scan_with(
+                    &path,
+                    length + 192 * 3,
+                    192,
+                    window,
+                    &cancellation,
+                    &short,
+                    true
+                ),
+                Err(Par2Error::CreationSourceChanged { .. })
+            ));
+        }
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn stream_packets(
         let mut turn = 0usize;
         while !rest.is_empty() {
             let take = rest.len().min(chunk);
-            if turn % 2 == 0 {
+            if turn.is_multiple_of(2) {
                 creator.update(&rest[..take]).unwrap();
                 rest = &rest[take..];
             } else {

@@ -22,6 +22,7 @@ pub(crate) use encode::configured_create_threads as configured_create_threads_fo
 pub use encode::{ForwardKernel, StripePolicy};
 pub use options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryAmount, VolumeScheme};
 pub use output::Par2CreateOutcome;
+pub(crate) use plan::host_memory;
 pub use plan::{Par2CreatePlan, Par2MemoryPlan};
 pub use source::CreationSource;
 pub use stream::{

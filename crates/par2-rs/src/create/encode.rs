@@ -612,6 +612,10 @@ impl ForwardSourceProvider for InMemorySourceProvider<'_> {
     }
 }
 
+/// The hook [`ForwardEncoder::encode_attempt_hooked`] hands the fused hasher
+/// to before the sink receives the recovery rows.
+type BeforeRows<'a> = Option<&'a mut dyn FnMut(&mut FusedSourceHasher<'_>) -> Result<()>>;
+
 /// Forward PAR2 recovery encoder.
 #[derive(Clone, Debug)]
 pub struct ForwardEncoder {
@@ -750,7 +754,7 @@ impl ForwardEncoder {
         options: &ForwardEncoderOptions,
         sink: &mut S,
         observer: Option<&mut FusedSourceHasher<'_>>,
-        mut before_rows: Option<&mut dyn FnMut(&mut FusedSourceHasher<'_>) -> Result<()>>,
+        mut before_rows: BeforeRows<'_>,
     ) -> Result<EncodeAttempt> {
         let mut observer = observer;
         let observer = &mut observer;
@@ -2166,6 +2170,7 @@ fn pass_round_len(contract: KernelContract, aligned_len: usize, block: usize) ->
 /// `(start, len)` in stripe bytes. Round `start / round_len` of a staged
 /// batch holds its regions back to back from `start * lanes`, each `len`
 /// bytes long, which is the `PackedRun` region layout for that round.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn packed_round_spans(
     window: ByteWindow,
     aligned_len: usize,
@@ -2184,6 +2189,7 @@ fn packed_round_spans(
 /// downscale 1). Each packed call spends its first two regions fetching the
 /// next output and the rest fetching inputs, so the last rows of a round
 /// fetch the next round's batch.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn packed_input_prefetch(live_inputs: usize, rows: usize) -> (usize, usize) {
     const MAX_PF_FACTOR: u32 = 3;
     const PF_FACTOR: u32 = 1;
@@ -2203,12 +2209,15 @@ fn packed_input_prefetch(live_inputs: usize, rows: usize) -> (usize, usize) {
 pub(crate) mod packed_round_probe {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     static ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn record() {
         ROUNDS.fetch_add(1, Ordering::SeqCst);
     }
 
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn rounds() -> usize {
         ROUNDS.load(Ordering::SeqCst)
     }
@@ -2953,6 +2962,7 @@ fn select_kernel_for_memory(
 const ROW_BANDS: Option<usize> = Some(usize::MAX);
 
 #[cfg(test)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 fn select_kernel_for_memory_with_capabilities(
     slice_size: usize,
     output_count: usize,
@@ -3161,6 +3171,7 @@ pub(crate) struct ForwardFeedShape {
 /// hash in a file-order read beside the pass. Funnels
 /// through `select_kernel_for_memory` exactly as `estimate_forward_memory`
 /// does, so the answer is the shape the pass will actually take.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_feed_shape(
     slice_size: u64,
     source_count: usize,
@@ -5873,7 +5884,9 @@ mod tests {
     /// request keeps the pieces, and both write the same bytes.
     #[test]
     fn stripe_buffers_match_the_memory_plan() {
+        #[cfg(target_arch = "x86_64")]
         let capabilities = runtime_kernel_capabilities();
+        #[cfg(target_arch = "x86_64")]
         let sse2_beside_shuffle = capabilities.folded
             && capabilities.sse2_jit
             && KernelContract::for_kernel(ResolvedKernel::XorJitAvx2, 1 << 20).packed_rounds;
@@ -5893,7 +5906,9 @@ mod tests {
                 .collect::<Vec<Vec<u8>>>();
             let refs = sources.iter().map(Vec::as_slice).collect::<Vec<_>>();
             let encoder = ForwardEncoder::new(slice_size, (0..rows as u32).collect()).unwrap();
+            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
             let mut kernels = vec![ForwardKernel::Auto];
+            #[cfg(target_arch = "x86_64")]
             if capabilities.sse2_jit || capabilities.avx2_jit {
                 kernels.push(ForwardKernel::XorJitAvx2);
             }
@@ -5915,16 +5930,17 @@ mod tests {
                         plan.chunk_len < slice_size,
                         "limit {limit} should split slices"
                     );
-                    if sse2_beside_shuffle {
-                        let expected = match requested {
-                            ForwardKernel::Auto => ResolvedKernel::Folded,
-                            _ => ResolvedKernel::XorJitAvx2,
-                        };
-                        assert_eq!(kernel, expected, "slice {slice_size}, limit {limit}");
+                }
+                #[cfg(target_arch = "x86_64")]
+                if sse2_beside_shuffle {
+                    let expected = match (limit, requested) {
+                        (Some(_), ForwardKernel::Auto) => ResolvedKernel::Folded,
+                        _ => ResolvedKernel::XorJitAvx2,
+                    };
+                    assert_eq!(kernel, expected, "slice {slice_size}, limit {limit:?}");
+                    if limit.is_none() {
+                        assert_eq!(plan.chunk_len, slice_size);
                     }
-                } else if sse2_beside_shuffle {
-                    assert_eq!(kernel, ResolvedKernel::XorJitAvx2);
-                    assert_eq!(plan.chunk_len, slice_size);
                 }
                 let (blocks, peak) = aligned_buffer_probe::peak_during(|| {
                     encoder
@@ -5986,6 +6002,7 @@ mod tests {
         if std::env::var_os(THREAD_DIGEST_ENV).is_none() {
             return;
         }
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let mut kernels = vec![ForwardKernel::Auto, ForwardKernel::Portable];
         #[cfg(target_arch = "x86_64")]
         if ForwardEncoder::available_kernels().contains(&ForwardKernel::XorJitAvx2) {

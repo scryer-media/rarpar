@@ -884,7 +884,7 @@ mod tests {
         use md5::Digest as _;
         let chunks = [1, 63, 64, 65, 4096, 700_000, 1, 64, 127];
         let mut data = vec![0; chunks.iter().sum()];
-        fill_pseudorandom(&mut data, &mut 0x5eed_0f_c4a2_17b3);
+        fill_pseudorandom(&mut data, &mut 0x5e_ed0f_c4a2_17b3);
         let expected = <[u8; 16]>::from(md5::Md5::digest(&data));
         let before = single_executions();
         let (mut file, mut slice) = (FileHashState::new(), SliceChecksumState::new());

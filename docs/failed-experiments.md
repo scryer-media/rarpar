@@ -52,20 +52,6 @@ Each entry says what was tried, where it was measured, the numbers, and what wou
 - **Why it lost:** the same work in twice the instructions; the 512-bit form halves the instruction count at equal port pressure.
 - **Try again if:** a core splits 512-bit operations into two 256-bit ones or lowers its clock for them enough that the `zmm` kernel loses. Not measured on AMD Zen 4.
 
-### BLAKE3 beside the MD5 and CRC chain in creation
-
-- **Tried:** in striped creation, handing each read window's slices to the BLAKE3 observer on a second thread, beside the file's MD5 and CRC chain, with the scope closed before the next read so file order and the single read held. A `--single-pass` variant ran the slice hashes beside the serial file chain.
-- **Measured:** Intel Sapphire Rapids, 2 GiB in four files, BLAKE3 index on, medians of three, slices of 1 MiB / 768,000 bytes / 4 MiB.
-
-| Threads | Wall before → after | Cycles before → after |
-|---|---|---|
-| 16 | 2.53 / 2.54 / 2.41 → 2.44 / 2.51 / 2.39 s | 50.1 / 63.2 / 26.6G → 50.5 / 63.6 / 27.4G |
-| 8 | 2.57 / 2.63 / 2.38 → 2.49 / 2.53 / 2.32 s | 34.0 / 40.3 / 22.5G → 34.2 / 40.4 / 23.1G |
-
-`--single-pass` showed no wall change. Output was byte-identical.
-- **Why it lost:** creation's hashing time is MD5, not BLAKE3; the overlap bought 1 to 4% of wall for 1 to 3% more cycles.
-- **Try again if:** the MD5 chain gets fast enough that BLAKE3 becomes a visible share of the hashing pass.
-
 ### A 16 MiB multi-buffer MD5 batch budget
 
 - **Tried:** raising the batch budget for multi-buffer slice hashing from 4 MiB to 16 MiB, together with growing fast-verify read spans to fill the kernel's lanes.

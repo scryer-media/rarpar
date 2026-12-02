@@ -2149,6 +2149,110 @@ mod fused_tests {
 #[cfg(target_arch = "x86_64")]
 const SRC_STREAM_GROUP: usize = 8;
 
+/// A short list a multiply kernel builds once per call.
+///
+/// The transform arms call these kernels on stripes of a few hundred bytes,
+/// millions of times and from every pool thread at once. A heap `Vec` per
+/// call there costs more than the arithmetic and serializes the workers on
+/// the allocator, so up to `N` entries live on the stack; a longer batch
+/// spills to the heap as before.
+struct InlineBatch<T, const N: usize> {
+    inline: [std::mem::MaybeUninit<T>; N],
+    len: usize,
+    spill: Vec<T>,
+}
+
+type KernelBatch<T> = InlineBatch<T, 32>;
+
+impl<T, const N: usize> InlineBatch<T, N> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [const { std::mem::MaybeUninit::uninit() }; N],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    /// Appends every item of `iter`, writing each straight into this
+    /// list's storage. Kernels declare the list and fill it in place: a list
+    /// returned by value from a collecting call is copied whole, capacity
+    /// included, which costs more than the allocation the list replaces.
+    #[inline(always)]
+    fn fill<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, item: T) {
+        if !self.spill.is_empty() {
+            self.spill.push(item);
+        } else if self.len < N {
+            self.inline[self.len].write(item);
+            self.len += 1;
+        } else {
+            self.spill.reserve(N * 2);
+            for slot in &mut self.inline[..self.len] {
+                // SAFETY: the first `len` slots are initialized, and `len` is
+                // zeroed below so none is read or dropped twice.
+                self.spill.push(unsafe { slot.assume_init_read() });
+            }
+            self.len = 0;
+            self.spill.push(item);
+        }
+    }
+}
+
+impl<T, const N: usize> std::ops::Deref for InlineBatch<T, N> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        if self.spill.is_empty() {
+            // SAFETY: the first `len` inline slots are initialized.
+            unsafe { std::slice::from_raw_parts(self.inline.as_ptr().cast::<T>(), self.len) }
+        } else {
+            &self.spill
+        }
+    }
+}
+
+impl<T, const N: usize> std::ops::DerefMut for InlineBatch<T, N> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [T] {
+        if self.spill.is_empty() {
+            // SAFETY: the first `len` inline slots are initialized.
+            unsafe {
+                std::slice::from_raw_parts_mut(self.inline.as_mut_ptr().cast::<T>(), self.len)
+            }
+        } else {
+            &mut self.spill
+        }
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a InlineBatch<T, N> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T, const N: usize> Drop for InlineBatch<T, N> {
+    fn drop(&mut self) {
+        for slot in &mut self.inline[..self.len] {
+            // SAFETY: the first `len` inline slots are initialized and are
+            // dropped exactly once, here.
+            unsafe { slot.assume_init_drop() };
+        }
+    }
+}
+
 /// Software-prefetch experiment for the aarch64 streaming kernels — PRFM
 /// PLDL1KEEP two 32-byte blocks ahead of each source stream in the NEON
 /// region kernel and the CLMUL input-batch body.
@@ -4397,13 +4501,11 @@ pub fn mul_acc_input_batch_prepared(dst: &mut [u8], factors_and_srcs: &[Prepared
 
     #[allow(unreachable_code)]
     {
-        let fallback_inputs: Vec<FactorSrc<'_>> = factors_and_srcs
-            .iter()
-            .map(|fs| FactorSrc {
-                factor: fs.prepared.factor,
-                src: fs.src,
-            })
-            .collect();
+        let mut fallback_inputs = KernelBatch::<FactorSrc<'_>>::new();
+        fallback_inputs.fill(factors_and_srcs.iter().map(|fs| FactorSrc {
+            factor: fs.prepared.factor,
+            src: fs.src,
+        }));
         mul_acc_input_batch(dst, &fallback_inputs);
     }
 }
@@ -5118,22 +5220,24 @@ unsafe fn mul_acc_multi_region_gfni_avx2(factors_and_dsts: &mut [FactorDst<'_>],
     }
 
     // Precompute affine matrices for all non-zero factors.
-    let all_matrices: Vec<BroadcastAffine> = factors_and_dsts
-        .iter()
-        .enumerate()
-        .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
-        .map(|(idx, fd)| {
-            let matrices = precompute_affine_matrices(fd.factor);
-            BroadcastAffine {
-                m_ll: _mm256_set1_epi64x(matrices.m_ll as i64),
-                m_lh: _mm256_set1_epi64x(matrices.m_lh as i64),
-                m_hl: _mm256_set1_epi64x(matrices.m_hl as i64),
-                m_hh: _mm256_set1_epi64x(matrices.m_hh as i64),
-                factor: matrices.factor,
-                dst_idx: idx,
-            }
-        })
-        .collect();
+    let mut all_matrices = KernelBatch::<BroadcastAffine>::new();
+    all_matrices.fill(
+        factors_and_dsts
+            .iter()
+            .enumerate()
+            .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
+            .map(|(idx, fd)| {
+                let matrices = precompute_affine_matrices(fd.factor);
+                BroadcastAffine {
+                    m_ll: _mm256_set1_epi64x(matrices.m_ll as i64),
+                    m_lh: _mm256_set1_epi64x(matrices.m_lh as i64),
+                    m_hl: _mm256_set1_epi64x(matrices.m_hl as i64),
+                    m_hh: _mm256_set1_epi64x(matrices.m_hh as i64),
+                    factor: matrices.factor,
+                    dst_idx: idx,
+                }
+            }),
+    );
 
     // Handle factor=1 (XOR-only) destinations.
     for fd in factors_and_dsts.iter_mut() {
@@ -5236,21 +5340,23 @@ unsafe fn mul_acc_multi_region_gfni_avx512(factors_and_dsts: &mut [FactorDst<'_>
         dst_idx: usize,
     }
 
-    let all_matrices: Vec<BroadcastAffine> = factors_and_dsts
-        .iter()
-        .enumerate()
-        .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
-        .map(|(idx, fd)| {
-            let matrices = precompute_affine_matrices(fd.factor);
-            BroadcastAffine {
-                m_ll: _mm512_set1_epi64(matrices.m_ll as i64),
-                m_lh: _mm512_set1_epi64(matrices.m_lh as i64),
-                m_hl: _mm512_set1_epi64(matrices.m_hl as i64),
-                m_hh: _mm512_set1_epi64(matrices.m_hh as i64),
-                dst_idx: idx,
-            }
-        })
-        .collect();
+    let mut all_matrices = KernelBatch::<BroadcastAffine>::new();
+    all_matrices.fill(
+        factors_and_dsts
+            .iter()
+            .enumerate()
+            .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
+            .map(|(idx, fd)| {
+                let matrices = precompute_affine_matrices(fd.factor);
+                BroadcastAffine {
+                    m_ll: _mm512_set1_epi64(matrices.m_ll as i64),
+                    m_lh: _mm512_set1_epi64(matrices.m_lh as i64),
+                    m_hl: _mm512_set1_epi64(matrices.m_hl as i64),
+                    m_hh: _mm512_set1_epi64(matrices.m_hh as i64),
+                    dst_idx: idx,
+                }
+            }),
+    );
 
     // Handle factor=1 (XOR-only) destinations across the whole region.
     for fd in factors_and_dsts.iter_mut() {
@@ -5321,13 +5427,11 @@ unsafe fn mul_acc_multi_region_gfni_avx512(factors_and_dsts: &mut [FactorDst<'_>
     // already applied across the whole region above, so neutralize them here
     // (factor 0 is skipped) instead of letting the delegate XOR them twice.
     if vec_len < len {
-        let mut tail: Vec<FactorDst<'_>> = factors_and_dsts
-            .iter_mut()
-            .map(|fd| FactorDst {
-                factor: if fd.factor == 1 { 0 } else { fd.factor },
-                dst: &mut fd.dst[vec_len..],
-            })
-            .collect();
+        let mut tail = KernelBatch::<FactorDst<'_>>::new();
+        tail.fill(factors_and_dsts.iter_mut().map(|fd| FactorDst {
+            factor: if fd.factor == 1 { 0 } else { fd.factor },
+            dst: &mut fd.dst[vec_len..],
+        }));
         unsafe { mul_acc_multi_region_gfni_avx2(&mut tail, &src[vec_len..]) };
     }
 }
@@ -5350,33 +5454,35 @@ unsafe fn mul_acc_multi_region_avx2(factors_and_dsts: &mut [FactorDst<'_>], src:
         dst_idx: usize,
     }
 
-    let all_tables: Vec<BroadcastTables> = factors_and_dsts
-        .iter()
-        .enumerate()
-        .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
-        .map(|(idx, fd)| {
-            let tables = precompute_mul_tables(fd.factor);
-            let load_table = |i: usize| unsafe {
-                _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                    tables.tables[i].as_ptr() as *const __m128i
-                ))
-            };
-            BroadcastTables {
-                tables: [
-                    load_table(0),
-                    load_table(1),
-                    load_table(2),
-                    load_table(3),
-                    load_table(4),
-                    load_table(5),
-                    load_table(6),
-                    load_table(7),
-                ],
-                factor: tables.factor,
-                dst_idx: idx,
-            }
-        })
-        .collect();
+    let mut all_tables = KernelBatch::<BroadcastTables>::new();
+    all_tables.fill(
+        factors_and_dsts
+            .iter()
+            .enumerate()
+            .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
+            .map(|(idx, fd)| {
+                let tables = precompute_mul_tables(fd.factor);
+                let load_table = |i: usize| unsafe {
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        tables.tables[i].as_ptr() as *const __m128i
+                    ))
+                };
+                BroadcastTables {
+                    tables: [
+                        load_table(0),
+                        load_table(1),
+                        load_table(2),
+                        load_table(3),
+                        load_table(4),
+                        load_table(5),
+                        load_table(6),
+                        load_table(7),
+                    ],
+                    factor: tables.factor,
+                    dst_idx: idx,
+                }
+            }),
+    );
 
     for fd in factors_and_dsts.iter_mut() {
         if fd.factor == 1 {
@@ -5483,30 +5589,34 @@ unsafe fn mul_acc_multi_region_avx512(factors_and_dsts: &mut [FactorDst<'_>], sr
         dst_idx: usize,
     }
 
-    let all_tables: Vec<BroadcastTables> = factors_and_dsts
-        .iter()
-        .enumerate()
-        .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
-        .map(|(idx, fd)| {
-            let tables = precompute_mul_tables(fd.factor);
-            let load_table = |i: usize| unsafe {
-                _mm512_broadcast_i32x4(_mm_loadu_si128(tables.tables[i].as_ptr() as *const __m128i))
-            };
-            BroadcastTables {
-                tables: [
-                    load_table(0),
-                    load_table(1),
-                    load_table(2),
-                    load_table(3),
-                    load_table(4),
-                    load_table(5),
-                    load_table(6),
-                    load_table(7),
-                ],
-                dst_idx: idx,
-            }
-        })
-        .collect();
+    let mut all_tables = KernelBatch::<BroadcastTables>::new();
+    all_tables.fill(
+        factors_and_dsts
+            .iter()
+            .enumerate()
+            .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
+            .map(|(idx, fd)| {
+                let tables = precompute_mul_tables(fd.factor);
+                let load_table = |i: usize| unsafe {
+                    _mm512_broadcast_i32x4(_mm_loadu_si128(
+                        tables.tables[i].as_ptr() as *const __m128i
+                    ))
+                };
+                BroadcastTables {
+                    tables: [
+                        load_table(0),
+                        load_table(1),
+                        load_table(2),
+                        load_table(3),
+                        load_table(4),
+                        load_table(5),
+                        load_table(6),
+                        load_table(7),
+                    ],
+                    dst_idx: idx,
+                }
+            }),
+    );
 
     for fd in factors_and_dsts.iter_mut() {
         if fd.factor == 1 {
@@ -5585,13 +5695,11 @@ unsafe fn mul_acc_multi_region_avx512(factors_and_dsts: &mut [FactorDst<'_>], sr
     }
 
     if vec_len < len {
-        let mut tail: Vec<FactorDst<'_>> = factors_and_dsts
-            .iter_mut()
-            .map(|fd| FactorDst {
-                factor: if fd.factor == 1 { 0 } else { fd.factor },
-                dst: &mut fd.dst[vec_len..],
-            })
-            .collect();
+        let mut tail = KernelBatch::<FactorDst<'_>>::new();
+        tail.fill(factors_and_dsts.iter_mut().map(|fd| FactorDst {
+            factor: if fd.factor == 1 { 0 } else { fd.factor },
+            dst: &mut fd.dst[vec_len..],
+        }));
         unsafe { mul_acc_multi_region_avx2(&mut tail, &src[vec_len..]) };
     }
 }
@@ -5620,27 +5728,31 @@ unsafe fn mul_acc_input_batch_gfni_avx2(dst: &mut [u8], factors_and_srcs: &[Fact
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.factor == 1)
+            .map(|fs| fs.src),
+    );
 
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.factor != 0 && fs.factor != 1)
-        .map(|fs| {
-            let matrices = precompute_affine_matrices(fs.factor);
-            PreparedInput {
-                m_ll: _mm256_set1_epi64x(matrices.m_ll as i64),
-                m_lh: _mm256_set1_epi64x(matrices.m_lh as i64),
-                m_hl: _mm256_set1_epi64x(matrices.m_hl as i64),
-                m_hh: _mm256_set1_epi64x(matrices.m_hh as i64),
-                factor: matrices.factor,
-                src: fs.src,
-            }
-        })
-        .collect();
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.factor != 0 && fs.factor != 1)
+            .map(|fs| {
+                let matrices = precompute_affine_matrices(fs.factor);
+                PreparedInput {
+                    m_ll: _mm256_set1_epi64x(matrices.m_ll as i64),
+                    m_lh: _mm256_set1_epi64x(matrices.m_lh as i64),
+                    m_hl: _mm256_set1_epi64x(matrices.m_hl as i64),
+                    m_hh: _mm256_set1_epi64x(matrices.m_hh as i64),
+                    factor: matrices.factor,
+                    src: fs.src,
+                }
+            }),
+    );
 
     unsafe {
         // Pair deinterleave mask (same [evens | odds] pattern in each lane).
@@ -5759,26 +5871,30 @@ unsafe fn mul_acc_input_batch_gfni_avx2_prepared(
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.prepared.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.prepared.factor == 1)
+            .map(|fs| fs.src),
+    );
 
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter_map(|fs| match fs.prepared.x86.as_ref() {
-            Some(PreparedX86Factor::Gfni(matrices)) => Some(PreparedInput {
-                m_ll: _mm256_set1_epi64x(matrices.m_ll as i64),
-                m_lh: _mm256_set1_epi64x(matrices.m_lh as i64),
-                m_hl: _mm256_set1_epi64x(matrices.m_hl as i64),
-                m_hh: _mm256_set1_epi64x(matrices.m_hh as i64),
-                factor: matrices.factor,
-                src: fs.src,
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter_map(|fs| match fs.prepared.x86.as_ref() {
+                Some(PreparedX86Factor::Gfni(matrices)) => Some(PreparedInput {
+                    m_ll: _mm256_set1_epi64x(matrices.m_ll as i64),
+                    m_lh: _mm256_set1_epi64x(matrices.m_lh as i64),
+                    m_hl: _mm256_set1_epi64x(matrices.m_hl as i64),
+                    m_hh: _mm256_set1_epi64x(matrices.m_hh as i64),
+                    factor: matrices.factor,
+                    src: fs.src,
+                }),
+                _ => None,
             }),
-            _ => None,
-        })
-        .collect();
+    );
 
     unsafe {
         // Pair deinterleave mask (same [evens | odds] pattern in each lane).
@@ -5906,11 +6022,13 @@ unsafe fn mul_acc_input_batch_gfni_avx512_prepared(
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.prepared.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.prepared.factor == 1)
+            .map(|fs| fs.src),
+    );
 
     // Prepared factors must be the GFNI flavor on this path (the dispatchers
     // guarantee it on-machine). A foreign Avx2-flavored factor would be
@@ -5924,19 +6042,21 @@ unsafe fn mul_acc_input_batch_gfni_avx512_prepared(
         )),
         "gfni avx512 batch requires GFNI-flavored prepared factors"
     );
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter_map(|fs| match fs.prepared.x86.as_ref() {
-            Some(PreparedX86Factor::Gfni(matrices)) => Some(PreparedInput {
-                m_ll: _mm512_set1_epi64(matrices.m_ll as i64),
-                m_lh: _mm512_set1_epi64(matrices.m_lh as i64),
-                m_hl: _mm512_set1_epi64(matrices.m_hl as i64),
-                m_hh: _mm512_set1_epi64(matrices.m_hh as i64),
-                src: fs.src,
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter_map(|fs| match fs.prepared.x86.as_ref() {
+                Some(PreparedX86Factor::Gfni(matrices)) => Some(PreparedInput {
+                    m_ll: _mm512_set1_epi64(matrices.m_ll as i64),
+                    m_lh: _mm512_set1_epi64(matrices.m_lh as i64),
+                    m_hl: _mm512_set1_epi64(matrices.m_hl as i64),
+                    m_hh: _mm512_set1_epi64(matrices.m_hh as i64),
+                    src: fs.src,
+                }),
+                _ => None,
             }),
-            _ => None,
-        })
-        .collect();
+    );
 
     let vec_len = len & !127;
     unsafe {
@@ -6027,13 +6147,11 @@ unsafe fn mul_acc_input_batch_gfni_avx512_prepared(
 
     // Tail: reuse the 256-bit prepared kernel for the remainder.
     if vec_len < len {
-        let tail_srcs: Vec<PreparedFactorSrc<'_>> = factors_and_srcs
-            .iter()
-            .map(|fs| PreparedFactorSrc {
-                prepared: fs.prepared,
-                src: &fs.src[vec_len..],
-            })
-            .collect();
+        let mut tail_srcs = KernelBatch::<PreparedFactorSrc<'_>>::new();
+        tail_srcs.fill(factors_and_srcs.iter().map(|fs| PreparedFactorSrc {
+            prepared: fs.prepared,
+            src: &fs.src[vec_len..],
+        }));
         unsafe { mul_acc_input_batch_gfni_avx2_prepared(&mut dst[vec_len..], &tail_srcs) };
     }
 }
@@ -6113,11 +6231,13 @@ unsafe fn mul_acc_input_batch_gfni_avx512vbmi_prepared<const PREFETCH: usize>(
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.prepared.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.prepared.factor == 1)
+            .map(|fs| fs.src),
+    );
 
     // Same flavor contract as the interleaved kernel: a foreign Avx2-flavored
     // factor would vanish from both this loop and the AVX2 tail delegate.
@@ -6128,19 +6248,21 @@ unsafe fn mul_acc_input_batch_gfni_avx512vbmi_prepared<const PREFETCH: usize>(
         )),
         "gfni avx512vbmi batch requires GFNI-flavored prepared factors"
     );
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter_map(|fs| match fs.prepared.x86.as_ref() {
-            Some(PreparedX86Factor::Gfni(matrices)) => Some(PreparedInput {
-                m_ll: matrices.m_ll as i64,
-                m_lh: matrices.m_lh as i64,
-                m_hl: matrices.m_hl as i64,
-                m_hh: matrices.m_hh as i64,
-                src: fs.src,
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter_map(|fs| match fs.prepared.x86.as_ref() {
+                Some(PreparedX86Factor::Gfni(matrices)) => Some(PreparedInput {
+                    m_ll: matrices.m_ll as i64,
+                    m_lh: matrices.m_lh as i64,
+                    m_hl: matrices.m_hl as i64,
+                    m_hh: matrices.m_hh as i64,
+                    src: fs.src,
+                }),
+                _ => None,
             }),
-            _ => None,
-        })
-        .collect();
+    );
 
     let vec_len = len & !127;
     unsafe {
@@ -6228,13 +6350,11 @@ unsafe fn mul_acc_input_batch_gfni_avx512vbmi_prepared<const PREFETCH: usize>(
 
     // Tail: reuse the 256-bit prepared kernel for the remainder.
     if vec_len < len {
-        let tail_srcs: Vec<PreparedFactorSrc<'_>> = factors_and_srcs
-            .iter()
-            .map(|fs| PreparedFactorSrc {
-                prepared: fs.prepared,
-                src: &fs.src[vec_len..],
-            })
-            .collect();
+        let mut tail_srcs = KernelBatch::<PreparedFactorSrc<'_>>::new();
+        tail_srcs.fill(factors_and_srcs.iter().map(|fs| PreparedFactorSrc {
+            prepared: fs.prepared,
+            src: &fs.src[vec_len..],
+        }));
         unsafe { mul_acc_input_batch_gfni_avx2_prepared(&mut dst[vec_len..], &tail_srcs) };
     }
 }
@@ -6286,18 +6406,22 @@ fn prepare_input_factor_gfni(factor: u16) -> PreparedInputFactor {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "gfni,avx512bw,avx512vl")]
 unsafe fn mul_acc_input_batch_gfni_avx512(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
-    let prepared: Vec<PreparedInputFactor> = factors_and_srcs
-        .iter()
-        .map(|fs| prepare_input_factor_gfni(fs.factor))
-        .collect();
-    let pairs: Vec<PreparedFactorSrc<'_>> = prepared
-        .iter()
-        .zip(factors_and_srcs.iter())
-        .map(|(prepared, fs)| PreparedFactorSrc {
-            prepared,
-            src: fs.src,
-        })
-        .collect();
+    let mut prepared = KernelBatch::<PreparedInputFactor>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .map(|fs| prepare_input_factor_gfni(fs.factor)),
+    );
+    let mut pairs = KernelBatch::<PreparedFactorSrc<'_>>::new();
+    pairs.fill(
+        prepared
+            .iter()
+            .zip(factors_and_srcs.iter())
+            .map(|(prepared, fs)| PreparedFactorSrc {
+                prepared,
+                src: fs.src,
+            }),
+    );
     unsafe { mul_acc_input_batch_gfni_avx512_best(dst, &pairs) };
 }
 
@@ -6324,38 +6448,42 @@ unsafe fn mul_acc_input_batch_avx2(dst: &mut [u8], factors_and_srcs: &[FactorSrc
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.factor == 1)
+            .map(|fs| fs.src),
+    );
 
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.factor != 0 && fs.factor != 1)
-        .map(|fs| {
-            let tables = precompute_mul_tables(fs.factor);
-            let load_table = |idx: usize| unsafe {
-                _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                    tables.tables[idx].as_ptr() as *const __m128i
-                ))
-            };
-            PreparedInput {
-                tables: [
-                    load_table(0),
-                    load_table(1),
-                    load_table(2),
-                    load_table(3),
-                    load_table(4),
-                    load_table(5),
-                    load_table(6),
-                    load_table(7),
-                ],
-                factor: tables.factor,
-                src: fs.src,
-            }
-        })
-        .collect();
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.factor != 0 && fs.factor != 1)
+            .map(|fs| {
+                let tables = precompute_mul_tables(fs.factor);
+                let load_table = |idx: usize| unsafe {
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                        tables.tables[idx].as_ptr() as *const __m128i
+                    ))
+                };
+                PreparedInput {
+                    tables: [
+                        load_table(0),
+                        load_table(1),
+                        load_table(2),
+                        load_table(3),
+                        load_table(4),
+                        load_table(5),
+                        load_table(6),
+                        load_table(7),
+                    ],
+                    factor: tables.factor,
+                    src: fs.src,
+                }
+            }),
+    );
 
     unsafe {
         let mask_0f = _mm256_set1_epi8(0x0F);
@@ -6468,39 +6596,43 @@ unsafe fn mul_acc_input_batch_avx2_prepared(
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.prepared.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.prepared.factor == 1)
+            .map(|fs| fs.src),
+    );
 
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter_map(|fs| match fs.prepared.x86.as_ref() {
-            Some(PreparedX86Factor::Avx2(tables)) => {
-                let load_table = |idx: usize| unsafe {
-                    _mm256_broadcastsi128_si256(_mm_loadu_si128(
-                        tables.tables[idx].as_ptr() as *const __m128i
-                    ))
-                };
-                Some(PreparedInput {
-                    tables: [
-                        load_table(0),
-                        load_table(1),
-                        load_table(2),
-                        load_table(3),
-                        load_table(4),
-                        load_table(5),
-                        load_table(6),
-                        load_table(7),
-                    ],
-                    factor: tables.factor,
-                    src: fs.src,
-                })
-            }
-            _ => None,
-        })
-        .collect();
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter_map(|fs| match fs.prepared.x86.as_ref() {
+                Some(PreparedX86Factor::Avx2(tables)) => {
+                    let load_table = |idx: usize| unsafe {
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128(
+                            tables.tables[idx].as_ptr() as *const __m128i
+                        ))
+                    };
+                    Some(PreparedInput {
+                        tables: [
+                            load_table(0),
+                            load_table(1),
+                            load_table(2),
+                            load_table(3),
+                            load_table(4),
+                            load_table(5),
+                            load_table(6),
+                            load_table(7),
+                        ],
+                        factor: tables.factor,
+                        src: fs.src,
+                    })
+                }
+                _ => None,
+            }),
+    );
 
     unsafe {
         let mask_0f = _mm256_set1_epi8(0x0F);
@@ -6622,11 +6754,13 @@ unsafe fn mul_acc_input_batch_avx512_prepared(
         src: &'a [u8],
     }
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.prepared.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.prepared.factor == 1)
+            .map(|fs| fs.src),
+    );
 
     // Prepared factors must be the split-nibble (Avx2 table) flavor on this
     // path (the dispatchers guarantee it on-machine). A foreign GFNI-flavored
@@ -6640,32 +6774,34 @@ unsafe fn mul_acc_input_batch_avx512_prepared(
         )),
         "avx512 shuffle batch requires Avx2-table-flavored prepared factors"
     );
-    let prepared: Vec<PreparedInput<'_>> = factors_and_srcs
-        .iter()
-        .filter_map(|fs| match fs.prepared.x86.as_ref() {
-            Some(PreparedX86Factor::Avx2(tables)) => {
-                let load_table = |idx: usize| unsafe {
-                    _mm512_broadcast_i32x4(_mm_loadu_si128(
-                        tables.tables[idx].as_ptr() as *const __m128i
-                    ))
-                };
-                Some(PreparedInput {
-                    tables: [
-                        load_table(0),
-                        load_table(1),
-                        load_table(2),
-                        load_table(3),
-                        load_table(4),
-                        load_table(5),
-                        load_table(6),
-                        load_table(7),
-                    ],
-                    src: fs.src,
-                })
-            }
-            _ => None,
-        })
-        .collect();
+    let mut prepared = KernelBatch::<PreparedInput<'_>>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .filter_map(|fs| match fs.prepared.x86.as_ref() {
+                Some(PreparedX86Factor::Avx2(tables)) => {
+                    let load_table = |idx: usize| unsafe {
+                        _mm512_broadcast_i32x4(_mm_loadu_si128(
+                            tables.tables[idx].as_ptr() as *const __m128i
+                        ))
+                    };
+                    Some(PreparedInput {
+                        tables: [
+                            load_table(0),
+                            load_table(1),
+                            load_table(2),
+                            load_table(3),
+                            load_table(4),
+                            load_table(5),
+                            load_table(6),
+                            load_table(7),
+                        ],
+                        src: fs.src,
+                    })
+                }
+                _ => None,
+            }),
+    );
 
     let vec_len = len & !127;
     unsafe {
@@ -6751,13 +6887,11 @@ unsafe fn mul_acc_input_batch_avx512_prepared(
 
     // Tail: reuse the 256-bit prepared kernel for the remainder.
     if vec_len < len {
-        let tail_srcs: Vec<PreparedFactorSrc<'_>> = factors_and_srcs
-            .iter()
-            .map(|fs| PreparedFactorSrc {
-                prepared: fs.prepared,
-                src: &fs.src[vec_len..],
-            })
-            .collect();
+        let mut tail_srcs = KernelBatch::<PreparedFactorSrc<'_>>::new();
+        tail_srcs.fill(factors_and_srcs.iter().map(|fs| PreparedFactorSrc {
+            prepared: fs.prepared,
+            src: &fs.src[vec_len..],
+        }));
         unsafe { mul_acc_input_batch_avx2_prepared(&mut dst[vec_len..], &tail_srcs) };
     }
 }
@@ -6781,18 +6915,22 @@ fn prepare_input_factor_shuffle(factor: u16) -> PreparedInputFactor {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
 unsafe fn mul_acc_input_batch_avx512(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
-    let prepared: Vec<PreparedInputFactor> = factors_and_srcs
-        .iter()
-        .map(|fs| prepare_input_factor_shuffle(fs.factor))
-        .collect();
-    let pairs: Vec<PreparedFactorSrc<'_>> = prepared
-        .iter()
-        .zip(factors_and_srcs.iter())
-        .map(|(prepared, fs)| PreparedFactorSrc {
-            prepared,
-            src: fs.src,
-        })
-        .collect();
+    let mut prepared = KernelBatch::<PreparedInputFactor>::new();
+    prepared.fill(
+        factors_and_srcs
+            .iter()
+            .map(|fs| prepare_input_factor_shuffle(fs.factor)),
+    );
+    let mut pairs = KernelBatch::<PreparedFactorSrc<'_>>::new();
+    pairs.fill(
+        prepared
+            .iter()
+            .zip(factors_and_srcs.iter())
+            .map(|(prepared, fs)| PreparedFactorSrc {
+                prepared,
+                src: fs.src,
+            }),
+    );
     unsafe { mul_acc_input_batch_avx512_prepared(dst, &pairs) };
 }
 
@@ -6825,14 +6963,14 @@ unsafe fn mul_acc_multi_region_clmul_body<const SHA3: bool>(
         }
     }
 
-    let coeffs: Vec<(ClmulBatchCoeff, usize)> = unsafe {
+    let mut coeffs = KernelBatch::<(ClmulBatchCoeff, usize)>::new();
+    coeffs.fill(unsafe {
         factors_and_dsts
             .iter()
             .enumerate()
             .filter(|(_, fd)| fd.factor > 1)
             .map(|(idx, fd)| (clmul_batch_coeff(fd.factor), idx))
-            .collect()
-    };
+    });
     if coeffs.is_empty() {
         return;
     }
@@ -7892,12 +8030,14 @@ unsafe fn mul_acc_multi_region_neon(factors_and_dsts: &mut [FactorDst<'_>], src:
     let len = src.len();
 
     // Precompute shuffle tables for all non-zero/non-one factors.
-    let all_tables: Vec<(MulTables, usize)> = factors_and_dsts
-        .iter()
-        .enumerate()
-        .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
-        .map(|(idx, fd)| (precompute_mul_tables(fd.factor), idx))
-        .collect();
+    let mut all_tables = KernelBatch::<(MulTables, usize)>::new();
+    all_tables.fill(
+        factors_and_dsts
+            .iter()
+            .enumerate()
+            .filter(|(_, fd)| fd.factor != 0 && fd.factor != 1)
+            .map(|(idx, fd)| (precompute_mul_tables(fd.factor), idx)),
+    );
 
     // Handle factor=1 (XOR-only) destinations.
     for fd in factors_and_dsts.iter_mut() {
@@ -7918,24 +8058,22 @@ unsafe fn mul_acc_multi_region_neon(factors_and_dsts: &mut [FactorDst<'_>], src:
         dst_idx: usize,
     }
 
-    let table_sets: Vec<NeonTableSet> = unsafe {
-        all_tables
-            .iter()
-            .map(|(tables, dst_idx)| NeonTableSet {
-                t: [
-                    vld1q_u8(tables.tables[0].as_ptr()),
-                    vld1q_u8(tables.tables[1].as_ptr()),
-                    vld1q_u8(tables.tables[2].as_ptr()),
-                    vld1q_u8(tables.tables[3].as_ptr()),
-                    vld1q_u8(tables.tables[4].as_ptr()),
-                    vld1q_u8(tables.tables[5].as_ptr()),
-                    vld1q_u8(tables.tables[6].as_ptr()),
-                    vld1q_u8(tables.tables[7].as_ptr()),
-                ],
-                dst_idx: *dst_idx,
-            })
-            .collect()
-    };
+    let mut table_sets = KernelBatch::<NeonTableSet>::new();
+    table_sets.fill(unsafe {
+        all_tables.iter().map(|(tables, dst_idx)| NeonTableSet {
+            t: [
+                vld1q_u8(tables.tables[0].as_ptr()),
+                vld1q_u8(tables.tables[1].as_ptr()),
+                vld1q_u8(tables.tables[2].as_ptr()),
+                vld1q_u8(tables.tables[3].as_ptr()),
+                vld1q_u8(tables.tables[4].as_ptr()),
+                vld1q_u8(tables.tables[5].as_ptr()),
+                vld1q_u8(tables.tables[6].as_ptr()),
+                vld1q_u8(tables.tables[7].as_ptr()),
+            ],
+            dst_idx: *dst_idx,
+        })
+    });
 
     unsafe {
         let mask_0f = vdupq_n_u8(0x0F);
@@ -8049,17 +8187,21 @@ unsafe fn mul_acc_input_batch_neon(dst: &mut [u8], factors_and_srcs: &[FactorSrc
 
     let len = dst.len();
 
-    let xor_inputs: Vec<&[u8]> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.factor == 1)
-        .map(|fs| fs.src)
-        .collect();
+    let mut xor_inputs = KernelBatch::<&[u8]>::new();
+    xor_inputs.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.factor == 1)
+            .map(|fs| fs.src),
+    );
 
-    let all_tables: Vec<(MulTables, &[u8])> = factors_and_srcs
-        .iter()
-        .filter(|fs| fs.factor != 0 && fs.factor != 1)
-        .map(|fs| (precompute_mul_tables(fs.factor), fs.src))
-        .collect();
+    let mut all_tables = KernelBatch::<(MulTables, &[u8])>::new();
+    all_tables.fill(
+        factors_and_srcs
+            .iter()
+            .filter(|fs| fs.factor != 0 && fs.factor != 1)
+            .map(|fs| (precompute_mul_tables(fs.factor), fs.src)),
+    );
 
     if xor_inputs.is_empty() && all_tables.is_empty() {
         return;
@@ -8071,25 +8213,23 @@ unsafe fn mul_acc_input_batch_neon(dst: &mut [u8], factors_and_srcs: &[FactorSrc
         src: &'a [u8],
     }
 
-    let table_sets: Vec<NeonInputTableSet<'_>> = unsafe {
-        all_tables
-            .iter()
-            .map(|(tables, src)| NeonInputTableSet {
-                t: [
-                    vld1q_u8(tables.tables[0].as_ptr()),
-                    vld1q_u8(tables.tables[1].as_ptr()),
-                    vld1q_u8(tables.tables[2].as_ptr()),
-                    vld1q_u8(tables.tables[3].as_ptr()),
-                    vld1q_u8(tables.tables[4].as_ptr()),
-                    vld1q_u8(tables.tables[5].as_ptr()),
-                    vld1q_u8(tables.tables[6].as_ptr()),
-                    vld1q_u8(tables.tables[7].as_ptr()),
-                ],
-                factor: tables.factor,
-                src,
-            })
-            .collect()
-    };
+    let mut table_sets = KernelBatch::<NeonInputTableSet<'_>>::new();
+    table_sets.fill(unsafe {
+        all_tables.iter().map(|(tables, src)| NeonInputTableSet {
+            t: [
+                vld1q_u8(tables.tables[0].as_ptr()),
+                vld1q_u8(tables.tables[1].as_ptr()),
+                vld1q_u8(tables.tables[2].as_ptr()),
+                vld1q_u8(tables.tables[3].as_ptr()),
+                vld1q_u8(tables.tables[4].as_ptr()),
+                vld1q_u8(tables.tables[5].as_ptr()),
+                vld1q_u8(tables.tables[6].as_ptr()),
+                vld1q_u8(tables.tables[7].as_ptr()),
+            ],
+            factor: tables.factor,
+            src,
+        })
+    });
 
     unsafe {
         let mask_0f = vdupq_n_u8(0x0F);
@@ -8216,8 +8356,8 @@ unsafe fn mul_acc_input_batch_neon_prepared_blocked<'a>(
         src: *const u8,
     }
 
-    let mut xor_inputs: Vec<*const u8> = Vec::new();
-    let mut table_sets: Vec<NeonInputTableSet> = Vec::new();
+    let mut xor_inputs: KernelBatch<*const u8> = KernelBatch::new();
+    let mut table_sets: KernelBatch<NeonInputTableSet> = KernelBatch::new();
     for (prepared, src) in inputs {
         match prepared.factor {
             0 => {}
@@ -8315,6 +8455,30 @@ unsafe fn mul_acc_input_batch_neon_prepared_blocked<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_batch_matches_a_vec_across_the_spill_boundary() {
+        use std::rc::Rc;
+
+        let live = Rc::new(());
+        for count in [0usize, 1, 31, 32, 33, 100] {
+            let mut batch = InlineBatch::<(usize, Rc<()>), 32>::new();
+            batch.fill((0..count).map(|i| (i, Rc::clone(&live))));
+            let expected: Vec<usize> = (0..count).collect();
+            assert_eq!(batch.iter().map(|e| e.0).collect::<Vec<_>>(), expected);
+            assert_eq!(batch.len(), count);
+            for entry in batch.iter_mut() {
+                entry.0 += 1;
+            }
+            assert_eq!(
+                (&batch).into_iter().map(|e| e.0).sum::<usize>(),
+                count * (count + 1) / 2
+            );
+            assert_eq!(Rc::strong_count(&live), count + 1);
+            drop(batch);
+            assert_eq!(Rc::strong_count(&live), 1, "count {count}");
+        }
+    }
 
     /// The AVX512BMM tier is detection-only. Its gate must read `false` on
     /// every machine — including one that advertises the feature — because the

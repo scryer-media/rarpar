@@ -38,7 +38,7 @@ use crate::error::Par2Error;
 use crate::evidence::{CommittedFileEvidence, FileStatFingerprint};
 use crate::packet::{Packet, scan_packets_from_path_with_set_ids};
 use crate::par2_set::{MergeResult, Par2FileSet};
-use crate::repair::{DEFAULT_REPAIR_MEMORY_LIMIT, repair_matrix_resource_limit_reason};
+use crate::repair::{default_repair_memory_limit, repair_matrix_resource_limit_reason};
 use crate::repairer::{
     EvidenceScanTrust, PacketDiagnostics, Par2RepairOutcome, Par2RepairStatus, Par2Repairer,
     Par2RepairerOptions, RepairInstall, RepairState, ScanDiagnostics, SourceLocation,
@@ -252,7 +252,7 @@ impl Default for Par2RepairSessionOptions {
             extra_paths: Vec::new(),
             exclude_paths: Vec::new(),
             discover_extras: true,
-            memory_limit: Some(DEFAULT_REPAIR_MEMORY_LIMIT),
+            memory_limit: Some(default_repair_memory_limit()),
             retained_state_limit: DEFAULT_RETAINED_STATE_LIMIT,
             rename_only: false,
             scan_skip_data: false,

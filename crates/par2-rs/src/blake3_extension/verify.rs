@@ -15,6 +15,17 @@ use super::{Blake3Verifier, Digest, flat_name, unavailable};
 
 pub(super) const MAX_SOURCE_FILES: usize = 1024;
 
+/// Bytes covered by each file's first-16-KiB digest.
+const PREFIX_BYTES: u64 = 16 * 1024;
+
+fn inconsistent(desc: &FileDescription, digest: &'static str) -> Par2Error {
+    Par2Error::Blake3IndexInconsistent {
+        file_id: desc.file_id,
+        filename: desc.filename.clone(),
+        digest,
+    }
+}
+
 struct OpenedSource {
     path: PathBuf,
     file: File,
@@ -317,7 +328,14 @@ impl Blake3Verifier {
     /// does not describe these files and a [`Par2Error::Blake3IndexDisagreement`] is
     /// returned instead of a verdict. Cross-checking stops once four failed
     /// slices fail the standard checksums too; slices that match their
-    /// digest are never read again. Parallel
+    /// digest are never read again.
+    ///
+    /// With [`VerifyOptions::fast_verify`] off (full verification), the
+    /// index's full-file digests are checked against its slice digests
+    /// before any source is read, and each file whose first 16 KiB match
+    /// their slice digests has those bytes read again and checked against
+    /// the index's 16 KiB digest. A mismatch returns
+    /// [`Par2Error::Blake3IndexInconsistent`] instead of a verdict. Parallel
     /// reads and hashing use the current Rayon pool and occupy its workers
     /// during blocking file I/O.
     pub fn verify_directory(
@@ -420,8 +438,8 @@ impl Blake3Verifier {
                 // The hashing reads kept no bytes: read each failed slice
                 // again through the open handle. Only slices that failed
                 // their digest are read, and only until the sample is done.
-                for slice in 0..present {
-                    if valid_slices[slice] || !cross_check.active() {
+                for (slice, &valid) in valid_slices[..present].iter().enumerate() {
+                    if valid || !cross_check.active() {
                         continue;
                     }
                     let offset = slice as u64 * set.slice_size;
@@ -435,6 +453,13 @@ impl Blake3Verifier {
                     cross_check.check(desc, slice, &reread)?;
                 }
             }
+            self.check_prefix(desc, &valid_slices, options, |bytes| {
+                if (bytes.len() as u64) > opened.len {
+                    return Ok(false);
+                }
+                crate::repairer::read_exact_file_at(&opened.file, bytes, 0)?;
+                Ok(true)
+            })?;
             let oversized = opened.before.length() > desc.length;
             Ok(file_verification_with_length(desc, valid_slices, oversized))
         })?;
@@ -454,7 +479,9 @@ impl Blake3Verifier {
     /// errors are returned. A whole slice that fails its BLAKE3 digest is
     /// checked against the IFSC checksums from the bytes already read, with
     /// the same [`Par2Error::Blake3IndexDisagreement`] result as
-    /// [`Self::verify_directory`].
+    /// [`Self::verify_directory`]. Full verification adds the same checks of
+    /// the full-file and 16 KiB digests, reading the first 16 KiB through
+    /// the accessor.
     pub fn verify(
         &self,
         set: &Par2FileSet,
@@ -506,6 +533,21 @@ impl Blake3Verifier {
                 }
                 valid_slices.push(valid);
             }
+            self.check_prefix(desc, &valid_slices, options, |bytes| {
+                let mut consumed = 0;
+                while consumed < bytes.len() {
+                    let read = access.read_file_range_into(
+                        &desc.file_id,
+                        consumed as u64,
+                        &mut bytes[consumed..],
+                    )?;
+                    if read == 0 || read > bytes.len() - consumed {
+                        return Ok(false);
+                    }
+                    consumed += read;
+                }
+                Ok(true)
+            })?;
             Ok(file_verification_with_length(
                 desc,
                 valid_slices,
@@ -514,16 +556,65 @@ impl Blake3Verifier {
         })
     }
 
+    /// Checks that run before any source is read. Under full verification
+    /// ([`VerifyOptions::fast_verify`] off) every file's full-file digest
+    /// must be the one its slice digests determine.
     pub(super) fn check_verification_options(
         &self,
         set: &Par2FileSet,
         options: &VerifyOptions,
     ) -> Result<()> {
         check_cancel(options)?;
-        if !options.fast_verify {
-            return Err(unavailable("strict mode requires legacy MD5"));
+        self.verify_metadata(set)?;
+        if options.fast_verify {
+            return Ok(());
         }
-        self.verify_metadata(set)
+        for id in &set.recovery_file_ids {
+            let desc = &set.files[id];
+            let digests = self
+                .file_digests(id)
+                .ok_or_else(|| unavailable("missing file digest"))?;
+            let (full, _) = self
+                .file_hashes(id)
+                .ok_or_else(|| unavailable("missing file digest"))?;
+            if super::full_digest(desc.length, set.slice_size, digests) != full {
+                return Err(inconsistent(desc, "full-file"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Under full verification, a file whose slices over its first 16 KiB
+    /// all matched their digests must match the index's 16 KiB digest too.
+    /// `read` fills a buffer with the file's first bytes and returns `false`
+    /// when the file ends first, which leaves nothing to compare.
+    fn check_prefix(
+        &self,
+        desc: &FileDescription,
+        valid_slices: &[bool],
+        options: &VerifyOptions,
+        read: impl FnOnce(&mut [u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if options.fast_verify {
+            return Ok(());
+        }
+        let slice_size = self.core.metadata.slice_size;
+        let len = desc.length.min(PREFIX_BYTES);
+        if !valid_slices[..len.div_ceil(slice_size) as usize]
+            .iter()
+            .all(|&valid| valid)
+        {
+            // The damage is already on record; the 16 KiB digest adds nothing.
+            return Ok(());
+        }
+        let (_, expected) = self
+            .file_hashes(&desc.file_id)
+            .ok_or_else(|| unavailable("missing file digest"))?;
+        let mut bytes = vec![0; len as usize];
+        if read(&mut bytes)? && blake3::hash(&bytes).as_bytes() != &expected {
+            return Err(inconsistent(desc, "first-16-KiB"));
+        }
+        Ok(())
     }
 
     fn verify_sources(

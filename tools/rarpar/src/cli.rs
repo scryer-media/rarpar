@@ -73,7 +73,7 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub working_dir: Option<PathBuf>,
 
-    /// Check PAR2 prefix, whole-file and recovery packet MD5 hashes even for clean sources, ignoring an embedded BLAKE3 index.
+    /// Full PAR2 verify, even for clean sources: every slice, whole-file and 16 KiB digest and every recovery block. Uses the BLAKE3 index when valid, otherwise MD5.
     #[arg(long, global = true)]
     pub strict: bool,
 
@@ -726,7 +726,7 @@ Use --dry-run to report planned repair work only.")]
 
 #[derive(Debug, Clone, Args)]
 pub struct ParArgs {
-    /// Report a missing BLAKE3 index. A valid index is used automatically unless --strict is set.
+    /// Report a missing BLAKE3 index. A valid index is used automatically, with --strict too.
     #[arg(long, hide = true)]
     pub experimental_blake3: bool,
     /// PAR2 file or directory containing a PAR2 set.

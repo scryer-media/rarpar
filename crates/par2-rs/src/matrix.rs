@@ -623,6 +623,95 @@ fn build_repair_matrix_core(
     Ok((repair_matrix, decode))
 }
 
+/// Expand an inverted decode matrix into the full repair coefficients
+/// `A^-1 * [avail | I]`: one row per missing slice, columns ordered as
+/// `available_indices` followed by `recovery_exponents`.
+///
+/// This is the matrix [`build_repair_matrix_with_bad_row`] returns beside the
+/// inverse, word for word (the reduced form is unique), built without
+/// carrying the wide right-hand side through the elimination. A repair that
+/// never takes the dense path never pays for it. Only one Vandermonde row is
+/// held at a time.
+pub(crate) fn expand_repair_factors(
+    decode: &Matrix,
+    available_indices: &[usize],
+    recovery_exponents: &[u32],
+    constants: &[u16],
+) -> Matrix {
+    let n = decode.rows;
+    let avail_len = available_indices.len();
+    debug_assert_eq!(decode.cols, n);
+    debug_assert_eq!(recovery_exponents.len(), n);
+    let cols = avail_len + n;
+    let mut factors = Matrix::zeros(n, cols);
+    for row in 0..n {
+        factors.row_mut(row)[avail_len..].copy_from_slice(decode.row(row));
+    }
+    if n == 0 || avail_len == 0 {
+        return factors;
+    }
+
+    let base: Vec<u16> = available_indices
+        .iter()
+        .map(|&idx| constants[idx])
+        .collect();
+    let mut vandermonde = vec![0u16; avail_len];
+    let mut previous = vec![0u16; avail_len];
+    let row_group = if reedsolomon_rs::threading::parallel_enabled()
+        && n >= PARALLEL_ELIMINATION_THRESHOLD
+        && rayon::current_num_threads() > 1
+    {
+        PARALLEL_ELIMINATION_ROWS
+    } else {
+        SIMD_ELIMINATION_ROWS
+    };
+    for (k, &exp) in recovery_exponents.iter().enumerate() {
+        // Same per-row multiply-versus-power choice as `fill_vandermonde_rows`.
+        let sequential = k > 0 && recovery_exponents[k - 1].checked_add(1) == Some(exp);
+        if sequential {
+            std::mem::swap(&mut vandermonde, &mut previous);
+            gf_pmul::pmul_region(
+                words_as_bytes_mut(&mut vandermonde),
+                words_as_bytes(&previous),
+                words_as_bytes(&base),
+            );
+        } else {
+            for (slot, &constant) in vandermonde.iter_mut().zip(&base) {
+                *slot = gf::pow(constant, exp);
+            }
+        }
+        let source = words_as_bytes(&vandermonde);
+        let accumulate = |rows: &mut [u16], first_row: usize| {
+            let mut pairs: Vec<_> = rows
+                .chunks_exact_mut(cols)
+                .enumerate()
+                .filter_map(|(offset, row)| {
+                    let factor = decode.get(first_row + offset, k);
+                    (factor != 0).then(|| gf_simd::FactorDst {
+                        factor,
+                        dst: words_as_bytes_mut(&mut row[..avail_len]),
+                    })
+                })
+                .collect();
+            if !pairs.is_empty() {
+                gf_simd::mul_acc_multi_region(&mut pairs, source);
+            }
+        };
+        if row_group == SIMD_ELIMINATION_ROWS {
+            for (batch, rows) in factors.data.chunks_mut(row_group * cols).enumerate() {
+                accumulate(rows, batch * row_group);
+            }
+        } else {
+            factors
+                .data
+                .par_chunks_mut(row_group * cols)
+                .enumerate()
+                .for_each(|(batch, rows)| accumulate(rows, batch * row_group));
+        }
+    }
+    factors
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +964,30 @@ mod tests {
 
     /// A singular selection (duplicate exponent -> identical rows) at
     /// n >= threshold must report the same `bad_row` from both paths.
+    #[test]
+    fn expanded_factors_match_the_full_elimination() {
+        // Below and above the parallel threshold, with exponent runs and
+        // gaps, and with no available column at all.
+        for (total, missing_count) in [(40usize, 7usize), (900, 300), (12, 12)] {
+            let constants: Vec<u16> = crate::gf::input_slice_constants(total);
+            let missing: Vec<usize> = (0..missing_count)
+                .map(|i| i * total / missing_count)
+                .collect();
+            let available: Vec<usize> = (0..total).filter(|i| !missing.contains(i)).collect();
+            let exponents: Vec<u32> = (0..missing_count as u32)
+                .map(|i| if i < 5 { i } else { i + 3 + (i / 50) })
+                .collect();
+            let (full, decode) =
+                build_repair_matrix_with_bad_row(&available, &missing, &exponents, &constants)
+                    .unwrap();
+            let inverse =
+                build_decode_matrix_with_bad_row(&missing, &exponents, &constants).unwrap();
+            assert_eq!(inverse, decode);
+            let expanded = expand_repair_factors(&inverse, &available, &exponents, &constants);
+            assert_eq!(expanded, full, "total={total} missing={missing_count}");
+        }
+    }
+
     #[test]
     fn tiled_singular_reports_same_bad_row() {
         let n = 300usize;

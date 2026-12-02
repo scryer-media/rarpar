@@ -16,6 +16,10 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 /// full-file confirmation. Later candidates are reopened by path.
 const MAX_HELD_CANDIDATES: usize = 64;
 
+/// Descriptions by `(16 KiB prefix digest, length)`: each one's id, name and
+/// full-file digest.
+type DescriptionLookup<'a> = HashMap<(Digest, u64), Vec<(FileId, &'a str, Digest)>>;
+
 impl Blake3Verifier {
     /// Match files directly beneath `dir` to the set's descriptions by
     /// content, using the extension's BLAKE3 digests where the standard
@@ -52,7 +56,7 @@ impl Blake3Verifier {
         max_held: usize,
     ) -> Result<PlacementPlan> {
         self.check_verification_options(set, options)?;
-        let mut lookup: HashMap<(Digest, u64), Vec<(FileId, &str, Digest)>> = HashMap::new();
+        let mut lookup: DescriptionLookup<'_> = HashMap::new();
         for id in &set.recovery_file_ids {
             let desc = &set.files[id];
             // An empty file matches nothing, as in the standard scan.

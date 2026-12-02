@@ -1913,9 +1913,12 @@ fn par_defers_recovery_until_strict_or_damaged_and_repairs_only_from_valid_packe
     assert!(
         String::from_utf8_lossy(&verify.stdout).contains("recovery blocks available: unchecked")
     );
+    // Strict checks every recovery block against the set's BLAKE3 index and
+    // rejects each damaged one.
     let strict = run(&["--strict", "par", "verify", "set.par2"]);
     assert!(strict.status.success());
     assert!(String::from_utf8_lossy(&strict.stdout).contains("recovery blocks available: 0"));
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("blake3 pin: "));
     let mut damaged = data.clone();
     damaged[9000] ^= 1;
     std::fs::write(&source, &damaged).unwrap();
@@ -1929,6 +1932,181 @@ fn par_defers_recovery_until_strict_or_damaged_and_repairs_only_from_valid_packe
     std::fs::write(path, original).unwrap();
     assert!(run(&["par", "repair", "set.par2"]).status.success());
     assert_eq!(std::fs::read(source).unwrap(), data);
+}
+
+/// `--strict` is a full verify. With a valid BLAKE3 index it checks every
+/// slice, each file's full-file and 16 KiB digests and every recovery block
+/// with the index, and reports what the standard MD5 checks of the same set
+/// without the index report. With a damaged index it takes the MD5 checks.
+#[test]
+fn par_strict_with_the_index_reports_what_the_md5_checks_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let original: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let indexed = temp.path().join("indexed");
+    let plain = temp.path().join("plain");
+    let in_dir = |dir: &Path, args: &[&str], input: Option<&[u8]>| {
+        let mut command = Command::new(bin());
+        command.current_dir(dir).args(args);
+        match input {
+            None => command.output().unwrap(),
+            Some(input) => {
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(input).unwrap();
+                child.wait_with_output().unwrap()
+            }
+        }
+    };
+    for (dir, index) in [(&indexed, true), (&plain, false)] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+        let mut args = vec!["par", "create", "-s", "65536", "--recovery-count", "4"];
+        if !index {
+            args.push("--no-blake3");
+        }
+        args.extend(["set.par2", "data.bin"]);
+        assert_success(&in_dir(dir, &args, None), "create");
+    }
+    // The verdict lines of a text report, and whether it used the index.
+    let report = |dir: &Path, strict: bool| {
+        let mut args = vec!["par", "verify", "set.par2"];
+        if strict {
+            args.push("--strict");
+        }
+        let output = in_dir(dir, &args, None);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let lines: Vec<String> = stdout
+            .lines()
+            .filter(|line| {
+                [
+                    "  damaged",
+                    "  missing",
+                    "summary:",
+                    "missing blocks:",
+                    "repairability:",
+                ]
+                .iter()
+                .any(|start| line.starts_with(start))
+            })
+            .map(str::to_owned)
+            .collect();
+        (
+            output.status.success(),
+            lines,
+            stdout.contains("blake3 pin: "),
+        )
+    };
+    let stream = |dir: &Path, bytes: &[u8]| {
+        let args = [
+            "--json", "par", "verify", "set.par2", "--name", "data.bin", "--strict",
+        ];
+        let output = in_dir(dir, &args, Some(bytes));
+        let mut json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json.as_object_mut().unwrap().remove("message");
+        (output.status.success(), json)
+    };
+
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(&str, Damage); 5] = [
+        ("clean", |_| {}),
+        ("flipped byte in the first slice", |bytes| bytes[100] ^= 1),
+        ("flipped byte in the last slice", |bytes| {
+            bytes[299_000] ^= 1
+        }),
+        ("truncated", |bytes| bytes.truncate(250_000)),
+        ("over-long", |bytes| bytes.extend_from_slice(&[9; 64])),
+    ];
+    for (name, damage) in damages {
+        let mut bytes = original.clone();
+        damage(&mut bytes);
+        for dir in [&indexed, &plain] {
+            std::fs::write(dir.join("data.bin"), &bytes).unwrap();
+        }
+        let (ok, lines, pinned) = report(&indexed, true);
+        assert!(pinned, "{name}: strict uses a valid index");
+        assert_eq!(ok, name == "clean", "{name}: {lines:?}");
+        let (plain_ok, plain_lines, plain_pinned) = report(&plain, true);
+        assert!(!plain_pinned);
+        assert_eq!((ok, &lines), (plain_ok, &plain_lines), "{name}: strict");
+        let (default_ok, default_lines, _) = report(&indexed, false);
+        if name != "clean" {
+            assert_eq!(
+                (ok, &lines),
+                (default_ok, &default_lines),
+                "{name}: default"
+            );
+        }
+        assert_eq!(
+            stream(&indexed, &bytes),
+            stream(&plain, &bytes),
+            "{name}: stream"
+        );
+    }
+    for dir in [&indexed, &plain] {
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+    }
+
+    // A flipped byte in one recovery payload: that block is rejected, by its
+    // BLAKE3 digest with the index and by its packet MD5 without it.
+    for dir in [&indexed, &plain] {
+        let volume = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains(".vol"))
+            .unwrap();
+        let mut bytes = std::fs::read(&volume).unwrap();
+        let at = bytes
+            .windows(16)
+            .position(|kind| kind == b"PAR 2.0\0RecvSlic")
+            .unwrap()
+            - 48;
+        bytes[at + 64 + 4 + 1000] ^= 1;
+        std::fs::write(&volume, bytes).unwrap();
+    }
+    let (ok, lines, pinned) = report(&indexed, true);
+    assert!(ok && pinned);
+    assert!(
+        lines.contains(&"missing blocks: 0, recovery blocks available: 3".to_owned()),
+        "{lines:?}"
+    );
+    assert_eq!(report(&plain, true).1, lines);
+    let (_, default_lines, _) = report(&indexed, false);
+    assert!(
+        default_lines
+            .contains(&"missing blocks: 0, recovery blocks available: unchecked".to_owned()),
+        "{default_lines:?}"
+    );
+
+    // A damaged index: strict takes the standard MD5 checks.
+    for path in std::fs::read_dir(&indexed).unwrap() {
+        let path = path.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "par2") {
+            let mut packets = std::fs::read(&path).unwrap();
+            if let Some(offset) = packets
+                .windows(16)
+                .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+            {
+                packets[offset + 16] ^= 1;
+                std::fs::write(&path, packets).unwrap();
+            }
+        }
+    }
+    let mut bytes = original.clone();
+    bytes[200_000] ^= 1;
+    for dir in [&indexed, &plain] {
+        std::fs::write(dir.join("data.bin"), &bytes).unwrap();
+    }
+    let output = in_dir(&indexed, &["par", "verify", "--strict", "set.par2"], None);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("using standard PAR2 checks"));
+    let (ok, lines, pinned) = report(&indexed, true);
+    assert!(!ok && !pinned);
+    assert_eq!(report(&plain, true), (ok, lines, false));
 }
 
 #[test]

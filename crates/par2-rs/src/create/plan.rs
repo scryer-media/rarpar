@@ -21,10 +21,12 @@ const MAX_RECOVERY_EXPONENT: u32 = 65_535;
 const MEMORY_FLOOR_BYTES: usize = 256 * 1024 * 1024;
 const MEMORY_32_BIT_CAP_BYTES: usize = 1024 * 1024 * 1024;
 pub(crate) fn default_memory_limit() -> usize {
-    memory_limit_for(
-        host_memory_bytes(physical_memory_bytes(), cgroup_memory_limit_bytes()),
-        usize::BITS,
-    )
+    memory_limit_for(host_memory(), usize::BITS)
+}
+
+/// The memory this host gives the process, or `None` when it cannot be read.
+pub(crate) fn host_memory() -> Option<u64> {
+    host_memory_bytes(physical_memory_bytes(), cgroup_memory_limit_bytes())
 }
 
 /// The memory this process may use: physical memory, narrowed by the

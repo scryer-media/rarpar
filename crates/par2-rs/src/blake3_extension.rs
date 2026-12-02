@@ -365,6 +365,8 @@ pub struct Blake3Verifier {
     core: std::sync::Arc<Blake3Index>,
     volumes: Vec<File>,
     rows: BTreeMap<u32, Vec<RowLocation>>,
+    /// Recovery exponents found in the parity files that the index omits.
+    uncovered: Vec<u32>,
 }
 
 impl Blake3Verifier {
@@ -528,6 +530,11 @@ impl Blake3Verifier {
             volumes.push(scan.into_file());
         }
         let core = builder.finish(set)?;
+        let uncovered = rows
+            .keys()
+            .copied()
+            .filter(|&exponent| core.recovery_packet_hash(exponent).is_none())
+            .collect();
         // Only a copy whose header names the extension's packet hash can be
         // the recovery packet the extension describes.
         rows.retain(|exponent, locations| {
@@ -541,7 +548,18 @@ impl Blake3Verifier {
             core: std::sync::Arc::new(core),
             volumes,
             rows,
+            uncovered,
         })
+    }
+
+    /// Exponents of this set's recovery packets that the parity files hold
+    /// but the index has no digest for, ascending: packets of the slice
+    /// size whose header names this set, found when the verifier opened.
+    /// Only their packet MD5 can check them, and the verifier never offers
+    /// them for repair. A set created with the index has none; a damaged
+    /// packet whose exponent field changed can appear here.
+    pub fn uncovered_recovery_exponents(&self) -> &[u32] {
+        &self.uncovered
     }
 
     fn verify_metadata(&self, set: &Par2FileSet) -> Result<()> {
