@@ -17,6 +17,26 @@ The matrix finished sooner on both hosts at both stripe settings. On the M5 Max 
 
 The [side-by-side results](fft-matrix-repair-comparison.csv) include every measured loss count, Cauchy timings, peak RSS and paired wall-time wins. The [raw trials](fft-matrix-repair-tuning.csv) and [per-experiment medians](fft-matrix-repair-medians.csv) include the [tuning experiments](../../../docs/failed-experiments.md#par3-fft-repair-input-banks).
 
+## Wide stripes and map retention
+
+On a Xeon Platinum 8559C with GFNI enabled, a reference-created GF16 set had
+2,016 inputs, 32 recovery blocks and 1 MiB blocks. At 24 scattered losses the
+direct matrix needed 8.12 MiB of maps, just over its 8 MiB retention limit.
+Each row is the median of five verified engine repairs per decoder with a
+16-worker ceiling and a 512 MiB budget. CPU is user plus system time.
+
+| Stripe | Decoder | Wall (s) | CPU (s) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| 64 KiB | Direct matrix | 3.417 | 6.836 | 20.7 |
+| 64 KiB | Full FFT | 3.646 | 4.196 | 12.7 |
+| 1 MiB | Direct matrix | 3.463 | 6.839 | 62.9 |
+| 1 MiB | Full FFT | 3.496 | 3.428 | 103.0 |
+
+Forcing map retention on the same wide-stripe matrix repair reduced CPU to
+5.937 s and raised peak RSS to 71.1 MiB. At 1,944 inputs the same 24 losses
+needed 7.83 MiB and the maps fit under the standard limit. The crossover
+depends on the field map representation, the cohort and the stripe width.
+
 ## Repeating a sweep
 
 Place the intact 1 GiB file at `$fixture/good/data.bin` and its matched recovery sets in `$fixture/fft` and `$fixture/cauchy`. Run the Go driver from the workspace root. Set `PAR3_BENCH_STRIPE_BYTES=1048576` for the wide-stripe run and `COMPARE_LAYOUT=clustered` for consecutive lost blocks.

@@ -1729,7 +1729,7 @@ fn reconstruct_fft(
     )?;
     let mut options = session.options.clone();
     if let Some(losses) = assessment.requirements.iter().map(|need| need.lost).max()
-        && crate::fft::FftCodec::matrix_route(losses)
+        && crate::fft::FftCodec::light_losses(losses)
     {
         options.workers = options.workers.min((2 + losses as usize / 2).max(3));
     }
@@ -2982,7 +2982,9 @@ impl<'a> StagedProof<'a> {
     /// Bytes [`Self::reserve_frontiers`] would take for `stripe`.
     fn frontier_bytes(&self, stripe: u64) -> Option<usize> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.reservation.as_ref()?;
+        if state.reservation.is_none() {
+            return Some(0);
+        }
         self.frontiers(&state.outputs, stripe)
             .map(|(_, bytes)| bytes)
     }

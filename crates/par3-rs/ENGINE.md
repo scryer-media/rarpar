@@ -473,7 +473,12 @@ about any other.
 
 FFT repair handles a single-input cohort by copying and a capacity-one cohort
 by XOR. For other geometries it chooses a decoder independently for each
-damaged cohort. With 1–24 missing input blocks, the matrix decoder reserves 64 bytes per domain point
+damaged cohort. Above 24 losses it uses full FFT. At lighter damage it also uses
+full FFT when the effective GF16 stripe exceeds 64 KiB, the matrix maps would
+exceed their retention budget, and the remaining memory covers the full-width
+FFT plan, both mandatory banks and the caller's proof frontiers.
+
+The matrix decoder reserves 64 bytes per domain point
 plus one bank alignment for its plan. It admits two input banks of up to 16
 rows each and one output row per loss. In single-stripe units the charge is
 `(2 × batch + losses) × stripes_per_group` rows, plus bank overhead.
@@ -482,11 +487,11 @@ read several adjacent stripes together at stripe settings up to 64 KiB.
 Consumers and writers still receive at most one admitted stripe per callback.
 The decoder retains multiplication maps when they fit in both 8 MiB and a
 quarter of the remaining budget. Otherwise it builds maps as it accumulates.
-When every damaged cohort uses the matrix, the session caps its worker limit
+When every damaged cohort has at most 24 losses, the session caps its worker limit
 at `max(3, 2 + largest_cohort_loss / 2)`, using integer division. The caller's
 worker limit and memory admission can reduce the pool further.
 
-At 25 or more losses in a cohort, the full FFT decoder works a capacity-sized
+The full FFT decoder works a capacity-sized
 window of the domain at a time. It keeps two banks of `capacity` rows: one
 receives the next window of survivors, scaled by their erasure factors, and the
 other accumulates the transformed sum. After the last window, it reads only the

@@ -348,8 +348,9 @@ pub enum Par3Command {
     Verify(Par3Args),
     /// Rebuild damaged files in the working directory; --backup keeps the damaged ones.
     ///
-    /// FFT repair uses a direct matrix for up to 24 lost blocks per cohort
-    /// and the full FFT for 25 or more.
+    /// FFT repair uses full FFT above 24 losses per cohort. For lighter GF16 damage,
+    /// it also uses full FFT when stripes exceed 64 KiB, matrix maps would spill,
+    /// and the transform fits at that width.
     Repair(Par3RepairArgs),
     /// Write a 7z archive and protect it with PAR3 in the same pass.
     #[cfg(feature = "sevenz")]

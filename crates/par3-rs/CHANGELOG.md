@@ -4,8 +4,9 @@
 
 ### Changed
 
-- FFT repair now selects its decoder per cohort. It uses a direct matrix for
-  up to 24 missing input blocks and the full FFT for 25 or more.
+- FFT repair selects its decoder per cohort. The direct matrix handles up to
+  24 losses. Wide GF16 repairs switch to full FFT earlier when the matrix
+  cannot retain its multiplication maps and full-width FFT scratch fits.
 - `CreationOptions::default()` now creates FFT sets: its codec is the new
   `CreationCodec::FftAuto`, which is also `CreationCodec::default()`. The
   plan picks the smallest FFT geometry that holds the requested recovery:

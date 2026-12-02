@@ -10,7 +10,8 @@ code is gone. This section is their record.
 
 - **Capacity decode with a pipelined fill** (`decode-capacity`,
   `decode-pipeline`) shipped in 0.5.1. The hybrid uses this decoder for
-  cohorts with 25 or more losses and a direct matrix through 24.
+  cohorts with 25 or more losses. It can also select it earlier for wide
+  GF16 stripes when matrix maps would spill and full FFT fits the budget.
   [Compare both decoders](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
   The capacity decoder keeps two banks of
   `capacity` rows instead of a full-domain work area, and with workers on a

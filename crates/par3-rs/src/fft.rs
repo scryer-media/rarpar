@@ -311,8 +311,18 @@ pub struct FftCodec {
 
 impl FftCodec {
     /// Each interleaved cohort has an independent set of missing rows.
-    pub(crate) fn matrix_route(losses: u64) -> bool {
+    pub(crate) fn light_losses(losses: u64) -> bool {
         (1..=24).contains(&losses)
+    }
+
+    fn matrix_route(
+        &self,
+        block: u64,
+        losses: usize,
+        recovery: usize,
+        hold: Option<&dyn StripeHold>,
+    ) -> bool {
+        Self::light_losses(losses as u64) && !self.prefer_wide_fft(block, losses, recovery, hold)
     }
 
     /// Allocate the field only after its memory requirement is admitted.
@@ -669,7 +679,7 @@ impl FftCodec {
                 write,
             );
         }
-        if Self::matrix_route(lost.len() as u64) {
+        if self.matrix_route(block_size, lost.len(), recovery.len(), hold) {
             return if g.bits == 8 {
                 self.decode_matrix::<u8>(block_size, lost, recovery, read, consume, write, hold)
             } else {
@@ -1592,6 +1602,43 @@ mod lane_tests {
     }
 
     #[test]
+    fn wide_fft_requires_a_map_spill_and_full_width_memory() {
+        let width = 128 << 10;
+        let losses = 24;
+        let last_fit = (8 << 20) / size_of::<reedsolomon_rs::gf_simd::LinearMap16>() / losses;
+        let geometry = FftGeometry::new(last_fit as u64, 5).unwrap();
+        let codec = codec(geometry, width, 1, false);
+        let route = |bytes, recovery| codec.matrix_route(bytes, losses, recovery, None);
+
+        assert!(route(width as u64, losses));
+        // One extra supplied recovery row puts the same cohort over 8 MiB.
+        assert!(!route(width as u64, losses + 1));
+        assert!(route(65536, losses + 1));
+        assert!(route(65537, losses + 1));
+
+        let fft_bytes = codec.encode_stripe_bytes(width as u64) + geometry.domain * 32;
+        let budget = &codec.options.memory;
+        let peer = budget.reserve(budget.available() - fft_bytes).unwrap();
+        // The maps are also refused when they fit in 8 MiB but exceed
+        // one quarter of the remaining budget. The two FFT banks just fit.
+        assert!(!route(width as u64, losses));
+        struct ProofByte;
+        impl StripeHold for ProofByte {
+            fn bytes(&self, _: usize) -> Option<usize> {
+                Some(1)
+            }
+            fn reserve(&self, _: usize) -> bool {
+                panic!("selection must not reserve")
+            }
+        }
+        assert!(codec.matrix_route(width as u64, losses, losses + 1, Some(&ProofByte)));
+        let last_byte = budget.reserve(1).unwrap();
+        assert!(route(width as u64, losses + 1));
+        drop((last_byte, peer));
+        assert!(!route(width as u64, losses + 1));
+    }
+
+    #[test]
     fn hybrid_switches_after_24_losses_and_recovers_both_fields() {
         for inputs in [64, 257] {
             let geometry = FftGeometry::new(inputs, 5).unwrap();
@@ -1600,7 +1647,10 @@ mod lane_tests {
             let data: Vec<_> = (0..inputs).map(|i| bytes(block, i + 1)).collect();
             let (encoded, _) = encode_both(&codec, block, &data);
             for count in [24, 25] {
-                assert_eq!(FftCodec::matrix_route(count as u64), count == 24);
+                assert_eq!(
+                    codec.matrix_route(block as u64, count, count, None),
+                    count == 24
+                );
                 let lost: Vec<_> = (0..count).map(|i| i * 2).collect();
                 let recovery: Vec<_> = (0..count).map(|i| 31 - i).collect();
                 let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);

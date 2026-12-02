@@ -60,7 +60,76 @@ struct WeightedInput {
     weight: u16,
 }
 
+const MAP_LIMIT: usize = 8 << 20;
+
+fn maps_fit(bytes: usize, available: usize) -> bool {
+    bytes <= MAP_LIMIT && bytes <= available / 4
+}
+
+fn grouped_x86() -> bool {
+    cfg!(target_arch = "x86_64") && reedsolomon_rs::gf_simd::input_batch_width() > 1
+}
+
+fn input_batch(inputs: usize, losses: usize, row_bytes: usize, grouped_x86: bool) -> usize {
+    // On GFNI, keep enough input streams to amortize each worker handoff.
+    const MAX: usize = 16;
+    let min = if grouped_x86 {
+        losses.next_power_of_two().min(MAX)
+    } else {
+        1
+    };
+    inputs.min(((4 << 20) / row_bytes.max(1)).clamp(min, MAX))
+}
+
 impl FftCodec {
+    /// Both capacity banks must fit at the full effective stripe beside the caller's proof.
+    pub(super) fn prefer_wide_fft(
+        &self,
+        block: u64,
+        losses: usize,
+        recovery: usize,
+        hold: Option<&dyn StripeHold>,
+    ) -> bool {
+        let g = self.geometry;
+        let stripe = block.min(self.options.stripe_bytes as u64) as usize / 2 * 2;
+        if stripe <= 64 << 10 || g.bits != 16 || recovery > g.capacity {
+            return false;
+        }
+        let inputs = g.inputs + recovery - losses;
+        let maps = inputs * losses * size_of::<LinearMap16>();
+        let available = self.options.memory.available();
+        // Encoding and full decoding charge the same two capacity-wide banks.
+        let fft_bytes = self
+            .encode_stripe_bytes(block)
+            .saturating_add(g.domain * 32);
+        if fft_bytes > available {
+            return false;
+        }
+        // Wide stripes aren't grouped. If the matrix can retain its maps in
+        // the space the FFT itself requires, skip the caller's frontier walk.
+        let matrix = if maps <= MAP_LIMIT {
+            let batch = input_batch(inputs, losses, stripe, grouped_x86());
+            let Ok((per_byte, overhead)) = self.bank_charge::<u16>(2 * batch + losses, stripe, 0)
+            else {
+                return false;
+            };
+            let bytes = stripe
+                .saturating_mul(per_byte)
+                .saturating_add(overhead)
+                .saturating_add(g.domain * 64 + reedsolomon_rs::fft::RowBank::<u16>::ALIGN);
+            if maps_fit(maps, fft_bytes.saturating_sub(bytes)) {
+                return false;
+            }
+            bytes
+        } else {
+            0
+        };
+        let Some(spare) = hold.map_or(Some(0), |hold| hold.bytes(stripe)) else {
+            return false;
+        };
+        let room = available.saturating_sub(spare);
+        fft_bytes <= room && !maps_fit(maps, room.saturating_sub(matrix))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_matrix<L: MatrixLane>(
         &self,
@@ -72,7 +141,6 @@ impl FftCodec {
         mut write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
         hold: Option<&dyn StripeHold>,
     ) -> EngineResult<()> {
-        const BATCH: usize = 16;
         let g = self.geometry;
         let f = self.field.as_ref().expect("nontrivial FFT");
         let unit = g.field_bytes();
@@ -144,8 +212,7 @@ impl FftCodec {
         // and writers still receive at most one stripe per callback.
         // A few recovered rows leave space to walk longer contiguous spans
         // without growing the destination bank beyond a few MiB.
-        let grouped_x86 =
-            cfg!(target_arch = "x86_64") && reedsolomon_rs::gf_simd::input_batch_width() > 1;
+        let grouped_x86 = grouped_x86();
         // With multiple GFNI output rows, keep more input streams per bank.
         // Longer reads displaced too many inputs at the same working set.
         let span_limit = if grouped_x86 && lost.len() > 1 { 4 } else { 16 };
@@ -166,16 +233,7 @@ impl FftCodec {
         // Limit each read-ahead bank's working set when stripes are wide.
         let row_bytes =
             block_size.min(self.options.stripe_bytes as u64) as usize * stripes_per_group;
-        // On x86 GFNI, cutting a batch below the output fan-out costs a
-        // separate worker handoff and destination pass too frequently.
-        let min_batch = if grouped_x86 {
-            lost.len().next_power_of_two().min(BATCH)
-        } else {
-            1
-        };
-        let batch = inputs
-            .len()
-            .min(((4 << 20) / row_bytes.max(1)).clamp(min_batch, BATCH));
+        let batch = input_batch(inputs.len(), lost.len(), row_bytes, grouped_x86);
         let rows = (2 * batch + lost.len()) * stripes_per_group;
         let mut admitted = self.buffers::<L>(block_size, rows)?;
         if let Some(hold) = hold
@@ -202,7 +260,7 @@ impl FftCodec {
         // tile. Retain them only when the admitted decode has room to spare.
         let map_count = inputs.len() * lost.len();
         let map_bytes = map_count.saturating_mul(size_of::<L::Map>());
-        let map_charge = (map_bytes <= 8 << 20 && map_bytes <= self.options.memory.available() / 4)
+        let map_charge = maps_fit(map_bytes, self.options.memory.available())
             .then(|| {
                 self.options
                     .memory

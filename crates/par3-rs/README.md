@@ -178,9 +178,10 @@ shortfall, and how files are identified without rereading them.
   for one FFT matrix (inputs plus power-of-two capacity over 65,536) is
   split into interleaved cohorts. Cauchy holds up to 65,536 input and
   recovery blocks in all.
-- FFT repair selects a decoder separately for each damaged cohort. Up to
-  24 missing input blocks use a direct matrix. At 25 or more, repair runs
-  the full FFT. See the [repair measurements](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
+- FFT repair selects a decoder separately for each damaged cohort. Above 24
+  losses it uses full FFT. At lighter damage it uses a direct matrix, except
+  when GF16 stripes exceed 64 KiB, the maps would spill, and full FFT fits
+  at that width. See the [repair measurements](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.
