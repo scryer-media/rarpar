@@ -139,6 +139,27 @@ pub(crate) const MAX_PASSES: usize = 256;
 /// floor they never reach it: the gate is three integer comparisons.
 pub(crate) const MIN_MISSING: usize = 256;
 
+/// The floor when the memory limit is the largest the default ever gives,
+/// [`crate::repair::REPAIR_MEMORY_LIMIT_MAX`], or more.
+///
+/// The arm's arenas take about 600 MB whatever the damage, where the dense
+/// path at these sizes takes 200 to 400 MB, so the lower floor applies only
+/// where the limit already grants that much. Measured on Apple M5 Max, 200
+/// files of 100 MiB at 716,800-byte slices, dense against the arm: 128
+/// missing, 7.8 s and 107 s of CPU against 5.8 s and 38 s; 200 missing,
+/// 11.4 s and 165 s against 5.7 s and 41 s. At 64 missing the two tie on wall
+/// time (5.1 s against 5.3 s) and at 32 the dense path wins.
+pub(crate) const MIN_MISSING_WITH_HEADROOM: usize = 128;
+
+/// The missing-slice floor for a repair with memory limit `budget`.
+fn min_missing(budget: usize) -> usize {
+    if budget >= crate::repair::REPAIR_MEMORY_LIMIT_MAX {
+        MIN_MISSING_WITH_HEADROOM
+    } else {
+        MIN_MISSING
+    }
+}
+
 /// The transform must beat the dense fold count by this factor to engage.
 ///
 /// A fold is not a constant-cost unit across the two arms: the dense executor
@@ -665,7 +686,7 @@ pub(crate) fn try_execute(
     let rows = plan.missing_slices.len();
     let present = plan.available_input_global_indices.len();
     let slice_size = plan.slice_size as usize;
-    if setting != Some(TransformArm::On) && rows < MIN_MISSING {
+    if setting != Some(TransformArm::On) && rows < min_missing(budget) {
         return Ok(TransformOutcome::Declined("below the missing-slice floor"));
     }
     if rows == 0 || present == 0 || slice_size == 0 {

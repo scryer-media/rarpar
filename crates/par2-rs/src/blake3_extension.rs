@@ -23,6 +23,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod verify;
+mod wide;
 pub(crate) use capture::Capture;
 pub use index::{
     Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3RecoveryCheck,
@@ -31,7 +32,7 @@ pub use index::{
 pub use stream::Blake3IndexStream;
 pub use verify::RepairedFileCheck;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::path::{Component, Path, PathBuf};
@@ -158,14 +159,10 @@ pub(crate) fn tree_layout(slice_size: u64) -> bool {
 /// BLAKE3 tree, or the file's root hash when the slice is the whole file;
 /// otherwise it is the BLAKE3 of the slice alone.
 fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> Digest {
-    use blake3::hazmat::HasherExt;
-
     if !tree_layout(slice_size) || file_length <= slice_size {
-        return *blake3::hash(bytes).as_bytes();
+        return wide::hash(bytes);
     }
-    let mut hasher = blake3::Hasher::new();
-    hasher.set_input_offset(start).update(bytes);
-    hasher.finalize_non_root()
+    wide::subtree(start, bytes)
 }
 
 /// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
@@ -435,8 +432,8 @@ impl Blake3Verifier {
     /// packet is skipped by searching for the next packet magic, packets of
     /// other recovery sets are ignored, and a copy of a metadata or extension
     /// packet whose MD5 fails, or an extension copy that does not decode, is
-    /// dropped. Further copies identical to the accepted extension, as their
-    /// header names it, are not read. Recovery packets whose header disagrees
+    /// dropped. Further copies identical to the accepted extension or to an
+    /// accepted metadata packet, as their header names it, are not read. Recovery packets whose header disagrees
     /// with the extension are not offered for repair. The open fails only
     /// when no usable extension copy is found, when two usable copies differ,
     /// or when the clean critical packets do not match the extension's
@@ -459,6 +456,9 @@ impl Blake3Verifier {
         };
         let mut rows: BTreeMap<u32, Vec<RowLocation>> = BTreeMap::new();
         let mut volumes = Vec::new();
+        // Critical packets already accepted, by the packet MD5 and length
+        // their header states. Every volume repeats them many times.
+        let mut accepted: HashSet<([u8; 16], u64)> = HashSet::new();
         for path in paths {
             // Hold the same opened parity file for later recovery reads.
             let Some(mut scan) = HeaderScan::open(path) else {
@@ -481,6 +481,12 @@ impl Blake3Verifier {
                     // A copy whose header names the accepted copy's packet
                     // hash cannot add anything: it is not read.
                     PacketType::Unknown(PACKET_TYPE) if builder.repeats_extension(header) => {}
+                    // Likewise a critical packet whose header names one
+                    // already accepted.
+                    PacketType::Main
+                    | PacketType::FileDescription
+                    | PacketType::InputFileSliceChecksum
+                        if accepted.contains(&(header.packet_hash, header.length)) => {}
                     PacketType::Main
                     | PacketType::FileDescription
                     | PacketType::InputFileSliceChecksum
@@ -499,6 +505,9 @@ impl Blake3Verifier {
                             next = offset + 1;
                         } else {
                             builder.offer_valid(header, &packet, offset)?;
+                            if header.packet_type != PacketType::Unknown(PACKET_TYPE) {
+                                accepted.insert((header.packet_hash, header.length));
+                            }
                         }
                     }
                     PacketType::RecoverySlice => {

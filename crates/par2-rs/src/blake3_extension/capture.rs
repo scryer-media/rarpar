@@ -66,11 +66,7 @@ fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
     use rayon::prelude::*;
 
     let hash = |(index, span): (usize, &[u8])| {
-        let mut hasher = blake3::Hasher::new();
-        hasher
-            .set_input_offset(base + (index * SPAN_BYTES) as u64)
-            .update(span);
-        hasher.finalize_non_root()
+        super::wide::subtree(base + (index * SPAN_BYTES) as u64, span)
     };
     if reedsolomon_rs::threading::parallel_enabled() {
         bytes.par_chunks(SPAN_BYTES).enumerate().map(hash).collect()
@@ -85,12 +81,8 @@ fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
 fn whole_slice(bytes: &[u8], position: Option<u64>) -> Digest {
     if bytes.len() <= SPAN_BYTES {
         return match position {
-            Some(start) => {
-                let mut hasher = blake3::Hasher::new();
-                hasher.set_input_offset(start).update(bytes);
-                hasher.finalize_non_root()
-            }
-            None => *blake3::hash(bytes).as_bytes(),
+            Some(start) => super::wide::subtree(start, bytes),
+            None => super::wide::hash(bytes),
         };
     }
     let cvs = span_cvs(bytes, position.unwrap_or(0));

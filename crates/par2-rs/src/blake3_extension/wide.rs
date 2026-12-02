@@ -1,0 +1,509 @@
+//! One-shot BLAKE3 over a whole buffer.
+//!
+//! On little-endian AArch64 this runs its own NEON kernel, which compresses
+//! sixteen chunks at a time as four interleaved four-lane states. One
+//! four-lane state is a chain of dependent vector operations, so a core with
+//! several vector units spends most of them idle on it; independent states
+//! side by side fill those units. The `blake3` crate's NEON kernel hashes
+//! four chunks at a time. Parent nodes go through the same kernel, sixteen
+//! at a time, and the few left at the top of the tree and any chunk that is
+//! not whole go to the `blake3` crate. Every other target calls the `blake3`
+//! crate for everything.
+//!
+//! The output is BLAKE3: the tests compare it with the `blake3` crate at
+//! every length and offset shape the callers use.
+
+use blake3::hazmat::HasherExt;
+
+use super::Digest;
+
+/// BLAKE3 of `bytes` as one message.
+pub(crate) fn hash(bytes: &[u8]) -> Digest {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if bytes.len() >= neon::MIN_BYTES {
+        return neon::tree(bytes, 0, true);
+    }
+    *blake3::hash(bytes).as_bytes()
+}
+
+/// The chaining value of `bytes` as the subtree at byte offset `start` of a
+/// longer message. The same conditions as
+/// [`HasherExt::set_input_offset`] apply.
+pub(crate) fn subtree(start: u64, bytes: &[u8]) -> Digest {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if bytes.len() >= neon::MIN_BYTES {
+        return neon::tree(bytes, start, false);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.set_input_offset(start).update(bytes);
+    hasher.finalize_non_root()
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod neon {
+    use core::arch::aarch64::*;
+    use std::cell::RefCell;
+
+    use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
+
+    use super::Digest;
+
+    const CHUNK: usize = 1024;
+    const CV: usize = 32;
+    /// Shorter inputs go to the `blake3` crate: at least one batch of
+    /// sixteen chunks must exist for the kernel to pay.
+    pub(super) const MIN_BYTES: usize = 16 * CHUNK;
+
+    const CHUNK_START: u32 = 1;
+    const CHUNK_END: u32 = 2;
+    const PARENT: u32 = 4;
+
+    const IV: [u32; 8] = [
+        0x6A09_E667,
+        0xBB67_AE85,
+        0x3C6E_F372,
+        0xA54F_F53A,
+        0x510E_527F,
+        0x9B05_688C,
+        0x1F83_D9AB,
+        0x5BE0_CD19,
+    ];
+
+    const SCHEDULE: [[usize; 16]; 7] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+        [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+        [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+        [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+        [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+        [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+    ];
+
+    static ROT8: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
+
+    thread_local! {
+        /// Chaining values of the tree level being reduced.
+        static LEVEL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// One state word of `W` interleaved four-lane states.
+    #[derive(Clone, Copy)]
+    struct Word<const W: usize>([uint32x4_t; W]);
+
+    impl<const W: usize> Word<W> {
+        #[inline(always)]
+        fn splat(value: u32) -> Self {
+            // SAFETY: NEON is part of the AArch64 baseline.
+            Self([unsafe { vdupq_n_u32(value) }; W])
+        }
+
+        #[inline(always)]
+        fn map(self, f: impl Fn(uint32x4_t) -> uint32x4_t) -> Self {
+            let mut out = self;
+            for lane in &mut out.0 {
+                *lane = f(*lane);
+            }
+            out
+        }
+
+        #[inline(always)]
+        fn zip(self, other: Self, f: impl Fn(uint32x4_t, uint32x4_t) -> uint32x4_t) -> Self {
+            let mut out = self;
+            for (lane, other) in out.0.iter_mut().zip(other.0) {
+                *lane = f(*lane, other);
+            }
+            out
+        }
+
+        #[inline(always)]
+        fn add(self, other: Self) -> Self {
+            // SAFETY: NEON is part of the AArch64 baseline.
+            self.zip(other, |a, b| unsafe { vaddq_u32(a, b) })
+        }
+
+        #[inline(always)]
+        fn xor(self, other: Self) -> Self {
+            // SAFETY: as above.
+            self.zip(other, |a, b| unsafe { veorq_u32(a, b) })
+        }
+
+        #[inline(always)]
+        fn rot16(self) -> Self {
+            // SAFETY: as above.
+            self.map(|x| unsafe { vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x))) })
+        }
+
+        #[inline(always)]
+        fn rot12(self) -> Self {
+            // SAFETY: as above.
+            self.map(|x| unsafe { vsriq_n_u32::<12>(vshlq_n_u32::<20>(x), x) })
+        }
+
+        #[inline(always)]
+        fn rot8(self, table: uint8x16_t) -> Self {
+            // SAFETY: as above.
+            self.map(|x| unsafe {
+                vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), table))
+            })
+        }
+
+        #[inline(always)]
+        fn rot7(self) -> Self {
+            // SAFETY: as above.
+            self.map(|x| unsafe { vsriq_n_u32::<7>(vshlq_n_u32::<25>(x), x) })
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+    fn g<const W: usize>(
+        v: &mut [Word<W>; 16],
+        a: usize,
+        b: usize,
+        c: usize,
+        d: usize,
+        x: Word<W>,
+        y: Word<W>,
+        rot8: uint8x16_t,
+    ) {
+        v[a] = v[a].add(v[b]).add(x);
+        v[d] = v[d].xor(v[a]).rot16();
+        v[c] = v[c].add(v[d]);
+        v[b] = v[b].xor(v[c]).rot12();
+        v[a] = v[a].add(v[b]).add(y);
+        v[d] = v[d].xor(v[a]).rot8(rot8);
+        v[c] = v[c].add(v[d]);
+        v[b] = v[b].xor(v[c]).rot7();
+    }
+
+    /// Rows `r` of four lanes turned into four vectors of one word each, or
+    /// back.
+    #[inline(always)]
+    fn transpose(r: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe {
+            let ab0 = vreinterpretq_u64_u32(vtrn1q_u32(r[0], r[1]));
+            let ab1 = vreinterpretq_u64_u32(vtrn2q_u32(r[0], r[1]));
+            let cd0 = vreinterpretq_u64_u32(vtrn1q_u32(r[2], r[3]));
+            let cd1 = vreinterpretq_u64_u32(vtrn2q_u32(r[2], r[3]));
+            [
+                vreinterpretq_u32_u64(vtrn1q_u64(ab0, cd0)),
+                vreinterpretq_u32_u64(vtrn1q_u64(ab1, cd1)),
+                vreinterpretq_u32_u64(vtrn2q_u64(ab0, cd0)),
+                vreinterpretq_u32_u64(vtrn2q_u64(ab1, cd1)),
+            ]
+        }
+    }
+
+    /// Hash `4 * W` inputs of `blocks` 64-byte blocks each, laid end to end
+    /// at `input`, from the BLAKE3 initial value, and write their chaining
+    /// values end to end at `out`.
+    ///
+    /// Input `i` is compressed with counter `counter + i` when `count` is
+    /// set, and with `counter` otherwise. Every block carries `flags`, the
+    /// first also `first` and the last also `last`.
+    ///
+    /// # Safety
+    ///
+    /// `input` is readable for `4 * W * blocks * 64` bytes and `out` is
+    /// writable for `4 * W * 32` bytes. The ranges may overlap: every input
+    /// byte of a single-block call is read before any output byte is written.
+    /// A call with more than one block must not overlap them.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn hash_many<const W: usize>(
+        input: *const u8,
+        blocks: usize,
+        counter: u64,
+        count: bool,
+        flags: u32,
+        first: u32,
+        last: u32,
+        out: *mut u8,
+    ) {
+        // SAFETY: NEON is part of the AArch64 baseline; the pointer ranges
+        // are the caller's contract.
+        unsafe {
+            let rot8 = vld1q_u8(ROT8.as_ptr());
+            let iv: [Word<W>; 4] = core::array::from_fn(|i| Word::splat(IV[i]));
+            let mut cv: [Word<W>; 8] = core::array::from_fn(|i| Word::splat(IV[i]));
+            let mut low = Word::<W>::splat(counter as u32);
+            let mut high = Word::<W>::splat((counter >> 32) as u32);
+            if count {
+                for state in 0..W {
+                    let each: [u64; 4] =
+                        core::array::from_fn(|lane| counter + (state * 4 + lane) as u64);
+                    let lows = each.map(|value| value as u32);
+                    let highs = each.map(|value| (value >> 32) as u32);
+                    low.0[state] = vld1q_u32(lows.as_ptr());
+                    high.0[state] = vld1q_u32(highs.as_ptr());
+                }
+            }
+            let block_len = Word::<W>::splat(64);
+            let stride = blocks * 64;
+            for block in 0..blocks {
+                let mut m = [Word::<W>::splat(0); 16];
+                // `state` also places the load, so an iterator does not fit.
+                #[allow(clippy::needless_range_loop)]
+                for state in 0..W {
+                    for quad in 0..4 {
+                        let rows: [uint32x4_t; 4] = core::array::from_fn(|lane| {
+                            let at = (state * 4 + lane) * stride + block * 64 + quad * 16;
+                            vld1q_u32(input.add(at).cast())
+                        });
+                        let words = transpose(rows);
+                        for (word, vector) in words.into_iter().enumerate() {
+                            m[quad * 4 + word].0[state] = vector;
+                        }
+                    }
+                }
+                let mut block_flags = flags;
+                if block == 0 {
+                    block_flags |= first;
+                }
+                if block + 1 == blocks {
+                    block_flags |= last;
+                }
+                let mut v = [
+                    cv[0],
+                    cv[1],
+                    cv[2],
+                    cv[3],
+                    cv[4],
+                    cv[5],
+                    cv[6],
+                    cv[7],
+                    iv[0],
+                    iv[1],
+                    iv[2],
+                    iv[3],
+                    low,
+                    high,
+                    block_len,
+                    Word::splat(block_flags),
+                ];
+                for s in &SCHEDULE {
+                    g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]], rot8);
+                    g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]], rot8);
+                    g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]], rot8);
+                    g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]], rot8);
+                    g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]], rot8);
+                    g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]], rot8);
+                    g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]], rot8);
+                    g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]], rot8);
+                }
+                for i in 0..8 {
+                    cv[i] = v[i].xor(v[i + 8]);
+                }
+            }
+            for state in 0..W {
+                let head = transpose(core::array::from_fn(|i| cv[i].0[state]));
+                let tail = transpose(core::array::from_fn(|i| cv[4 + i].0[state]));
+                for lane in 0..4 {
+                    let at = out.add((state * 4 + lane) * CV);
+                    vst1q_u32(at.cast(), head[lane]);
+                    vst1q_u32(at.add(16).cast(), tail[lane]);
+                }
+            }
+        }
+    }
+
+    /// Run `hash_many` over `count` inputs in batches of sixteen, eight and
+    /// four, and return how many were hashed; fewer than four are left.
+    ///
+    /// # Safety
+    ///
+    /// As [`hash_many`], for `count` inputs and outputs.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn batches(
+        input: *const u8,
+        blocks: usize,
+        count: usize,
+        counter: Option<u64>,
+        flags: u32,
+        first: u32,
+        last: u32,
+        out: *mut u8,
+    ) -> usize {
+        let stride = blocks * 64;
+        let mut done = 0;
+        // SAFETY: each call stays inside the caller's `count` inputs and
+        // outputs.
+        unsafe {
+            macro_rules! run {
+                ($width:literal) => {
+                    while count - done >= 4 * $width {
+                        hash_many::<$width>(
+                            input.add(done * stride),
+                            blocks,
+                            counter.map_or(0, |base| base + done as u64),
+                            counter.is_some(),
+                            flags,
+                            first,
+                            last,
+                            out.add(done * CV),
+                        );
+                        done += 4 * $width;
+                    }
+                };
+            }
+            run!(4);
+            run!(2);
+            run!(1);
+        }
+        done
+    }
+
+    fn digest(level: &[u8], index: usize) -> Digest {
+        level[index * CV..(index + 1) * CV].try_into().unwrap()
+    }
+
+    /// BLAKE3 of `bytes` at byte offset `start` of its message: the root hash
+    /// with `root`, the subtree's chaining value without. `bytes` holds at
+    /// least two chunks.
+    pub(super) fn tree(bytes: &[u8], start: u64, root: bool) -> Digest {
+        debug_assert!(bytes.len() >= MIN_BYTES);
+        debug_assert!(start.is_multiple_of(CHUNK as u64));
+        let whole = bytes.len() / CHUNK;
+        let mut nodes = bytes.len().div_ceil(CHUNK);
+        let first_chunk = start / CHUNK as u64;
+        LEVEL.with_borrow_mut(|level| {
+            level.clear();
+            level.resize(nodes * CV, 0);
+            // SAFETY: `bytes` holds `whole` chunks and `level` a chaining
+            // value for each; chunk input and `level` do not overlap.
+            let hashed = unsafe {
+                batches(
+                    bytes.as_ptr(),
+                    CHUNK / 64,
+                    whole,
+                    Some(first_chunk),
+                    0,
+                    CHUNK_START,
+                    CHUNK_END,
+                    level.as_mut_ptr(),
+                )
+            };
+            for (index, chunk) in bytes.chunks(CHUNK).enumerate().skip(hashed) {
+                let mut hasher = blake3::Hasher::new();
+                hasher
+                    .set_input_offset(start + (index * CHUNK) as u64)
+                    .update(chunk);
+                level[index * CV..(index + 1) * CV].copy_from_slice(&hasher.finalize_non_root());
+            }
+            // Pair neighbours level by level; an odd node out moves up as it
+            // is. That is BLAKE3's left-full tree.
+            while nodes > 2 {
+                let pairs = nodes / 2;
+                // SAFETY: `level` holds `2 * pairs` chaining values, read as
+                // `pairs` 64-byte blocks, and the `pairs` results are written
+                // from its start. A batch writes behind what later batches
+                // read and reads all of its own input first.
+                let merged = unsafe {
+                    batches(
+                        level.as_ptr(),
+                        1,
+                        pairs,
+                        None,
+                        PARENT,
+                        0,
+                        0,
+                        level.as_mut_ptr(),
+                    )
+                };
+                for pair in merged..pairs {
+                    let parent = merge_subtrees_non_root(
+                        &digest(level, 2 * pair),
+                        &digest(level, 2 * pair + 1),
+                        Mode::Hash,
+                    );
+                    level[pair * CV..(pair + 1) * CV].copy_from_slice(&parent);
+                }
+                if nodes % 2 == 1 {
+                    level.copy_within((nodes - 1) * CV..nodes * CV, pairs * CV);
+                }
+                nodes = pairs + nodes % 2;
+            }
+            let (left, right) = (digest(level, 0), digest(level, 1));
+            if root {
+                *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
+            } else {
+                merge_subtrees_non_root(&left, &right, Mode::Hash)
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blake3::hazmat::HasherExt;
+
+    use super::*;
+
+    fn pattern(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hash_matches_blake3_at_every_tree_shape() {
+        let bytes = pattern(300 * 1024 + 7);
+        let mut lengths: Vec<usize> = (0..=70).map(|chunks| chunks * 1024).collect();
+        for chunks in [
+            15usize, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 300,
+        ] {
+            for delta in [-1isize, 0, 1, 63, 64, 65, 513] {
+                lengths.push((chunks * 1024).saturating_add_signed(delta));
+            }
+        }
+        lengths.extend([0, 1, 1023, 1025, 16383, 16385, 716_800 / 4, bytes.len()]);
+        for len in lengths {
+            let len = len.min(bytes.len());
+            assert_eq!(
+                hash(&bytes[..len]),
+                *blake3::hash(&bytes[..len]).as_bytes(),
+                "length {len}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_matches_blake3_at_the_headline_slice_size() {
+        let bytes = pattern(716_800);
+        assert_eq!(hash(&bytes), *blake3::hash(&bytes).as_bytes());
+    }
+
+    #[test]
+    fn subtree_matches_blake3_at_aligned_offsets() {
+        let bytes = pattern(1024 * 1024);
+        // A subtree of `len` bytes may start at any multiple of the power of
+        // two at or above `len`; a shorter one is the tree's right edge.
+        for (size, len) in [
+            (16 * 1024usize, 16 * 1024usize),
+            (32 * 1024, 32 * 1024),
+            (64 * 1024, 64 * 1024),
+            (64 * 1024, 40 * 1024 + 5),
+            (1024 * 1024, 1024 * 1024),
+            (1024 * 1024, 700 * 1024 + 1),
+            (1024 * 1024, 17 * 1024),
+        ] {
+            for position in [0u64, 1, 3, 1 << 20, (1 << 32) + 5] {
+                let start = position * size as u64;
+                let mut hasher = blake3::Hasher::new();
+                hasher.set_input_offset(start).update(&bytes[..len]);
+                assert_eq!(
+                    subtree(start, &bytes[..len]),
+                    hasher.finalize_non_root(),
+                    "size {size} length {len} at {start}"
+                );
+            }
+        }
+    }
+}

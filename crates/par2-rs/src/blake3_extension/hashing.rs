@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::sync::Mutex;
 
-use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
+use blake3::hazmat::{Mode, merge_subtrees_non_root, merge_subtrees_root};
 use rayon::prelude::*;
 
 use crate::repairer::read_exact_file_at;
@@ -25,11 +25,9 @@ pub(super) struct Source<'a> {
 /// One slice's digest at file offset `start` for `source`'s layout.
 fn slice_hash(source: &Source<'_>, start: u64, bytes: &[u8]) -> Digest {
     if source.tree_root == Some(false) {
-        let mut hasher = blake3::Hasher::new();
-        hasher.set_input_offset(start).update(bytes);
-        hasher.finalize_non_root()
+        super::wide::subtree(start, bytes)
     } else {
-        *blake3::hash(bytes).as_bytes()
+        super::wide::hash(bytes)
     }
 }
 
@@ -162,10 +160,7 @@ fn calculate_values(
             let data = &mut buf[..task.len];
             read_exact_file_at(inputs[task.input].file, data, task.offset)?;
             if let Some(offset) = task.subtree_offset {
-                target[0] = blake3::Hasher::new()
-                    .set_input_offset(offset)
-                    .update(data)
-                    .finalize_non_root();
+                target[0] = super::wide::subtree(offset, data);
             } else {
                 let source = &inputs[task.input];
                 for (index, (out, slice)) in
