@@ -25,7 +25,8 @@
 //! - PAR2 files: every `*.par2` in `<dir>` when none are given.
 //!
 //! The tool damages nothing itself. It prints what the repair needs, the
-//! recovery blocks held, the plan's shape, wall times, the outcome and the
+//! recovery blocks held, the plan's shape, its cost estimates for column and
+//! ordinary repair (`ColumnRepairPlan::cost_estimate`), wall times, the outcome and the
 //! file operations the repair made through its [`FileAccess`].
 //!
 //! It also prints the process's peak resident memory at each stage. With
@@ -410,6 +411,19 @@ fn run() -> Result<(), String> {
             plan.strategy(limit),
             if strategy.is_some() { " forced" } else { "" },
             regions.join("; ")
+        );
+        let estimate = plan.cost_estimate(limit);
+        println!(
+            "estimate: column {:?} folds ({:?} reads), ordinary {:?} folds ({:?} reads), {}",
+            estimate.column,
+            estimate.column_read_calls,
+            estimate.ordinary,
+            estimate.ordinary_read_calls,
+            if estimate.ordinary_cheaper {
+                "ordinary expected no dearer"
+            } else {
+                "column expected cheaper"
+            }
         );
         if dry_run {
             println!("dry run: nothing executed");

@@ -21,6 +21,9 @@
 //! 3. [`plan_column_repair`] chooses recovery blocks from those the set
 //!    holds, or fails with [`Par2Error::InsufficientRecoveryData`] naming how
 //!    many are needed and how many are held.
+//!    [`ColumnRepairPlan::cost_estimate`] then says whether ordinary repair of
+//!    the same damage is expected to cost no more under a memory limit, for the
+//!    caller to run instead.
 //! 4. [`execute_column_repair`] reads once, from every source slice, only
 //!    the columns the damaged columns depend on, rebuilds the damaged
 //!    columns, checks every rebuilt slice against the set's MD5 and CRC32,
@@ -261,10 +264,42 @@ pub enum ColumnRepairStrategy {
     /// reads; the rest are read after it, a band of every source at a time.
     SplitRows,
     /// Every row by the transform up to a column, and by per-row
-    /// accumulation after it: the first band of the transformed columns is
-    /// copied from the accumulation's reads, the others read after it, as
-    /// many as the read-call ceiling allows.
+    /// accumulation after it: the band of transformed columns nearest that
+    /// column is copied from the accumulation's reads, the others read after
+    /// it, as many as the read-call ceiling allows.
     SplitColumns,
+}
+
+/// Plan-time cost estimates of column repair and of ordinary repair of the
+/// same damage under one memory limit, from
+/// [`ColumnRepairPlan::cost_estimate`].
+///
+/// Costs are in accumulation folds: one byte passed through a multiply
+/// kernel for one input. A fold of the syndrome transform counts one and a
+/// half, and each source read call counts 65,536. They come from the plan's
+/// model, not from a measurement, and compare the two repairs' CPU work only:
+/// hashing, the check of rebuilt slices and recovery-block reads are left
+/// out of both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RepairCostEstimate {
+    /// Column repair under the strategy it would use, or `None` when it does
+    /// not fit the limit.
+    pub column: Option<u64>,
+    /// Source read calls column repair would make, when it fits.
+    pub column_read_calls: Option<u64>,
+    /// Ordinary repair rebuilding every damaged slice whole, or `None` when
+    /// the model has no estimate for it: when a GPU may take ordinary repair,
+    /// or when the set holds fewer recovery blocks than damaged slices.
+    pub ordinary: Option<u64>,
+    /// Source read calls ordinary repair would make, when estimated.
+    pub ordinary_read_calls: Option<u64>,
+    /// Ordinary repair is expected to cost no more: both are estimated and
+    /// ordinary's is not higher. The estimates tie when every damaged slice
+    /// is damaged whole and both repairs accumulate, and ordinary repair then
+    /// does the same work without holding the syndromes. Ordinary repair's
+    /// own memory needs are not modelled.
+    pub ordinary_cheaper: bool,
 }
 
 /// How a column repair computes its syndromes.
@@ -673,58 +708,94 @@ struct Split {
     narrow_transform_folds: u64,
 }
 
-/// What ordinary repair of the same damage does, for the read-call
-/// ceiling: every damaged slice rebuilt whole from the others.
+/// What ordinary repair of the same damage does, for the read-call ceiling
+/// and the cost estimate: every damaged slice rebuilt whole from the others.
 #[derive(Debug, Clone, Copy)]
 struct Ordinary {
     present: usize,
     rows: usize,
+    /// Folds per slice byte of its dense path: every output row from every
+    /// present slice and recovery block.
+    dense_per_byte: u64,
+    /// Its transform, when one could take the repair at some limit.
+    transform: Option<OrdinaryTransform>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrdinaryTransform {
     range: usize,
     plan_bytes: usize,
     /// Transform scratch per stripe byte.
     scratch: usize,
-    /// Whether its transform clears ordinary repair's fold margin.
+    /// Folds per slice byte: the transform's region folds plus the solve.
+    per_byte: u64,
+    /// Whether it clears ordinary repair's fold margin.
     margin: bool,
 }
 
 impl Ordinary {
-    /// The model for `damaged` of `layout`, when ordinary repair could take
-    /// its transform at some limit.
+    /// The model for `damaged` of `layout`, when the CPU takes ordinary
+    /// repair and the set holds a recovery block per damaged slice.
     fn build(set: &Par2FileSet, layout: &Layout, damaged: &[Damaged]) -> Option<Self> {
         let rows = damaged.len();
-        if crate::repair_transform::GPU_ARM_POSSIBLE
-            || rows < crate::repair_transform::MIN_MISSING_WITH_HEADROOM
-        {
+        if crate::repair_transform::GPU_ARM_POSSIBLE || rows == 0 {
             return None;
         }
         // Ordinary repair spends the lowest held exponents.
         let exponents: Vec<u32> = set.recovery_slices.keys().copied().take(rows).collect();
         let (&first, &last) = (exponents.first()?, exponents.last()?);
-        if exponents.len() < rows || last >= 65535 {
-            return None;
-        }
-        let range = (last - first) as usize + 1;
-        if range > rows * TRANSFORM_RANGE_MULTIPLE {
+        if exponents.len() < rows {
             return None;
         }
         let erased: BTreeSet<usize> = damaged.iter().map(|d| d.global).collect();
-        let constants = gf::input_slice_constants(layout.spans.len());
-        let slots: Vec<u16> = (0..layout.spans.len())
-            .filter(|g| !erased.contains(g))
-            .map(|g| gf::log(constants[g]))
-            .collect();
-        let present = slots.len();
-        let dft = DftPlan::build(&slots, first..last + 1).ok()?;
-        let transform = dft.region_folds() + (rows * rows) as u64;
-        let dense = (rows * (present + rows)) as u64;
+        let present = layout.spans.len() - erased.len();
+        let dense_per_byte = (rows * (present + rows)) as u64;
+        let range = (last - first) as usize + 1;
+        let transform = (rows >= crate::repair_transform::MIN_MISSING_WITH_HEADROOM
+            && last < 65535
+            && range <= rows * TRANSFORM_RANGE_MULTIPLE)
+            .then(|| {
+                let constants = gf::input_slice_constants(layout.spans.len());
+                let slots: Vec<u16> = (0..layout.spans.len())
+                    .filter(|g| !erased.contains(g))
+                    .map(|g| gf::log(constants[g]))
+                    .collect();
+                DftPlan::build(&slots, first..last + 1).ok()
+            })
+            .flatten()
+            .map(|dft| {
+                let per_byte = dft.region_folds() + (rows * rows) as u64;
+                OrdinaryTransform {
+                    range,
+                    plan_bytes: dft.plan_bytes(),
+                    scratch: dft.scratch_bytes(1),
+                    per_byte,
+                    margin: per_byte * crate::repair_transform::FOLD_MARGIN <= dense_per_byte,
+                }
+            });
         Some(Self {
             present,
             rows,
-            range,
-            plan_bytes: dft.plan_bytes(),
-            scratch: dft.scratch_bytes(1),
-            margin: transform * crate::repair_transform::FOLD_MARGIN <= dense,
+            dense_per_byte,
+            transform,
         })
+    }
+
+    /// Estimated cost of ordinary repair under `limit`, in the units of
+    /// [`RepairCostEstimate`], and its source read calls. Its transform when
+    /// that would take the repair, else its dense path, which reads every
+    /// present slice once.
+    fn cost(&self, slice: u64, limit: usize, threads: usize) -> (u64, u64) {
+        match (self.transform, self.reads(slice, limit, threads)) {
+            (Some(transform), Some(reads)) => (
+                transform.per_byte * slice * TRANSFORM_FOLD_HALVES / 2 + reads * READ_CALL_FOLDS,
+                reads,
+            ),
+            _ => {
+                let reads = self.present as u64;
+                (self.dense_per_byte * slice + reads * READ_CALL_FOLDS, reads)
+            }
+        }
     }
 
     /// Source read calls ordinary repair makes under `limit` when its
@@ -732,7 +803,8 @@ impl Ordinary {
     /// out the solver's scratch, so it never counts more calls than ordinary
     /// repair makes.
     fn reads(&self, slice: u64, limit: usize, threads: usize) -> Option<u64> {
-        if !self.margin || self.rows < crate::repair_transform::min_missing(limit) {
+        let transform = self.transform?;
+        if !transform.margin || self.rows < crate::repair_transform::min_missing(limit) {
             return None;
         }
         let descriptors = (self.present + self.rows) * std::mem::size_of::<&[u8]>();
@@ -740,10 +812,10 @@ impl Ordinary {
             slice as usize,
             self.present,
             self.rows,
-            self.range,
+            transform.range,
             threads,
-            self.plan_bytes,
-            &|stripe| self.scratch * stripe + descriptors,
+            transform.plan_bytes,
+            &|stripe| transform.scratch * stripe + descriptors,
             limit,
         )?;
         Some((geometry.passes * self.present) as u64)
@@ -1153,6 +1225,50 @@ impl ColumnRepairPlan {
         self.forced = strategy;
     }
 
+    /// Plan-time estimates of what this repair and ordinary repair of the
+    /// same damage cost under `memory_limit` (the crate default when `None`)
+    /// on the current rayon pool.
+    ///
+    /// Column repair is priced under the strategy
+    /// [`ColumnRepairPlan::strategy`] chooses, by the same rule, plus the
+    /// solve of every rebuilt column. Ordinary repair is priced rebuilding
+    /// every damaged slice whole: by its transform, over the bands its own
+    /// band plan gives under the same limit, when that transform would take
+    /// the repair, and otherwise by its dense path reading each present slice
+    /// once. Read calls are priced whole on both sides.
+    ///
+    /// This is an estimate from the plan's model, decided at plan time and
+    /// never measured. Column repair never runs ordinary repair: when
+    /// [`RepairCostEstimate::ordinary_cheaper`] is set, the caller chooses
+    /// whether to run ordinary repair instead. Under tight limits with many
+    /// damaged slices, ordinary repair can cost less CPU, because column
+    /// repair holds every rebuilt byte and its syndromes until the check
+    /// passes and so has less memory left for the transform's bands.
+    pub fn cost_estimate(&self, memory_limit: Option<usize>) -> RepairCostEstimate {
+        let limit = memory_limit.unwrap_or_else(default_repair_memory_limit);
+        let threads = rayon::current_num_threads().max(1);
+        let base = self.inputs.len() as u64 * self.reads.len() as u64;
+        let column = self.priced_arm(limit, threads).map(|(price, reads, _)| {
+            // The arm's price counts read calls beyond the accumulation's;
+            // here every call counts.
+            let calls = (reads - reads.saturating_sub(base)) * READ_CALL_FOLDS;
+            (price + calls + self.solve_folds(), reads)
+        });
+        let ordinary = self
+            .ordinary
+            .map(|ordinary| ordinary.cost(self.layout.slice, limit, threads));
+        RepairCostEstimate {
+            column: column.map(|(cost, _)| cost),
+            column_read_calls: column.map(|(_, reads)| reads),
+            ordinary: ordinary.map(|(cost, _)| cost),
+            ordinary_read_calls: ordinary.map(|(_, reads)| reads),
+            ordinary_cheaper: matches!(
+                (column, ordinary),
+                (Some((column, _)), Some((ordinary, _))) if ordinary <= column
+            ),
+        }
+    }
+
     /// Bytes of working memory a repair of this plan uses under
     /// `memory_limit` (the crate default when `None`) on the current rayon
     /// pool, or `None` when it does not fit.
@@ -1183,6 +1299,11 @@ impl ColumnRepairPlan {
     /// How the syndromes are computed under `limit`; see
     /// [`ColumnRepairPlan::strategy`] for the rule.
     fn arm(&self, limit: usize, threads: usize) -> Option<Arm> {
+        self.priced_arm(limit, threads).map(|(_, _, arm)| arm)
+    }
+
+    /// [`ColumnRepairPlan::arm`] with its price and source read calls.
+    fn priced_arm(&self, limit: usize, threads: usize) -> Option<(u64, u64, Arm)> {
         let sources = self.inputs.len() as u64;
         // The accumulation reads each source once per read window.
         let base = sources * self.reads.len() as u64;
@@ -1221,63 +1342,74 @@ impl ColumnRepairPlan {
                 .map(|(shape, split)| Arm::SplitColumns(shape, split))
             })
         };
-        match self.forced {
-            Some(ColumnRepairStrategy::Accumulate) => return dense(),
-            Some(ColumnRepairStrategy::Transform) => return transform(TRANSFORM_MAX_PASSES),
-            Some(ColumnRepairStrategy::SplitRows) => return rows(TRANSFORM_MAX_PASSES),
-            Some(ColumnRepairStrategy::SplitColumns) => return columns(TRANSFORM_MAX_PASSES),
-            None => {}
+        let price = |dense: u64, transform: u64, reads: u64| {
+            dense
+                + transform * TRANSFORM_FOLD_HALVES / 2
+                + reads.saturating_sub(base) * READ_CALL_FOLDS
+        };
+        // An arm's price and source read calls.
+        let priced = |arm: Arm| -> (u64, u64, Arm) {
+            let (dense, transform, reads) = match arm {
+                Arm::Dense(_) => (self.dense_folds, 0, base),
+                Arm::Transform(shape) => (0, self.transform_folds, sources * shape.passes),
+                Arm::SplitRows(_, shape) => {
+                    let split = self.split.as_ref().expect("a split arm has a split");
+                    (
+                        split.wide_folds,
+                        split.narrow_transform_folds,
+                        base + sources * shape.passes,
+                    )
+                }
+                Arm::SplitColumns(_, shape) => (
+                    self.syndrome_bytes_from(shape.cut) * sources,
+                    self.transform_folds_before(shape.cut),
+                    base + sources * shape.passes,
+                ),
+            };
+            (price(dense, transform, reads), reads, arm)
+        };
+        let forced = match self.forced {
+            Some(ColumnRepairStrategy::Accumulate) => Some(dense()),
+            Some(ColumnRepairStrategy::Transform) => Some(transform(TRANSFORM_MAX_PASSES)),
+            Some(ColumnRepairStrategy::SplitRows) => Some(rows(TRANSFORM_MAX_PASSES)),
+            Some(ColumnRepairStrategy::SplitColumns) => Some(columns(TRANSFORM_MAX_PASSES)),
+            None => None,
+        };
+        if let Some(arm) = forced {
+            return arm.map(priced);
         }
         let ceiling = self
             .ordinary
             .and_then(|ordinary| ordinary.reads(self.layout.slice, limit, threads))
             .unwrap_or(0)
             .max(base);
-        let price = |dense: u64, transform: u64, reads: u64| {
-            dense
-                + transform * TRANSFORM_FOLD_HALVES / 2
-                + reads.saturating_sub(base) * READ_CALL_FOLDS
-        };
-        let mut best: Option<(u64, Arm)> =
-            dense().map(|arm| (price(self.dense_folds, 0, base), arm));
-        let mut offer = |cost: u64, arm: Option<Arm>| {
-            if let Some(arm) = arm
-                && best.as_ref().is_none_or(|(b, _)| cost < *b)
+        let mut best: Option<(u64, u64, Arm)> = dense().map(priced);
+        let mut offer = |arm: Option<Arm>| {
+            if let Some(candidate) = arm.map(priced)
+                && best.as_ref().is_none_or(|(b, _, _)| candidate.0 < *b)
             {
-                best = Some((cost, arm));
+                best = Some(candidate);
             }
         };
         if let Some(per_source) = ceiling.checked_div(sources) {
-            if let Some(Arm::Transform(shape)) = transform(per_source) {
-                let reads = sources * shape.passes;
-                offer(
-                    price(0, self.transform_folds, reads),
-                    Some(Arm::Transform(shape)),
-                );
-            }
+            offer(transform(per_source));
             let after = ceiling.saturating_sub(base) / sources;
-            if let Some(split) = &self.split
-                && let Some(arm @ Arm::SplitRows(_, shape)) = rows(after)
-            {
-                let reads = base + sources * shape.passes;
-                offer(
-                    price(split.wide_folds, split.narrow_transform_folds, reads),
-                    Some(arm),
-                );
-            }
-            if let Some(arm @ Arm::SplitColumns(_, shape)) = columns(after) {
-                let reads = base + sources * shape.passes;
-                offer(
-                    price(
-                        self.syndrome_bytes_from(shape.cut) * sources,
-                        self.transform_folds_before(shape.cut),
-                        reads,
-                    ),
-                    Some(arm),
-                );
-            }
+            offer(rows(after));
+            offer(columns(after));
         }
-        best.map(|(_, arm)| arm)
+        best
+    }
+
+    /// Folds of solving every rebuilt column from its syndromes: per column,
+    /// the square of the slices damaged there.
+    fn solve_folds(&self) -> u64 {
+        self.units
+            .iter()
+            .map(|unit| {
+                let rows = self.classes[unit.class].rows.len() as u64;
+                rows * rows * (unit.to - unit.from)
+            })
+            .sum()
     }
 
     /// A split's batches, band and transform stripe under `limit`. The
@@ -3314,10 +3446,15 @@ mod tests {
     /// A set over one file of 40 slices of `slice` bytes and a short tail,
     /// with `recovery` recovery blocks.
     fn fixture(slice: u64, recovery: u32) -> (Par2FileSet, FileId, Vec<u8>) {
+        fixture_of(40, slice, recovery)
+    }
+
+    /// [`fixture`] with `slices` slices.
+    fn fixture_of(slices: u64, slice: u64, recovery: u32) -> (Par2FileSet, FileId, Vec<u8>) {
         use crate::create::{Par2StreamCreator, StreamCreatorOptions};
 
         let mut state = 0x1234_5678u32;
-        let data: Vec<u8> = (0..40 * slice + 1234)
+        let data: Vec<u8> = (0..slices * slice + 1234)
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 (state >> 24) as u8
@@ -3532,9 +3669,8 @@ mod tests {
         }
     }
 
-    /// A transform that would read more than twice as often as accumulation
-    /// is not chosen, and a forced strategy that does not fit fails without
-    /// writing.
+    /// A transform that would make more read calls than the ceiling is not
+    /// chosen, and a forced strategy that does not fit fails without writing.
     #[test]
     fn transform_stays_within_the_read_ceiling_unless_forced() {
         use crate::verify::MemoryFileAccess;
@@ -3550,7 +3686,7 @@ mod tests {
         // Too few slices for ordinary repair's transform: the ceiling is the
         // accumulation's one read per source. A limit whose transform bands
         // need more than one pass.
-        assert!(plan.ordinary.is_none());
+        assert!(plan.ordinary.is_none_or(|o| o.transform.is_none()));
         assert_eq!(plan.reads.len(), 1);
         let tight = (1..4096)
             .map(|k| k * 4096)
@@ -3577,6 +3713,73 @@ mod tests {
             .expect_err("no split for whole slices only");
         assert!(matches!(error, Par2Error::ResourceLimitExceeded { .. }));
         assert!(access.read_file(&id).unwrap() == data);
+    }
+
+    /// A few narrow ranges: column repair is estimated cheaper than rebuilding
+    /// their slices whole, at any limit it fits.
+    #[test]
+    fn estimate_prefers_column_repair_for_narrow_ranges() {
+        let slice = 65536u64;
+        let (set, id, _) = fixture(slice, 4);
+        let mut damage = DamageMap::new();
+        for k in [3u64, 11, 29] {
+            let at = k * slice + k * 512;
+            damage.add_range(id, at..at + 200);
+        }
+        let plan = plan_with_kernel(&set, &damage, None, Kernel::Prepared).unwrap();
+        for limit in [None, Some(64 << 20)] {
+            let estimate = plan.cost_estimate(limit);
+            let (column, ordinary) = (estimate.column.unwrap(), estimate.ordinary.unwrap());
+            assert!(column < ordinary, "{estimate:?}");
+            assert!(!estimate.ordinary_cheaper);
+            assert_eq!(estimate.column_read_calls, Some(plan.inputs.len() as u64));
+            assert_eq!(
+                estimate.ordinary_read_calls,
+                Some(plan.layout.spans.len() as u64 - 3)
+            );
+        }
+        // Below what column repair needs, it has no estimate and ordinary
+        // repair is not called cheaper.
+        let estimate = plan.cost_estimate(Some(4096));
+        assert_eq!(estimate.column, None);
+        assert!(!estimate.ordinary_cheaper);
+    }
+
+    /// Many whole slices: with room, column repair's transform is estimated
+    /// cheaper; at a limit where the rebuilt bytes and syndromes it holds
+    /// leave its transform too few columns per pass to stay within ordinary
+    /// repair's read calls, ordinary repair's transform is.
+    #[test]
+    fn estimate_prefers_ordinary_repair_when_column_repair_lacks_band_memory() {
+        if crate::repair_transform::GPU_ARM_POSSIBLE {
+            return;
+        }
+        let slice = 1024u64;
+        let rows = 256u32;
+        // Enough sources for ordinary repair's transform to clear its fold
+        // margin.
+        let (set, id, _) = fixture_of(15_000, slice, rows);
+        let mut damage = DamageMap::new();
+        for k in 0..rows {
+            damage.add_slice(id, k * 50);
+        }
+        let plan = plan_with_kernel(&set, &damage, None, Kernel::Prepared).unwrap();
+        let roomy = plan.cost_estimate(Some(256 << 20));
+        assert!(!roomy.ordinary_cheaper, "{roomy:?}");
+        assert_eq!(
+            plan.strategy(Some(256 << 20)),
+            Some(ColumnRepairStrategy::Transform)
+        );
+        let tight = (0..400)
+            .map(|k| (8usize << 20) + k * (64 << 10))
+            .map(|limit| (limit, plan.cost_estimate(Some(limit))))
+            .find(|(_, estimate)| estimate.ordinary_cheaper && estimate.column.is_some());
+        let (limit, estimate) = tight.expect("a limit where ordinary repair is cheaper");
+        assert_ne!(
+            plan.strategy(Some(limit)),
+            Some(ColumnRepairStrategy::Transform),
+            "{estimate:?}"
+        );
     }
 
     #[test]

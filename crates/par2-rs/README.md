@@ -307,6 +307,17 @@ fn repair_known_damage(set: &Par2FileSet, file: FileId) -> Result<(), Box<dyn st
   thread stacks, the loaded set) or the allocator's overhead: on Apple M5
   Max with 18 threads, peak resident memory was 26 to 47 MiB above the
   planned bytes, 26 MiB of it held before planning.
+- Column repair is not always the cheaper repair. Nothing is written
+  before every rebuilt slice passes its check, so the rebuilt bytes and
+  their syndromes stay in memory throughout. Under a tight limit with many
+  damaged slices, that leaves the transform less room for its bands than
+  ordinary repair has, and ordinary repair of the same damage can cost less
+  CPU. `ColumnRepairPlan::cost_estimate` gives both estimates under a
+  memory limit, priced by the same rule as the strategies, with ordinary
+  repair priced from its own band plan, and says whether ordinary repair is
+  expected to cost no more; ties go to ordinary repair. It is a plan-time
+  estimate, not a measurement.
+  Column repair never runs ordinary repair itself; the caller chooses.
 
 Column repair does not lift PAR2's limit of 32,768 source slices, and it
 helps only when the damage locations are known: a slice with unlocated
