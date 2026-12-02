@@ -15,6 +15,8 @@
 //!   of 1024), or `none` for the crate default.
 //! - `<threads>`: rayon threads for planning and repair; 0 for rayon's default.
 //! - `--dry-run`: stop after planning.
+//! - `--batch-sources <n>`: cap the sources a read batch of the per-row
+//!   accumulation holds (`ColumnRepairPlan::limit_batch_sources`).
 //! - `--ordinary`: run ordinary repair instead, through the same counting
 //!   file access, treating every slice with any reported damage as missing
 //!   and checking each rebuilt slice as it is written.
@@ -238,9 +240,14 @@ fn run() -> Result<(), String> {
     let threads: usize = args[3].parse().map_err(|_| "bad thread count")?;
     let mut dry_run = false;
     let mut ordinary = false;
+    let mut batch_sources: Option<usize> = None;
     let mut par2_files: Vec<PathBuf> = Vec::new();
-    for a in &args[4..] {
-        if a == "--dry-run" {
+    let mut rest = args[4..].iter();
+    while let Some(a) = rest.next() {
+        if a == "--batch-sources" {
+            let n = rest.next().ok_or("--batch-sources needs a count")?;
+            batch_sources = Some(n.parse().map_err(|_| "bad --batch-sources")?);
+        } else if a == "--dry-run" {
             dry_run = true;
         } else if a == "--ordinary" {
             ordinary = true;
@@ -354,7 +361,11 @@ fn run() -> Result<(), String> {
 
         let t = Instant::now();
         let (before_plan, _) = heap_mark();
-        let plan = plan_column_repair(&set, &damage, limit).map_err(|e| format!("plan: {e}"))?;
+        let mut plan =
+            plan_column_repair(&set, &damage, limit).map_err(|e| format!("plan: {e}"))?;
+        if let Some(n) = batch_sources {
+            plan.limit_batch_sources(n);
+        }
         let (after_plan, plan_peak) = heap_mark();
         println!("  heap: {before_plan} MiB before planning, {after_plan} MiB after (peak {plan_peak} MiB)");
         println!(

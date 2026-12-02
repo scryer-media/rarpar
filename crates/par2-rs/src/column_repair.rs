@@ -520,9 +520,9 @@ impl Kernel {
     }
 
     /// Bytes each batched source costs: two batch sets (one computing, one
-    /// being read).
-    fn per_source(self, slice_alloc: u64) -> u64 {
-        2 * slice_alloc
+    /// being read) and its factor table for each of `rows`.
+    fn per_source(self, slice_alloc: u64, rows: usize) -> u64 {
+        2 * slice_alloc + (rows * self.table_bytes()) as u64
     }
 }
 
@@ -576,6 +576,8 @@ struct Sizes {
     check: u64,
     /// The plan's own heap.
     plan: u64,
+    /// Most sources one read batch may hold.
+    max_batch: usize,
 }
 
 impl Sizes {
@@ -585,38 +587,38 @@ impl Sizes {
         let solve =
             (threads * self.max_rows * std::mem::size_of::<gf_simd::PreparedInputFactor>()) as u64;
         // The plan, the rebuilt columns, the syndromes they are solved from,
-        // the check buffer, the solve's factors, one read buffer and the
-        // factor tables of the largest batch.
+        // the check buffer, the solve's factors and one read buffer.
         let base = self.plan
             + self.rebuilt_alloc
             + self.syndrome_alloc
             + self.check
             + solve
-            + self.slice_alloc
-            + (self.rows_used * self.kernel.batch() * self.kernel.table_bytes()) as u64;
-        let per = self.kernel.per_source(self.slice_alloc);
-        let target = self.kernel.batch() as u64;
-        if base + self.retained + per * target <= limit {
-            return Some(Shape {
-                batch: target as usize,
-                retain: true,
-                bytes: base + self.retained + per * target,
-            });
-        }
-        let fit = limit.checked_sub(base)? / per;
+            + self.slice_alloc;
+        let per = self.kernel.per_source(self.slice_alloc, self.rows_used);
+        let unit = self.kernel.batch();
+        let widest = self.max_batch.max(1) as u64;
+        // Damaged slices are kept from their first read whenever that fits
+        // beside one kernel batch: reading them again costs read calls, which
+        // count before the CPU a wider batch saves. What memory is left widens
+        // the batch, in whole kernel batches.
+        let retain = base + self.retained + per * (unit as u64).min(widest) <= limit;
+        let kept = if retain { self.retained } else { 0 };
+        let fit = (limit.checked_sub(base + kept)? / per).min(widest) as usize;
         if fit == 0 {
             return None;
         }
-        let mut batch = fit.min(target) as usize;
-        if let Kernel::Folded { .. } = self.kernel
+        let mut batch = fit;
+        if batch > unit {
+            batch -= batch % unit;
+        } else if let Kernel::Folded { .. } = self.kernel
             && batch >= gf_simd::FOLDED_GROUP
         {
             batch -= batch % gf_simd::FOLDED_GROUP;
         }
         Some(Shape {
             batch,
-            retain: false,
-            bytes: base + per * batch as u64,
+            retain,
+            bytes: base + kept + per * batch as u64,
         })
     }
 }
@@ -747,6 +749,8 @@ pub struct ColumnRepairPlan {
     rebuilt_alloc: u64,
     syndrome_alloc: u64,
     max_rows: usize,
+    /// Most sources a read batch of the per-row accumulation holds.
+    max_batch: usize,
 }
 
 impl ColumnRepairPlan {
@@ -790,6 +794,18 @@ impl ColumnRepairPlan {
     /// recovery blocks.
     pub fn singular_retries(&self) -> u32 {
         self.singular_retries
+    }
+
+    /// Most source slices the per-row accumulation reads and multiplies as
+    /// one batch. A batch is as wide as the memory limit allows up to this
+    /// cap, which by default is the kernel's own batch. A wider cap reads
+    /// several kernel batches at once and multiplies them one kernel batch at
+    /// a time per window and row, so each row's syndromes are swept from
+    /// memory fewer times; a value below the kernel's batch narrows the
+    /// kernel calls too. Reads are the same either way. For measurement: the
+    /// default is the planned choice.
+    pub fn limit_batch_sources(&mut self, sources: usize) {
+        self.max_batch = sources.max(1);
     }
 
     /// Bytes of working memory a repair of this plan uses under
@@ -911,6 +927,12 @@ impl ColumnRepairPlan {
             check: (self.damaged.len().clamp(1, VERIFY_BATCH) as u64 * slice_alloc)
                 .max(WRITE_PIECE.min(self.damaged.len() as u64 * slice_alloc)),
             plan: self.heap_bytes(),
+            max_batch: self.max_batch.min(
+                self.inputs
+                    .len()
+                    .next_multiple_of(self.kernel.batch())
+                    .max(1),
+            ),
         }
     }
 
@@ -1285,6 +1307,7 @@ fn plan_with_kernel(
         rebuilt_alloc,
         syndrome_alloc,
         max_rows,
+        max_batch: kernel.batch(),
     };
     let limit = memory_limit.unwrap_or_else(default_repair_memory_limit);
     if plan.memory_bytes(Some(limit)).is_none() {
@@ -1547,6 +1570,13 @@ fn accumulate(
     let slots = plan.rows_used.len();
     let group = gf_simd::FOLDED_GROUP;
     let groups = sources.div_ceil(group);
+    // Each kernel call takes one kernel batch (in groups of lanes on the
+    // folded kernels), however wide the read batch.
+    let call = match plan.kernel {
+        Kernel::Folded { .. } => plan.kernel.batch().min(width).div_ceil(group),
+        Kernel::Prepared => plan.kernel.batch().min(width),
+    }
+    .max(1);
     let mut tasks = window_tasks(plan, syndromes);
     match plan.kernel {
         Kernel::Folded { gfni: true } => {
@@ -1581,7 +1611,9 @@ fn accumulate(
                             })
                         })
                         .collect();
-                    gf_simd::mul_acc_folded_batch(dst, &stagings, &sets);
+                    for (stagings, sets) in stagings.chunks(call).zip(sets.chunks(call)) {
+                        gf_simd::mul_acc_folded_batch(dst, stagings, sets);
+                    }
                 });
         }
         Kernel::Folded { gfni: false } => {
@@ -1616,7 +1648,9 @@ fn accumulate(
                             })
                         })
                         .collect();
-                    gf_simd::mul_acc_shuffle2x_batch(dst, &stagings, &sets);
+                    for (stagings, sets) in stagings.chunks(call).zip(sets.chunks(call)) {
+                        gf_simd::mul_acc_shuffle2x_batch(dst, stagings, sets);
+                    }
                 });
         }
         Kernel::Prepared => {
@@ -1635,7 +1669,9 @@ fn accumulate(
                             src: &batch.raw[b][lo..hi],
                         })
                         .collect();
-                    gf_simd::mul_acc_input_batch_prepared(dst, &srcs);
+                    for srcs in srcs.chunks(call) {
+                        gf_simd::mul_acc_input_batch_prepared(dst, srcs);
+                    }
                 });
         }
     }
@@ -2466,13 +2502,21 @@ mod tests {
             }
         }
         for kernel in kernels {
-            let plan = plan_with_kernel(&set, &damage, None, kernel).unwrap();
-            assert_eq!(plan.need().recovery_blocks, 4);
-            let mut access = MemoryFileAccess::new();
-            access.add_file(id, damaged_bytes.clone());
-            execute_column_repair(&plan, &set, &mut access, &RepairOptions::default())
-                .unwrap_or_else(|error| panic!("{kernel:?}: {error}"));
-            assert!(access.read_file(&id).unwrap() == data, "{kernel:?}");
+            // One source per batch, one kernel batch, a read batch of several
+            // kernel batches and one holding every source.
+            for sources in [1, 5, kernel.batch(), 3 * kernel.batch(), usize::MAX] {
+                let mut plan = plan_with_kernel(&set, &damage, None, kernel).unwrap();
+                assert_eq!(plan.need().recovery_blocks, 4);
+                plan.limit_batch_sources(sources);
+                let mut access = MemoryFileAccess::new();
+                access.add_file(id, damaged_bytes.clone());
+                execute_column_repair(&plan, &set, &mut access, &RepairOptions::default())
+                    .unwrap_or_else(|error| panic!("{kernel:?} at {sources}: {error}"));
+                assert!(
+                    access.read_file(&id).unwrap() == data,
+                    "{kernel:?} at {sources}"
+                );
+            }
         }
 
         // The syndrome transform rebuilds the same bytes, in one band and in
@@ -2559,6 +2603,7 @@ mod tests {
             retained: 1 << 20,
             check: 1024,
             plan: 1024,
+            max_batch: PREPARED_BATCH,
         };
         let roomy = sizes.shape(64 << 20, 1).unwrap();
         assert!(roomy.retain);
