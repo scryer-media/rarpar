@@ -20,12 +20,17 @@
 //! The tool damages nothing itself. It prints what the repair needs, the
 //! recovery blocks held, the plan's shape, wall times, the outcome and the
 //! file operations the repair made through its [`FileAccess`].
+//!
+//! It also prints the process's peak resident memory at each stage. With
+//! `COLUMN_REPAIR_DRIVE_HEAP` set it counts heap bytes live and their peak
+//! as well, which slows allocation-heavy runs; with
+//! `COLUMN_REPAIR_DRIVE_TRACE` set it prints every progress report.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Instant;
 
 use par2_rs::verify::FileRangeReader;
@@ -33,6 +38,80 @@ use par2_rs::{
     DamageMap, DiskFileAccess, FileAccess, FileId, Par2FileSet, RepairOptions, column_repair_need,
     execute_column_repair, plan_column_repair,
 };
+
+/// The system allocator, counting the bytes live on the heap and their peak
+/// while [`COUNTING`] is set. Counting adds shared atomic updates to every
+/// allocation, so it is off unless `COLUMN_REPAIR_DRIVE_HEAP` is set.
+struct CountingAlloc;
+
+static COUNTING: AtomicBool = AtomicBool::new(false);
+static HEAP_LIVE: AtomicI64 = AtomicI64::new(0);
+static HEAP_PEAK: AtomicI64 = AtomicI64::new(0);
+
+fn count(grow: i64) {
+    if COUNTING.load(Ordering::Relaxed) {
+        let live = HEAP_LIVE.fetch_add(grow, Ordering::Relaxed) + grow;
+        HEAP_PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+}
+
+// SAFETY: every call is forwarded to the system allocator unchanged.
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let ptr = unsafe { std::alloc::System.alloc(layout) };
+        if !ptr.is_null() {
+            count(layout.size() as i64);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let ptr = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            count(layout.size() as i64);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, layout) };
+        count(-(layout.size() as i64));
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        let out = unsafe { std::alloc::System.realloc(ptr, layout, new) };
+        if !out.is_null() {
+            count(new as i64 - layout.size() as i64);
+        }
+        out
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// Heap bytes live now and the peak since the last call, in MiB; resets the
+/// peak to what is live. Bytes allocated before counting started and freed
+/// after it count negative, so both are floored at zero.
+fn heap_mark() -> (u64, u64) {
+    let live = HEAP_LIVE.load(Ordering::Relaxed);
+    let peak = HEAP_PEAK.swap(live, Ordering::Relaxed);
+    (live.max(0) as u64 >> 20, peak.max(live).max(0) as u64 >> 20)
+}
+
+/// The process's peak resident set so far, in MiB.
+fn max_rss() -> u64 {
+    // SAFETY: getrusage fills the zeroed struct it is given.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let raw = usage.ru_maxrss as u64;
+    // Bytes on macOS, KiB elsewhere.
+    if cfg!(target_os = "macos") {
+        raw >> 20
+    } else {
+        raw >> 10
+    }
+}
 
 /// File operations made through the access: opens, read calls and bytes,
 /// seeks, write calls and bytes.
@@ -184,8 +263,14 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     pool.install(|| -> Result<(), String> {
+        println!("  max rss before loading the set: {} MiB", max_rss());
         let t = Instant::now();
         let set = Par2FileSet::from_paths(&par2_files).map_err(|e| e.to_string())?;
+        let (live, peak) = heap_mark();
+        println!(
+            "  heap after loading the set: live {live} MiB, peak {peak} MiB, max rss {} MiB",
+            max_rss()
+        );
         println!(
             "set: {} PAR2 files, slice {} bytes, {} recovery files, {} recovery blocks held, loaded in {:.3}s",
             par2_files.len(),
@@ -245,7 +330,10 @@ fn run() -> Result<(), String> {
         );
 
         let t = Instant::now();
+        let (before_plan, _) = heap_mark();
         let plan = plan_column_repair(&set, &damage, limit).map_err(|e| format!("plan: {e}"))?;
+        let (after_plan, plan_peak) = heap_mark();
+        println!("  heap: {before_plan} MiB before planning, {after_plan} MiB after (peak {plan_peak} MiB)");
         println!(
             "plan: {} recovery blocks chosen, {} column groups, {} singular retries, memory {:?} bytes ({:.3}s)",
             plan.recovery_exponents().len(),
@@ -267,10 +355,29 @@ fn run() -> Result<(), String> {
         // Print when each stage first reports, from the start of execution.
         let t = Instant::now();
         let last_stage = std::sync::Mutex::new(None);
+        // Every progress report, with heap and peak resident memory.
+        let trace = std::env::var_os("COLUMN_REPAIR_DRIVE_TRACE").is_some();
         let progress: par2_rs::ProgressCallback = Arc::new(move |update: par2_rs::ProgressUpdate| {
             let mut last = last_stage.lock().unwrap();
+            if trace {
+                println!(
+                    "    {:?} {}/{} at {:.3}s heap live {} MiB max rss {} MiB",
+                    update.stage,
+                    update.current,
+                    update.total,
+                    t.elapsed().as_secs_f64(),
+                    HEAP_LIVE.load(Ordering::Relaxed).max(0) >> 20,
+                    max_rss()
+                );
+            }
             if *last != Some(update.stage) {
-                println!("  stage {:?} at {:.3}s", update.stage, t.elapsed().as_secs_f64());
+                let (live, peak) = heap_mark();
+                println!(
+                    "  stage {:?} at {:.3}s (heap live {live} MiB, peak before {peak} MiB, max rss {} MiB)",
+                    update.stage,
+                    t.elapsed().as_secs_f64(),
+                    max_rss()
+                );
                 *last = Some(update.stage);
             }
         });
@@ -279,8 +386,12 @@ fn run() -> Result<(), String> {
             progress: Some(progress),
             ..Default::default()
         };
+        let (live, peak) = heap_mark();
+        println!("  heap before execute: live {live} MiB, peak so far {peak} MiB, max rss {} MiB", max_rss());
         let result = execute_column_repair(&plan, &set, &mut access, &options);
         let wall = t.elapsed().as_secs_f64();
+        let (live, peak) = heap_mark();
+        println!("  heap after execute: live {live} MiB, peak in last stage {peak} MiB, max rss {} MiB", max_rss());
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         println!(
             "io: opens {} reads {} read_bytes {} seeks {} writes {} write_bytes {}",
@@ -310,6 +421,9 @@ fn run() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::var_os("COLUMN_REPAIR_DRIVE_HEAP").is_some() {
+        COUNTING.store(true, Ordering::Relaxed);
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
