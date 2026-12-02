@@ -279,6 +279,11 @@ fn repair_known_damage(set: &Par2FileSet, file: FileId) -> Result<(), Box<dyn st
   damaged columns depend on; gaps shorter than 64 KiB are read through.
   The damaged ranges are written once each, in pieces of at most 16 MiB.
   The work runs on the current rayon pool.
+- When many recovery blocks serve the same columns and the multiplicative
+  transform of ordinary repair needs at least four times fewer
+  multiplications, those columns are read from every source at once, in
+  bands that fit the memory limit, and transformed. Damaged slices are then
+  read a second time to be checked.
 - Every rebuilt byte is held until it is checked, and the syndromes it is
   solved from until the solve, so the memory limit must cover about twice
   `ColumnRepairNeed::rebuilt_bytes` plus a working area of a few slices; a

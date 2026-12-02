@@ -129,6 +129,31 @@ The transform arm of PAR2 repair treats a syndrome row as one output of a 65,535
 - **What the measurement showed instead:** repair wall time at these sizes is dominated by writing the repaired file, not by the field arithmetic.
 - **Try again if:** sources arrive already in the tower basis, so the conversion is not paid per band.
 
+## PAR2 column repair
+
+Measured on Apple M5 Max (prepared kernels) with page-cached sets at 716,800-byte slices and 10% recovery: one 16 GiB file (23,968 slices) and ten 1 GiB files plus one of 64 MiB (15,074 slices), each repaired three times and checked byte for byte.
+
+### Column-major order for the batched accumulation
+
+- **Tried:** sorting the accumulation's work items by column, then row, so neighbouring items on a worker reuse the same window of the batch's sources across rows, in place of row order.
+- **Measured:** process CPU seconds, interleaved runs: 61.2 and 62.9 against 61.1 and 65.3 with 133 rows over full slices; 16.2 against 17.1 with 20 slices damaged across all 700 KiB; 32.0 to 32.6 against 32.1 to 32.3 with 1,297 rows over 32 KiB. Wall time within noise either way.
+- **Why it lost:** a work item is one row's window of up to 32 KiB against twelve sources, and the kernel is compute-bound on it; the source window is already in the core's cache whichever row comes next.
+- **Try again if:** the batch widens enough that the sources of one item no longer fit the core's cache.
+
+### Reading through slice edges
+
+- **Tried:** extending the first and last column window read from each source slice to the slice's start and end when the gap is under 64 KiB, so consecutive slices read without a seek.
+- **Measured:** 64 ranges of 4 KiB in a 16 GiB file: 23,968 seeks became 1 and the read count was unchanged, 2.6% more bytes were read, and wall and CPU time were identical (1.65 to 1.69 s, 2.1 to 2.2 s CPU, both builds).
+- **Why it lost:** the reads are positioned; a seek costs nothing on a local file, and the change only adds bytes.
+- **Try again if:** a file access shows a measurable cost per seek, or a remote file system reads ahead only on strictly sequential access.
+
+### Syndrome transform below a fourfold fold advantage
+
+- **Tried:** using the syndrome transform whenever it needs fewer folds than per-row accumulation, in place of requiring four times fewer.
+- **Measured:** 133 rows over full slices of 15,074 sources (3.6 times fewer folds): 3.5 s and 19.5 s of CPU against 4.6 s and 61 s, but 523,232 reads against 14,947, because a band of every source must be resident and the default memory limit holds 20 KiB of each. With 20 slices damaged across all 700 KiB (1.03 times fewer folds) and 33 whole slices plus 97 ranges (1.6 times): 4.1 s and 3.9 s against 2.4 s and 2.7 s wall, with 886,056 and 933,541 reads against 23,948 and 23,935.
+- **Why it lost:** below the margin the transform's read count grows with the bands a slice needs, and where the fold advantage is small the extra reads and the lost overlap of reading with arithmetic cost more wall time than the folds save.
+- **Try again if:** the band reads overlap the transform, and read counts matter less than CPU time for the caller; the 133-row case above would then be a 3 times CPU saving.
+
 ## PAR2 creation arithmetic
 
 All rows: `par create --no-blake3 -s 1048576 -r 10`, four 512 MiB files, page-cached, unless a row says otherwise.
