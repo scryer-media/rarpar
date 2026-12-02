@@ -341,3 +341,26 @@ Round forms, at two states:
 - **Why it lost:** the freed slice-sized staging buffers sit in the allocator's small regions, and the call leaves those pages resident. The workspace itself was 511 MiB in both builds; the rest of the peak is what verification staged.
 - **Shipped instead:** nothing on Apple targets. glibc builds keep `malloc_trim`.
 - **Try again if:** verification stages its slices in one mapping it can unmap, which needs no allocator call at all.
+
+### Column repair accumulation tasks split by columns, or whole windows always
+
+- **Tried:** two task shapes for the batched column repair accumulation, against the shipped one (whole column windows when every window holds the same number of rows and there are at least as many windows as threads, otherwise rows split to four tasks per thread). One split each 32 KiB window into power-of-two column pieces of at least 4 KiB before splitting rows; the other always ran whole windows.
+- **Measured:** Apple M5 Max, 18 threads, 716,800-byte slices, warm cache. Column pieces: 1,999 slices damaged at the same 32 KiB of a 16 GiB file took 14.85 s of CPU against 14.25 s for the shipped shape. Whole windows always: 224 damaged slices with a missing file in an 11 GiB set took 5.2 to 6.0 s of wall time against 4.2 to 4.8 s.
+- **Why it lost:** column pieces make more kernel calls over the same bytes. Whole windows of unequal size leave threads idle at the end of each batch.
+- **Shipped instead:** the shape above.
+- **Try again if:** the accumulation kernel takes several rows per call, so a column piece costs one call for all its rows.
+
+### Larger or smaller column repair solve tiles
+
+- **Tried:** solve tiles of 2, 8 and 16 KiB of columns against the shipped 4 KiB.
+- **Measured:** Apple M5 Max, 18 threads, 11 GiB set of 716,800-byte slices, 512 MiB limit, three interleaved rounds. Mean wall and CPU seconds:
+
+| Damage | 2 KiB | 4 KiB | 8 KiB | 16 KiB |
+|---|---|---|---|---|
+| 1,297 slices, one window | 1.38, 6.63 | 1.32, 5.76 | 1.30, 5.48 | 1.29, 5.26 |
+| 224 slices, missing file | 4.99, 56.0 | 4.93, 54.9 | 5.27, 57.3 | 5.72, 58.0 |
+| 300 slices, spread | 1.25, 5.41 | 1.26, 5.28 | 1.23, 5.14 | 1.20, 5.34 |
+
+- **Why it lost:** larger tiles help a solve over many rows and cost the missing-file case, so no single tile wins every row. The runs went in a fixed order, so the later tiles may carry some drift.
+- **Shipped instead:** 4 KiB.
+- **Try again if:** the tile is chosen from the class's row count.
