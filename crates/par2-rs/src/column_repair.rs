@@ -114,6 +114,9 @@ const READ_GAP: u64 = 64 * 1024;
 /// Columns one solve step covers: the syndromes of every row of a class over
 /// this many columns stay in cache while one output row is computed.
 const SOLVE_TILE: usize = 4 * 1024;
+/// Accumulation tasks per worker thread: rows over one column window are
+/// split only as far as this needs.
+const TASKS_PER_THREAD: usize = 4;
 /// The syndrome transform must beat the per-row accumulation by this factor
 /// in folds to be used (the margin ordinary repair's transform arm uses).
 const TRANSFORM_MARGIN: u64 = 4;
@@ -712,6 +715,13 @@ pub struct ColumnRepairPlan {
     runs: Vec<Vec<Run>>,
     /// The runs cut into units of work, in row order.
     chunks: Vec<Chunk>,
+    /// Indexes into `chunks`, grouped by the unit-aligned column window they
+    /// fall in, so every row over one window of sources runs while it is in
+    /// cache.
+    windows: Vec<Vec<u32>>,
+    /// Whether every window holds the same number of chunks, so whole
+    /// windows make tasks of equal size.
+    uniform_windows: bool,
     /// The columns read from each source slice: every run, merged across
     /// gaps shorter than [`READ_GAP`].
     reads: Vec<(u64, u64)>,
@@ -1196,6 +1206,14 @@ fn plan_with_kernel(
     let dft = transform_plan(&rows_used, &runs, &inputs, layout.spans.len())
         .filter(|(dft, dense)| *dense >= TRANSFORM_MARGIN * transform_folds(dft, &reads))
         .map(|(dft, _)| Arc::new(dft));
+    let windows: Vec<Vec<u32>> = {
+        let mut order: Vec<u32> = (0..chunks.len() as u32).collect();
+        order.sort_by_key(|&i| chunks[i as usize].lo / unit_len);
+        order
+            .chunk_by(|&a, &b| chunks[a as usize].lo / unit_len == chunks[b as usize].lo / unit_len)
+            .map(<[u32]>::to_vec)
+            .collect()
+    };
     let plan = ColumnRepairPlan {
         recovery_set_id: set.recovery_set_id,
         layout,
@@ -1205,6 +1223,8 @@ fn plan_with_kernel(
         rows_used,
         runs,
         chunks,
+        uniform_windows: windows.windows(2).all(|w| w[0].len() == w[1].len()),
+        windows,
         reads,
         inputs,
         dft,
@@ -1419,6 +1439,45 @@ fn chunk_views<'a>(plan: &ColumnRepairPlan, syndromes: &'a mut [Vec<u8>]) -> Vec
     views
 }
 
+/// The plan's chunks with their syndrome views, as tasks of rows over one
+/// column window: the rows of a task share the window's sources while they
+/// are in cache. Windows of equal size, at least one per thread, stay whole;
+/// otherwise windows split by rows into enough tasks to keep every thread
+/// busy.
+fn window_tasks<'a>(
+    plan: &'a ColumnRepairPlan,
+    syndromes: &'a mut [Vec<u8>],
+) -> Vec<Vec<(&'a Chunk, &'a mut [u8])>> {
+    let mut views: Vec<Option<&'a mut [u8]>> =
+        chunk_views(plan, syndromes).into_iter().map(Some).collect();
+    let threads = rayon::current_num_threads();
+    let per = if plan.uniform_windows && plan.windows.len() >= threads {
+        usize::MAX
+    } else {
+        plan.chunks
+            .len()
+            .div_ceil(threads * TASKS_PER_THREAD)
+            .max(1)
+    };
+    let mut tasks = Vec::new();
+    for window in &plan.windows {
+        for rows in window.chunks(per) {
+            tasks.push(
+                rows.iter()
+                    .map(|&i| {
+                        let i = i as usize;
+                        (
+                            &plan.chunks[i],
+                            views[i].take().expect("chunk in one window"),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+    }
+    tasks
+}
+
 /// Multiply one batch of sources into every row's syndromes. Damaged
 /// columns of a source are zero in its buffer, so every source is multiplied
 /// into every column: at a column where it is erased, it adds nothing.
@@ -1437,7 +1496,7 @@ fn accumulate(
     let slots = plan.rows_used.len();
     let group = gf_simd::FOLDED_GROUP;
     let groups = sources.div_ceil(group);
-    let views = chunk_views(plan, syndromes);
+    let mut tasks = window_tasks(plan, syndromes);
     match plan.kernel {
         Kernel::Folded { gfni: true } => {
             let tables: Vec<gf_simd::AffineMulMatrices> = (0..slots * width)
@@ -1451,25 +1510,28 @@ fn accumulate(
                     }
                 })
                 .collect();
-            plan.chunks.par_iter().zip(views).for_each(|(chunk, dst)| {
-                let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
-                let stagings: Vec<&[u8]> = (0..groups)
-                    .map(|q| &batch.staging[q][lo * group..hi * group])
-                    .collect();
-                let sets: Vec<[&gf_simd::AffineMulMatrices; 6]> = (0..groups)
-                    .map(|q| {
-                        std::array::from_fn(|lane| {
-                            let b = q * group + lane;
-                            if b < sources {
-                                &tables[chunk.slot * width + b]
-                            } else {
-                                &gf_simd::ZERO_AFFINE
-                            }
+            tasks
+                .par_iter_mut()
+                .flat_map_iter(|task| task.iter_mut())
+                .for_each(|(chunk, dst)| {
+                    let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
+                    let stagings: Vec<&[u8]> = (0..groups)
+                        .map(|q| &batch.staging[q][lo * group..hi * group])
+                        .collect();
+                    let sets: Vec<[&gf_simd::AffineMulMatrices; 6]> = (0..groups)
+                        .map(|q| {
+                            std::array::from_fn(|lane| {
+                                let b = q * group + lane;
+                                if b < sources {
+                                    &tables[chunk.slot * width + b]
+                                } else {
+                                    &gf_simd::ZERO_AFFINE
+                                }
+                            })
                         })
-                    })
-                    .collect();
-                gf_simd::mul_acc_folded_batch(dst, &stagings, &sets);
-            });
+                        .collect();
+                    gf_simd::mul_acc_folded_batch(dst, &stagings, &sets);
+                });
         }
         Kernel::Folded { gfni: false } => {
             let tables: Vec<gf_simd::Shuffle2xTables> = (0..slots * width)
@@ -1483,41 +1545,47 @@ fn accumulate(
                     }
                 })
                 .collect();
-            plan.chunks.par_iter().zip(views).for_each(|(chunk, dst)| {
-                let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
-                let stagings: Vec<&[u8]> = (0..groups)
-                    .map(|q| &batch.staging[q][lo * group..hi * group])
-                    .collect();
-                let sets: Vec<[&gf_simd::Shuffle2xTables; 6]> = (0..groups)
-                    .map(|q| {
-                        std::array::from_fn(|lane| {
-                            let b = q * group + lane;
-                            if b < sources {
-                                &tables[chunk.slot * width + b]
-                            } else {
-                                &gf_simd::ZERO_SHUFFLE2X
-                            }
+            tasks
+                .par_iter_mut()
+                .flat_map_iter(|task| task.iter_mut())
+                .for_each(|(chunk, dst)| {
+                    let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
+                    let stagings: Vec<&[u8]> = (0..groups)
+                        .map(|q| &batch.staging[q][lo * group..hi * group])
+                        .collect();
+                    let sets: Vec<[&gf_simd::Shuffle2xTables; 6]> = (0..groups)
+                        .map(|q| {
+                            std::array::from_fn(|lane| {
+                                let b = q * group + lane;
+                                if b < sources {
+                                    &tables[chunk.slot * width + b]
+                                } else {
+                                    &gf_simd::ZERO_SHUFFLE2X
+                                }
+                            })
                         })
-                    })
-                    .collect();
-                gf_simd::mul_acc_shuffle2x_batch(dst, &stagings, &sets);
-            });
+                        .collect();
+                    gf_simd::mul_acc_shuffle2x_batch(dst, &stagings, &sets);
+                });
         }
         Kernel::Prepared => {
             let tables: Vec<gf_simd::PreparedInputFactor> = (0..slots * sources)
                 .into_par_iter()
                 .map(|i| gf_simd::prepare_input_factor(factor(i / sources, i % sources)))
                 .collect();
-            plan.chunks.par_iter().zip(views).for_each(|(chunk, dst)| {
-                let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
-                let srcs: Vec<gf_simd::PreparedFactorSrc<'_>> = (0..sources)
-                    .map(|b| gf_simd::PreparedFactorSrc {
-                        prepared: &tables[chunk.slot * sources + b],
-                        src: &batch.raw[b][lo..hi],
-                    })
-                    .collect();
-                gf_simd::mul_acc_input_batch_prepared(dst, &srcs);
-            });
+            tasks
+                .par_iter_mut()
+                .flat_map_iter(|task| task.iter_mut())
+                .for_each(|(chunk, dst)| {
+                    let (lo, hi) = (chunk.lo as usize, chunk.hi as usize);
+                    let srcs: Vec<gf_simd::PreparedFactorSrc<'_>> = (0..sources)
+                        .map(|b| gf_simd::PreparedFactorSrc {
+                            prepared: &tables[chunk.slot * sources + b],
+                            src: &batch.raw[b][lo..hi],
+                        })
+                        .collect();
+                    gf_simd::mul_acc_input_batch_prepared(dst, &srcs);
+                });
         }
     }
 }
