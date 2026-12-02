@@ -471,14 +471,28 @@ at about 1.06x the CPU of the serial run. A 64 MiB set spread over 64 files is
 are the serial ones (1.00x). These are measurements on one host, not a promise
 about any other.
 
-An FFT decode works a capacity-sized window of the domain at a time instead of
-transforming the whole domain at once. It keeps two banks of `capacity` rows: one
+FFT repair chooses a decoder independently for each damaged cohort. With 1–24
+missing input blocks, the matrix decoder reserves 64 bytes per domain point
+plus one bank alignment for its plan. It admits two input banks of up to 16
+rows each and one output row per loss. In single-stripe units the charge is
+`(2 × batch + losses) × stripes_per_group` rows, plus bank overhead.
+When the repair adapter holds a stripe and the budget permits, native lanes
+read several adjacent stripes together at stripe settings up to 64 KiB.
+Consumers and writers still receive at most one admitted stripe per callback.
+The decoder retains multiplication maps when they fit in both 8 MiB and a
+quarter of the remaining budget. Otherwise it builds maps as it accumulates.
+When every damaged cohort uses the matrix, the session caps its worker limit
+at `max(3, 2 + largest_cohort_loss / 2)`, using integer division. The caller's
+worker limit and memory admission can reduce the pool further.
+
+At 25 or more losses in a cohort, the full FFT decoder works a capacity-sized
+window of the domain at a time. It keeps two banks of `capacity` rows: one
 receives the next window of survivors, scaled by their erasure factors, and the
 other accumulates the transformed sum. After the last window, it reads only the
 lost rows out of the sum and scales them by their locator inverses. Each bank is
 charged to `CodecScratch`, and the stripe is sized so two banks fit. The decode
-never holds a work area the width of the domain, so its charged peak follows the
-capacity, not the input count.
+reserves 32 bytes per domain point for its plan. Its row storage scales with
+capacity and the admitted stripe width.
 
 With workers, on a lane that reads rows directly, over a domain wider than twice
 the capacity, the decoder also tries to reserve a third bank. With it, the next

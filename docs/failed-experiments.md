@@ -4,6 +4,25 @@ Kernel and I/O experiments that were built, measured and abandoned. Read this be
 
 Each entry says what was tried, where it was measured, the numbers, and what would have to change for it to be worth trying again. Dropped items from before this file existed are in the [technology radar](technology-radar.md).
 
+## PAR3 FFT repair input banks
+
+Three alternatives were dropped or narrowed during the 1 GiB, single-cohort
+repair sweep. Times below are median process wall / CPU seconds.
+
+| Alternative | Observation | Retained behavior |
+| --- | --- | --- |
+| Stage adjacent stripes with separate reads (`band`) | At four losses and 64 KiB on M5 Max, 0.522 / 1.46 versus 0.507 / 1.43 for the preceding scheduler. On i5-1240P both took 0.665 s wall. | Read the contiguous span in one operation when the repair adapter permits. |
+| Limit each input bank to about 4 MiB on every CPU (`smallbank`) | At 24 losses and 1 MiB on i5-1240P, peak RSS fell from 67 to 43 MiB but wall / CPU rose from 0.916 / 5.79 to 1.031 / 7.14. | Keep wider input batches for GFNI as output fan-out grows. |
+| Use long contiguous reads for multiple GFNI losses (`span`, rechecked in `retained`) | At eight losses and 64 KiB on i5-1240P, longer spans cut source reads from 6,391 to 4,343 but increased wall / CPU from 0.695 / 2.12 to 0.724 / 2.25. | Use up to four stripes per group for multiple GFNI losses. |
+
+The [experiment medians](../crates/par3-rs/benchmarks/fft-matrix-repair-medians.csv)
+identify earlier controls as `old` and the forced direct decoder as `matrix`.
+The remaining stages cover the original cutoff (`baseline`), cache tiles
+(`tile`), grouped GFNI (`four`), the worker cap (`sched`), combined reads
+(`coalesced`, `confirm`), paired NEON (`neon`) and the combined settings
+(`selected`). Revisit bank sizing with a different storage latency or cache
+size and measure CPU and resident memory alongside elapsed time.
+
 ## PAR2 hashing
 
 ### AVX-512VL two-chain MD5 for paired hashing on AMD Zen 4

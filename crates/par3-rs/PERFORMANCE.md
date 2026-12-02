@@ -9,7 +9,10 @@ code is gone. This section is their record.
 ### What shipped
 
 - **Capacity decode with a pipelined fill** (`decode-capacity`,
-  `decode-pipeline`) is the only FFT decoder. It keeps two banks of
+  `decode-pipeline`) shipped in 0.5.1. The hybrid uses this decoder for
+  cohorts with 25 or more losses and a direct matrix through 24.
+  [Compare both decoders](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
+  The capacity decoder keeps two banks of
   `capacity` rows instead of a full-domain work area, and with workers on a
   direct lane over a domain wider than twice the capacity it adds a third
   bank so the next fill overlaps the current transform. If the budget refuses

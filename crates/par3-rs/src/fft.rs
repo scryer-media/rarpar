@@ -5,6 +5,8 @@ use reedsolomon_rs::gf_simd::LinearBackend;
 
 use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory, Reservation};
 
+#[cfg(test)]
+mod differential_tests;
 mod matrix;
 
 /// Validated codec geometry for one cohort. Dummy input slots are supplied as

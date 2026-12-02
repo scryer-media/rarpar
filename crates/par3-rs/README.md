@@ -180,7 +180,7 @@ shortfall, and how files are identified without rereading them.
   recovery blocks in all.
 - FFT repair selects a decoder separately for each damaged cohort. Up to
   24 missing input blocks use a direct matrix. At 25 or more, repair runs
-  the full FFT. See the [repair measurements](benchmarks/fft-matrix-repair.md).
+  the full FFT. See the [repair measurements](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.
