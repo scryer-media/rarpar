@@ -590,6 +590,126 @@ fn par_repair_without_the_index_truncates_a_source_longer_than_described() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
 }
 
+/// On a set with the BLAKE3 index, a source that is only longer than
+/// described, and sits in a search directory, is restored into the set's
+/// directory at its described length.
+#[test]
+fn par_repair_restores_an_oversized_source_from_a_search_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--quiet",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "4",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create");
+
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    std::fs::remove_file(dir.join("data.bin")).unwrap();
+    std::fs::create_dir(dir.join("elsewhere")).unwrap();
+    std::fs::write(dir.join("elsewhere/data.bin"), &grown).unwrap();
+    let output = invoke(&["par", "repair", "--search-dir", "elsewhere", "set.par2"]);
+    assert_success(&output, "repair from a search directory");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(dir.join("elsewhere/data.bin")).unwrap(),
+        grown
+    );
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert_success(&verify, "verify after the repair");
+}
+
+/// Every packet of every .par2 file in `dir`, passed to `edit` and re-signed
+/// with the packet MD5 that follows from its new bytes.
+fn rewrite_par2_packets(dir: &Path, mut edit: impl FnMut(&mut [u8])) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(OsStr::to_str) != Some("par2") {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mut at = 0;
+        while at + 64 <= bytes.len() {
+            assert_eq!(&bytes[at..at + 8], b"PAR2\0PKT");
+            let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+            let packet = &mut bytes[at..at + len];
+            edit(packet);
+            let digest = par2_rs::checksum::md5(&packet[32..]);
+            packet[16..32].copy_from_slice(&digest);
+            at += len;
+        }
+        std::fs::write(&path, bytes).unwrap();
+    }
+}
+
+/// An index whose whole-file digest is wrong does not fail a repair that
+/// restored the file: the repair is confirmed with the standard checks.
+#[test]
+fn par_repair_succeeds_when_the_index_file_digest_is_wrong() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--quiet",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "4",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create");
+    // The index body: a 44-byte header, then each file's whole-file and
+    // prefix digests.
+    let mut edited = 0;
+    rewrite_par2_packets(dir, |packet| {
+        if &packet[48..64] == b"b3sumIDXv01\0\0\0\0\0" {
+            packet[64 + 44] ^= 1;
+            edited += 1;
+        }
+    });
+    assert!(edited > 0, "the set carries the index");
+
+    let mut damaged = original.clone();
+    damaged[2 * 65536 + 5] ^= 0x20;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let output = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&output, "repair under a wrong whole-file digest");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("verifying the repair with standard PAR2 checks"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
 /// Repair restores a damaged file and a deleted one byte for byte, with and
 /// without the BLAKE3 index, on one worker thread and on many, in default and
 /// strict mode. Rebuilt slices are checked as they are written.

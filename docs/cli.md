@@ -221,7 +221,10 @@ and when the parity files hold a recovery block the index has no digest for.
 `par verify --name` checks standard input the same way, with the index when it
 is valid and with MD5 otherwise. It cannot read the stream twice, so there a
 full-file or 16 KiB digest that contradicts the index's slice digests fails the
-verify instead of falling back.
+verify instead of falling back. A slice the index rejects whose standard MD5
+and CRC32 match counts as intact there, with one notice naming the file and
+slice. The recovery blocks it reports include those the standard scan finds
+when the index open reaches fewer than the damage needs.
 
 ### Standard PAR2 commands
 

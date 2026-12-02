@@ -703,28 +703,30 @@ mod tests {
     /// Plain words -> planar blocks, zero-padding a partial final block.
     fn to_planar(words: &[u8], blocks: usize) -> Aligned {
         let mut planar = Aligned::zeroed(blocks * BLOCK_BYTES);
-        for (block, out) in planar.bytes_mut().chunks_exact_mut(BLOCK_BYTES).enumerate() {
+        let (outs, _) = planar.bytes_mut().as_chunks_mut::<BLOCK_BYTES>();
+        for (block, out) in outs.iter_mut().enumerate() {
             let start = (block * BLOCK_BYTES).min(words.len());
             let end = ((block + 1) * BLOCK_BYTES).min(words.len());
-            prepare_block_partial(&words[start..end], out.try_into().unwrap());
+            prepare_block_partial(&words[start..end], out);
         }
         planar
     }
 
     fn from_planar(planar: &Aligned, len: usize) -> Vec<u8> {
         let mut words = planar.bytes().to_vec();
-        for block in words.chunks_exact_mut(BLOCK_BYTES) {
-            finish_block(block.try_into().unwrap());
+        for block in words.as_chunks_mut::<BLOCK_BYTES>().0 {
+            finish_block(block);
         }
         words.truncate(len);
         words
     }
 
     fn scalar_muladd(factor: u16, source: &[u8], target: &mut [u8]) {
-        for (word, out) in source.chunks_exact(2).zip(target.chunks_exact_mut(2)) {
-            let value = u16::from_le_bytes([word[0], word[1]]);
-            let acc = u16::from_le_bytes([out[0], out[1]]) ^ gf::mul(value, factor);
-            out.copy_from_slice(&acc.to_le_bytes());
+        let (words, _) = source.as_chunks::<2>();
+        let (outs, _) = target.as_chunks_mut::<2>();
+        for (word, out) in words.iter().zip(outs) {
+            let acc = u16::from_le_bytes(*out) ^ gf::mul(u16::from_le_bytes(*word), factor);
+            *out = acc.to_le_bytes();
         }
     }
 
@@ -777,8 +779,8 @@ mod tests {
     fn plane_holds_word_bit_15_minus_p() {
         for bit in 0..16u32 {
             let mut src = [0u8; BLOCK_BYTES];
-            for word in src.chunks_exact_mut(2) {
-                word.copy_from_slice(&(1u16 << bit).to_le_bytes());
+            for word in src.as_chunks_mut::<2>().0 {
+                *word = (1u16 << bit).to_le_bytes();
             }
             let mut planes = [0u8; BLOCK_BYTES];
             prepare_block(&src, &mut planes);

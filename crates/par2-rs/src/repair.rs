@@ -146,7 +146,10 @@ pub fn plan_repair(
 /// Verification's staging buffers are freed by the time a repair is planned,
 /// but glibc keeps the pages of large freed blocks in its arenas, so they
 /// would still count against the process while the repair workspace is
-/// allocated beside them. Other allocators return such pages on their own.
+/// allocated beside them. Apple's allocator keeps them resident as well and
+/// has no call that gives them up: `malloc_zone_pressure_relief` was measured
+/// to leave the peak unchanged, so a repair there peaks at the workspace plus
+/// what verification staged.
 fn release_freed_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: `malloc_trim` takes no pointers; it only returns free heap

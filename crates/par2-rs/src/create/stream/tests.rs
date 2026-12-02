@@ -496,6 +496,46 @@ fn sink_error_is_returned() {
     ));
 }
 
+/// A caller that is itself a Rayon worker still gets its set when no other
+/// worker of that pool is free: every worker but one is held on a barrier
+/// while the remaining one streams a whole create. The encoder's parallel
+/// work has only that caller to run it.
+#[test]
+fn caller_on_a_starved_rayon_pool_finishes() {
+    let data = bytes(3 << 20, 43);
+    let expected = distinct(stream_packets(
+        &[("a", &data)],
+        4096,
+        8,
+        usize::MAX,
+        true,
+        false,
+    ));
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let release = (Mutex::new(false), Condvar::new());
+        let packets = rayon::broadcast(|context| {
+            if context.index() != 0 {
+                let mut released = release.0.lock().unwrap();
+                while !*released {
+                    released = release.1.wait(released).unwrap();
+                }
+                return None;
+            }
+            let packets = stream_packets(&[("a", &data)], 4096, 8, usize::MAX, true, false);
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            Some(packets)
+        });
+        let _ = done.send(packets.into_iter().flatten().next());
+    });
+    let packets = finished
+        .recv_timeout(std::time::Duration::from_secs(300))
+        .expect("a streamed create on a starved Rayon pool never finished")
+        .expect("worker 0 ran the create");
+    assert_eq!(distinct(packets), expected);
+}
+
 /// The streaming path runs the selected GF kernel and, where the build has
 /// it, the paired MD5 kernel. The counters are process-wide: run this test
 /// on its own for a clean reading.

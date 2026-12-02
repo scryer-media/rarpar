@@ -206,7 +206,9 @@ pub use create::{
     Par2StreamCreator, RecoveryAmount, RecoveryVolumePlan, StreamCreateOutcome,
     StreamCreatorOptions, StreamFile, StripePolicy, VolumeScheme,
 };
-pub use disk::{DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess};
+pub use disk::{
+    DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess, truncate_within_base,
+};
 pub use displaced::{DisplacedSlices, locate_displaced_slices};
 pub use error::{Par2Error, RebuiltSliceCheck, Result};
 pub use evidence::{CommittedFileEvidence, ContiguousAssemblyProof, FileStatFingerprint};

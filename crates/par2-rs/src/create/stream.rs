@@ -253,12 +253,36 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn wait<'a>(&self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.changed
-            .wait(guard)
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// Block until the state may have changed.
+    ///
+    /// The encoder thread hands its parallel work to the Rayon pool. A caller
+    /// that is itself a worker of that pool would, by sleeping here, hold
+    /// back the very work it is waiting for: with every worker of the pool
+    /// parked in the creator, nothing is left to run it. Such a caller wakes
+    /// at short intervals and runs the pool's queued work between sleeps.
+    fn wait<'a>(&'a self, guard: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        if rayon::current_thread_index().is_none() {
+            return self
+                .changed
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        let (guard, timeout) = self
+            .changed
+            .wait_timeout(guard, POOL_WORKER_NAP)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !timeout.timed_out() {
+            return guard;
+        }
+        drop(guard);
+        while matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {}
+        self.lock()
     }
 }
+
+/// How long a caller on a Rayon worker sleeps before it looks for pool work;
+/// see [`Shared::wait`].
+const POOL_WORKER_NAP: std::time::Duration = std::time::Duration::from_micros(500);
 
 fn invalid(reason: impl Into<String>) -> Par2Error {
     Par2Error::InvalidCreationOptions {
@@ -720,9 +744,19 @@ impl Par2StreamCreator {
 
     fn join(&mut self) -> Result<()> {
         match self.worker.take() {
-            Some(worker) => worker
-                .join()
-                .unwrap_or_else(|_| Err(invalid("the encoder thread panicked"))),
+            Some(worker) => {
+                // The encoder may still be inside parallel work; wait for it
+                // the way every other wait here does before blocking in the
+                // thread join, which cannot serve the pool.
+                let mut state = self.shared.lock();
+                while !state.worker_done {
+                    state = self.shared.wait(state);
+                }
+                drop(state);
+                worker
+                    .join()
+                    .unwrap_or_else(|_| Err(invalid("the encoder thread panicked")))
+            }
             None => Ok(()),
         }
     }

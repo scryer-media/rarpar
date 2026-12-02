@@ -1720,3 +1720,21 @@ fn repair_checks_rebuilt_slices_against_their_blake3_digests() {
         }
     }
 }
+
+#[test]
+fn stream_digest_matches_the_reference_hash_and_stops_at_the_length() {
+    let data: Vec<u8> = (0..(3 << 20) + 17)
+        .map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    for len in [0usize, 1, 1024, 1025, 1 << 20, (1 << 20) + 1, data.len()] {
+        let digest = verify::stream_digest(&mut &data[..], len as u64).unwrap();
+        assert_eq!(
+            digest,
+            *blake3::hash(&data[..len]).as_bytes(),
+            "length {len}"
+        );
+    }
+    // A reader shorter than the stated length hashes what it holds.
+    let digest = verify::stream_digest(&mut &data[..], data.len() as u64 + 99).unwrap();
+    assert_eq!(digest, *blake3::hash(&data).as_bytes());
+}

@@ -777,11 +777,32 @@ pub(super) fn whole_file_digest(
             options.cancel.as_ref(),
         )?[0]);
     }
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file.take(len))?;
-    Ok(*hash.finalize().as_bytes())
+    Ok(stream_digest(file, len)?)
+}
+
+/// Canonical BLAKE3 of up to `len` bytes read from `reader`, hashed as a
+/// stream on the calling thread with the crate's own kernels.
+pub(super) fn stream_digest(reader: &mut impl std::io::Read, len: u64) -> std::io::Result<Digest> {
+    let mut hash = super::wide::Stream::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut left = len;
+    while left != 0 {
+        let want = buffer
+            .len()
+            .min(usize::try_from(left).unwrap_or(usize::MAX));
+        match reader.read(&mut buffer[..want]) {
+            Ok(0) => break,
+            Ok(got) => {
+                hash.update(&buffer[..got]);
+                left -= got as u64;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(hash.finalize())
 }
 
 /// A source whose on-disk length differs from its description is never

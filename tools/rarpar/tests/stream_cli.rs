@@ -907,6 +907,112 @@ fn rewrite_set(directory: &Path, mut edit: impl FnMut(&mut Vec<u8>) -> bool) {
     }
 }
 
+/// A slice the index rejects but the standard MD5 and CRC32 accept is
+/// intact: the index entry is what is wrong.
+#[test]
+fn par_verify_from_a_pipe_overrules_a_wrong_index_slice_digest() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (first, second) = par2_set(root);
+    // The index body: a 44-byte header, two digests per file, then one
+    // digest per slice in set order.
+    let mut edited = 0;
+    rewrite_set(root, |packet| {
+        if &packet[48..64] == b"b3sumIDXv01\0\0\0\0\0" {
+            packet[64 + 44 + 2 * 64] ^= 1;
+            edited += 1;
+        }
+        true
+    });
+    assert!(edited > 0, "the set carries the index");
+
+    let mut notices = 0;
+    for (name, data) in [("first.bin", &first), ("second.bin", &second)] {
+        let verified = through_pipes(
+            root,
+            &["--json", "par", "verify", "set.par2", "--name", name],
+            data.clone(),
+        );
+        ok(&verified);
+        let report = json(&verified);
+        assert_eq!(report["success"], true);
+        assert_eq!(report["stream"]["damaged_slices"], serde_json::json!([]));
+        let plain = through_pipes(
+            root,
+            &["par", "verify", "set.par2", "--name", name],
+            data.clone(),
+        );
+        ok(&plain);
+        if String::from_utf8_lossy(&plain.stderr).contains("they count as intact") {
+            notices += 1;
+        }
+    }
+    assert_eq!(notices, 1, "one file holds the slice the index gets wrong");
+
+    // Real damage in that file is still damage.
+    for (name, data) in [("first.bin", &first), ("second.bin", &second)] {
+        let mut damaged = data.clone();
+        damaged[3] ^= 1;
+        let verified = through_pipes(
+            root,
+            &["--json", "par", "verify", "set.par2", "--name", name],
+            damaged,
+        );
+        assert_eq!(verified.status.code(), Some(1));
+        assert_eq!(
+            json(&verified)["stream"]["damaged_slices"],
+            serde_json::json!([0])
+        );
+    }
+}
+
+/// Recovery rows the index open cannot reach still count: a damaged Creator
+/// length hides the rows behind it from that open, and the standard scan
+/// finds them.
+#[test]
+fn par_verify_from_a_pipe_counts_recovery_rows_the_standard_scan_finds() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (first, _) = par2_set(root);
+    let volumes: Vec<String> = listing(root)
+        .into_iter()
+        .filter(|name| name.starts_with("set.vol"))
+        .collect();
+    assert_eq!(volumes.len(), 3, "{volumes:?}");
+    let mut joined = std::fs::read(root.join(&volumes[0])).unwrap();
+    joined.extend(std::fs::read(root.join(&volumes[1])).unwrap());
+    std::fs::remove_file(root.join(&volumes[0])).unwrap();
+    std::fs::remove_file(root.join(&volumes[1])).unwrap();
+    let creators: Vec<usize> = joined
+        .windows(16)
+        .enumerate()
+        .filter(|(_, kind)| *kind == b"PAR 2.0\0Creator\0")
+        .map(|(at, _)| at - 48)
+        .collect();
+    assert_eq!(creators.len(), 2);
+    let span = (creators[1] - creators[0]) as u64;
+    joined[creators[0] + 8..creators[0] + 16].copy_from_slice(&span.to_le_bytes());
+    std::fs::write(root.join("set.vol0+3.par2"), joined).unwrap();
+
+    // Three damaged slices: more than the rows the index open reaches.
+    let mut damaged = first.clone();
+    for slice in [0, 2, 4] {
+        damaged[slice * 65_536 + 9] ^= 1;
+    }
+    let verified = through_pipes(
+        root,
+        &["--json", "par", "verify", "set.par2", "--name", "first.bin"],
+        damaged,
+    );
+    assert_eq!(verified.status.code(), Some(1));
+    let report = json(&verified);
+    assert_eq!(
+        report["stream"]["damaged_slices"],
+        serde_json::json!([0, 2, 4])
+    );
+    assert_eq!(report["stream"]["repairable"], true);
+}
+
 #[test]
 fn par_verify_from_a_pipe_allows_a_missing_working_directory() {
     let temp = tempfile::tempdir().unwrap();

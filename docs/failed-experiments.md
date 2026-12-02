@@ -283,3 +283,17 @@ Round forms, at two states:
 - **Why it lost:** every choice that helps one family costs the other. Four states hold 64 state vectors against 32 registers, so the compiler spills them: Apple's cores absorb the spills and gain 5% over two states, the Neoverse cores lose 5 to 11%. Unrolled rounds gain 6 to 9% on Neoverse and lose 12 to 16% on Apple.
 - **Shipped instead:** the shape is picked per target at compile time. Apple targets run four states with looped rounds; other AArch64 targets run two states with unrolled rounds.
 - **Try again if:** a wider form is written that does not spill.
+
+### Asking Apple's allocator to give back verification's buffers before a repair
+
+- **Tried:** a `malloc_zone_pressure_relief` call on Apple targets beside the `malloc_trim` call that glibc builds make before the repair workspace is allocated.
+- **Measured:** Apple M5 Max, 200 files of 100 MiB, 716,800-byte slices, 299 slices lost, 512 MiB repair budget. Peak resident memory in MiB, two runs each:
+
+| Set | Without the call | With the call |
+|---|---|---|
+| BLAKE3 | 616, 621 | 614, 613 |
+| MD5 | 700, 709 | 703, 712 |
+
+- **Why it lost:** the freed slice-sized staging buffers sit in the allocator's small regions, and the call leaves those pages resident. The workspace itself was 511 MiB in both builds; the rest of the peak is what verification staged.
+- **Shipped instead:** nothing on Apple targets. glibc builds keep `malloc_trim`.
+- **Try again if:** verification stages its slices in one mapping it can unmap, which needs no allocator call at all.
