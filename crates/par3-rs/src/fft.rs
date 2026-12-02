@@ -5,6 +5,8 @@ use reedsolomon_rs::gf_simd::LinearBackend;
 
 use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory, Reservation};
 
+mod matrix;
+
 /// Validated codec geometry for one cohort. Dummy input slots are supplied as
 /// zero by the layout adapter; they are not unavailable source bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -306,6 +308,14 @@ pub struct FftCodec {
 }
 
 impl FftCodec {
+    pub(crate) fn matrix_route(losses: u64) -> bool {
+        cfg!(target_endian = "little")
+            && match std::env::var("RARPAR_SPIKE_FFT_MATRIX").as_deref() {
+                Ok("1") => losses <= 128,
+                Ok("auto") => losses <= 24,
+                _ => false,
+            }
+    }
     /// Allocate the field only after its memory requirement is admitted.
     pub fn new(geometry: FftGeometry, options: ExecutionOptions) -> EngineResult<Self> {
         options.validate()?;
@@ -659,6 +669,14 @@ impl FftCodec {
                 },
                 write,
             );
+        }
+        // Spike-only selector for paired runs against the original decoder.
+        if Self::matrix_route(lost.len() as u64) {
+            return if g.bits == 8 {
+                self.decode_matrix::<u8>(block_size, lost, recovery, read, consume, write, hold)
+            } else {
+                self.decode_matrix::<u16>(block_size, lost, recovery, read, consume, write, hold)
+            };
         }
         if g.bits == 8 {
             self.decode_rows::<u8>(block_size, lost, recovery, read, consume, write, hold)

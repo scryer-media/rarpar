@@ -218,6 +218,40 @@ impl LinearMap16 {
         }
     }
 
+    /// XOR four mapped sources into a destination. All slices have the same length.
+    pub fn accumulate_four(maps: &[Self; 4], src: [&[u16]; 4], dst: &mut [u16]) {
+        assert!(src.iter().all(|s| s.len() == dst.len()));
+        #[cfg(target_arch = "x86_64")]
+        if let [Some(a), Some(b), Some(c), Some(d)] = maps.each_ref().map(|m| m.affine.as_ref()) {
+            // SAFETY: affine maps are constructed only on GFNI+AVX2 hosts.
+            let end = unsafe { fused16_x86::accumulate_four([a, b, c, d], src, dst) };
+            for (m, s) in maps.iter().zip(src) {
+                m.accumulate(&s[end..], &mut dst[end..]);
+            }
+            return;
+        }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if maps.iter().all(|m| m.kernel == LinearKernel::Neon) {
+            for i in [0, 2] {
+                // SAFETY: the maps selected NEON and the lengths were checked.
+                let end = unsafe {
+                    fused16_neon::accumulate_pair(
+                        [&maps[i].tables, &maps[i + 1].tables],
+                        [src[i], src[i + 1]],
+                        dst,
+                    )
+                };
+                for j in i..i + 2 {
+                    maps[j].accumulate(&src[j][end..], &mut dst[end..]);
+                }
+            }
+            return;
+        }
+        for (m, s) in maps.iter().zip(src) {
+            m.accumulate(s, dst);
+        }
+    }
+
     /// XOR mapped symbols into an equally sized destination. The mapping is
     /// independent of host endianness; SIMD operates only on little-endian hosts.
     pub fn accumulate(&self, source: &[u16], destination: &mut [u16]) {
@@ -851,6 +885,27 @@ mod fused16_neon {
                 veorq_u8(vqtbl1q_u8(t[5], hi0), vqtbl1q_u8(t[7], hi1)),
             ),
         )
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn accumulate_pair(
+        coefficients: [&MulTables; 2],
+        src: [&[u16]; 2],
+        dst: &mut [u16],
+    ) -> usize {
+        let [a, b] = coefficients.map(|m| tables(m));
+        let end = dst.len() / 16 * 16;
+        for i in (0..end).step_by(16) {
+            // SAFETY: each access spans 16 initialized symbols and all
+            // three slices have the same length.
+            unsafe {
+                let to = dst.as_mut_ptr().add(i).cast::<u8>();
+                let left = vld2q_u8(src[0].as_ptr().add(i).cast());
+                let right = vld2q_u8(src[1].as_ptr().add(i).cast());
+                vst2q_u8(to, xor(vld2q_u8(to), xor(map(&a, left), map(&b, right))));
+            }
+        }
+        end
     }
 
     /// Returns the bytes processed, a multiple of 32.
@@ -1618,6 +1673,30 @@ mod fused16_x86 {
         at + unsafe { map_region_ssse3(tables, source.add(at), destination.add(at), bytes - at) }
     }
 
+    #[target_feature(enable = "gfni,avx2")]
+    pub(super) unsafe fn accumulate_four(
+        affine: [&[u64; 4]; 4],
+        src: [&[u16]; 4],
+        dst: &mut [u16],
+    ) -> usize {
+        let m = affine.map(|a| matrices256(a));
+        let end = dst.len() / 32 * 32;
+        for i in (0..end).step_by(32) {
+            // SAFETY: the caller checked all four lengths against dst, and
+            // each load/store spans exactly 32 symbols in the complete prefix.
+            unsafe {
+                let to = dst.as_mut_ptr().add(i).cast();
+                let mut acc = load256(to);
+                for j in 0..4 {
+                    let value = load256(src[j].as_ptr().add(i).cast());
+                    acc = xor256(acc, affine256(&m[j], value));
+                }
+                store256(to, acc);
+            }
+        }
+        end
+    }
+
     /// XOR the image of each symbol of `source` into `destination`, 64 bytes
     /// per affine pass and the 32-byte remainder on the SSSE3 tables.
     ///
@@ -1661,6 +1740,33 @@ mod fused16_x86 {
 #[cfg(test)]
 mod fused_tests {
     use super::*;
+
+    #[test]
+    fn four_independent_maps_match_scalar_with_unaligned_rows_and_tails() {
+        let bases: [[u16; 16]; 4] = std::array::from_fn(|j| {
+            std::array::from_fn(|bit| {
+                (0x5a19u16.wrapping_mul(1 + j as u16)).rotate_left(bit as u32)
+            })
+        });
+        let maps = bases.map(|b| LinearMap16::new(b, LinearBackend::Auto));
+        let reference = bases.map(|b| LinearMap16::new(b, LinearBackend::Scalar));
+        let rows: [Vec<u16>; 4] = std::array::from_fn(|j| {
+            bytes(264, j as u64 + 11)
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        });
+        for n in [0, 1, 15, 16, 31, 32, 33, 63, 64, 65, 129] {
+            let src = rows.each_ref().map(|r| &r[1..1 + n]);
+            let mut want = vec![0xa55a; n + 2];
+            let mut got = want.clone();
+            for (m, s) in reference.iter().zip(src) {
+                m.accumulate(s, &mut want[1..1 + n]);
+            }
+            LinearMap16::accumulate_four(&maps, src, &mut got[1..1 + n]);
+            assert_eq!(got, want, "{n} symbols");
+        }
+    }
 
     fn bytes(count: usize, seed: u64) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;

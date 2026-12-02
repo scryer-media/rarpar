@@ -114,6 +114,9 @@ fn main() -> Result<()> {
     let output = Path::new(&args[3]);
     let mut options = ExecutionOptions::default();
     options.workers = args[4].parse()?;
+    if let Ok(bytes) = std::env::var("PAR3_BENCH_STRIPE_BYTES") {
+        options.stripe_bytes = bytes.parse()?;
+    }
     options.memory = MemoryBudget::new(args[5].parse::<usize>()? * (1 << 20));
     options.retained_bytes = options.retained_bytes.min(options.memory.limit() / 2);
     options.disk_verify_whole_first = match std::env::var("PAR3_BENCH_WHOLE_FILE_FIRST").as_deref()

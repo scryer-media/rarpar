@@ -1727,9 +1727,15 @@ fn reconstruct_fft(
         (coverage.end - coverage.start).div_ceil(cohorts),
         matrix.max_recovery_blocks_log2,
     )?;
+    let mut options = session.options.clone();
+    if let Some(losses) = assessment.requirements.iter().map(|need| need.lost).max()
+        && crate::fft::FftCodec::matrix_route(losses)
+    {
+        options.workers = options.workers.min((2 + losses as usize / 2).max(3));
+    }
     let (codec, stripe, _scratch) = fft_codec_with_source_stripes(
         geometry,
-        session.options.clone(),
+        options,
         layout.block_size,
         assessment.recovery.len(),
     )?;
@@ -1813,12 +1819,14 @@ fn reconstruct_fft(
             })
             .collect();
         let indices: Vec<usize> = recovery.keys().copied().collect();
-        // Every surviving block the decoder reads is also written to the
-        // staged outputs. With workers, and every output held open ahead,
-        // the decoder hands those writes and the proof's hashing of them to
-        // its workers, a batch of rows at a time, so the calling thread only
-        // reads; otherwise each block is written as it is read, as before.
-        let held = codec.worker_count() > 1 && writers.hold(outputs)?;
+        // A cloned or prefilled target may already hold every surviving
+        // extent. In that case only the reconstructed rows need scattering.
+        let scatter_survivors =
+            (0..coverage.end.saturating_sub(first).div_ceil(cohorts)).any(|local| {
+                lost.binary_search(&(local as usize)).is_err()
+                    && needs_write(layout, outputs, first + local * cohorts)
+            });
+        let held = scatter_survivors && codec.worker_count() > 1 && writers.hold(outputs)?;
         let decoded = {
             let consume = |row, offset, bytes: &[u8]| match row {
                 FftInput::Original(local) => {
@@ -1846,11 +1854,13 @@ fn reconstruct_fft(
                                     block,
                                     offset,
                                     out,
-                                    &mut covered[..out.len()],
+                                    &mut covered,
                                     Some(writers.owed()),
                                 )?;
-                                if !held {
-                                    consume(row, offset, out)?;
+                                if scatter_survivors && !held {
+                                    for (i, bytes) in out.chunks(stripe).enumerate() {
+                                        consume(row, offset + (i * stripe) as u64, bytes)?;
+                                    }
                                 }
                             }
                         }
