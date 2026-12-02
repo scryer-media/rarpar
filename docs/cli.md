@@ -388,6 +388,9 @@ rarpar par3 create fft.par3 part01.rar --codec fft --capacity-log2 8 \
   --interleave 1 --recovery-count 32 --volume-blocks 8
 ```
 
+On FFT sets, repair selects a decoder for each damaged cohort. It uses a direct
+matrix for up to 24 missing input blocks and the full FFT for 25 or more.
+
 PAR3 creation takes an output stem (or `.par3` path) and explicit files. Names
 are recorded relative to `--base-path`, which defaults to the current directory.
 The defaults are the FFT codec, one recovery packet, 1 MiB blocks, no

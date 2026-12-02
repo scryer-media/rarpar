@@ -73,7 +73,8 @@
 //!   [`Par3RepairSession`]). FFT holds any recovery amount up to 32,768
 //!   recovery blocks per input block, below, equal to or above the input
 //!   count; past 65,536 input and recovery blocks it splits the set into
-//!   interleaved cohorts.
+//!   interleaved cohorts. Repair uses a direct matrix through 24 missing
+//!   input blocks per cohort and the full FFT from 25 onward.
 //! - FFT by default, with the smallest geometry that holds the requested
 //!   recovery, plus aligned/sliding deduplication, Data packets, and
 //!   configurable volume layouts during advanced creation ([`creation`]);

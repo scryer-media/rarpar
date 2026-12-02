@@ -46,7 +46,7 @@ func main() {
 	expect := digest(good)
 	selection := os.Getenv("COMPARE_MODES")
 	if selection == "" {
-		selection = "hybrid,fft,cauchy"
+		selection = "hybrid,cauchy"
 	}
 	modes := strings.Split(selection, ",")
 	startBlock, step := 29, 379
@@ -87,23 +87,19 @@ func main() {
 				ck(f.Close())
 				codec := "fft"
 				engine := bin
-				selector := "0"
 				switch mode {
-				case "old":
-					engine = os.Getenv("COMPARE_OLD")
-					selector = "1"
-				case "matrix":
-					selector = "1"
 				case "hybrid":
-					selector = "auto"
 				case "fft":
+					engine = os.Getenv("COMPARE_FFT")
+					if engine == "" {
+						panic("fft mode requires COMPARE_FFT pointing to a full-transform engine")
+					}
 				case "cauchy":
 					codec = "cauchy"
 				default:
 					panic(mode)
 				}
 				cmd := exec.Command(engine, "repair", dir, filepath.Join(root, codec), dir, "16", "512")
-				cmd.Env = append(os.Environ(), "RARPAR_SPIKE_FFT_MATRIX="+selector)
 				start := time.Now()
 				raw, e := cmd.CombinedOutput()
 				wall := time.Since(start).Seconds()

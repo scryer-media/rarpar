@@ -347,6 +347,9 @@ pub enum Par3Command {
     /// Verify protected files and report per-cohort recovery requirements.
     Verify(Par3Args),
     /// Rebuild damaged files in the working directory; --backup keeps the damaged ones.
+    ///
+    /// FFT repair uses a direct matrix for up to 24 lost blocks per cohort
+    /// and the full FFT for 25 or more.
     Repair(Par3RepairArgs),
     /// Write a 7z archive and protect it with PAR3 in the same pass.
     #[cfg(feature = "sevenz")]

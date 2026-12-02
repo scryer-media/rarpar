@@ -178,6 +178,9 @@ shortfall, and how files are identified without rereading them.
   for one FFT matrix (inputs plus power-of-two capacity over 65,536) is
   split into interleaved cohorts. Cauchy holds up to 65,536 input and
   recovery blocks in all.
+- FFT repair selects a decoder separately for each damaged cohort. Up to
+  24 missing input blocks use a direct matrix. At 25 or more, repair runs
+  the full FFT. See the [repair measurements](benchmarks/fft-matrix-repair.md).
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.

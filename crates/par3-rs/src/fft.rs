@@ -308,14 +308,11 @@ pub struct FftCodec {
 }
 
 impl FftCodec {
+    /// Each interleaved cohort has an independent set of missing rows.
     pub(crate) fn matrix_route(losses: u64) -> bool {
-        cfg!(target_endian = "little")
-            && match std::env::var("RARPAR_SPIKE_FFT_MATRIX").as_deref() {
-                Ok("1") => losses <= 128,
-                Ok("auto") => losses <= 24,
-                _ => false,
-            }
+        (1..=24).contains(&losses)
     }
+
     /// Allocate the field only after its memory requirement is admitted.
     pub fn new(geometry: FftGeometry, options: ExecutionOptions) -> EngineResult<Self> {
         options.validate()?;
@@ -670,7 +667,6 @@ impl FftCodec {
                 write,
             );
         }
-        // Spike-only selector for paired runs against the original decoder.
         if Self::matrix_route(lost.len() as u64) {
             return if g.bits == 8 {
                 self.decode_matrix::<u8>(block_size, lost, recovery, read, consume, write, hold)
@@ -1591,6 +1587,26 @@ mod lane_tests {
                 .unwrap();
         }
         out
+    }
+
+    #[test]
+    fn hybrid_switches_after_24_losses_and_recovers_both_fields() {
+        for inputs in [64, 257] {
+            let geometry = FftGeometry::new(inputs, 5).unwrap();
+            let block = 190;
+            let codec = codec(geometry, 64, 4, false);
+            let data: Vec<_> = (0..inputs).map(|i| bytes(block, i + 1)).collect();
+            let (encoded, _) = encode_both(&codec, block, &data);
+            for count in [24, 25] {
+                assert_eq!(FftCodec::matrix_route(count as u64), count == 24);
+                let lost: Vec<_> = (0..count).map(|i| i * 2).collect();
+                let recovery: Vec<_> = (0..count).map(|i| 31 - i).collect();
+                let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+                for i in lost {
+                    assert_eq!(decoded[i], data[i]);
+                }
+            }
+        }
     }
 
     /// A codec takes four-step exactly where the CPU gate admits it: never

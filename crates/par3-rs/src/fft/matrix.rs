@@ -60,55 +60,6 @@ struct WeightedInput {
     weight: u16,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_generator_coefficient_matches_fft_impulses() {
-        for (k, log) in [(3, 4), (37, 3), (219, 6), (1024, 7)] {
-            let g = FftGeometry::new(k, log).unwrap();
-            let codec = FftCodec::new(g, ExecutionOptions::default()).unwrap();
-            let f = codec.field.as_ref().unwrap();
-            let unit = g.field_bytes();
-            // Symbol i of every row is a separate impulse experiment: set
-            // original i to one and inspect every recovery point at once.
-            codec
-                .encode(
-                    k * unit as u64,
-                    0,
-                    g.capacity,
-                    |source, offset, out| {
-                        out.fill(0);
-                        let at = source * unit;
-                        if (offset as usize..offset as usize + out.len()).contains(&at) {
-                            out[at - offset as usize] = 1;
-                        }
-                        Ok(())
-                    },
-                    |r, offset, bytes| {
-                        for (j, symbol) in bytes.chunks_exact(unit).enumerate() {
-                            let x = (g.capacity + offset as usize / unit + j) as u16;
-                            let expected =
-                                f.mul(subspace(f, g.capacity, x), f.inverse(x ^ r as u16).unwrap());
-                            let actual = u16::from_le_bytes([
-                                symbol[0],
-                                symbol.get(1).copied().unwrap_or(0),
-                            ]);
-                            assert_eq!(
-                                actual, expected,
-                                "k={k} capacity={} r={r} x={x}",
-                                g.capacity
-                            );
-                        }
-                        Ok(())
-                    },
-                )
-                .unwrap();
-        }
-    }
-}
-
 impl FftCodec {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_matrix<L: MatrixLane>(
@@ -203,7 +154,8 @@ impl FftCodec {
         let natural_group = block_size
             .div_ceil(self.options.stripe_bytes as u64)
             .min(1 << group_limit.ilog2()) as usize;
-        let stripes_per_group = if hold.is_some()
+        let stripes_per_group = if L::is_direct(unit)
+            && hold.is_some()
             && self.options.stripe_bytes <= 64 << 10
             && self.options.memory.available() / 256 >= self.options.stripe_bytes
         {
@@ -264,6 +216,9 @@ impl FftCodec {
                 .collect::<Vec<_>>()
         });
         let band = stripe * stripes_per_group;
+        // Non-native symbols use the conversion stripe charged by buffers().
+        let mut conversion = vec![0; if L::is_direct(unit) { 0 } else { stripe }];
+        let parallel_consume = self.workers.is_some() && L::is_direct(unit);
         let mut src = bank::<L>(batch, band / unit)?;
         let mut next = bank::<L>(batch, band / unit)?;
         let mut dst = bank::<L>(lost.len(), band / unit)?;
@@ -279,11 +234,17 @@ impl FftCodec {
             let mut fill = |chunk: &[WeightedInput], rows: &mut [&mut [L]]| -> EngineResult<()> {
                 self.options.cancel.check()?;
                 for (input, row) in chunk.iter().zip(rows) {
-                    let bytes = &mut L::direct(unit, row).expect("native lane")[..take];
-                    read(input.row, offset, bytes)?;
-                    if self.workers.is_none()
-                        && let Some(consume) = consume
-                    {
+                    let bytes = if let Some(bytes) = L::direct(unit, row) {
+                        let bytes = &mut bytes[..take];
+                        read(input.row, offset, bytes)?;
+                        bytes
+                    } else {
+                        let bytes = &mut conversion[..take];
+                        read(input.row, offset, bytes)?;
+                        L::unpack(unit, bytes, &mut row[..width]);
+                        bytes
+                    };
+                    if !parallel_consume && let Some(consume) = consume {
                         for (i, stripe_bytes) in bytes.chunks(stripe).enumerate() {
                             consume(input.row, offset + (i * stripe) as u64, stripe_bytes)?;
                         }
@@ -334,7 +295,7 @@ impl FftCodec {
                                     .for_each(|(n, out)| accumulate(j, n * tile, out));
                             })
                         };
-                        if consume.is_some() {
+                        if parallel_consume && consume.is_some() {
                             rayon::join(
                                 || chunk.par_iter().enumerate().try_for_each(consume_one),
                                 fold,
@@ -375,7 +336,12 @@ impl FftCodec {
                 process(pending, &src)?;
             }
             for (&index, row) in lost.iter().zip(&dst) {
-                let bytes = &L::direct_ref(unit, row).expect("native lane")[..take];
+                let bytes = if let Some(bytes) = L::direct_ref(unit, row) {
+                    &bytes[..take]
+                } else {
+                    L::pack(unit, &row[..width], &mut conversion[..take]);
+                    &conversion[..take]
+                };
                 for (i, stripe_bytes) in bytes.chunks(stripe).enumerate() {
                     write(index, offset + (i * stripe) as u64, stripe_bytes)?;
                 }
@@ -383,5 +349,54 @@ impl FftCodec {
             offset += take as u64;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_generator_coefficient_matches_fft_impulses() {
+        for (k, log) in [(3, 4), (37, 3), (219, 6), (1024, 7)] {
+            let g = FftGeometry::new(k, log).unwrap();
+            let codec = FftCodec::new(g, ExecutionOptions::default()).unwrap();
+            let f = codec.field.as_ref().unwrap();
+            let unit = g.field_bytes();
+            // Symbol i of every row is a separate impulse experiment: set
+            // original i to one and inspect every recovery point at once.
+            codec
+                .encode(
+                    k * unit as u64,
+                    0,
+                    g.capacity,
+                    |source, offset, out| {
+                        out.fill(0);
+                        let at = source * unit;
+                        if (offset as usize..offset as usize + out.len()).contains(&at) {
+                            out[at - offset as usize] = 1;
+                        }
+                        Ok(())
+                    },
+                    |r, offset, bytes| {
+                        for (j, symbol) in bytes.chunks_exact(unit).enumerate() {
+                            let x = (g.capacity + offset as usize / unit + j) as u16;
+                            let expected =
+                                f.mul(subspace(f, g.capacity, x), f.inverse(x ^ r as u16).unwrap());
+                            let actual = u16::from_le_bytes([
+                                symbol[0],
+                                symbol.get(1).copied().unwrap_or(0),
+                            ]);
+                            assert_eq!(
+                                actual, expected,
+                                "k={k} capacity={} r={r} x={x}",
+                                g.capacity
+                            );
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
     }
 }

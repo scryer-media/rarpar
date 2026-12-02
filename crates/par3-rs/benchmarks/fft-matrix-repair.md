@@ -27,6 +27,8 @@ The Go driver copies the intact file, flips a byte 777 bytes into each selected 
 
 Place the intact 1 GiB file at `$fixture/good/data.bin` and its matched recovery sets in `$fixture/fft` and `$fixture/cauchy`. Run the Go driver from the workspace root. Set `PAR3_BENCH_STRIPE_BYTES=1048576` for the wide-stripe run and `COMPARE_LAYOUT=clustered` for consecutive lost blocks.
 
+The default comparison runs the shipping hybrid against Cauchy. For a three-way comparison, set `COMPARE_MODES=hybrid,fft,cauchy` and `COMPARE_FFT` to a full-transform build of `engine_perf` that accepts the same stripe setting. The full-transform control used in this sweep is the default at commit `9b9fd4e10435`.
+
 ```sh
 cargo build --locked --release -p par3-rs --example engine_perf
 PAR3_BENCH_STRIPE_BYTES=65536 go run crates/par3-rs/benchmarks/fft-matrix-sweep.go \

@@ -45,6 +45,9 @@ batch width; the SVE2 kernel runs where SVE2 and SHA3 are detected.
 
 BLAKE2sp's `crypto::` tests exercise the x86 kernels available on the host,
 including AVX-512VL, and the AArch64 whole-tree SVE2 bulk path when available.
+The `gf_simd` tests compare four-source GF16 accumulation against independent
+scalar accumulation, including unaligned starts and tails on the native kernels.
+
 The `blake2sp_wasm_check` example exercises the SIMD128 path against the
 reference digest under a WebAssembly engine.
 

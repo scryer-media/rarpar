@@ -1752,7 +1752,9 @@ mod fused_tests {
         let reference = bases.map(|b| LinearMap16::new(b, LinearBackend::Scalar));
         let rows: [Vec<u16>; 4] = std::array::from_fn(|j| {
             bytes(264, j as u64 + 11)
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|b| u16::from_le_bytes([b[0], b[1]]))
                 .collect()
         });
