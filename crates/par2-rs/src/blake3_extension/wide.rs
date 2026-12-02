@@ -1,11 +1,11 @@
 //! BLAKE3 over a whole buffer, and over a stream of pieces ([`Stream`]).
 //!
 //! On little-endian AArch64 this runs its own NEON kernel, which compresses
-//! sixteen chunks at a time as four interleaved four-lane states. One
+//! eight chunks at a time as two interleaved four-lane states. One
 //! four-lane state is a chain of dependent vector operations, so a core with
 //! several vector units spends most of them idle on it; independent states
 //! side by side fill those units. The `blake3` crate's NEON kernel hashes
-//! four chunks at a time. Parent nodes go through the same kernel, sixteen
+//! four chunks at a time. Parent nodes go through the same kernel, eight
 //! at a time, and the few left at the top of the tree and any chunk that is
 //! not whole go to the `blake3` crate. Every other target calls the `blake3`
 //! crate for everything.
@@ -484,8 +484,8 @@ mod neon {
         }
     }
 
-    /// Run `hash_many` over `count` inputs in batches of sixteen, eight and
-    /// four, and return how many were hashed; fewer than four are left.
+    /// Run `hash_many` over `count` inputs in batches of eight and four,
+    /// and return how many were hashed; fewer than four are left.
     ///
     /// # Safety
     ///
@@ -523,12 +523,16 @@ mod neon {
                     }
                 };
             }
-            run!(4);
             run!(2);
             run!(1);
         }
         done
     }
+
+    /// Calls of [`tree`], so the tests can tell the kernel ran.
+    #[cfg(test)]
+    pub(super) static CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
 
     fn digest(level: &[u8], index: usize) -> Digest {
         level[index * CV..(index + 1) * CV].try_into().unwrap()
@@ -538,6 +542,8 @@ mod neon {
     /// with `root`, the subtree's chaining value without. `bytes` holds at
     /// least two chunks.
     pub(super) fn tree(bytes: &[u8], start: u64, root: bool) -> Digest {
+        #[cfg(test)]
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         debug_assert!(bytes.len() >= MIN_BYTES);
         debug_assert!(start.is_multiple_of(CHUNK as u64));
         let whole = bytes.len() / CHUNK;
@@ -724,6 +730,103 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Lengths around the kernel's batch sizes: whole batches of eight and
+    /// four chunks, chunks left over, and a partial last chunk.
+    const BOUNDS_LENGTHS: [usize; 9] = [
+        16 * 1024,
+        16 * 1024 + 1,
+        17 * 1024 + 63,
+        20 * 1024,
+        24 * 1024,
+        31 * 1024 + 1023,
+        32 * 1024,
+        33 * 1024 + 1,
+        48 * 1024 + 513,
+    ];
+
+    /// Every entry point over `data`, against the `blake3` crate.
+    fn assert_all_match(data: &[u8]) {
+        let len = data.len();
+        assert_eq!(hash(data), *blake3::hash(data).as_bytes(), "hash {len}");
+        let start = 1u64 << 26;
+        let mut expected = blake3::Hasher::new();
+        expected.set_input_offset(start).update(data);
+        let expected = expected.finalize_non_root();
+        assert_eq!(subtree(start, data), expected, "subtree {len}");
+        let mut stream = Stream::at(start);
+        let (head, tail) = data.split_at(len / 3);
+        stream.update(head).update(tail);
+        assert_eq!(stream.finalize_non_root(), expected, "stream {len}");
+    }
+
+    /// On the targets with the kernel, `run` must go through it.
+    fn assert_kernel_ran(run: impl FnOnce()) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        let before = neon::CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        run();
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        assert!(neon::CALLS.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+
+    /// Heap redzones give Memcheck and AddressSanitizer byte-exact bounds on
+    /// both sides of the input at every alignment.
+    #[test]
+    fn kernel_respects_exact_allocations() {
+        let bytes = pattern(64 * 1024);
+        assert_kernel_ran(|| {
+            for offset in [0usize, 1, 3, 7, 13, 31] {
+                for len in BOUNDS_LENGTHS {
+                    let mut exact = vec![0u8; offset + len].into_boxed_slice();
+                    exact[offset..].copy_from_slice(&bytes[..len]);
+                    assert_all_match(&exact[offset..]);
+                }
+            }
+        });
+    }
+
+    /// Input that starts at the first byte after an inaccessible page, and
+    /// input that ends at the last byte before one.
+    #[cfg(unix)]
+    #[test]
+    fn kernel_stops_at_guard_page() {
+        // SAFETY: query-only sysconf.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(page > 0);
+        let page = page as usize;
+        let room = (64 * 1024usize).next_multiple_of(page);
+        // SAFETY: a fresh anonymous mapping; it replaces no mapping.
+        let address = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                room + 2 * page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(address, libc::MAP_FAILED);
+        let bytes = pattern(room);
+        // SAFETY: only the pages between the first and the last are made
+        // accessible and initialised, and every slice lies inside them. The
+        // mapping is unmapped after its last use.
+        unsafe {
+            let middle = address.cast::<u8>().add(page);
+            assert_eq!(
+                libc::mprotect(middle.cast(), room, libc::PROT_READ | libc::PROT_WRITE),
+                0
+            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), middle, room);
+            assert_kernel_ran(|| {
+                for len in BOUNDS_LENGTHS {
+                    assert_all_match(std::slice::from_raw_parts(middle, len));
+                    assert_all_match(std::slice::from_raw_parts(middle.add(room - len), len));
+                }
+            });
+            assert_eq!(libc::munmap(address, room + 2 * page), 0);
         }
     }
 

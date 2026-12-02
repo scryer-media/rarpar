@@ -30,7 +30,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - Scanning a PAR2 set no longer drops its recovery volumes from the page cache, so a repair that follows in the same run reads them from memory instead of from storage.
 - PAR2 repair no longer drops the set's files from the page cache when it finishes, so reading them again right after a repair does not go back to storage.
 - BLAKE3 verification hashes on every configured thread.
-- BLAKE3 verification on ARM64 hashes source slices with a wider NEON kernel and reads each repeated metadata packet of the parity files once. On Apple M5 Max, verifying 200 files of 100 MiB with the BLAKE3 index takes 0.60 s instead of 0.85 s.
+- BLAKE3 verification on ARM64 hashes source slices with a wider NEON kernel and reads each repeated metadata packet of the parity files once. On Apple M5 Max, verifying 200 files of 100 MiB with the BLAKE3 index takes 0.63 s instead of 0.85 s.
 - `par repair` of 128 to 255 lost slices uses the transform repair path on hosts whose repair memory budget is the 512 MiB maximum. On Apple M5 Max, repairing 200 lost slices of a 20 GiB set takes 6.4 s instead of 13.3 s, at about 610 MB peak memory instead of 345 MB.
 - Sets without the packet pay no extra reads or opens: detection uses the packets the standard scan already validates.
 - On the BLAKE3 path, smart placement finds renamed files by BLAKE3 digest. A source longer than described is reported damaged and truncated on repair; a symlinked source is reported missing. Repair reads the verified recovery rows from the parity files in place instead of copying them to a temporary file.

@@ -22,7 +22,7 @@ crate.
 | --- | --- |
 | `reedsolomon-rs` | GF(2^8)/GF(2^16) SIMD kernels (`gf_simd`, `gf8`, `gf_pmul`, `sve2`: SSSE3/AVX2/AVX-512/GFNI, NEON, SVE2); the FFT's shared row banks and raw row views (`fft`); the tiled inversion's byte views (`matrix_tiled`); the x86-64 XOR JIT (`xor_jit`: W^X mappings and an `asm!` trampoline); the Metal and wgpu backends (opt-in features) |
 | `unrar-rs` | The LZ window and bit readers' unaligned loads and stores (`decompress::lz::window`, `block_reader`); the parallel RAR5 decoder's fast symbol path (`decompress::lz::parallel`); BLAKE2sp and AES SIMD (`crypto::`); the AWS-LC backend's FFI; member metadata FFI (`archive::member`: umask, owners, extended attributes, Windows security); `mktime` in `rar4` |
-| `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_avx512_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
+| `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_avx512_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the AArch64 NEON BLAKE3 kernel and its tests' guard-page mapping (`blake3_extension::wide`); the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
 | `par3-rs` | Only OS FFI: `statfs`/`GetVolumePathNameW` (`mount`), `fclonefileat`/`FICLONE`/`copy_file_range` (`repair_tree_clone`), Windows file identity (`repair_tree_windows`). Its threading (hash, FFT, repair and creation pools) has no unsafe code but is where a race would come from |
 
 The `md5_simd` multi-buffer kernels (SSE2, AVX2, the 8-lane AVX-512VL and
@@ -52,11 +52,11 @@ reference digest under a WebAssembly engine.
 
 | Lane | `reedsolomon-rs` | `unrar-rs` | `par2-rs` | `par3-rs` |
 | --- | --- | --- | --- | --- |
-| `unsafe-valgrind` (Memcheck, Linux x86-64 and ARM64, default features) | `gf_simd`, `gf8`, `gf_pmul`, `fft`, `matrix_tiled`, `sve2`, `decode_apply`, `threading`, `xor_jit` | `decompress::`, `crypto::`, `hash_pipeline`, `archive::member`, `rar4` (AWS-LC) | `repair`, `md5_simd`, `repair_transform`, `matrix`, `disk`, `checksum`, `create::encode`, `create::output`, the `repairer` tests that map a file or copy from a 64 MiB source, the latter reaching `file_cache`'s `posix_fadvise`; the strict single-read dispatch, verdict-differential and one-read tests in `verify` (assembly MD5) | `mount`, `repair_tree`, `session_repair`, `hash`, `fft`, `runtime`, `gf` |
-| `unsafe-sanitizer` AddressSanitizer (Linux x86-64 and ARM64, `-Zbuild-std`) | as Memcheck | as Memcheck, RustCrypto | as Memcheck, RustCrypto | as Memcheck |
+| `unsafe-valgrind` (Memcheck, Linux x86-64 and ARM64, default features) | `gf_simd`, `gf8`, `gf_pmul`, `fft`, `matrix_tiled`, `sve2`, `decode_apply`, `threading`, `xor_jit` | `decompress::`, `crypto::`, `hash_pipeline`, `archive::member`, `rar4` (AWS-LC) | `repair`, `md5_simd`, `repair_transform`, `matrix`, `disk`, `checksum`, `create::encode`, `create::output`, `blake3_extension::wide`, the `repairer` tests that map a file or copy from a 64 MiB source, the latter reaching `file_cache`'s `posix_fadvise`; the strict single-read dispatch, verdict-differential and one-read tests in `verify` (assembly MD5) | `mount`, `repair_tree`, `session_repair`, `hash`, `fft`, `runtime`, `gf` |
+| `unsafe-sanitizer` AddressSanitizer (Linux x86-64 and ARM64, `-Zbuild-std`) | as Memcheck | as Memcheck, RustCrypto | as Memcheck, RustCrypto with the `blake3` feature | as Memcheck |
 | `unsafe-sanitizer` ThreadSanitizer (same) | — | `decompress::lz::parallel`, `decompress::lz::tests`, `hash_pipeline`, `recovery`, RustCrypto | — | `hash`, `fft`, `runtime`, `session_repair`, `session`, `evidence`, `creation` |
 | `unsafe-miri` (one job per discovered test, `-Zmiri-strict-provenance`) | `fft::tests`: the row-bank, known-zero-step and transform round-trip tests | `decompress::lz::window::tests`, `decompress::lz::block_reader::tests` except the exhaustive `copy_matrix_matches_reference_*` sweeps, RustCrypto | — | — |
-| guard pages | — | — | `checksum::tests::paired_assembly_stops_at_guard_page` (Unix, native backend, also selected by Memcheck) | — |
+| guard pages | — | — | `checksum::tests::paired_assembly_stops_at_guard_page` (Unix, native backend, also selected by Memcheck); `blake3_extension::wide::tests::kernel_stops_at_guard_page` (Unix, also selected by Memcheck and AddressSanitizer) | — |
 
 The sanitizer lanes run on nightly `nightly-2026-11-23` with an instrumented
 standard library. ARM64 ASan and TSan use `nightly-2026-10-01` because
@@ -131,6 +131,20 @@ are enforced on Linux. Windows guard pages and Windows native memory
 instrumentation are unsupported here. A BMI1-less runner proves baseline
 and records that BMI1 was unavailable, and a runner without AVX-512VL records
 that the vector routine did not run; no additional hardware is provisioned.
+
+## Fail-closed BLAKE3 kernel controls
+
+The AArch64 BLAKE3 kernel in `blake3_extension::wide` is Rust NEON
+intrinsics, so Memcheck and AddressSanitizer both see it. Its tests compare
+every entry point with the `blake3` crate across tree shapes, subtree offsets
+and stream piece sizes, on inputs in exactly sized heap allocations at six
+alignments and on inputs that start and end at an inaccessible page. On
+AArch64 the bounds tests also require that the kernel ran.
+`.github/scripts/ci/par2-blake3-coverage.py` checks nextest's listing in the
+`par2-rs` Memcheck and AddressSanitizer jobs on both architectures and fails
+when one of those tests is missing, ignored or filtered out. On x86-64 the
+same tests run against the `blake3` crate, which every entry point calls
+there. Miri does not run the kernel.
 
 ## Scoped out, and why
 

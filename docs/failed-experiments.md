@@ -257,3 +257,18 @@ On Zen 4 at eight threads it took 1.12 s against 0.81 s at 1 MiB and 1.66 s agai
 
 - **Why it lost:** it trades wall time for processor time. With the read's workers held back, the encode runs on fewer threads while the read lasts. On Sapphire Rapids at eight threads that costs no wall time, but with 1 MiB and 768000-byte slices at 4, 12 and 16 threads it costs 0.15 to 0.45 s; on the i5-1240P it is even at sixteen threads and costs 0.3 to 0.4 s at eight, and on Zen 4 it costs 0.3 to 0.4 s at eight threads without saving processor time.
 - **Try again if:** the hashing read becomes short against the encode, or the encode can hand threads back mid-stripe.
+
+### Three and four interleaved four-lane states in the AArch64 BLAKE3 kernel
+
+- **Tried:** widening the NEON BLAKE3 kernel of `blake3_extension::wide` from two interleaved four-lane states (eight chunks a pass) to three and four (twelve and sixteen).
+- **Measured:** one core, whole chunks of a 716,800-byte buffer, GB/s:
+
+| Core | 1 state | 2 states | 3 states | 4 states |
+|---|---|---|---|---|
+| Apple M5 Max | 2.41 | 3.81 | 3.90 | 4.03 |
+| Graviton4 | 1.47 | 2.08 | 2.00 | 1.97 |
+| Graviton3 | 1.27 | 1.80 | 1.69 | 1.66 |
+| Graviton2 | 0.93 | 0.99 | 0.89 | 0.88 |
+
+- **Why it lost:** four states hold 64 state vectors against 32 registers, so the compiler spills them. Apple's cores absorb the spills and gain 6% over two states; the Neoverse cores lose 5 to 11%, and on Graviton2 four states are slower than one.
+- **Try again if:** the kernel is written so the wider forms do not spill, or only Apple cores matter.
