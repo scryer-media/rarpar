@@ -15,6 +15,9 @@
 //!   of 1024), or `none` for the crate default.
 //! - `<threads>`: rayon threads for planning and repair; 0 for rayon's default.
 //! - `--dry-run`: stop after planning.
+//! - `--ordinary`: run ordinary repair instead, through the same counting
+//!   file access, treating every slice with any reported damage as missing
+//!   and checking each rebuilt slice as it is written.
 //! - PAR2 files: every `*.par2` in `<dir>` when none are given.
 //!
 //! The tool damages nothing itself. It prints what the repair needs, the
@@ -234,10 +237,13 @@ fn run() -> Result<(), String> {
     let limit = parse_limit(&args[2])?;
     let threads: usize = args[3].parse().map_err(|_| "bad thread count")?;
     let mut dry_run = false;
+    let mut ordinary = false;
     let mut par2_files: Vec<PathBuf> = Vec::new();
     for a in &args[4..] {
         if a == "--dry-run" {
             dry_run = true;
+        } else if a == "--ordinary" {
+            ordinary = true;
         } else {
             par2_files.push(PathBuf::from(a));
         }
@@ -286,6 +292,11 @@ fn run() -> Result<(), String> {
             .collect();
 
         let mut damage = DamageMap::new();
+        // Slices with any reported damage, per file: what ordinary repair
+        // treats as missing.
+        let mut damaged: std::collections::HashMap<FileId, std::collections::BTreeSet<u64>> =
+            std::collections::HashMap::new();
+        let slice_count = |id: &FileId| set.file_description(id).map_or(0, |d| d.length.div_ceil(set.slice_size));
         let (mut ranges, mut slices, mut missing, mut range_bytes) = (0u64, 0u64, 0u64, 0u64);
         for (n, line) in damage_text.lines().enumerate() {
             let line = line.trim();
@@ -295,7 +306,9 @@ fn run() -> Result<(), String> {
             let bad = || format!("damage line {}: {line:?}", n + 1);
             let id = |name: &str| by_name.get(name).copied().ok_or_else(|| format!("damage line {}: no file {name:?} in the set", n + 1));
             if let Some((name, "missing")) = line.rsplit_once(char::is_whitespace) {
-                damage.add_missing_file(id(name.trim_end())?);
+                let file = id(name.trim_end())?;
+                damage.add_missing_file(file);
+                damaged.entry(file).or_default().extend(0..slice_count(&file));
                 missing += 1;
                 continue;
             }
@@ -306,11 +319,17 @@ fn run() -> Result<(), String> {
             if middle == "slice" {
                 let index: u32 = last.parse().map_err(|_| bad())?;
                 damage.add_slice(id(name)?, index);
+                damaged.entry(id(name)?).or_default().insert(u64::from(index));
                 slices += 1;
             } else {
                 let offset: u64 = middle.parse().map_err(|_| bad())?;
                 let length: u64 = last.parse().map_err(|_| bad())?;
                 damage.add_range(id(name)?, offset..offset + length);
+                if length > 0 {
+                    let first = offset / set.slice_size;
+                    let last = (offset + length - 1) / set.slice_size;
+                    damaged.entry(id(name)?).or_default().extend(first..=last);
+                }
                 ranges += 1;
                 range_bytes += length;
             }
@@ -318,6 +337,10 @@ fn run() -> Result<(), String> {
         println!(
             "damage: {ranges} ranges ({range_bytes} bytes), {slices} whole slices, {missing} missing files"
         );
+
+        if ordinary {
+            return run_ordinary(&set, &dir, &damaged, limit);
+        }
 
         let t = Instant::now();
         let need = column_repair_need(&set, &damage).map_err(|e| format!("need: {e}"))?;
@@ -418,6 +441,95 @@ fn run() -> Result<(), String> {
             Err(e) => Err(format!("execute failed after {wall:.3}s: {e}")),
         }
     })
+}
+
+/// Ordinary repair of every slice with any reported damage, through the
+/// counting access, each rebuilt slice checked as it is written.
+fn run_ordinary(
+    set: &Par2FileSet,
+    dir: &std::path::Path,
+    bad: &std::collections::HashMap<FileId, std::collections::BTreeSet<u64>>,
+    limit: Option<usize>,
+) -> Result<(), String> {
+    use par2_rs::{
+        FileStatus, FileVerification, RebuiltCheckMode, Repairability, VerificationResult,
+        execute_repair_with_options, plan_repair_with_memory_limit,
+    };
+    let mut files = Vec::new();
+    let mut missing = 0u32;
+    for id in &set.recovery_file_ids {
+        let desc = set
+            .file_description(id)
+            .ok_or("file without a description")?;
+        let count = desc.length.div_ceil(set.slice_size) as usize;
+        let mut valid = vec![true; count];
+        let mut n = 0u32;
+        if let Some(slices) = bad.get(id) {
+            for &s in slices {
+                if (s as usize) < count {
+                    valid[s as usize] = false;
+                    n += 1;
+                }
+            }
+        }
+        missing += n;
+        files.push(FileVerification {
+            file_id: *id,
+            filename: desc.filename.clone(),
+            status: if n == 0 {
+                FileStatus::Complete
+            } else {
+                FileStatus::Damaged(n)
+            },
+            valid_slices: valid,
+            missing_slice_count: n,
+        });
+    }
+    let held = set.recovery_slices.len() as u32;
+    let verification = VerificationResult {
+        files,
+        recovery_blocks_available: held,
+        total_missing_blocks: missing,
+        repairable: Repairability::Repairable {
+            blocks_needed: missing,
+            blocks_available: held,
+        },
+    };
+    let t = Instant::now();
+    let plan = plan_repair_with_memory_limit(set, &verification, limit)
+        .map_err(|e| format!("ordinary plan: {e}"))?;
+    println!(
+        "ordinary plan: {} missing slices, {} recovery blocks ({:.3}s)",
+        plan.missing_slices.len(),
+        plan.recovery_exponents.len(),
+        t.elapsed().as_secs_f64()
+    );
+    let counts = Arc::new(Counts::default());
+    let mut access = CountingAccess {
+        inner: DiskFileAccess::new(dir.to_path_buf(), set),
+        counts: Arc::clone(&counts),
+    };
+    let options = RepairOptions {
+        memory_limit: limit,
+        rebuilt_check: RebuiltCheckMode::Standard,
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let result = execute_repair_with_options(&plan, set, &mut access, &options);
+    let wall = t.elapsed().as_secs_f64();
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    println!(
+        "io: opens {} reads {} read_bytes {} seeks {} writes {} write_bytes {}",
+        load(&counts.opens),
+        load(&counts.reads),
+        load(&counts.read_bytes),
+        load(&counts.seeks),
+        load(&counts.writes),
+        load(&counts.write_bytes)
+    );
+    result.map_err(|e| format!("ordinary execute failed after {wall:.3}s: {e}"))?;
+    println!("execute: Ok in {wall:.3}s");
+    Ok(())
 }
 
 fn main() -> ExitCode {
