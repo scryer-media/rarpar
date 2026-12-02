@@ -152,7 +152,7 @@ pub(crate) const MIN_MISSING: usize = 256;
 pub(crate) const MIN_MISSING_WITH_HEADROOM: usize = 128;
 
 /// The missing-slice floor for a repair with memory limit `budget`.
-fn min_missing(budget: usize) -> usize {
+pub(crate) fn min_missing(budget: usize) -> usize {
     if budget >= crate::repair::REPAIR_MEMORY_LIMIT_MAX {
         MIN_MISSING_WITH_HEADROOM
     } else {
@@ -170,7 +170,7 @@ fn min_missing(budget: usize) -> usize {
 /// does not survive contact with the memory system: measured on an AVX2
 /// desktop, a 2.6x paper advantage ran 1.8x slower than the dense path, while
 /// every shape at 12x or better won.
-const FOLD_MARGIN: u64 = 4;
+pub(crate) const FOLD_MARGIN: u64 = 4;
 
 /// Hard cap on how far the covering exponent range may exceed `m`.
 ///
@@ -330,7 +330,7 @@ fn arm_setting() -> Option<TransformArm> {
 /// re-deciding GPU policy, so it declines outright in any build that carries a
 /// GPU backend. Default builds (and every shipped `rarpar` artifact) carry
 /// none, so the arm is live there.
-const GPU_ARM_POSSIBLE: bool = cfg!(any(
+pub(crate) const GPU_ARM_POSSIBLE: bool = cfg!(any(
     all(
         feature = "metal",
         target_os = "macos",

@@ -26,9 +26,10 @@
 //!    columns, checks every rebuilt slice against the set's MD5 and CRC32,
 //!    and only then writes the rebuilt ranges, one write per damaged range.
 //!    When many recovery blocks serve the same columns, it computes their
-//!    syndromes with the same multiplicative transform as ordinary repair,
-//!    for every row or, beside rows covering whole slices, for the rest
-//!    ([`ColumnRepairStrategy`]).
+//!    syndromes with the same multiplicative transform as ordinary repair:
+//!    for every row, for the rows beside those covering whole slices, or for
+//!    every row over the leading columns ([`ColumnRepairStrategy`]). Those
+//!    columns may be read in more than one pass.
 //!
 //! ```no_run
 //! use par2_rs::{DamageMap, DiskFileAccess, FileId, Par2FileSet, RepairOptions};
@@ -121,9 +122,15 @@ const SOLVE_TILE: usize = 4 * 1024;
 /// Accumulation tasks per worker thread: rows over one column window are
 /// split only as far as this needs.
 const TASKS_PER_THREAD: usize = 4;
-/// The syndrome transform must beat the per-row accumulation by this factor
-/// in folds to be used (the margin ordinary repair's transform arm uses).
-const TRANSFORM_MARGIN: u64 = 4;
+/// When the plan prices its strategies, a fold of the syndrome transform
+/// counts as this many halves of an accumulation fold. Measured on Apple
+/// M1 Max and M5 Max over whole slices and narrow ranges, a transform fold
+/// cost 1.0 to 1.35 accumulation folds.
+const TRANSFORM_FOLD_HALVES: u64 = 3;
+/// Each read call the plan adds beyond the accumulation's one per source and
+/// read window is priced as this many accumulation folds: a few microseconds
+/// of system time.
+const READ_CALL_FOLDS: u64 = 1 << 16;
 /// How far the transform's exponent range may exceed the rows it serves.
 const TRANSFORM_RANGE_MULTIPLE: usize = 4;
 /// Stripe lengths the transform tries, longest first.
@@ -131,8 +138,8 @@ const TRANSFORM_STRIPES: [usize; 7] = [16384, 8192, 4096, 2048, 1024, 512, 256];
 /// Shortest band of columns the transform reads from every source in a pass.
 const TRANSFORM_MIN_BAND: u64 = 2048;
 /// Most passes over the sources a forced transform makes. A transform the
-/// plan chooses itself makes at most twice the read calls of the per-row
-/// accumulation.
+/// plan chooses itself makes no more read calls than ordinary repair of the
+/// same damage would, or than the per-row accumulation when that is more.
 const TRANSFORM_MAX_PASSES: u64 = 256;
 /// The largest single write; longer damaged ranges are written in pieces of
 /// this size.
@@ -252,7 +259,12 @@ pub enum ColumnRepairStrategy {
     /// others by the transform over the columns they need. As many of those
     /// columns as the memory limit holds are copied from the accumulation's
     /// reads; the rest are read after it, a band of every source at a time.
-    Split,
+    SplitRows,
+    /// Every row by the transform up to a column, and by per-row
+    /// accumulation after it: the first band of the transformed columns is
+    /// copied from the accumulation's reads, the others read after it, as
+    /// many as the read-call ceiling allows.
+    SplitColumns,
 }
 
 /// How a column repair computes its syndromes.
@@ -590,6 +602,8 @@ struct TransformShape {
     /// Columns read from every source in one pass.
     band: u64,
     bytes: u64,
+    /// Passes over the sources.
+    passes: u64,
 }
 
 /// How the syndromes are computed.
@@ -601,7 +615,10 @@ enum Arm {
     Transform(TransformShape),
     /// The split's accumulated rows in batches, and its transformed rows
     /// from their columns of every source, copied from the same reads.
-    Split(Shape, SplitShape),
+    SplitRows(Shape, SplitShape),
+    /// Every row's columns before `cut` by the transform, copied from the
+    /// batches' reads and read again in bands; the rest in batches.
+    SplitColumns(Shape, SplitShape),
 }
 
 impl Arm {
@@ -609,7 +626,9 @@ impl Arm {
         match self {
             Self::Dense(shape) => shape.bytes,
             Self::Transform(shape) => shape.bytes,
-            Self::Split(shape, split) => shape.bytes + split.bytes,
+            Self::SplitRows(shape, split) | Self::SplitColumns(shape, split) => {
+                shape.bytes + split.bytes
+            }
         }
     }
 
@@ -617,7 +636,8 @@ impl Arm {
         match self {
             Self::Dense(_) => ColumnRepairStrategy::Accumulate,
             Self::Transform(_) => ColumnRepairStrategy::Transform,
-            Self::Split(..) => ColumnRepairStrategy::Split,
+            Self::SplitRows(..) => ColumnRepairStrategy::SplitRows,
+            Self::SplitColumns(..) => ColumnRepairStrategy::SplitColumns,
         }
     }
 }
@@ -630,6 +650,11 @@ struct SplitShape {
     /// from the batches' reads.
     cap: u64,
     bytes: u64,
+    /// Passes over the sources after the batches.
+    passes: u64,
+    /// The column every row is transformed before; `u64::MAX` when the
+    /// split is by rows.
+    cut: u64,
 }
 
 /// Rows divided by how many columns they cover: those covering more than
@@ -644,9 +669,85 @@ struct Split {
     dft: Arc<DftPlan>,
     /// Folds of the accumulated rows.
     wide_folds: u64,
-    /// Folds of the transformed rows, by accumulation and by the transform.
-    narrow_dense_folds: u64,
+    /// Folds of the transformed rows by the transform.
     narrow_transform_folds: u64,
+}
+
+/// What ordinary repair of the same damage does, for the read-call
+/// ceiling: every damaged slice rebuilt whole from the others.
+#[derive(Debug, Clone, Copy)]
+struct Ordinary {
+    present: usize,
+    rows: usize,
+    range: usize,
+    plan_bytes: usize,
+    /// Transform scratch per stripe byte.
+    scratch: usize,
+    /// Whether its transform clears ordinary repair's fold margin.
+    margin: bool,
+}
+
+impl Ordinary {
+    /// The model for `damaged` of `layout`, when ordinary repair could take
+    /// its transform at some limit.
+    fn build(set: &Par2FileSet, layout: &Layout, damaged: &[Damaged]) -> Option<Self> {
+        let rows = damaged.len();
+        if crate::repair_transform::GPU_ARM_POSSIBLE
+            || rows < crate::repair_transform::MIN_MISSING_WITH_HEADROOM
+        {
+            return None;
+        }
+        // Ordinary repair spends the lowest held exponents.
+        let exponents: Vec<u32> = set.recovery_slices.keys().copied().take(rows).collect();
+        let (&first, &last) = (exponents.first()?, exponents.last()?);
+        if exponents.len() < rows || last >= 65535 {
+            return None;
+        }
+        let range = (last - first) as usize + 1;
+        if range > rows * TRANSFORM_RANGE_MULTIPLE {
+            return None;
+        }
+        let erased: BTreeSet<usize> = damaged.iter().map(|d| d.global).collect();
+        let constants = gf::input_slice_constants(layout.spans.len());
+        let slots: Vec<u16> = (0..layout.spans.len())
+            .filter(|g| !erased.contains(g))
+            .map(|g| gf::log(constants[g]))
+            .collect();
+        let present = slots.len();
+        let dft = DftPlan::build(&slots, first..last + 1).ok()?;
+        let transform = dft.region_folds() + (rows * rows) as u64;
+        let dense = (rows * (present + rows)) as u64;
+        Some(Self {
+            present,
+            rows,
+            range,
+            plan_bytes: dft.plan_bytes(),
+            scratch: dft.scratch_bytes(1),
+            margin: transform * crate::repair_transform::FOLD_MARGIN <= dense,
+        })
+    }
+
+    /// Source read calls ordinary repair makes under `limit` when its
+    /// transform takes the repair; `None` when it would not. The model leaves
+    /// out the solver's scratch, so it never counts more calls than ordinary
+    /// repair makes.
+    fn reads(&self, slice: u64, limit: usize, threads: usize) -> Option<u64> {
+        if !self.margin || self.rows < crate::repair_transform::min_missing(limit) {
+            return None;
+        }
+        let descriptors = (self.present + self.rows) * std::mem::size_of::<&[u8]>();
+        let geometry = crate::repair_transform::plan_geometry(
+            slice as usize,
+            self.present,
+            self.rows,
+            self.range,
+            threads,
+            self.plan_bytes,
+            &|stripe| self.scratch * stripe + descriptors,
+            limit,
+        )?;
+        Some((geometry.passes * self.present) as u64)
+    }
 }
 
 struct Sizes {
@@ -827,7 +928,7 @@ fn split_plan(
         narrow_runs.iter().flatten().map(|r| (r.lo, r.hi)).collect(),
         0,
     );
-    let (dft, narrow_dense_folds) = transform_plan(&rows, &narrow_runs, inputs, slices)?;
+    let (dft, _) = transform_plan(&rows, &narrow_runs, inputs, slices)?;
     let narrow_transform_folds = transform_folds(&dft, &windows);
     let wide_folds = (0..rows_used.len())
         .filter(|s| wide[*s])
@@ -840,7 +941,6 @@ fn split_plan(
         windows,
         dft: Arc::new(dft),
         wide_folds,
-        narrow_dense_folds,
         narrow_transform_folds,
     })
 }
@@ -880,6 +980,8 @@ pub struct ColumnRepairPlan {
     transform_folds: u64,
     /// The rows divided between accumulation and the transform.
     split: Option<Split>,
+    /// Ordinary repair of the same damage, for the read-call ceiling.
+    ordinary: Option<Ordinary>,
     /// A strategy chosen by the caller in place of the plan's.
     forced: Option<ColumnRepairStrategy>,
     need: ColumnRepairNeed,
@@ -951,17 +1053,21 @@ impl ColumnRepairPlan {
     /// `memory_limit` (the crate default when `None`) on the current rayon
     /// pool, or `None` when it does not fit.
     ///
-    /// The rule, decided here and never during the repair: each set of rows
-    /// takes the transform only when it needs at least four times fewer
-    /// folds than accumulating the same rows, fits the memory limit, and
-    /// makes at most twice the read calls of the accumulation. Rows covering
-    /// all or most columns and rows covering few are weighed separately
-    /// ([`ColumnRepairStrategy::Split`]); there the transformed rows take as
-    /// many of their columns as the memory limit holds from the
-    /// accumulation's reads, and read the rest in passes of their own. The
-    /// read-call bound counts those passes. Between the transform of every
-    /// row and the split, the fewer folds win. Otherwise every row is
-    /// accumulated.
+    /// The rule, decided here and never during the repair. Every strategy
+    /// that fits the memory limit is priced in accumulation folds: a fold of
+    /// the transform counts one and a half, and each read call beyond the
+    /// accumulation's one per source and read window counts 65,536. No
+    /// strategy may make more source read calls than the larger of the
+    /// accumulation's and those ordinary repair of the same damage makes
+    /// under the same limit; ordinary repair's are counted from its own
+    /// transform's band plan, and only when that transform would take the
+    /// repair. The cheapest wins. The strategies are the accumulation of
+    /// every row, the transform of every row, a split by rows (rows covering
+    /// more than half the columns the widest row covers are accumulated, the
+    /// others transformed, their columns copied from the accumulation's reads
+    /// as far as memory holds and read again in bands after it), and a split
+    /// by columns (every row transformed up to a column and accumulated after
+    /// it, the column as far on as the read-call ceiling allows).
     pub fn strategy(&self, memory_limit: Option<usize>) -> Option<ColumnRepairStrategy> {
         self.arm(
             memory_limit.unwrap_or_else(default_repair_memory_limit),
@@ -970,58 +1076,79 @@ impl ColumnRepairPlan {
         .map(Arm::strategy)
     }
 
-    /// The sets of rows of [`ColumnRepairPlan::strategy`] under
-    /// `memory_limit`, each with its method and estimated cost; empty when
-    /// the repair does not fit.
+    /// The parts of [`ColumnRepairPlan::strategy`] under `memory_limit`,
+    /// each with its method and estimated cost; empty when the repair does
+    /// not fit.
     pub fn regions(&self, memory_limit: Option<usize>) -> Vec<ColumnRepairRegion> {
         let bytes = |slot: usize| -> u64 { self.runs[slot].iter().map(|r| r.hi - r.lo).sum() };
         let sources = self.inputs.len() as u64;
-        let all = (0..self.rows_used.len()).map(bytes).sum::<u64>();
-        match self.strategy(memory_limit) {
+        let rows = self.rows_used.len();
+        let all = (0..rows).map(bytes).sum::<u64>();
+        let arm = self.arm(
+            memory_limit.unwrap_or_else(default_repair_memory_limit),
+            rayon::current_num_threads().max(1),
+        );
+        let region = |rows, syndrome_bytes, method, folds| ColumnRepairRegion {
+            rows,
+            syndrome_bytes,
+            method,
+            folds,
+        };
+        match arm {
             None => Vec::new(),
-            Some(ColumnRepairStrategy::Accumulate) => vec![ColumnRepairRegion {
-                rows: self.rows_used.len(),
-                syndrome_bytes: all,
-                method: SyndromeMethod::Accumulate,
-                folds: self.dense_folds,
-            }],
-            Some(ColumnRepairStrategy::Transform) => vec![ColumnRepairRegion {
-                rows: self.rows_used.len(),
-                syndrome_bytes: all,
-                method: SyndromeMethod::Transform,
-                folds: self.transform_folds,
-            }],
-            Some(ColumnRepairStrategy::Split) => {
-                let split = self.split.as_ref().expect("a split strategy has a split");
-                let wide: u64 = (0..self.rows_used.len())
-                    .filter(|&s| split.wide[s])
-                    .map(bytes)
-                    .sum();
+            Some(Arm::Dense(_)) => vec![region(
+                rows,
+                all,
+                SyndromeMethod::Accumulate,
+                self.dense_folds,
+            )],
+            Some(Arm::Transform(_)) => vec![region(
+                rows,
+                all,
+                SyndromeMethod::Transform,
+                self.transform_folds,
+            )],
+            Some(Arm::SplitRows(..)) => {
+                let split = self.split.as_ref().expect("a split arm has a split");
+                let wide: u64 = (0..rows).filter(|&s| split.wide[s]).map(bytes).sum();
                 vec![
-                    ColumnRepairRegion {
-                        rows: split.wide_rows,
-                        syndrome_bytes: wide,
-                        method: SyndromeMethod::Accumulate,
-                        folds: wide * sources,
-                    },
-                    ColumnRepairRegion {
-                        rows: self.rows_used.len() - split.wide_rows,
-                        syndrome_bytes: all - wide,
-                        method: SyndromeMethod::Transform,
-                        folds: split.narrow_transform_folds,
-                    },
+                    region(
+                        split.wide_rows,
+                        wide,
+                        SyndromeMethod::Accumulate,
+                        split.wide_folds,
+                    ),
+                    region(
+                        rows - split.wide_rows,
+                        all - wide,
+                        SyndromeMethod::Transform,
+                        split.narrow_transform_folds,
+                    ),
+                ]
+            }
+            Some(Arm::SplitColumns(_, shape)) => {
+                let after = self.syndrome_bytes_from(shape.cut);
+                vec![
+                    region(
+                        rows,
+                        all - after,
+                        SyndromeMethod::Transform,
+                        self.transform_folds_before(shape.cut),
+                    ),
+                    region(rows, after, SyndromeMethod::Accumulate, after * sources),
                 ]
             }
         }
     }
 
     /// Use `strategy` in place of the plan's choice, or the plan's choice
-    /// again with `None`. A forced strategy ignores the fold margin and the
-    /// read-call rule but not the memory limit: a repair whose forced
+    /// again with `None`. A forced strategy ignores the pricing and the
+    /// read-call ceiling but not the memory limit: a repair whose forced
     /// strategy cannot run under it fails with
     /// [`Par2Error::ResourceLimitExceeded`], as does a forced transform or
-    /// split the plan has none for. For measurement and tests: the default
-    /// is the planned choice.
+    /// split the plan has none for. A forced split by columns transforms as
+    /// many columns as 256 passes reach. For measurement and tests: the
+    /// default is the planned choice.
     pub fn force_strategy(&mut self, strategy: Option<ColumnRepairStrategy>) {
         self.forced = strategy;
     }
@@ -1037,9 +1164,28 @@ impl ColumnRepairPlan {
         .map(|arm| arm.bytes())
     }
 
+    /// Syndrome bytes of every row at and after column `cut`.
+    fn syndrome_bytes_from(&self, cut: u64) -> u64 {
+        self.runs
+            .iter()
+            .flatten()
+            .map(|r| r.hi.saturating_sub(r.lo.max(cut)))
+            .sum()
+    }
+
+    /// Folds of the transform over the read columns before `cut`.
+    fn transform_folds_before(&self, cut: u64) -> u64 {
+        self.dft.as_deref().map_or(0, |dft| {
+            transform_folds(dft, &clip_windows(&self.reads, cut))
+        })
+    }
+
     /// How the syndromes are computed under `limit`; see
     /// [`ColumnRepairPlan::strategy`] for the rule.
     fn arm(&self, limit: usize, threads: usize) -> Option<Arm> {
+        let sources = self.inputs.len() as u64;
+        // The accumulation reads each source once per read window.
+        let base = sources * self.reads.len() as u64;
         let dense = || self.sizes().shape(limit, threads).map(Arm::Dense);
         let transform = |passes: u64| {
             self.dft
@@ -1047,65 +1193,132 @@ impl ColumnRepairPlan {
                 .and_then(|dft| self.transform_shape(dft, limit, threads, passes))
                 .map(Arm::Transform)
         };
-        let split = |passes: u64| {
-            self.split
-                .as_ref()
-                .and_then(|split| self.split_shape(split, limit, threads, passes))
+        let rows = |passes: u64| {
+            self.split.as_ref().and_then(|split| {
+                self.split_shape(
+                    &split.dft,
+                    split.wide_rows,
+                    &split.windows,
+                    false,
+                    limit,
+                    threads,
+                    passes,
+                )
+                .map(|(shape, split)| Arm::SplitRows(shape, split))
+            })
+        };
+        let columns = |passes: u64| {
+            self.dft.as_deref().and_then(|dft| {
+                self.split_shape(
+                    dft,
+                    self.rows_used.len(),
+                    &self.reads,
+                    true,
+                    limit,
+                    threads,
+                    passes,
+                )
+                .map(|(shape, split)| Arm::SplitColumns(shape, split))
+            })
         };
         match self.forced {
             Some(ColumnRepairStrategy::Accumulate) => return dense(),
             Some(ColumnRepairStrategy::Transform) => return transform(TRANSFORM_MAX_PASSES),
-            Some(ColumnRepairStrategy::Split) => return split(TRANSFORM_MAX_PASSES),
+            Some(ColumnRepairStrategy::SplitRows) => return rows(TRANSFORM_MAX_PASSES),
+            Some(ColumnRepairStrategy::SplitColumns) => return columns(TRANSFORM_MAX_PASSES),
             None => {}
         }
-        let mut best: Option<(u64, Arm)> = None;
-        // The accumulation makes one read call per source and read window;
-        // a transform may make at most twice as many.
-        let windows = self.reads.len() as u64;
-        if self.dft.is_some() && self.dense_folds >= TRANSFORM_MARGIN * self.transform_folds {
-            best = transform(2 * windows).map(|arm| (self.transform_folds, arm));
-        }
-        if let Some(split) = &self.split
-            && split.narrow_dense_folds >= TRANSFORM_MARGIN * split.narrow_transform_folds
-        {
-            let folds = split.wide_folds + split.narrow_transform_folds;
-            if best.as_ref().is_none_or(|(f, _)| folds < *f)
-                && let Some(arm) = self.split_shape(split, limit, threads, windows)
+        let ceiling = self
+            .ordinary
+            .and_then(|ordinary| ordinary.reads(self.layout.slice, limit, threads))
+            .unwrap_or(0)
+            .max(base);
+        let price = |dense: u64, transform: u64, reads: u64| {
+            dense
+                + transform * TRANSFORM_FOLD_HALVES / 2
+                + reads.saturating_sub(base) * READ_CALL_FOLDS
+        };
+        let mut best: Option<(u64, Arm)> =
+            dense().map(|arm| (price(self.dense_folds, 0, base), arm));
+        let mut offer = |cost: u64, arm: Option<Arm>| {
+            if let Some(arm) = arm
+                && best.as_ref().is_none_or(|(b, _)| cost < *b)
             {
-                best = Some((folds, arm));
+                best = Some((cost, arm));
+            }
+        };
+        if let Some(per_source) = ceiling.checked_div(sources) {
+            if let Some(Arm::Transform(shape)) = transform(per_source) {
+                let reads = sources * shape.passes;
+                offer(
+                    price(0, self.transform_folds, reads),
+                    Some(Arm::Transform(shape)),
+                );
+            }
+            let after = ceiling.saturating_sub(base) / sources;
+            if let Some(split) = &self.split
+                && let Some(arm @ Arm::SplitRows(_, shape)) = rows(after)
+            {
+                let reads = base + sources * shape.passes;
+                offer(
+                    price(split.wide_folds, split.narrow_transform_folds, reads),
+                    Some(arm),
+                );
+            }
+            if let Some(arm @ Arm::SplitColumns(_, shape)) = columns(after) {
+                let reads = base + sources * shape.passes;
+                offer(
+                    price(
+                        self.syndrome_bytes_from(shape.cut) * sources,
+                        self.transform_folds_before(shape.cut),
+                        reads,
+                    ),
+                    Some(arm),
+                );
             }
         }
-        best.map(|(_, arm)| arm).or_else(dense)
+        best.map(|(_, arm)| arm)
     }
 
-    /// The split's batches, band and transform stripe under `limit`. The
-    /// batches come first, at the width they would have alone; what memory
-    /// is left holds a band of the transformed rows' columns of every source,
-    /// as wide as fits up to all of them. Columns beyond the band are read in
-    /// passes of their own after the batches, at most `max_passes` per
-    /// source. The stripe keeps the most workers busy, the longest between
-    /// equals.
+    /// A split's batches, band and transform stripe under `limit`. The
+    /// batches come first, at the width they would have alone with
+    /// `accumulated` rows; what memory is left holds a band of every source
+    /// over the transformed columns, as wide as fits up to all of them.
+    /// Columns beyond the band are read in passes of their own after the
+    /// batches, at most `max_passes`. Split by rows, the transformed columns
+    /// are `windows`; split by columns, they are `windows` before a cut, the
+    /// furthest a whole unit of work at which `max_passes` suffice, and
+    /// never all of them. The furthest cut wins, then the stripe that keeps
+    /// the most workers busy, the longest between equals.
+    #[allow(clippy::too_many_arguments)]
     fn split_shape(
         &self,
-        split: &Split,
+        dft: &DftPlan,
+        accumulated: usize,
+        windows: &[(u64, u64)],
+        by_columns: bool,
         limit: usize,
         threads: usize,
         max_passes: u64,
-    ) -> Option<Arm> {
-        let dft = &split.dft;
+    ) -> Option<(Shape, SplitShape)> {
         let sources = self.inputs.len() as u64;
-        let columns: u64 = split.windows.iter().map(|&(lo, hi)| hi - lo).sum();
-        let widest = split.windows.iter().map(|&(lo, hi)| hi - lo).max()?;
+        let columns: u64 = windows.iter().map(|&(lo, hi)| hi - lo).sum();
+        let widest = windows.iter().map(|&(lo, hi)| hi - lo).max()?;
+        let end = windows.last()?.1;
+        let unit = self.kernel.unit();
         let range = dft.output_count() as u64;
         let mut sizes = self.sizes();
-        sizes.rows_used = split.wide_rows;
-        let mut best: Option<(u64, Arm)> = None;
+        sizes.rows_used = accumulated;
+        let passes = |cut: u64, cap: u64| -> u64 {
+            split_pieces(windows, cut, cap, by_columns).1.len() as u64
+        };
+        let mut best: Option<((u64, u64), Shape, SplitShape)> = None;
         for stripe in TRANSFORM_STRIPES {
             let s = stripe as u64;
             let worker = range * s
                 + dft.scratch_bytes(stripe) as u64
                 + sources * std::mem::size_of::<&[u8]>() as u64;
-            // The split's transform tables count with the plan, in `sizes`.
+            // The transform's tables count with the plan, in `sizes`.
             let fixed = (threads as u64 + 1) * worker;
             let Some(room) = (limit as u64).checked_sub(fixed) else {
                 continue;
@@ -1117,28 +1330,52 @@ impl ColumnRepairPlan {
             if cap == 0 || cap < TRANSFORM_MIN_BAND.min(widest) {
                 continue;
             }
-            let pieces = cut_windows(&split.windows, cap);
-            let passes = (pieces.len() - held_pieces(&pieces, cap)) as u64;
-            if passes > max_passes {
+            let cut = if by_columns {
+                // The furthest whole unit before the end that `max_passes`
+                // reach; passes only grow with the cut.
+                let (mut lo, mut hi) = (0u64, (end - 1) / unit);
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    if passes(mid * unit, cap) <= max_passes {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if lo == 0 {
+                    continue;
+                }
+                lo * unit
+            } else {
+                u64::MAX
+            };
+            let extra = passes(cut, cap);
+            if extra > max_passes {
                 continue;
             }
-            let stripes: u64 = pieces.iter().map(|&(lo, hi)| (hi - lo).div_ceil(s)).sum();
+            let (held, rest) = split_pieces(windows, cut, cap, by_columns);
+            let stripes: u64 = held
+                .iter()
+                .chain(&rest)
+                .map(|&(lo, hi)| (hi - lo).div_ceil(s))
+                .sum();
             let busy = (threads as u64).min(stripes);
-            if best.as_ref().is_none_or(|(b, _)| busy > *b) {
+            let key = (cut.min(end), busy);
+            if best.as_ref().is_none_or(|(b, ..)| key > *b) {
                 best = Some((
-                    busy,
-                    Arm::Split(
-                        shape,
-                        SplitShape {
-                            stripe,
-                            cap,
-                            bytes: fixed + cap * sources,
-                        },
-                    ),
+                    key,
+                    shape,
+                    SplitShape {
+                        stripe,
+                        cap,
+                        bytes: fixed + cap * sources,
+                        passes: extra,
+                        cut,
+                    },
                 ));
             }
         }
-        best.map(|(_, arm)| arm)
+        best.map(|(_, shape, split)| (shape, split))
     }
 
     /// The stripe and band the transform runs in under `limit`, keeping the
@@ -1201,6 +1438,7 @@ impl ColumnRepairPlan {
                         stripe,
                         band,
                         bytes: fixed + sources * band,
+                        passes,
                     },
                 ));
             }
@@ -1602,6 +1840,7 @@ fn plan_with_kernel(
             ),
         };
     let split = split_plan(&rows_used, &runs, &inputs, layout.spans.len());
+    let ordinary = Ordinary::build(set, &layout, &damaged);
     let windows: Vec<Vec<u32>> = {
         let mut order: Vec<u32> = (0..chunks.len() as u32).collect();
         order.sort_by_key(|&i| chunks[i as usize].lo / unit_len);
@@ -1627,6 +1866,7 @@ fn plan_with_kernel(
         dense_folds,
         transform_folds,
         split,
+        ordinary,
         forced: None,
         need,
         kernel,
@@ -1880,9 +2120,9 @@ fn window_tasks<'a>(
 }
 
 /// Multiply one batch of sources into the syndromes of every row `skip`
-/// does not mark. Damaged columns of a source are zero in its buffer, so
-/// every source is multiplied into every column: at a column where it is
-/// erased, it adds nothing.
+/// does not mark, at and after column `cut`. Damaged columns of a source are
+/// zero in its buffer, so every source is multiplied into every column: at a
+/// column where it is erased, it adds nothing.
 fn accumulate(
     plan: &ColumnRepairPlan,
     constants: &[u16],
@@ -1890,6 +2130,7 @@ fn accumulate(
     width: usize,
     syndromes: &mut [Vec<u8>],
     skip: Option<&[bool]>,
+    cut: u64,
 ) {
     let sources = batch.globals.len();
     if sources == 0 {
@@ -1915,9 +2156,10 @@ fn accumulate(
     }
     .max(1);
     let mut tasks = window_tasks(plan, syndromes);
-    if let Some(skip) = skip {
+    if skip.is_some() || cut > 0 {
+        // Chunks lie within one unit of work, and a cut is a whole unit.
         for task in &mut tasks {
-            task.retain(|(chunk, _)| !skip[chunk.slot]);
+            task.retain(|(chunk, _)| chunk.lo >= cut && skip.is_none_or(|skip| !skip[chunk.slot]));
         }
         tasks.retain(|task| !task.is_empty());
     }
@@ -2206,16 +2448,73 @@ fn cut_windows(windows: &[(u64, u64)], cap: u64) -> Vec<(u64, u64)> {
         .collect()
 }
 
-/// How many of `pieces`, from the first, fit in `cap` columns together.
-fn held_pieces(pieces: &[(u64, u64)], cap: u64) -> usize {
-    let mut total = 0;
-    pieces
+/// The parts of `windows` before column `cut`.
+fn clip_windows(windows: &[(u64, u64)], cut: u64) -> Vec<(u64, u64)> {
+    windows
         .iter()
-        .take_while(|&&(lo, hi)| {
-            total += hi - lo;
-            total <= cap
-        })
-        .count()
+        .filter(|&&(lo, _)| lo < cut)
+        .map(|&(lo, hi)| (lo, hi.min(cut)))
+        .collect()
+}
+
+/// The parts of `windows` at and after column `from`.
+fn clip_windows_from(windows: &[(u64, u64)], from: u64) -> Vec<(u64, u64)> {
+    windows
+        .iter()
+        .filter(|&&(_, hi)| hi > from)
+        .map(|&(lo, hi)| (lo.max(from), hi))
+        .collect()
+}
+
+/// The pieces a split's band holds from the batches' reads, and the pieces
+/// read after them.
+type HeldAndRest = (Vec<(u64, u64)>, Vec<(u64, u64)>);
+
+/// The transform half of a split: its plan, the rows it leaves alone (split
+/// by rows), its shape and the columns it covers.
+type SplitTransform<'a> = (
+    &'a DftPlan,
+    Option<&'a [bool]>,
+    SplitShape,
+    &'a [(u64, u64)],
+);
+
+/// A split's transformed columns of `windows` as the pieces a band of `cap`
+/// columns holds from the batches' reads and the pieces read after them, a
+/// band at a time, each in column order. Split by rows the band holds the
+/// first pieces of `cap` columns that fit it whole. Split by columns
+/// (`by_columns`) the columns are those before `cut`, and the band holds the
+/// last `cap` of them, so the batches need not read the others.
+fn split_pieces(windows: &[(u64, u64)], cut: u64, cap: u64, by_columns: bool) -> HeldAndRest {
+    if !by_columns {
+        let mut pieces = cut_windows(windows, cap);
+        let mut total = 0;
+        let held = pieces
+            .iter()
+            .take_while(|&&(lo, hi)| {
+                total += hi - lo;
+                total <= cap
+            })
+            .count();
+        let rest = pieces.split_off(held);
+        return (pieces, rest);
+    }
+    let mut early = clip_windows(windows, cut);
+    let mut held = Vec::new();
+    let mut room = cap;
+    while room > 0
+        && let Some(last) = early.last_mut()
+    {
+        let take = room.min(last.1 - last.0);
+        held.push((last.1 - take, last.1));
+        room -= take;
+        last.1 -= take;
+        if last.0 == last.1 {
+            early.pop();
+        }
+    }
+    held.reverse();
+    (held, cut_windows(&early, cap))
 }
 
 /// Per worker: transform scratch and output rows for one stripe.
@@ -2245,6 +2544,33 @@ impl<'a> SyndromeCursor<'a> {
             taken: vec![0; rows],
             next: vec![0; rows],
         }
+    }
+
+    /// Cursors over each row's syndromes before column `at` and from it on.
+    fn split(plan: &ColumnRepairPlan, syndromes: &'a mut [Vec<u8>], at: u64) -> (Self, Self) {
+        let rows = syndromes.len();
+        let mut early = Self {
+            rest: Vec::with_capacity(rows),
+            taken: vec![0; rows],
+            next: vec![0; rows],
+        };
+        let mut late = Self {
+            rest: Vec::with_capacity(rows),
+            taken: Vec::with_capacity(rows),
+            next: Vec::with_capacity(rows),
+        };
+        for (runs, buf) in plan.runs.iter().zip(syndromes.iter_mut()) {
+            let next = runs.partition_point(|r| r.hi <= at);
+            let offset = runs
+                .get(next)
+                .map_or(buf.len(), |r| r.offset + at.saturating_sub(r.lo) as usize);
+            let (before, after) = buf.split_at_mut(offset);
+            early.rest.push(before);
+            late.rest.push(after);
+            late.taken.push(offset);
+            late.next.push(next);
+        }
+        (early, late)
     }
 }
 
@@ -2359,10 +2685,13 @@ fn cancelled(options: &RepairOptions) -> Result<()> {
 /// [`ColumnRepairPlan::strategy`] chose. Accumulation reads sources once, in
 /// batches in the set's slice order, the next batch read while the last is
 /// multiplied in. The transform reads a band of columns from every source
-/// at once, in as many bands as the memory limit requires. A split does
-/// both: its wide rows by accumulation, and its narrow rows by the
+/// at once, in as many bands as the memory limit requires. A split by rows
+/// does both: its wide rows by accumulation, and its narrow rows by the
 /// transform over columns copied from the same batches, with any that do
-/// not fit read in bands afterwards. Every rebuilt slice is then checked
+/// not fit read in bands afterwards. A split by columns accumulates every
+/// row after its cut, transforms the last columns before the cut from
+/// copies of the same batches, which start at those columns, and reads the
+/// earlier ones in bands afterwards. Every rebuilt slice is then checked
 /// against the set's MD5 and CRC32; when any fails, the repair returns
 /// [`Par2Error::DamageNotCovered`] and writes nothing. Otherwise each
 /// damaged range is written with one [`FileAccess::write_file_range`] call
@@ -2463,15 +2792,20 @@ pub fn execute_column_repair(
     // The split-layout kernels accumulate in their own layout; the
     // transform works on plain bytes.
     let folded = !matches!(arm, Arm::Transform(_)) && matches!(plan.kernel, Kernel::Folded { .. });
-    // The split's transformed rows, which accumulation leaves alone.
-    let skip: Option<Vec<bool>> = match arm {
-        Arm::Split(..) => {
+    // What a split transforms, which accumulation leaves alone: the narrow
+    // rows, or every row's columns before the cut.
+    let narrow: Option<Vec<bool>> = match arm {
+        Arm::SplitRows(..) => {
             let split = plan.split.as_ref().expect("a split arm has a split");
             Some(split.wide.iter().map(|&wide| !wide).collect())
         }
         _ => None,
     };
-    let skip = skip.as_deref();
+    let skip = narrow.as_deref();
+    let cut = match arm {
+        Arm::SplitColumns(_, shape) => shape.cut,
+        _ => 0,
+    };
     let accumulated = |slot: usize| skip.is_none_or(|skip| !skip[slot]);
     if folded {
         syndromes
@@ -2517,25 +2851,45 @@ pub fn execute_column_repair(
             )?;
             (plan.inputs.len() as u32, plan.inputs.len())
         }
-        Arm::Dense(shape) | Arm::Split(shape, _) => {
+        Arm::Dense(shape) | Arm::SplitRows(shape, _) | Arm::SplitColumns(shape, _) => {
             let width = shape.batch;
-            // The split's transformed rows take their columns of every source
-            // from these reads: per window, one source after another.
-            let split = match arm {
-                Arm::Split(_, split_shape) => {
+            // A split's transform takes its columns of every source from
+            // these reads: per window, one source after another. Its plan,
+            // the rows it leaves alone, its shape and its columns:
+            let split: Option<SplitTransform<'_>> = match arm {
+                Arm::SplitRows(_, shape) => {
                     let split = plan.split.as_ref().expect("a split arm has a split");
-                    Some((split, split_shape))
+                    Some((
+                        &*split.dft,
+                        Some(&split.wide[..]),
+                        shape,
+                        &split.windows[..],
+                    ))
                 }
+                Arm::SplitColumns(_, shape) => Some((
+                    plan.dft
+                        .as_deref()
+                        .expect("a split by columns has a transform"),
+                    None,
+                    shape,
+                    &plan.reads[..],
+                )),
                 _ => None,
             };
-            // Pieces of the transformed rows' columns: the first that fit
-            // the split's band are held from these reads, the rest read in
-            // passes of their own after them.
-            let pieces = split.map_or_else(Vec::new, |(split, shape)| {
-                cut_windows(&split.windows, shape.cap)
+            // Pieces of the transformed columns: those the split's band
+            // holds are copied from these reads, the rest read in passes of
+            // their own after them.
+            let (held, rest) = split.map_or_else(Default::default, |(_, _, shape, windows)| {
+                split_pieces(windows, shape.cut, shape.cap, shape.cut != u64::MAX)
             });
-            let held = split.map_or(0, |(_, shape)| held_pieces(&pieces, shape.cap));
-            let mut band: Vec<Vec<u8>> = pieces[..held]
+            // Split by columns, the batches read from the first held column
+            // on: the columns before it are read by the passes alone.
+            let boundary = match arm {
+                Arm::SplitColumns(..) => held.first().map_or(0, |&(lo, _)| lo),
+                _ => 0,
+            };
+            let dense_reads = clip_windows_from(&plan.reads, boundary);
+            let mut band: Vec<Vec<u8>> = held
                 .iter()
                 .map(|&(lo, hi)| vec![0u8; (hi - lo) as usize * plan.inputs.len()])
                 .collect();
@@ -2576,7 +2930,7 @@ pub fn execute_column_repair(
                             &*file_access,
                             &ids[span.file],
                             &span,
-                            &plan.reads,
+                            &dense_reads,
                             dst,
                         )?
                     };
@@ -2604,7 +2958,7 @@ pub fn execute_column_repair(
                     }
                     if split.is_some() {
                         let source = index * width + b;
-                        for (&(lo, hi), held) in pieces.iter().zip(band.iter_mut()) {
+                        for (&(lo, hi), held) in held.iter().zip(band.iter_mut()) {
                             let len = (hi - lo) as usize;
                             held[source * len..(source + 1) * len]
                                 .copy_from_slice(&dst[lo as usize..hi as usize]);
@@ -2616,7 +2970,7 @@ pub fn execute_column_repair(
                         if whole_read {
                             gf_simd::split_encode_scatter(dst, staging, b % group);
                         } else {
-                            for &(lo, hi) in &plan.reads {
+                            for &(lo, hi) in &dense_reads {
                                 let (lo, hi) = (lo as usize, (hi as usize).min(slice_alloc));
                                 gf_simd::split_encode_scatter(
                                     &dst[lo..hi],
@@ -2647,7 +3001,17 @@ pub fn execute_column_repair(
                 let syndromes_ref = &mut syndromes;
                 let constants_ref = &constants;
                 let result = overlap(
-                    move || accumulate(plan, constants_ref, current, width, syndromes_ref, skip),
+                    move || {
+                        accumulate(
+                            plan,
+                            constants_ref,
+                            current,
+                            width,
+                            syndromes_ref,
+                            skip,
+                            cut,
+                        )
+                    },
                     || match following {
                         Some(_) => read_batch(next, index + 1, &mut retained, &mut uncovered),
                         None => Ok(()),
@@ -2667,34 +3031,46 @@ pub fn execute_column_repair(
             }
             drop(sets);
             drop(buffer);
-            if let Some((split, split_shape)) = split {
+            // The transform adds plain bytes.
+            if folded {
+                syndromes
+                    .par_iter_mut()
+                    .enumerate()
+                    .filter(|(slot, _)| accumulated(*slot))
+                    .for_each(|(_, s)| gf_simd::altmap_decode(s));
+            }
+            if let Some((dft, wide, shape, _)) = split {
                 cancelled(options)?;
                 let arenas = arenas();
-                let mut cursor = SyndromeCursor::new(&mut syndromes);
-                for (&piece, held) in pieces.iter().zip(&band) {
+                // The held pieces come first so their band is freed before
+                // the passes take theirs. Split by rows they are the first
+                // columns; split by columns, the last before the cut, so
+                // the syndromes divide at the boundary.
+                let (mut early, mut late) = SyndromeCursor::split(plan, &mut syndromes, boundary);
+                for (&piece, held) in held.iter().zip(&band) {
                     transform_band(
                         plan,
-                        &split.dft,
-                        split_shape.stripe,
+                        dft,
+                        shape.stripe,
                         piece,
                         held,
-                        &mut cursor,
+                        &mut late,
                         &arenas,
-                        Some(&split.wide),
+                        wide,
                     )?;
                 }
                 drop(band);
                 drop(arenas);
                 transform_syndromes(
                     plan,
-                    &split.dft,
-                    split_shape.stripe,
-                    &pieces[held..],
+                    dft,
+                    shape.stripe,
+                    &rest,
                     &*file_access,
                     ids,
                     &mut reader,
-                    &mut cursor,
-                    Some(&split.wide),
+                    if boundary > 0 { &mut early } else { &mut late },
+                    wide,
                     &mut uncovered,
                     options,
                 )?;
@@ -2702,13 +3078,6 @@ pub fn execute_column_repair(
             (source_slices_read, width)
         }
     };
-    if folded {
-        syndromes
-            .par_iter_mut()
-            .enumerate()
-            .filter(|(slot, _)| accumulated(*slot))
-            .for_each(|(_, s)| gf_simd::altmap_decode(s));
-    }
     solve(plan, &syndromes, &mut rebuilt);
     drop(syndromes);
 
@@ -3065,7 +3434,9 @@ mod tests {
     fn every_strategy_repairs_whole_slices_and_ranges_alike() {
         use crate::verify::MemoryFileAccess;
 
-        let slice = 4096u64;
+        // Three units of work on either kernel, so a split by columns can
+        // cut between them.
+        let slice = 3 * PREPARED_UNIT;
         let (set, id, data) = fixture(slice, 8);
         let mut damaged_bytes = data.clone();
         let mut damage = DamageMap::new();
@@ -3091,13 +3462,15 @@ mod tests {
             for strategy in [
                 ColumnRepairStrategy::Accumulate,
                 ColumnRepairStrategy::Transform,
-                ColumnRepairStrategy::Split,
+                ColumnRepairStrategy::SplitRows,
+                ColumnRepairStrategy::SplitColumns,
             ] {
                 plan.force_strategy(Some(strategy));
                 assert_eq!(plan.strategy(None), Some(strategy));
                 let regions = plan.regions(None);
-                let rows: usize = regions.iter().map(|r| r.rows).sum();
-                assert_eq!(rows, plan.rows_used.len());
+                let bytes: u64 = regions.iter().map(|r| r.syndrome_bytes).sum();
+                assert_eq!(bytes, plan.syndrome_bytes_from(0));
+                assert!(regions.iter().all(|r| r.rows <= plan.rows_used.len()));
                 for sources in [1, kernel.batch(), usize::MAX] {
                     plan.limit_batch_sources(sources);
                     let mut access = MemoryFileAccess::new();
@@ -3116,7 +3489,7 @@ mod tests {
                         ColumnRepairStrategy::Accumulate => {
                             reads.get_or_insert(outcome.source_slices_read);
                         }
-                        ColumnRepairStrategy::Split => {
+                        ColumnRepairStrategy::SplitRows | ColumnRepairStrategy::SplitColumns => {
                             assert_eq!(Some(outcome.source_slices_read), reads);
                         }
                         ColumnRepairStrategy::Transform => {}
@@ -3124,31 +3497,38 @@ mod tests {
                 }
             }
 
-            // A limit that holds only part of the transformed rows' columns
-            // at once: the rest are read in passes of their own.
-            plan.force_strategy(Some(ColumnRepairStrategy::Split));
+            // Limits that hold only part of the transformed columns at
+            // once: the rest are read in passes of their own.
             plan.limit_batch_sources(usize::MAX);
             let threads = rayon::current_num_threads().max(1);
-            let columns: u64 = split.windows.iter().map(|&(lo, hi)| hi - lo).sum();
-            let tight = (1..4096)
-                .map(|k| k * 1024)
-                .find(|&limit| {
-                    matches!(plan.arm(limit, threads), Some(Arm::Split(_, shape)) if shape.cap < columns)
-                })
-                .expect("a limit that holds part of the columns");
-            let mut access = MemoryFileAccess::new();
-            access.add_file(id, damaged_bytes.clone());
-            let options = RepairOptions {
-                memory_limit: Some(tight),
-                ..Default::default()
-            };
-            let outcome = execute_column_repair(&plan, &set, &mut access, &options)
-                .unwrap_or_else(|error| panic!("{kernel:?} split at {tight}: {error}"));
-            assert_eq!(outcome.strategy, ColumnRepairStrategy::Split);
-            assert!(
-                access.read_file(&id).unwrap() == data,
-                "{kernel:?} split at {tight}"
-            );
+            for strategy in [
+                ColumnRepairStrategy::SplitRows,
+                ColumnRepairStrategy::SplitColumns,
+            ] {
+                plan.force_strategy(Some(strategy));
+                let tight = (1..4096)
+                    .map(|k| k * 16 * 1024)
+                    .find(|&limit| match plan.arm(limit, threads) {
+                        Some(Arm::SplitRows(_, shape) | Arm::SplitColumns(_, shape)) => {
+                            shape.passes > 0
+                        }
+                        _ => false,
+                    })
+                    .expect("a limit that holds part of the columns");
+                let mut access = MemoryFileAccess::new();
+                access.add_file(id, damaged_bytes.clone());
+                let options = RepairOptions {
+                    memory_limit: Some(tight),
+                    ..Default::default()
+                };
+                let outcome = execute_column_repair(&plan, &set, &mut access, &options)
+                    .unwrap_or_else(|error| panic!("{kernel:?} {strategy:?} at {tight}: {error}"));
+                assert_eq!(outcome.strategy, strategy);
+                assert!(
+                    access.read_file(&id).unwrap() == data,
+                    "{kernel:?} {strategy:?} at {tight}"
+                );
+            }
         }
     }
 
@@ -3156,7 +3536,7 @@ mod tests {
     /// is not chosen, and a forced strategy that does not fit fails without
     /// writing.
     #[test]
-    fn transform_needs_one_or_two_passes_unless_forced() {
+    fn transform_stays_within_the_read_ceiling_unless_forced() {
         use crate::verify::MemoryFileAccess;
 
         let (set, id, data) = fixture(16384, 4);
@@ -3167,13 +3547,16 @@ mod tests {
         let mut plan = plan_with_kernel(&set, &damage, None, Kernel::Prepared).unwrap();
         let threads = rayon::current_num_threads().max(1);
         let dft = plan.dft.clone().expect("four rows have a transform");
-        // A limit whose transform bands are short enough to need more than
-        // two passes.
+        // Too few slices for ordinary repair's transform: the ceiling is the
+        // accumulation's one read per source. A limit whose transform bands
+        // need more than one pass.
+        assert!(plan.ordinary.is_none());
+        assert_eq!(plan.reads.len(), 1);
         let tight = (1..4096)
             .map(|k| k * 4096)
             .find(|&limit| {
                 plan.transform_shape(&dft, limit, threads, TRANSFORM_MAX_PASSES)
-                    .is_some_and(|t| t.band * 2 < plan.layout.slice)
+                    .is_some_and(|t| t.passes > 1)
             })
             .expect("a limit with short bands");
         plan.dense_folds = u64::MAX / 8;
@@ -3186,7 +3569,7 @@ mod tests {
             plan.strategy(Some(tight)),
             Some(ColumnRepairStrategy::Transform)
         );
-        plan.force_strategy(Some(ColumnRepairStrategy::Split));
+        plan.force_strategy(Some(ColumnRepairStrategy::SplitRows));
         assert_eq!(plan.strategy(None), None);
         let mut access = MemoryFileAccess::new();
         access.add_file(id, data.clone());

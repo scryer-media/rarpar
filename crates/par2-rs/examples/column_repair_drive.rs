@@ -17,8 +17,8 @@
 //! - `--dry-run`: stop after planning.
 //! - `--batch-sources <n>`: cap the sources a read batch of the per-row
 //!   accumulation holds (`ColumnRepairPlan::limit_batch_sources`).
-//! - `--strategy <accumulate|transform|split>`: force how the syndromes are
-//!   computed (`ColumnRepairPlan::force_strategy`).
+//! - `--strategy <accumulate|transform|split-rows|split-columns>`: force how
+//!   the syndromes are computed (`ColumnRepairPlan::force_strategy`).
 //! - `--ordinary`: run ordinary repair instead, through the same counting
 //!   file access, treating every slice with any reported damage as missing
 //!   and checking each rebuilt slice as it is written.
@@ -254,8 +254,14 @@ fn run() -> Result<(), String> {
             strategy = Some(match rest.next().map(String::as_str) {
                 Some("accumulate") => ColumnRepairStrategy::Accumulate,
                 Some("transform") => ColumnRepairStrategy::Transform,
-                Some("split") => ColumnRepairStrategy::Split,
-                _ => return Err("--strategy needs accumulate, transform or split".into()),
+                Some("split-rows") => ColumnRepairStrategy::SplitRows,
+                Some("split-columns") => ColumnRepairStrategy::SplitColumns,
+                _ => {
+                    return Err(
+                        "--strategy needs accumulate, transform, split-rows or split-columns"
+                            .into(),
+                    );
+                }
             });
         } else if a == "--dry-run" {
             dry_run = true;
