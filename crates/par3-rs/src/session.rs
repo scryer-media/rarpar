@@ -1521,6 +1521,20 @@ impl Par3RepairSession {
             }
             return Ok(());
         }
+        // A decoder can group adjacent stripes for one contiguous read.
+        // When several extents supply the group, assemble each stripe with
+        // the existing coverage scratch and preserve all overlap checks.
+        if out.len() > covered.len() {
+            let stripe = covered.len();
+            if stripe == 0 {
+                return Err(EngineError::InvalidState("empty coverage scratch"));
+            }
+            for (i, bytes) in out.chunks_mut(stripe).enumerate() {
+                self.read_block(block, offset + (i * stripe) as u64, bytes, covered, owed)?;
+            }
+            return Ok(());
+        }
+        let covered = &mut covered[..out.len()];
         out.fill(0);
         covered.fill(0);
         for location in locations.iter() {
@@ -1916,6 +1930,33 @@ mod tests {
             offset: u64,
         ) -> std::io::Result<Option<Range<u64>>> {
             self.inner.next_available(source, offset)
+        }
+    }
+
+    #[test]
+    fn coalesced_reads_match_reference_blocks_with_narrow_coverage_scratch() {
+        let set = crate::test_reference::gf8_set();
+        let files = crate::test_reference::gf8_contents();
+        let blocks = crate::test_reference::input_blocks(&set, &files);
+        let options = ExecutionOptions::default();
+        let layout = Arc::new(BlockLayout::new(&set, &options).unwrap());
+        let mut sources = crate::source::MemorySourceAccess::default();
+        for (i, (_, bytes)) in files.iter().enumerate() {
+            sources.insert(SourceId(i as u64), 1, bytes.clone().into());
+        }
+        let mut session =
+            Par3RepairSession::new(set.input_set_id(), Arc::new(sources), options).unwrap();
+        for (i, (path, _)) in files.iter().enumerate() {
+            session.bind_file(path, SourceId(i as u64)).unwrap();
+        }
+        session.verify_missing_sources(&layout, 0).unwrap();
+        session.layout = Some(layout);
+        for (block, expected) in blocks {
+            let mut actual = vec![0xa5; expected.len()];
+            session
+                .read_block(block, 0, &mut actual, &mut [0; 7], None)
+                .unwrap();
+            assert_eq!(actual, expected, "block {block}");
         }
     }
 
