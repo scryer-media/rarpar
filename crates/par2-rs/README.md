@@ -289,7 +289,13 @@ fn repair_known_damage(set: &Par2FileSet, file: FileId) -> Result<(), Box<dyn st
   `ColumnRepairNeed::rebuilt_bytes` plus a working area of a few slices; a
   smaller limit is refused at planning. Damaged slices are kept
   from their first read for the check when they fit the limit, and read
-  again when they do not.
+  again when they do not. The limit also covers the plan itself and the
+  buffer rebuilt slices are checked in and written from (32 slices or
+  16 MiB, whichever is larger, and no more than the damaged slices). It
+  does not cover the process's own memory (code, libraries,
+  thread stacks, the loaded set) or the allocator's overhead: on Apple M5
+  Max with 18 threads, peak resident memory was 26 to 47 MiB above the
+  planned bytes, 26 MiB of it held before planning.
 
 Column repair does not lift PAR2's limit of 32,768 source slices, and it
 helps only when the damage locations are known: a slice with unlocated

@@ -71,7 +71,9 @@
 //! syndromes they are solved from are held until the solve, so the repair
 //! memory limit must cover about twice the damaged bytes (see
 //! [`ColumnRepairNeed::rebuilt_bytes`]) plus a working area of a few slices.
-//! Column repair writes the damaged ranges in place; it does not truncate a
+//! The limit also covers the plan and the buffer rebuilt slices are checked
+//! in and written from; it does not cover the process's own memory or the
+//! allocator's overhead. Column repair writes the damaged ranges in place; it does not truncate a
 //! file longer than its description.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -568,6 +570,12 @@ struct Sizes {
     max_rows: usize,
     rows_used: usize,
     retained: u64,
+    /// The buffer rebuilt slices are checked in and written from: a verify
+    /// batch of slices, or a write piece when that is larger and some range
+    /// can need it.
+    check: u64,
+    /// The plan's own heap.
+    plan: u64,
 }
 
 impl Sizes {
@@ -576,11 +584,13 @@ impl Sizes {
         // Each solving worker prepares one row of its class's inverse.
         let solve =
             (threads * self.max_rows * std::mem::size_of::<gf_simd::PreparedInputFactor>()) as u64;
-        // The rebuilt columns, the syndromes they are solved from, the
-        // solve's factors, one read buffer and the factor tables of the
-        // largest batch.
-        let base = self.rebuilt_alloc
+        // The plan, the rebuilt columns, the syndromes they are solved from,
+        // the check buffer, the solve's factors, one read buffer and the
+        // factor tables of the largest batch.
+        let base = self.plan
+            + self.rebuilt_alloc
             + self.syndrome_alloc
+            + self.check
             + solve
             + self.slice_alloc
             + (self.rows_used * self.kernel.batch() * self.kernel.table_bytes()) as u64;
@@ -824,13 +834,15 @@ impl ColumnRepairPlan {
         let range = dft.output_count() as u64;
         let solve =
             (threads * self.max_rows * std::mem::size_of::<gf_simd::PreparedInputFactor>()) as u64;
-        // The rebuilt columns, the syndromes, the solve's factors, the
-        // recovery read buffer and the transform's tables.
-        let base = sizes.rebuilt_alloc
+        // The plan (with the transform's tables), the rebuilt columns, the
+        // syndromes, the check buffer, the solve's factors and the recovery
+        // read buffer.
+        let base = sizes.plan
+            + sizes.rebuilt_alloc
             + sizes.syndrome_alloc
+            + sizes.check
             + solve
-            + sizes.slice_alloc
-            + dft.plan_bytes() as u64;
+            + sizes.slice_alloc;
         let mut best: Option<(u64, TransformShape)> = None;
         for stripe in TRANSFORM_STRIPES {
             let s = stripe as u64;
@@ -893,7 +905,46 @@ impl ColumnRepairPlan {
             max_rows: self.max_rows,
             rows_used: self.rows_used.len(),
             retained,
+            // A damaged range lies within the damaged slices, so a buffer of
+            // them all, up to a write piece, writes each range in as few
+            // pieces as a write piece allows.
+            check: (self.damaged.len().clamp(1, VERIFY_BATCH) as u64 * slice_alloc)
+                .max(WRITE_PIECE.min(self.damaged.len() as u64 * slice_alloc)),
+            plan: self.heap_bytes(),
         }
+    }
+
+    /// Bytes the plan itself holds on the heap: it stays alive through the
+    /// repair, so it counts against the same limit.
+    fn heap_bytes(&self) -> u64 {
+        fn vec<T>(v: &[T]) -> u64 {
+            std::mem::size_of_val(v) as u64
+        }
+        let layout = vec(&self.layout.spans)
+            + vec(&self.layout.ids)
+            + self.layout.first.len() as u64
+                * (std::mem::size_of::<FileId>() + std::mem::size_of::<usize>()) as u64
+                * 2;
+        let damaged = vec(&self.damaged) + self.damaged.iter().map(|d| vec(&d.cols)).sum::<u64>();
+        let classes = vec(&self.classes)
+            + self
+                .classes
+                .iter()
+                .map(|c| vec(&c.erased) + vec(&c.rows) + vec(&c.slots) + vec(&c.inverse.data))
+                .sum::<u64>();
+        let runs = vec(&self.runs) + self.runs.iter().map(|r| vec(r)).sum::<u64>();
+        let windows = vec(&self.windows) + self.windows.iter().map(|w| vec(w)).sum::<u64>();
+        layout
+            + damaged
+            + classes
+            + runs
+            + windows
+            + vec(&self.units)
+            + vec(&self.rows_used)
+            + vec(&self.chunks)
+            + vec(&self.reads)
+            + vec(&self.inputs)
+            + self.dft.as_deref().map_or(0, |dft| dft.plan_bytes() as u64)
     }
 }
 
@@ -1607,12 +1658,8 @@ fn syndrome_view<'a>(
 /// Turn the syndromes into each unit's erased columns: row `i` of a unit's
 /// output is row `i` of its class's inverse applied to the syndromes of the
 /// class's rows.
-fn solve(plan: &ColumnRepairPlan, syndromes: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut rebuilt: Vec<Vec<u8>> = plan
-        .units
-        .iter()
-        .map(|u| vec![0u8; u.window() * plan.classes[u.class].rows.len()])
-        .collect();
+/// `rebuilt` holds one zeroed buffer per unit, from [`rebuilt_buffers`].
+fn solve(plan: &ColumnRepairPlan, syndromes: &[Vec<u8>], rebuilt: &mut [Vec<u8>]) {
     rebuilt
         .par_iter_mut()
         .zip(plan.units.par_iter())
@@ -1654,7 +1701,25 @@ fn solve(plan: &ColumnRepairPlan, syndromes: &[Vec<u8>]) -> Vec<Vec<u8>> {
                 at = end;
             }
         });
-    rebuilt
+}
+
+/// One zeroed buffer per unit for its rebuilt columns, a row per erased
+/// slice.
+fn rebuilt_buffers(plan: &ColumnRepairPlan) -> Vec<Vec<u8>> {
+    plan.units
+        .iter()
+        .map(|u| resident(u.window() * plan.classes[u.class].rows.len()))
+        .collect()
+}
+
+/// A zeroed buffer whose pages are written now. A zeroed allocation is
+/// mapped lazily; a buffer first written after the syndrome work would take
+/// fresh pages while the pages that work freed stay with the allocator.
+fn resident(len: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; len];
+    std::hint::black_box(&mut buf);
+    buf.fill(0);
+    buf
 }
 
 /// Compute every row's syndromes by the transform. A pass reads one band of
@@ -1853,10 +1918,13 @@ fn cancelled(options: &RepairOptions) -> Result<()> {
 /// (ranges longer than 16 MiB in 16 MiB pieces).
 ///
 /// `options.memory_limit` (the crate default when `None`) bounds the working
-/// memory: the rebuilt bytes and their syndromes, a batch of sources or a
-/// band of every source, and, on the batched path when they fit, the damaged
-/// slices from their first read so they need not be read again to be
-/// checked. `options.cancel` is honoured between batches and bands;
+/// memory: the plan, the rebuilt bytes and their syndromes, a batch of
+/// sources or a band of every source, the buffer rebuilt slices are checked
+/// in and written from (32 slices or 16 MiB, whichever is larger, and no
+/// more than the damaged slices), and, on the batched path
+/// when they fit, the damaged slices from their first read so they need not
+/// be read again to be checked. The process's own memory and the
+/// allocator's overhead are outside it. `options.cancel` is honoured between batches and bands;
 /// `options.progress` reports each phase. Like ordinary repair, recovery blocks given as
 /// [`RecoverySliceData::Provided`](crate::packet::RecoverySliceData::Provided)
 /// are read through [`FileAccess::read_recovery_range_into`].
@@ -1896,6 +1964,11 @@ pub fn execute_column_repair(
         .iter()
         .map(|runs| vec![0u8; runs.last().map_or(0, |r| r.offset + (r.hi - r.lo) as usize)])
         .collect();
+    // Buffers that outlive the syndromes are taken, and their pages written,
+    // before the syndrome work, so they do not add fresh pages beside the
+    // ones that work frees.
+    let mut rebuilt = rebuilt_buffers(plan);
+    let mut check = resident(sizes.check as usize);
 
     // Recovery blocks: each starts the syndromes of the row it is, over that
     // row's columns only.
@@ -1986,6 +2059,13 @@ pub fn execute_column_repair(
                 Batch::new(plan.kernel, width, slice_alloc),
             ];
             let batches: Vec<&[usize]> = plan.inputs.chunks(width).collect();
+            let mut pool: Vec<Vec<u8>> = if shape.retain {
+                (0..partial.len())
+                    .map(|_| Vec::with_capacity(slice_alloc))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut read_batch = |into: &mut Batch,
                                   globals: &[usize],
                                   retained: &mut HashMap<usize, Vec<u8>>,
@@ -2031,7 +2111,9 @@ pub fn execute_column_repair(
                             dst[a as usize..b as usize].fill(0);
                         }
                         if whole_read {
-                            retained.insert(g, dst.to_vec());
+                            let mut kept = pool.pop().unwrap_or_default();
+                            kept.extend_from_slice(dst);
+                            retained.insert(g, kept);
                         }
                     }
                     if let Kernel::Folded { .. } = plan.kernel {
@@ -2099,7 +2181,7 @@ pub fn execute_column_repair(
             .par_iter_mut()
             .for_each(|s| gf_simd::altmap_decode(s));
     }
-    let rebuilt = solve(plan, &syndromes);
+    solve(plan, &syndromes, &mut rebuilt);
     drop(syndromes);
 
     // Where each damaged slice's rebuilt columns are: (unit, row).
@@ -2143,23 +2225,24 @@ pub fn execute_column_repair(
     };
     let mut damaged_slices_reread = 0u32;
     let order: Vec<usize> = (0..plan.damaged.len()).collect();
-    for (step, chunk) in order.chunks(VERIFY_BATCH).enumerate() {
+    let per_check = check.len() / slice_alloc;
+    for (step, chunk) in order.chunks(per_check).enumerate() {
         cancelled(options)?;
-        let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(chunk.len());
-        for &d in chunk {
+        let mut bufs: Vec<&mut [u8]> = check
+            .chunks_exact_mut(slice_alloc)
+            .take(chunk.len())
+            .collect();
+        for (&d, buf) in chunk.iter().zip(bufs.iter_mut()) {
             let g = plan.damaged[d].global;
-            let buf = match retained.remove(&g) {
-                Some(buf) => buf,
-                None if whole.contains(&g) => vec![0u8; slice_alloc],
+            match retained.remove(&g) {
+                Some(kept) => buf.copy_from_slice(&kept),
+                None if whole.contains(&g) => buf.fill(0),
                 None => {
                     let span = plan.layout.spans[g];
-                    let mut buf = vec![0u8; slice_alloc];
-                    reader.read(&*file_access, &ids[span.file], &span, &mut buf)?;
+                    reader.read(&*file_access, &ids[span.file], &span, buf)?;
                     damaged_slices_reread += 1;
-                    buf
                 }
-            };
-            bufs.push(buf);
+            }
         }
         bufs.par_iter_mut()
             .zip(chunk.par_iter())
@@ -2183,8 +2266,8 @@ pub fn execute_column_repair(
             options,
             ProgressStage::Verifying,
             step as u32 + 1,
-            plan.damaged.len().div_ceil(VERIFY_BATCH) as u32,
-            ((step * VERIFY_BATCH + chunk.len()) as u64) * plan.layout.slice,
+            plan.damaged.len().div_ceil(per_check) as u32,
+            ((step * per_check + chunk.len()) as u64) * plan.layout.slice,
         );
     }
     drop(reader);
@@ -2259,24 +2342,24 @@ pub fn execute_column_repair(
             });
         }
     }
-    let mut piece = Vec::new();
+    // Writes go out through the check buffer.
+    let write_piece = WRITE_PIECE.min(check.len() as u64);
     let mut writes = 0u32;
     let mut bytes_written = 0u64;
     let total_writes: u64 = runs
         .iter()
-        .map(|&(_, s, e)| (e - s).div_ceil(WRITE_PIECE))
+        .map(|&(_, s, e)| (e - s).div_ceil(write_piece))
         .sum();
     for &(file, start, end) in &runs {
         let mut at = start;
         while at < end {
             cancelled(options)?;
-            let stop = end.min(at + WRITE_PIECE);
-            piece.clear();
-            piece.resize((stop - at) as usize, 0);
-            fill(file, at, stop, Some(&mut piece));
+            let stop = end.min(at + write_piece);
+            let piece = &mut check[..(stop - at) as usize];
+            fill(file, at, stop, Some(&mut *piece));
             let id = ids[file];
             file_access
-                .write_file_range(&id, at, &piece)
+                .write_file_range(&id, at, piece)
                 .map_err(|source| Par2Error::RepairWriteFailed {
                     filename: set
                         .file_description(&id)
@@ -2474,6 +2557,8 @@ mod tests {
             rows_used: 4,
             syndrome_alloc: 4096,
             retained: 1 << 20,
+            check: 1024,
+            plan: 1024,
         };
         let roomy = sizes.shape(64 << 20, 1).unwrap();
         assert!(roomy.retain);
