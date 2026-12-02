@@ -18,16 +18,113 @@
 //! - PAR2 files: every `*.par2` in `<dir>` when none are given.
 //!
 //! The tool damages nothing itself. It prints what the repair needs, the
-//! recovery blocks held, the plan's shape, wall times and the outcome.
+//! recovery blocks held, the plan's shape, wall times, the outcome and the
+//! file operations the repair made through its [`FileAccess`].
 
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use par2_rs::verify::FileRangeReader;
 use par2_rs::{
-    DamageMap, DiskFileAccess, FileId, Par2FileSet, RepairOptions, column_repair_need,
+    DamageMap, DiskFileAccess, FileAccess, FileId, Par2FileSet, RepairOptions, column_repair_need,
     execute_column_repair, plan_column_repair,
 };
+
+/// File operations made through the access: opens, read calls and bytes,
+/// seeks, write calls and bytes.
+#[derive(Default)]
+struct Counts {
+    opens: AtomicU64,
+    reads: AtomicU64,
+    read_bytes: AtomicU64,
+    seeks: AtomicU64,
+    writes: AtomicU64,
+    write_bytes: AtomicU64,
+}
+
+impl Counts {
+    fn add(counter: &AtomicU64, n: u64) {
+        counter.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+struct CountingAccess {
+    inner: DiskFileAccess,
+    counts: Arc<Counts>,
+}
+
+struct CountingReader {
+    inner: Box<dyn FileRangeReader>,
+    counts: Arc<Counts>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        Counts::add(&self.counts.reads, 1);
+        Counts::add(&self.counts.read_bytes, n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for CountingReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        Counts::add(&self.counts.seeks, 1);
+        self.inner.seek(pos)
+    }
+}
+
+impl FileAccess for CountingAccess {
+    fn read_file_range(&self, id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
+        let data = self.inner.read_file_range(id, offset, len)?;
+        Counts::add(&self.counts.opens, 1);
+        Counts::add(&self.counts.reads, 1);
+        Counts::add(&self.counts.read_bytes, data.len() as u64);
+        Ok(data)
+    }
+
+    fn read_file_range_into(&self, id: &FileId, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read_file_range_into(id, offset, dst)?;
+        Counts::add(&self.counts.opens, 1);
+        Counts::add(&self.counts.reads, 1);
+        Counts::add(&self.counts.read_bytes, n as u64);
+        Ok(n)
+    }
+
+    fn open_range_reader(&self, id: &FileId) -> io::Result<Option<Box<dyn FileRangeReader>>> {
+        let reader = self.inner.open_range_reader(id)?;
+        Counts::add(&self.counts.opens, 1);
+        Ok(reader.map(|inner| {
+            Box::new(CountingReader {
+                inner,
+                counts: Arc::clone(&self.counts),
+            }) as Box<dyn FileRangeReader>
+        }))
+    }
+
+    fn file_exists(&self, id: &FileId) -> bool {
+        self.inner.file_exists(id)
+    }
+
+    fn file_length(&self, id: &FileId) -> Option<u64> {
+        self.inner.file_length(id)
+    }
+
+    fn read_file(&self, id: &FileId) -> io::Result<Vec<u8>> {
+        Counts::add(&self.counts.opens, 1);
+        self.inner.read_file(id)
+    }
+
+    fn write_file_range(&mut self, id: &FileId, offset: u64, data: &[u8]) -> io::Result<()> {
+        Counts::add(&self.counts.writes, 1);
+        Counts::add(&self.counts.write_bytes, data.len() as u64);
+        self.inner.write_file_range(id, offset, data)
+    }
+}
 
 fn parse_limit(text: &str) -> Result<Option<usize>, String> {
     if text.eq_ignore_ascii_case("none") {
@@ -162,14 +259,38 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
 
-        let mut access = DiskFileAccess::new(dir.clone(), &set);
+        let counts = Arc::new(Counts::default());
+        let mut access = CountingAccess {
+            inner: DiskFileAccess::new(dir.clone(), &set),
+            counts: Arc::clone(&counts),
+        };
+        // Print when each stage first reports, from the start of execution.
+        let t = Instant::now();
+        let last_stage = std::sync::Mutex::new(None);
+        let progress: par2_rs::ProgressCallback = Arc::new(move |update: par2_rs::ProgressUpdate| {
+            let mut last = last_stage.lock().unwrap();
+            if *last != Some(update.stage) {
+                println!("  stage {:?} at {:.3}s", update.stage, t.elapsed().as_secs_f64());
+                *last = Some(update.stage);
+            }
+        });
         let options = RepairOptions {
             memory_limit: limit,
+            progress: Some(progress),
             ..Default::default()
         };
-        let t = Instant::now();
         let result = execute_column_repair(&plan, &set, &mut access, &options);
         let wall = t.elapsed().as_secs_f64();
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        println!(
+            "io: opens {} reads {} read_bytes {} seeks {} writes {} write_bytes {}",
+            load(&counts.opens),
+            load(&counts.reads),
+            load(&counts.read_bytes),
+            load(&counts.seeks),
+            load(&counts.writes),
+            load(&counts.write_bytes)
+        );
         match result {
             Ok(o) => {
                 println!("execute: Ok in {wall:.3}s");
