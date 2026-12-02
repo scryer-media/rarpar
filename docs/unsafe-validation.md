@@ -55,7 +55,7 @@ reference digest under a WebAssembly engine.
 | `unsafe-valgrind` (Memcheck, Linux x86-64 and ARM64, default features) | `gf_simd`, `gf8`, `gf_pmul`, `fft`, `matrix_tiled`, `sve2`, `decode_apply`, `threading`, `xor_jit` | `decompress::`, `crypto::`, `hash_pipeline`, `archive::member`, `rar4` (AWS-LC) | `repair`, `md5_simd`, `repair_transform`, `matrix`, `disk`, `checksum`, `create::encode`, `create::output`, `blake3_extension::wide`, the `repairer` tests that map a file or copy from a 64 MiB source, the latter reaching `file_cache`'s `posix_fadvise`; the strict single-read dispatch, verdict-differential and one-read tests in `verify` (assembly MD5) | `mount`, `repair_tree`, `session_repair`, `hash`, `fft`, `runtime`, `gf` |
 | `unsafe-sanitizer` AddressSanitizer (Linux x86-64 and ARM64, `-Zbuild-std`) | as Memcheck | as Memcheck, RustCrypto | as Memcheck, RustCrypto with the `blake3` feature | as Memcheck |
 | `unsafe-sanitizer` ThreadSanitizer (same) | — | `decompress::lz::parallel`, `decompress::lz::tests`, `hash_pipeline`, `recovery`, RustCrypto | — | `hash`, `fft`, `runtime`, `session_repair`, `session`, `evidence`, `creation` |
-| `unsafe-miri` (one job per discovered test, `-Zmiri-strict-provenance`) | `fft::tests`: the row-bank, known-zero-step and transform round-trip tests | `decompress::lz::window::tests`, `decompress::lz::block_reader::tests` except the exhaustive `copy_matrix_matches_reference_*` sweeps, RustCrypto | — | — |
+| `unsafe-miri` (one job per discovered test, `-Zmiri-strict-provenance`) | `fft::tests`: the row-bank, known-zero-step and transform round-trip tests | `decompress::lz::window::tests`, `decompress::lz::block_reader::tests` except the exhaustive `copy_matrix_matches_reference_*` sweeps, RustCrypto | `blake3_extension::wide::tests::kernel_is_sound_at_each_batch_width`, on ARM64 Linux and ARM64 macOS runners, RustCrypto with the portable `blake3` reference | — |
 | guard pages | — | — | `checksum::tests::paired_assembly_stops_at_guard_page` (Unix, native backend, also selected by Memcheck); `blake3_extension::wide::tests::kernel_stops_at_guard_page` (Unix, also selected by Memcheck and AddressSanitizer) | — |
 
 The sanitizer lanes run on nightly `nightly-2026-11-23` with an instrumented
@@ -88,7 +88,8 @@ picks up a test outside the allowed modules. Miri's runtime feature detection
 reports only the target's baseline features, so under Miri the portable
 fallbacks run: Miri checks the pointer arithmetic, aliasing and
 initialization of the scalar paths and the shared row banks, not the
-dispatched SIMD kernels.
+dispatched SIMD kernels. The exception is the `par2-rs` BLAKE3 kernel below:
+NEON is the AArch64 baseline, so on ARM64 runners Miri runs the kernel itself.
 
 ## Fail-closed MD5 assembly controls
 
@@ -144,7 +145,15 @@ AArch64 the bounds tests also require that the kernel ran.
 `par2-rs` Memcheck and AddressSanitizer jobs on both architectures and fails
 when one of those tests is missing, ignored or filtered out. On x86-64 the
 same tests run against the `blake3` crate, which every entry point calls
-there. Miri does not run the kernel.
+there.
+
+Miri interprets the kernel too. `kernel_is_sound_at_each_batch_width` hashes
+inputs of sixteen, twenty and thirty-three chunks through every entry point,
+which is small enough to interpret and reaches each batch width, the chunks
+left over and a partial last chunk. It runs natively on an ARM64 Linux runner
+and on an ARM64 macOS runner, because Apple targets compile a four-state
+batch the others do not. The `blake3` crate's `pure` feature supplies the
+reference, since Miri cannot call its C or assembly backends.
 
 ## Scoped out, and why
 
@@ -155,7 +164,7 @@ there. Miri does not run the kernel.
   LZ window, FFT row banks and repair output area allocate internally through
   `alloc_zeroed` or `Vec`; guarding them would need a global guard allocator.
   These other allocations have no guard-page tests.
-- **Miri for `par2-rs`.** The repair controller rebuilds output pointers from
+- **Miri for the rest of `par2-rs`.** The repair controller rebuilds output pointers from
   `usize` (`interleaved_output_ptr` in `src/repair.rs`, `base as *mut u8`),
   which `-Zmiri-strict-provenance` rejects by design. Its tests stay under
   Memcheck and AddressSanitizer until the controller carries a pointer

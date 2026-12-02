@@ -1,12 +1,13 @@
 //! BLAKE3 over a whole buffer, and over a stream of pieces ([`Stream`]).
 //!
 //! On little-endian AArch64 this runs its own NEON kernel, which compresses
-//! eight chunks at a time as two interleaved four-lane states. One
-//! four-lane state is a chain of dependent vector operations, so a core with
-//! several vector units spends most of them idle on it; independent states
-//! side by side fill those units. The `blake3` crate's NEON kernel hashes
-//! four chunks at a time. Parent nodes go through the same kernel, eight
-//! at a time, and the few left at the top of the tree and any chunk that is
+//! several interleaved four-lane states at a time: four (sixteen chunks) on
+//! Apple targets and two (eight chunks) elsewhere, each family's fastest
+//! shape. One four-lane state is a chain of dependent vector operations, so
+//! a core with several vector units spends most of them idle on it;
+//! independent states side by side fill those units. The `blake3` crate's
+//! NEON kernel hashes four chunks at a time. Parent nodes go through the
+//! same kernel, and the few left at the top of the tree and any chunk that is
 //! not whole go to the `blake3` crate. Every other target calls the `blake3`
 //! crate for everything.
 //!
@@ -342,11 +343,11 @@ mod neon {
         y: Word<W>,
         rot8: uint8x16_t,
     ) {
-        v[a] = v[a].add(v[b]).add(x);
+        v[a] = v[a].add(x).add(v[b]);
         v[d] = v[d].xor(v[a]).rot16();
         v[c] = v[c].add(v[d]);
         v[b] = v[b].xor(v[c]).rot12();
-        v[a] = v[a].add(v[b]).add(y);
+        v[a] = v[a].add(y).add(v[b]);
         v[d] = v[d].xor(v[a]).rot8(rot8);
         v[c] = v[c].add(v[d]);
         v[b] = v[b].xor(v[c]).rot7();
@@ -458,15 +459,35 @@ mod neon {
                     block_len,
                     Word::splat(block_flags),
                 ];
+                macro_rules! round {
+                    ($s:expr) => {
+                        g(&mut v, 0, 4, 8, 12, m[$s[0]], m[$s[1]], rot8);
+                        g(&mut v, 1, 5, 9, 13, m[$s[2]], m[$s[3]], rot8);
+                        g(&mut v, 2, 6, 10, 14, m[$s[4]], m[$s[5]], rot8);
+                        g(&mut v, 3, 7, 11, 15, m[$s[6]], m[$s[7]], rot8);
+                        g(&mut v, 0, 5, 10, 15, m[$s[8]], m[$s[9]], rot8);
+                        g(&mut v, 1, 6, 11, 12, m[$s[10]], m[$s[11]], rot8);
+                        g(&mut v, 2, 7, 8, 13, m[$s[12]], m[$s[13]], rot8);
+                        g(&mut v, 3, 4, 9, 14, m[$s[14]], m[$s[15]], rot8);
+                    };
+                }
+                // The two shapes are tuned apart. Apple cores are fastest
+                // with one round body looped over the schedule; Neoverse
+                // cores are fastest with seven bodies whose message words
+                // are constants.
+                #[cfg(target_vendor = "apple")]
                 for s in &SCHEDULE {
-                    g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]], rot8);
-                    g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]], rot8);
-                    g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]], rot8);
-                    g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]], rot8);
-                    g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]], rot8);
-                    g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]], rot8);
-                    g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]], rot8);
-                    g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]], rot8);
+                    round!(s);
+                }
+                #[cfg(not(target_vendor = "apple"))]
+                {
+                    macro_rules! rounds {
+                        ($($number:literal)*) => {$({
+                            const S: [usize; 16] = SCHEDULE[$number];
+                            round!(S);
+                        })*};
+                    }
+                    rounds!(0 1 2 3 4 5 6);
                 }
                 for i in 0..8 {
                     cv[i] = v[i].xor(v[i + 8]);
@@ -484,7 +505,8 @@ mod neon {
         }
     }
 
-    /// Run `hash_many` over `count` inputs in batches of eight and four,
+    /// Run `hash_many` over `count` inputs in batches of sixteen (Apple
+    /// targets only), eight and four,
     /// and return how many were hashed; fewer than four are left.
     ///
     /// # Safety
@@ -523,6 +545,10 @@ mod neon {
                     }
                 };
             }
+            // Apple cores have the vector units to keep four states
+            // moving and shrug off the spills; Neoverse cores lose to them.
+            #[cfg(target_vendor = "apple")]
+            run!(4);
             run!(2);
             run!(1);
         }
@@ -787,7 +813,20 @@ mod tests {
         });
     }
 
-    /// Input that starts at the first byte after an inaccessible page, and
+    /// Small enough to interpret: Miri checks every load, store and
+    /// intrinsic of the kernel at one, two and (on Apple targets) four
+    /// states, with chunks left over and a partial last chunk.
+    #[test]
+    fn kernel_is_sound_at_each_batch_width() {
+        let bytes = pattern(1 + 33 * 1024 + 1);
+        assert_kernel_ran(|| {
+            for len in [16 * 1024, 20 * 1024 + 63, 33 * 1024 + 1] {
+                let exact = bytes[1..1 + len].to_vec().into_boxed_slice();
+                assert_all_match(&exact);
+            }
+        });
+    }
+
     /// input that ends at the last byte before one.
     #[cfg(unix)]
     #[test]

@@ -18,6 +18,7 @@ REQUIRED = {
         "stream_matches_blake3_for_any_piece_sizes",
         "stream_matches_blake3_as_a_subtree",
         "kernel_respects_exact_allocations",
+        "kernel_is_sound_at_each_batch_width",
         "kernel_stops_at_guard_page",
     )
 }

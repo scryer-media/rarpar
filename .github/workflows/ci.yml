@@ -2858,6 +2858,7 @@ jobs:
         env:
           UNRAR: ${{ needs.changes.outputs.unrar }}
           REEDSOLOMON: ${{ needs.changes.outputs.reedsolomon }}
+          PAR2: ${{ needs.changes.outputs.par2 }}
         run: |
           set -euo pipefail
           listings=()
@@ -2882,6 +2883,16 @@ jobs:
               > "$RUNNER_TEMP/miri-reedsolomon.json"
             listings+=("reedsolomon-rs=$RUNNER_TEMP/miri-reedsolomon.json")
           fi
+          if [ "$PAR2" = true ]; then
+            # Only the BLAKE3 NEON kernel, at a size an interpreter finishes:
+            # the matrix script sends it to ARM64 runners. RustCrypto and the
+            # portable `blake3` reference, since Miri cannot call C or assembly.
+            cargo +nightly-2026-11-23 miri nextest list --locked -p par2-rs --lib \
+              --no-default-features --features crypto-rust,blake3 --message-format json \
+              -E 'test(/^blake3_extension::wide::tests::kernel_is_sound_at_each_batch_width$/)' \
+              > "$RUNNER_TEMP/miri-par2.json"
+            listings+=("par2-rs=$RUNNER_TEMP/miri-par2.json")
+          fi
           if [ "${#listings[@]}" -eq 0 ]; then
             echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
             echo "count=0" >> "$GITHUB_OUTPUT"
@@ -2891,10 +2902,10 @@ jobs:
           python3 .github/scripts/miri-matrix.py "$GITHUB_OUTPUT" "${listings[@]}"
 
   unsafe-miri:
-    name: unsafe-miri-${{ matrix.package }}-${{ matrix.test }}
+    name: unsafe-miri-${{ matrix.package }}-${{ matrix.label }}
     needs: unsafe-miri-plan
     if: needs.unsafe-miri-plan.outputs.count != '0'
-    runs-on: ubuntu-26.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -2920,6 +2931,8 @@ jobs:
           features=()
           if [ "$MIRI_PACKAGE" = unrar-rs ]; then
             features=(--no-default-features --features crypto-rust)
+          elif [ "$MIRI_PACKAGE" = par2-rs ]; then
+            features=(--no-default-features --features crypto-rust,blake3)
           fi
           cargo +nightly-2026-11-23 miri nextest run --locked -p "$MIRI_PACKAGE" --lib \
             ${features[@]+"${features[@]}"} --no-fail-fast -- --exact "$MIRI_TEST"
