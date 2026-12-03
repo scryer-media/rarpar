@@ -5,14 +5,14 @@
 //! disk, and a device built on others (md, dm, bcache, flashcache and the
 //! like, which list them under `slaves/`) to every member. Any rotating
 //! member makes the input rotating, so a cache device in front of spinning
-//! disks counts as spinning. A file system whose device number names no
-//! block device (btrfs subvolumes and the like) is followed through the
-//! mount's source in `/proc/self/mountinfo`. Network and other non-block
-//! file systems, and macOS and Windows, cannot be told and take the
-//! libraries' default.
+//! disks counts as spinning. A btrfs file system, whose device numbers name
+//! no block device, is followed through the members its sysfs directory
+//! lists. Anything else, an error, or a walk that outgrows its budget cannot
+//! be told and takes the libraries' default, `positioned`.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use rarpar::cli::{Cli, Command, Par3Command, Par3InsideCommand, ParCommand, ReadStrategyArg};
 
@@ -21,7 +21,30 @@ use rarpar::cli::{Cli, Command, Par3Command, Par3InsideCommand, ParCommand, Read
 pub enum Medium {
     NonRotational,
     Rotational,
-    Unknown,
+    Unknown(Untold),
+}
+
+/// Why the storage could not be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Untold {
+    /// Nothing to follow: macOS, Windows, and network, memory, overlay and
+    /// other file systems without a block device.
+    Unsupported,
+    /// The input or a sysfs node could not be read, or the layout was not
+    /// one detection knows.
+    Error,
+    /// The walk outgrew its call, time or depth budget.
+    Budget,
+}
+
+impl Untold {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Error => "error",
+            Self::Budget => "budget",
+        }
+    }
 }
 
 /// The read shape both libraries are given.
@@ -67,6 +90,8 @@ pub struct Resolution {
     pub shape: Shape,
     /// System calls the detection made.
     pub syscalls: u32,
+    /// Time the detection took, in microseconds.
+    pub micros: u32,
 }
 
 impl Resolution {
@@ -81,10 +106,15 @@ impl Resolution {
             "medium": self.medium.map(|medium| match medium {
                 Medium::NonRotational => "non_rotational",
                 Medium::Rotational => "rotational",
-                Medium::Unknown => "unknown",
+                Medium::Unknown(_) => "unknown",
             }),
+            "unknown_reason": match self.medium {
+                Some(Medium::Unknown(why)) => Some(why.name()),
+                _ => None,
+            },
             "shape": self.shape.name(),
             "detection_syscalls": self.syscalls,
+            "detection_us": self.micros,
         })
     }
 }
@@ -100,6 +130,7 @@ pub fn resolve(requested: ReadStrategyArg, path: Option<&Path>) -> Resolution {
             medium = ?resolution.medium,
             shape = resolution.shape.name(),
             syscalls = resolution.syscalls,
+            micros = resolution.micros,
             "read strategy"
         );
         resolution
@@ -168,7 +199,7 @@ pub fn probe_path(cli: &Cli) -> Option<PathBuf> {
 fn resolve_on_host(requested: ReadStrategyArg, path: Option<&Path>) -> Resolution {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        resolve_with(requested, path, &mut HostSys::default())
+        resolve_with(requested, path, &mut HostSys::new())
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
@@ -182,15 +213,21 @@ pub(crate) fn resolve_with(
     path: Option<&Path>,
     sys: &mut impl Sys,
 ) -> Resolution {
+    let mut micros = 0;
     let (medium, shape) = match requested {
         ReadStrategyArg::Sequential => (None, Shape::Sequential),
         ReadStrategyArg::Positioned => (None, Shape::Positioned),
         ReadStrategyArg::Prefetch => (None, Shape::Prefetch),
         ReadStrategyArg::Auto => {
-            let medium = path.map_or(Medium::Unknown, |path| detect(sys, path));
+            let start = Instant::now();
+            let medium = match path {
+                Some(path) if sys.supported() => detect(sys, path),
+                _ => Medium::Unknown(Untold::Unsupported),
+            };
+            micros = u32::try_from(start.elapsed().as_micros()).unwrap_or(u32::MAX);
             let shape = match medium {
                 Medium::Rotational => Shape::Prefetch,
-                Medium::NonRotational | Medium::Unknown => Shape::Positioned,
+                Medium::NonRotational | Medium::Unknown(_) => Shape::Positioned,
             };
             (Some(medium), shape)
         }
@@ -200,159 +237,145 @@ pub(crate) fn resolve_with(
         medium,
         shape,
         syscalls: sys.calls(),
+        micros,
     }
 }
 
-/// The queries detection makes, each costing the system calls it reports in
-/// [`Sys::calls`].
+/// The queries detection makes. Each reports the system calls it made in
+/// [`Sys::calls`]; none makes more than [`QUERY_CALLS`].
 pub(crate) trait Sys {
+    /// Whether the platform has anything to follow.
+    fn supported(&self) -> bool {
+        true
+    }
     /// The device number of the file system holding `path`.
     fn device(&mut self, path: &Path) -> Option<u64>;
-    /// The device number a block special file names.
-    fn block_device(&mut self, path: &Path) -> Option<u64>;
-    /// `path` with every symbolic link resolved.
-    fn real_path(&mut self, path: &Path) -> Option<PathBuf>;
-    /// A small text file's contents.
+    /// The magic number of the file system holding `path`.
+    fn fs_type(&mut self, path: &Path) -> Option<u32>;
+    /// The file system ID of the btrfs file system holding `path`.
+    fn btrfs_fsid(&mut self, path: &Path) -> Option<[u8; 16]>;
+    /// A sysfs attribute's contents, read in one call.
     fn read(&mut self, path: &Path) -> Option<String>;
-    /// A directory's entry names.
+    /// A sysfs directory's entry names, or `None` when it is absent.
     fn list(&mut self, dir: &Path) -> Option<Vec<String>>;
     /// System calls made so far.
     fn calls(&self) -> u32;
+    /// Whether detection has used up its time.
+    fn out_of_time(&self) -> bool;
 }
 
-/// Most devices visited, and most layers deep, before detection gives up.
-const MAX_DEVICES: u32 = 64;
-const MAX_DEPTH: u32 = 8;
+/// Most system calls detection makes. The btrfs volume of an SSD-cached
+/// md/dm stack takes 35 (about 185 µs on a low-power Atom); an ext4 file on
+/// an md array 8 (about 45 µs).
+const CALL_BUDGET: u32 = 40;
+/// Longest detection runs before it stops, checked between calls.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+/// Most layers below the input's device detection follows.
+const MAX_DEPTH: u32 = 4;
+/// Most calls one query makes, reserved before each so the budget holds.
+const QUERY_CALLS: u32 = 3;
+/// `statfs` magic of btrfs.
+const BTRFS_MAGIC: u32 = 0x9123_683e;
 
 pub(crate) fn detect(sys: &mut impl Sys, path: &Path) -> Medium {
-    // An output not written yet is judged by its directory.
-    let (path, device) = match sys.device(path) {
-        Some(device) => (path, device),
-        None => match path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            Some(parent) => match sys.device(parent) {
-                Some(device) => (parent, device),
-                None => return Medium::Unknown,
-            },
-            None => match sys.device(Path::new(".")) {
-                Some(device) => (Path::new("."), device),
-                None => return Medium::Unknown,
-            },
-        },
+    let Some(device) = sys.device(path) else {
+        return Medium::Unknown(Untold::Error);
     };
-    let device = if major(device) != 0 {
-        device
-    } else {
-        let Some(real) = sys.real_path(path) else {
-            return Medium::Unknown;
-        };
-        let Some(mounts) = sys.read(Path::new("/proc/self/mountinfo")) else {
-            return Medium::Unknown;
-        };
-        let Some(source) = mount_source(&mounts, &real) else {
-            return Medium::Unknown;
-        };
-        if !source.starts_with("/dev/") {
-            return Medium::Unknown;
-        }
-        match sys.block_device(Path::new(&source)) {
-            Some(device) if major(device) != 0 => device,
-            _ => return Medium::Unknown,
-        }
+    let mut walk = Walk::default();
+    if major(device) != 0 {
+        let node = PathBuf::from(format!(
+            "/sys/dev/block/{}:{}",
+            major(device),
+            minor(device)
+        ));
+        return walk.node(sys, &node, 0);
+    }
+    // A device number with major 0 names no block device: btrfs lists its
+    // members in sysfs; network, memory and overlay file systems have none.
+    match sys.fs_type(path) {
+        Some(BTRFS_MAGIC) => {}
+        Some(_) => return Medium::Unknown(Untold::Unsupported),
+        None => return Medium::Unknown(Untold::Error),
+    }
+    let Some(fsid) = sys.btrfs_fsid(path) else {
+        return Medium::Unknown(Untold::Error);
     };
-    let node = PathBuf::from(format!(
-        "/sys/dev/block/{}:{}",
-        major(device),
-        minor(device)
-    ));
-    let mut visits = 0;
-    walk(sys, &node, 0, &mut visits)
+    if !budget_left(sys) {
+        return Medium::Unknown(Untold::Budget);
+    }
+    let hex: String = fsid.iter().map(|byte| format!("{byte:02x}")).collect();
+    let dir = format!(
+        "/sys/fs/btrfs/{}-{}-{}-{}-{}/devices",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    );
+    match sys.list(Path::new(&dir)) {
+        Some(members) if !members.is_empty() => walk.members(sys, members, 0),
+        _ => Medium::Unknown(Untold::Error),
+    }
 }
 
-fn walk(sys: &mut impl Sys, node: &Path, depth: u32, visits: &mut u32) -> Medium {
-    *visits += 1;
-    if depth > MAX_DEPTH || *visits > MAX_DEVICES {
-        return Medium::Unknown;
+fn budget_left(sys: &impl Sys) -> bool {
+    sys.calls() + QUERY_CALLS <= CALL_BUDGET && !sys.out_of_time()
+}
+
+/// The devices met so far, each marked once judged.
+#[derive(Default)]
+struct Walk {
+    seen: Vec<(String, bool)>,
+}
+
+impl Walk {
+    fn node(&mut self, sys: &mut impl Sys, node: &Path, depth: u32) -> Medium {
+        if depth > MAX_DEPTH || !budget_left(sys) {
+            return Medium::Unknown(Untold::Budget);
+        }
+        let flag = match sys.list(&node.join("slaves")) {
+            Some(members) if !members.is_empty() => {
+                return self.members(sys, members, depth + 1);
+            }
+            Some(_) => node.join("queue/rotational"),
+            // Only a partition has no `slaves/`; its disk's queue is one
+            // level up.
+            None => node.join("../queue/rotational"),
+        };
+        if !budget_left(sys) {
+            return Medium::Unknown(Untold::Budget);
+        }
+        match sys.read(&flag).as_deref().map(str::trim) {
+            Some("1") => Medium::Rotational,
+            Some("0") => Medium::NonRotational,
+            _ => Medium::Unknown(Untold::Error),
+        }
     }
-    if let Some(members) = sys.list(&node.join("slaves"))
-        && !members.is_empty()
-    {
-        let mut all_flash = true;
+
+    /// The first rotating member decides; any member that cannot be told
+    /// ends the walk untold.
+    fn members(&mut self, sys: &mut impl Sys, members: Vec<String>, depth: u32) -> Medium {
         for member in members {
-            let member = Path::new("/sys/class/block").join(member);
-            match walk(sys, &member, depth + 1, visits) {
-                Medium::Rotational => return Medium::Rotational,
-                Medium::Unknown => all_flash = false,
+            match self.seen.iter().find(|(name, _)| *name == member) {
+                // Judged flash already.
+                Some((_, true)) => continue,
+                // A device below itself.
+                Some((_, false)) => return Medium::Unknown(Untold::Error),
+                None => {}
+            }
+            self.seen.push((member.clone(), false));
+            let node = Path::new("/sys/class/block").join(&member);
+            match self.node(sys, &node, depth) {
                 Medium::NonRotational => {}
+                told => return told,
+            }
+            if let Some(entry) = self.seen.iter_mut().find(|(name, _)| *name == member) {
+                entry.1 = true;
             }
         }
-        return if all_flash {
-            Medium::NonRotational
-        } else {
-            Medium::Unknown
-        };
+        Medium::NonRotational
     }
-    // A partition has no queue of its own; its disk's is one level up.
-    let flag = sys
-        .read(&node.join("queue/rotational"))
-        .or_else(|| sys.read(&node.join("../queue/rotational")));
-    match flag.as_deref().map(str::trim) {
-        Some("1") => Medium::Rotational,
-        Some("0") => Medium::NonRotational,
-        _ => Medium::Unknown,
-    }
-}
-
-/// The source of the mount holding `real`: the entry with the longest mount
-/// point containing it, the later of equals, as later mounts cover earlier
-/// ones.
-fn mount_source(mounts: &str, real: &Path) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
-    for line in mounts.lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        let Some(mount_point) = fields.get(4).map(|field| unescape(field)) else {
-            continue;
-        };
-        let Some(separator) = fields.iter().position(|field| *field == "-") else {
-            continue;
-        };
-        let Some(source) = fields.get(separator + 2).map(|field| unescape(field)) else {
-            continue;
-        };
-        let mount_point = Path::new(&mount_point);
-        if !real.starts_with(mount_point) {
-            continue;
-        }
-        let length = mount_point.as_os_str().len();
-        if best.as_ref().is_none_or(|(best, _)| length >= *best) {
-            best = Some((length, source));
-        }
-    }
-    best.map(|(_, source)| source)
-}
-
-/// mountinfo's octal escapes (`\040` for a space) undone.
-fn unescape(field: &str) -> String {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'\\'
-            && let Some(code) = bytes
-                .get(index + 1..index + 4)
-                .and_then(|digits| std::str::from_utf8(digits).ok())
-                .and_then(|digits| u8::from_str_radix(digits, 8).ok())
-        {
-            out.push(code);
-            index += 4;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// glibc's `major()` and `minor()` for a 64-bit device number.
@@ -370,13 +393,16 @@ struct Untellable;
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl Sys for Untellable {
+    fn supported(&self) -> bool {
+        false
+    }
     fn device(&mut self, _: &Path) -> Option<u64> {
         None
     }
-    fn block_device(&mut self, _: &Path) -> Option<u64> {
+    fn fs_type(&mut self, _: &Path) -> Option<u32> {
         None
     }
-    fn real_path(&mut self, _: &Path) -> Option<PathBuf> {
+    fn btrfs_fsid(&mut self, _: &Path) -> Option<[u8; 16]> {
         None
     }
     fn read(&mut self, _: &Path) -> Option<String> {
@@ -388,16 +414,29 @@ impl Sys for Untellable {
     fn calls(&self) -> u32 {
         0
     }
+    fn out_of_time(&self) -> bool {
+        false
+    }
 }
 
-/// The host's file system, counting each call: one `statx` per metadata
-/// query; `openat`, each `read` and `close` for a file; `openat`, two
-/// `getdents64` and `close` for a directory (sysfs directories fit one
-/// buffer); one `openat` for a file or directory that is absent.
+/// The host's file system, counting each call: one `statx` or `statfs` per
+/// metadata query; `openat`, one `read` or `getdents64`, and `close` for a
+/// sysfs file or directory (whose contents fit one buffer); `openat`,
+/// `ioctl` and `close` for the btrfs ID; one `openat` for anything absent.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-#[derive(Default)]
 struct HostSys {
     calls: u32,
+    start: Instant,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl HostSys {
+    fn new() -> Self {
+        Self {
+            calls: 0,
+            start: Instant::now(),
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -408,59 +447,101 @@ impl Sys for HostSys {
         std::fs::metadata(path).ok().map(|metadata| metadata.dev())
     }
 
-    fn block_device(&mut self, path: &Path) -> Option<u64> {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    fn fs_type(&mut self, path: &Path) -> Option<u32> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
         self.calls += 1;
-        let metadata = std::fs::metadata(path).ok()?;
-        metadata
-            .file_type()
-            .is_block_device()
-            .then(|| metadata.rdev())
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `path` is NUL-terminated and `stat` is writable for one
+        // `statfs`, which the call fills on success.
+        if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: filled by the successful call. The magic is 32 bits wide
+        // on every target, sign-extended where `f_type` is signed.
+        Some(unsafe { stat.assume_init() }.f_type as u32)
     }
 
-    fn real_path(&mut self, path: &Path) -> Option<PathBuf> {
+    fn btrfs_fsid(&mut self, path: &Path) -> Option<[u8; 16]> {
         use std::os::fd::AsRawFd;
+        // _IOR(0x94, 31, struct btrfs_ioctl_fs_info_args), 1024 bytes.
+        const BTRFS_IOC_FS_INFO: u32 = 0x8400_941f;
         self.calls += 1;
         let file = std::fs::File::open(path).ok()?;
         self.calls += 2;
-        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+        let mut args = [0u64; 128];
+        // SAFETY: the descriptor is open for the call and `args` is the
+        // 1024 bytes the request writes.
+        let status =
+            unsafe { libc::ioctl(file.as_raw_fd(), BTRFS_IOC_FS_INFO as _, args.as_mut_ptr()) };
+        if status != 0 {
+            return None;
+        }
+        // max_id, num_devices, then the 16-byte fsid.
+        let mut fsid = [0u8; 16];
+        fsid[..8].copy_from_slice(&args[2].to_ne_bytes());
+        fsid[8..].copy_from_slice(&args[3].to_ne_bytes());
+        Some(fsid)
     }
 
     fn read(&mut self, path: &Path) -> Option<String> {
         use std::io::Read;
         self.calls += 1;
         let mut file = std::fs::File::open(path).ok()?;
-        let mut text = Vec::new();
-        let mut buffer = [0; 16 << 10];
-        loop {
-            self.calls += 1;
-            match file.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => text.extend_from_slice(&buffer[..read]),
-                Err(_) => {
-                    self.calls += 1;
-                    return None;
-                }
-            }
-        }
-        self.calls += 1;
-        String::from_utf8(text).ok()
+        self.calls += 2;
+        let mut buffer = [0u8; 64];
+        let read = file.read(&mut buffer).ok()?;
+        std::str::from_utf8(&buffer[..read]).ok().map(str::to_owned)
     }
 
     fn list(&mut self, dir: &Path) -> Option<Vec<String>> {
+        use std::os::fd::AsRawFd;
         self.calls += 1;
-        let entries = std::fs::read_dir(dir).ok()?;
-        self.calls += 3;
-        Some(
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect(),
-        )
+        let file = std::fs::File::open(dir).ok()?;
+        self.calls += 2;
+        let mut buffer = [0u64; 1024];
+        let size = std::mem::size_of_val(&buffer);
+        // SAFETY: the descriptor is open for the call and `buffer` is
+        // `size` writable bytes, aligned for `dirent64`.
+        let filled = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                file.as_raw_fd(),
+                buffer.as_mut_ptr(),
+                size,
+            )
+        };
+        // A directory that may not have fit one buffer is not one detection
+        // knows.
+        let filled = usize::try_from(filled)
+            .ok()
+            .filter(|filled| *filled + 512 <= size)?;
+        // SAFETY: the kernel wrote `filled` bytes of `dirent64` records.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), filled) };
+        let mut names = Vec::new();
+        let mut at = 0;
+        // d_ino (8), d_off (8), d_reclen (2), d_type (1), d_name.
+        while at + 19 < filled {
+            let length = usize::from(u16::from_ne_bytes([bytes[at + 16], bytes[at + 17]]));
+            if length < 20 || at + length > filled {
+                return None;
+            }
+            let name = &bytes[at + 19..at + length];
+            let name = &name[..name.iter().position(|byte| *byte == 0)?];
+            if name != b"." && name != b".." {
+                names.push(String::from_utf8(name.to_vec()).ok()?);
+            }
+            at += length;
+        }
+        Some(names)
     }
 
     fn calls(&self) -> u32 {
         self.calls
+    }
+
+    fn out_of_time(&self) -> bool {
+        self.start.elapsed() > TIME_BUDGET
     }
 }
 
@@ -472,15 +553,18 @@ mod tests {
 
     use super::*;
 
-    /// A host described by its answers, counting one call per query.
+    /// A host described by its answers, charging the calls the host's
+    /// queries make.
     #[derive(Default)]
     struct Fake {
         devices: HashMap<PathBuf, u64>,
-        blocks: HashMap<PathBuf, u64>,
-        real: HashMap<PathBuf, PathBuf>,
+        fs_types: HashMap<PathBuf, u32>,
+        fsids: HashMap<PathBuf, [u8; 16]>,
         files: HashMap<PathBuf, String>,
         dirs: HashMap<PathBuf, Vec<String>>,
         calls: u32,
+        /// Calls after which the time budget is spent.
+        slow_after: Option<u32>,
     }
 
     impl Fake {
@@ -489,6 +573,7 @@ mod tests {
             self
         }
         fn disk(mut self, node: &str, rotational: bool) -> Self {
+            self.dirs.insert(Path::new(node).join("slaves"), Vec::new());
             self.files.insert(
                 Path::new(node).join("queue/rotational"),
                 if rotational { "1\n" } else { "0\n" }.into(),
@@ -508,31 +593,38 @@ mod tests {
             );
             self
         }
+        fn charge<T>(&mut self, calls: u32, out: Option<T>) -> Option<T> {
+            self.calls += if out.is_some() { calls } else { 1 };
+            out
+        }
     }
 
     impl Sys for Fake {
         fn device(&mut self, path: &Path) -> Option<u64> {
-            self.calls += 1;
-            self.devices.get(path).copied()
+            let out = self.devices.get(path).copied();
+            self.charge(1, out)
         }
-        fn block_device(&mut self, path: &Path) -> Option<u64> {
-            self.calls += 1;
-            self.blocks.get(path).copied()
+        fn fs_type(&mut self, path: &Path) -> Option<u32> {
+            let out = self.fs_types.get(path).copied();
+            self.charge(1, out)
         }
-        fn real_path(&mut self, path: &Path) -> Option<PathBuf> {
-            self.calls += 1;
-            self.real.get(path).cloned()
+        fn btrfs_fsid(&mut self, path: &Path) -> Option<[u8; 16]> {
+            let out = self.fsids.get(path).copied();
+            self.charge(3, out)
         }
         fn read(&mut self, path: &Path) -> Option<String> {
-            self.calls += 1;
-            self.files.get(path).cloned()
+            let out = self.files.get(path).cloned();
+            self.charge(3, out)
         }
         fn list(&mut self, dir: &Path) -> Option<Vec<String>> {
-            self.calls += 1;
-            self.dirs.get(dir).cloned()
+            let out = self.dirs.get(dir).cloned();
+            self.charge(3, out)
         }
         fn calls(&self) -> u32 {
             self.calls
+        }
+        fn out_of_time(&self) -> bool {
+            self.slow_after.is_some_and(|after| self.calls >= after)
         }
     }
 
@@ -561,7 +653,7 @@ mod tests {
         assert_eq!(resolution.medium, Some(Medium::NonRotational));
         assert_eq!(resolution.shape, Shape::Positioned);
         // stat, slaves, queue/rotational.
-        assert_eq!(resolution.syscalls, 3);
+        assert_eq!(resolution.syscalls, 7);
 
         let mut spinning = Fake::default()
             .device("/data/set.par2", 8, 0)
@@ -579,17 +671,14 @@ mod tests {
             .partition_of("/sys/dev/block/8:5", "/sys/dev/block/8:0");
         let resolution = auto(&mut fake, "/data/set.par3");
         assert_eq!(resolution.shape, Shape::Prefetch);
-        // stat, slaves, own queue (absent), the disk's queue.
-        assert_eq!(resolution.syscalls, 4);
+        // stat, slaves (absent), the disk's queue.
+        assert_eq!(resolution.syscalls, 5);
     }
 
-    #[test]
-    fn any_spinning_member_of_a_layer_makes_it_spinning() {
-        // A dm cache over an md array of disk partitions and an md mirror of
-        // flash partitions, as a NAS with an SSD cache builds it.
-        let mut fake = Fake::default()
-            .device("/volume/set.par2", 248, 3)
-            .members("/sys/dev/block/248:3", &["dm-1", "dm-2"])
+    /// A dm cache over an md mirror of flash partitions and an md array of
+    /// disk partitions, as a NAS with an SSD cache builds it.
+    fn nas(fake: Fake, top: &str) -> Fake {
+        fake.members(top, &["dm-1", "dm-2"])
             .members("/sys/class/block/dm-1", &["md3"])
             .members("/sys/class/block/md3", &["nvme0n1p1", "nvme1n1p1"])
             .disk("/sys/class/block/nvme0n1", false)
@@ -599,14 +688,22 @@ mod tests {
             .members("/sys/class/block/md2", &["sda5", "sdb5"])
             .disk("/sys/class/block/sda", true)
             .partition_of("/sys/class/block/sda5", "/sys/class/block/sda")
-            .partition_of("/sys/class/block/sdb5", "/sys/class/block/sda");
+            .partition_of("/sys/class/block/sdb5", "/sys/class/block/sda")
+    }
+
+    #[test]
+    fn any_spinning_member_of_a_layer_makes_it_spinning() {
+        let mut fake = nas(
+            Fake::default().device("/volume/set.par2", 248, 3),
+            "/sys/dev/block/248:3",
+        );
         let resolution = auto(&mut fake, "/volume/set.par2");
         assert_eq!(resolution.medium, Some(Medium::Rotational));
         assert_eq!(resolution.shape, Shape::Prefetch);
-        // stat; slaves of dm-3, dm-1 and md3; three queries for each flash
-        // partition; slaves of dm-2 and md2; three for sda5, where the walk
-        // stops: sdb5 is never asked.
-        assert_eq!(resolution.syscalls, 15);
+        // stat; slaves of dm-3, dm-1 and md3; slaves (absent) and the
+        // disk's queue for each flash partition; slaves of dm-2 and md2;
+        // the same for sda5, where the walk stops: sdb5 is never asked.
+        assert_eq!(resolution.syscalls, 1 + 3 * 3 + 2 * 4 + 2 * 3 + 4);
 
         let mut all_flash = Fake::default()
             .device("/volume/set.par2", 9, 3)
@@ -621,78 +718,129 @@ mod tests {
     }
 
     #[test]
-    fn a_member_that_cannot_be_told_leaves_a_flash_layer_untold() {
+    fn a_device_met_twice_is_judged_once() {
+        // Two dm targets on one flash md, then a spinning disk.
+        let mut fake = Fake::default()
+            .device("/v/set.par2", 248, 9)
+            .members("/sys/dev/block/248:9", &["dm-1", "dm-2", "sda"])
+            .members("/sys/class/block/dm-1", &["md3"])
+            .members("/sys/class/block/dm-2", &["md3"])
+            .disk("/sys/class/block/md3", false)
+            .disk("/sys/class/block/sda", true);
+        let resolution = auto(&mut fake, "/v/set.par2");
+        assert_eq!(resolution.medium, Some(Medium::Rotational));
+        // stat, top, dm-1, md3 (slaves, queue), dm-2, sda (slaves, queue).
+        assert_eq!(resolution.syscalls, 1 + 3 + 3 + 6 + 3 + 6);
+    }
+
+    #[test]
+    fn a_member_that_cannot_be_told_ends_the_walk() {
+        // The unreadable member comes first: the spinning one after it is
+        // never asked.
         let mut fake = Fake::default()
             .device("/v/set.par2", 9, 0)
-            .members("/sys/dev/block/9:0", &["nvme0n1", "mystery"])
-            .disk("/sys/class/block/nvme0n1", false);
+            .members("/sys/dev/block/9:0", &["mystery", "sda"])
+            .disk("/sys/class/block/sda", true);
         let resolution = auto(&mut fake, "/v/set.par2");
-        assert_eq!(resolution.medium, Some(Medium::Unknown));
+        assert_eq!(resolution.medium, Some(Medium::Unknown(Untold::Error)));
         assert_eq!(resolution.shape, Shape::Positioned);
+        // stat, top, mystery's slaves and queue, both absent.
+        assert_eq!(resolution.syscalls, 1 + 3 + 1 + 1);
+        assert_eq!(resolution.json()["unknown_reason"], "error");
     }
 
     #[test]
-    fn a_subvolume_is_followed_through_its_mount_source() {
-        let mounts = "\
-18 0 9:0 / / rw - ext4 /dev/md0 rw
-42 18 0:34 /@syno /volume1 rw - btrfs /dev/mapper/cachedev_0 rw
-65 42 0:34 /@syno/homes /volume1/a\\040b rw - btrfs /dev/mapper/other rw
-";
-        let mut fake = Fake::default()
-            .device("/volume1/homes/me/bench/set.par3", 0, 41)
-            .disk("/sys/dev/block/248:3", true);
-        fake.real.insert(
-            "/volume1/homes/me/bench/set.par3".into(),
-            "/volume1/homes/me/bench/set.par3".into(),
+    fn btrfs_is_followed_through_its_listed_members() {
+        let fsid = [
+            0x62, 0x1a, 0x08, 0x1e, 0x4f, 0x68, 0x42, 0x83, 0xb4, 0x64, 0x64, 0xb4, 0x6e, 0xc8,
+            0x6d, 0x7,
+        ];
+        let path = "/volume1/homes/me/bench/set.par3";
+        let mut fake = nas(Fake::default().device(path, 0, 41), "/sys/class/block/dm-3");
+        fake.fs_types.insert(path.into(), BTRFS_MAGIC);
+        fake.fsids.insert(path.into(), fsid);
+        fake.dirs.insert(
+            "/sys/fs/btrfs/621a081e-4f68-4283-b464-64b46ec86d07/devices".into(),
+            vec!["dm-3".into()],
         );
-        fake.files
-            .insert("/proc/self/mountinfo".into(), mounts.into());
-        fake.blocks
-            .insert("/dev/mapper/cachedev_0".into(), make(248, 3));
-        let resolution = auto(&mut fake, "/volume1/homes/me/bench/set.par3");
+        let resolution = auto(&mut fake, path);
+        assert_eq!(resolution.medium, Some(Medium::Rotational));
         assert_eq!(resolution.shape, Shape::Prefetch);
-        // stat, real path, mountinfo, source stat, slaves, queue.
-        assert_eq!(resolution.syscalls, 6);
-
+        // stat, statfs, fsid, devices, then the stack above.
         assert_eq!(
-            mount_source(mounts, Path::new("/volume1/a b/x")).as_deref(),
-            Some("/dev/mapper/other")
+            resolution.syscalls,
+            1 + 1 + 3 + 3 + 3 * 3 + 2 * 4 + 2 * 3 + 4
         );
-        assert_eq!(
-            mount_source(mounts, Path::new("/volume10/x")).as_deref(),
-            Some("/dev/md0")
-        );
+        assert!(resolution.syscalls <= CALL_BUDGET);
     }
 
     #[test]
-    fn network_and_absent_storage_cannot_be_told() {
-        let mounts = "30 18 0:50 / /mnt/nas rw - nfs4 nas:/export rw\n";
+    fn storage_without_a_block_device_or_absent_cannot_be_told() {
         let mut nfs = Fake::default().device("/mnt/nas/set.par2", 0, 50);
-        nfs.real
-            .insert("/mnt/nas/set.par2".into(), "/mnt/nas/set.par2".into());
-        nfs.files
-            .insert("/proc/self/mountinfo".into(), mounts.into());
+        nfs.fs_types.insert("/mnt/nas/set.par2".into(), 0x6969);
         let resolution = auto(&mut nfs, "/mnt/nas/set.par2");
-        assert_eq!(resolution.medium, Some(Medium::Unknown));
+        assert_eq!(
+            resolution.medium,
+            Some(Medium::Unknown(Untold::Unsupported))
+        );
         assert_eq!(resolution.shape, Shape::Positioned);
-
-        // A path that does not exist yet is judged by its directory; with
-        // neither present nothing is told.
-        let mut missing = Fake::default();
-        let resolution = auto(&mut missing, "/nowhere/out.par2");
-        assert_eq!(resolution.medium, Some(Medium::Unknown));
+        // stat, statfs.
         assert_eq!(resolution.syscalls, 2);
+        assert_eq!(resolution.json()["unknown_reason"], "unsupported");
+
+        let mut missing = Fake::default();
+        let resolution = auto(&mut missing, "/nowhere/set.par2");
+        assert_eq!(resolution.medium, Some(Medium::Unknown(Untold::Error)));
+        assert_eq!(resolution.syscalls, 1);
     }
 
     #[test]
-    fn deep_or_cyclic_layers_end_untold() {
-        let mut fake = Fake::default()
+    fn a_walk_past_its_budget_reads_positioned_within_it() {
+        // Too deep: a chain of md devices.
+        let mut deep = Fake::default().device("/x/set.par2", 9, 0);
+        deep = deep.members("/sys/dev/block/9:0", &["md1"]);
+        for layer in 1..20 {
+            deep = deep.members(
+                &format!("/sys/class/block/md{layer}"),
+                &[&format!("md{}", layer + 1)],
+            );
+        }
+        let resolution = auto(&mut deep, "/x/set.par2");
+        assert_eq!(resolution.medium, Some(Medium::Unknown(Untold::Budget)));
+        assert_eq!(resolution.shape, Shape::Positioned);
+        assert!(resolution.syscalls <= CALL_BUDGET);
+
+        // Too wide: flash partitions before the spinning one.
+        let mut names: Vec<String> = (0..30).map(|index| format!("nvme{index}n1p1")).collect();
+        names.push("sda5".into());
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut wide = Fake::default()
             .device("/x/set.par2", 9, 0)
-            .members("/sys/dev/block/9:0", &["md9"])
-            .members("/sys/class/block/md9", &["md9"]);
-        let resolution = auto(&mut fake, "/x/set.par2");
-        assert_eq!(resolution.medium, Some(Medium::Unknown));
-        assert!(resolution.syscalls <= 2 + MAX_DEPTH + 1);
+            .members("/sys/dev/block/9:0", &refs)
+            .disk("/sys/class/block/nvme0n1", false)
+            .disk("/sys/class/block/sda", true)
+            .partition_of("/sys/class/block/sda5", "/sys/class/block/sda");
+        for name in &names[..30] {
+            wide = wide.partition_of(
+                &format!("/sys/class/block/{name}"),
+                "/sys/class/block/nvme0n1",
+            );
+        }
+        let resolution = auto(&mut wide, "/x/set.par2");
+        assert_eq!(resolution.medium, Some(Medium::Unknown(Untold::Budget)));
+        assert_eq!(resolution.shape, Shape::Positioned);
+        assert!(resolution.syscalls <= CALL_BUDGET);
+        assert_eq!(resolution.json()["unknown_reason"], "budget");
+
+        // Out of time: the clock stops the walk between calls.
+        let mut slow = nas(
+            Fake::default().device("/volume/set.par2", 248, 3),
+            "/sys/dev/block/248:3",
+        );
+        slow.slow_after = Some(10);
+        let resolution = auto(&mut slow, "/volume/set.par2");
+        assert_eq!(resolution.medium, Some(Medium::Unknown(Untold::Budget)));
+        assert!(resolution.syscalls <= 10 + QUERY_CALLS);
     }
 
     #[test]
@@ -738,6 +886,116 @@ mod tests {
                 ahead: 64 << 20
             }
         );
+    }
+
+    /// The host's queries, each recorded with the calls it made.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct Traced {
+        host: HostSys,
+        log: Vec<String>,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Traced {
+        fn note<T>(&mut self, what: &str, path: &Path, before: u32, out: Option<T>) -> Option<T> {
+            let calls = self.host.calls() - before;
+            let found = if out.is_some() { "" } else { " (absent)" };
+            self.log
+                .push(format!("{calls:>2} {what} {}{found}", path.display()));
+            out
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Sys for Traced {
+        fn device(&mut self, path: &Path) -> Option<u64> {
+            let before = self.host.calls();
+            let out = self.host.device(path);
+            self.note("stat", path, before, out)
+        }
+        fn fs_type(&mut self, path: &Path) -> Option<u32> {
+            let before = self.host.calls();
+            let out = self.host.fs_type(path);
+            self.note("statfs", path, before, out)
+        }
+        fn btrfs_fsid(&mut self, path: &Path) -> Option<[u8; 16]> {
+            let before = self.host.calls();
+            let out = self.host.btrfs_fsid(path);
+            self.note("btrfs fsid", path, before, out)
+        }
+        fn read(&mut self, path: &Path) -> Option<String> {
+            let before = self.host.calls();
+            let out = self.host.read(path);
+            self.note("read", path, before, out)
+        }
+        fn list(&mut self, dir: &Path) -> Option<Vec<String>> {
+            let before = self.host.calls();
+            let out = self.host.list(dir);
+            self.note("list", dir, before, out)
+        }
+        fn calls(&self) -> u32 {
+            self.host.calls()
+        }
+        fn out_of_time(&self) -> bool {
+            self.host.out_of_time()
+        }
+    }
+
+    /// Detection's cost on this host: `RARPAR_PROBE_PATHS` (colon
+    /// separated), each probed `RARPAR_PROBE_REPS` times after a first
+    /// call timed on its own.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    #[ignore = "measures the host; run by hand"]
+    fn detection_timing() {
+        use std::time::{Duration, Instant};
+        let paths = std::env::var("RARPAR_PROBE_PATHS").unwrap_or_else(|_| ".".into());
+        let reps: usize = std::env::var("RARPAR_PROBE_REPS")
+            .ok()
+            .and_then(|reps| reps.parse().ok())
+            .unwrap_or(2000);
+        let micros = |duration: Duration| duration.as_secs_f64() * 1e6;
+        for path in paths.split(':') {
+            let path = Path::new(path);
+            let start = Instant::now();
+            let first = resolve_with(ReadStrategyArg::Auto, Some(path), &mut HostSys::new());
+            let first_time = start.elapsed();
+            let mut differed = 0;
+            let mut times: Vec<Duration> = (0..reps)
+                .map(|_| {
+                    let start = Instant::now();
+                    let resolution =
+                        resolve_with(ReadStrategyArg::Auto, Some(path), &mut HostSys::new());
+                    let elapsed = start.elapsed();
+                    if resolution.medium != first.medium {
+                        differed += 1;
+                    }
+                    elapsed
+                })
+                .collect();
+            times.sort();
+            let percentile = |share: usize| micros(times[(reps - 1) * share / 1000]);
+            println!(
+                "{} medium={:?} calls={} first_us={:.1} min_us={:.1} median_us={:.1} p99_us={:.1} p999_us={:.1} max_us={:.1} reps={reps} differed={differed}",
+                path.display(),
+                first.medium,
+                first.syscalls,
+                micros(first_time),
+                micros(times[0]),
+                percentile(500),
+                percentile(990),
+                percentile(999),
+                micros(times[reps - 1]),
+            );
+            let mut traced = Traced {
+                host: HostSys::new(),
+                log: Vec::new(),
+            };
+            resolve_with(ReadStrategyArg::Auto, Some(path), &mut traced);
+            for line in traced.log {
+                println!("  {line}");
+            }
+        }
     }
 
     #[test]

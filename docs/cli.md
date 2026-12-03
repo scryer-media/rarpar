@@ -652,20 +652,34 @@ Every shape reads the same bytes and gives the same results.
 input's block device is followed through sysfs: a partition to its disk, and a
 device built on others (md, dm, bcache, flashcache) to every member. Any
 rotating member makes the input rotating, so an SSD cache in front of spinning
-disks counts as spinning. A btrfs subvolume, whose device number names no
-block device, is followed through its mount's source. Network and other
-non-block file systems, and macOS and Windows, cannot be told and read
-`positioned`. Detection reads no file data: it makes about a dozen system
-calls on `/sys` and the input's metadata for a file on an md array, and about
-fifty for a btrfs volume on an SSD-cached dm and md stack, which also reads
-`/proc/self/mountinfo`. The walk visits at most 64 devices.
+disks counts as spinning. A btrfs file system, whose device numbers name no
+block device, is followed through the member devices its `/sys/fs/btrfs`
+directory lists. Detection reads no file data. It stops at the first spinning
+member. It makes 8 system calls for a file on an md array of disk partitions
+and 35 for a btrfs volume on an SSD-cached dm and md stack. On a low-power
+Atom NAS those take about 45 and 185 microseconds.
+
+When the storage cannot be told quickly, `auto` reads `positioned`. That
+covers macOS and Windows; network, memory, overlay and other file systems
+without a block device; an error or a layout detection does not know; and a
+walk that would pass 40 system calls, 2 ms or four layers below the input's
+device. A spinning disk `auto` could not tell gets the disk-ordered reads
+with `--read-strategy prefetch`. Naming a shape skips detection.
 
 The `--json` reports of `auto`, `inspect`, `cleanup`, `par verify`,
 `par repair`, `par3 verify` and `par3 repair` carry the choice as
-`read_strategy`: what was requested,
-the medium found (`rotational`, `non_rotational`, `unknown`, or `null` when a
-shape was named), the shape used and `detection_syscalls`. The `par3`
-command-line facade takes no such option and always picks as `auto` does.
+`read_strategy`. Its fields are:
+
+- what was requested;
+- the medium found (`rotational`, `non_rotational`, `unknown`, or `null`
+  when a shape was named);
+- `unknown_reason` (`unsupported`, `error` or `budget`) when the medium is
+  `unknown`;
+- the shape used;
+- `detection_syscalls` and `detection_us`.
+
+The `par3` command-line facade takes no such option and always picks as
+`auto` does.
 
 ## Passwords
 

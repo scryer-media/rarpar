@@ -128,8 +128,11 @@ pub struct Cli {
     /// read one file from several threads. auto picks from the storage under
     /// the input, once per run: prefetch on rotating disks (or a layer with
     /// a rotating member), positioned on flash and wherever the storage
-    /// cannot be told (macOS, Windows, network and other non-block file
-    /// systems).
+    /// cannot be told quickly (macOS, Windows, network and other non-block
+    /// file systems, an unreadable or unfamiliar layout, or a walk past its
+    /// call or time limit). --json gives the reason as
+    /// read_strategy.unknown_reason; on spinning disks auto could not tell,
+    /// name prefetch.
     #[arg(long, global = true, value_enum, default_value_t = ReadStrategyArg::Auto)]
     pub read_strategy: ReadStrategyArg,
 

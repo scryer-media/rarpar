@@ -147,6 +147,13 @@ Pipes work without temporary files: `par verify --name` checks a file as it
 streams in, `par3 create - --codec cauchy` and `xz compress --sidecar` make a recovery set
 from a stream, and `xz` reads and writes standard input and output.
 
+PAR2 and PAR3 read each file with several positioned reads at once on flash.
+On Linux, `rarpar` switches to readahead-ordered reads when it finds a
+spinning disk under the input. If it cannot tell what the storage is, or
+cannot tell within its small time and call limits, it uses the flash reads.
+`--json` reports give the reason as `read_strategy.unknown_reason`.
+`--read-strategy prefetch` asks for the disk-ordered reads by name.
+
 The [command reference](docs/cli.md) covers every command, including PAR3
 options, recovery sets written alongside an archive, file placement, and
 folder scanning limits.
