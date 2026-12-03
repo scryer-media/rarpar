@@ -177,7 +177,7 @@ impl Default for CreationOptions {
             store_data: false,
             volumes: VolumeLayout::Variable,
             creator: crate::create::CreateOptions::default_creator(),
-            execution: ExecutionOptions::default(),
+            execution: ExecutionOptions::for_creation(),
         }
     }
 }

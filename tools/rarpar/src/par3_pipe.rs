@@ -127,7 +127,7 @@ pub fn create(
     // taken, or a previous set this one would only partly replace, is
     // refused before the stream is read.
     let planned: Vec<PathBuf> = preflight_set(cli, &plan, &stem)?;
-    plan.check_budget(cli.par3_memory_mib)?;
+    plan.check_budget(cli.par3_create_memory_mib())?;
     let memory_estimate = plan.memory_estimate().saturating_add(IO_BUFFER as u64);
     let mut report = json!({"operation":"par3_create","success":true,"dry_run":cli.dry_run,
         "input":"-","name":name,"block_size":block_size,"recovery_blocks":rows,

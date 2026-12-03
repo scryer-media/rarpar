@@ -39,7 +39,7 @@ impl DiscoveryOptions {
             working_dir: cli.working_dir.clone(),
             max_depth: cli.max_depth,
             max_files: cli.max_files,
-            par3_memory_mib: cli.par3_memory_mib,
+            par3_memory_mib: cli.par3_memory_mib(),
             par3_workers: cli.par3_workers,
             par3_max_lost_blocks: cli.par3_max_lost_blocks,
         }

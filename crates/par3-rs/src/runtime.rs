@@ -779,7 +779,7 @@ pub struct ExecutionOptions {
 impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
-            memory: MemoryBudget::new(256 << 20),
+            memory: MemoryBudget::new(default_memory_bytes()),
             scan_work: ScanWorkBudget::new(1 << 40),
             retained_bytes: 64 << 20,
             workers: std::thread::available_parallelism().map_or(1, usize::from),
@@ -794,6 +794,59 @@ impl Default for ExecutionOptions {
             diagnostics: ExecutionDiagnostics::default(),
             progress: None,
         }
+    }
+}
+
+/// The smallest default verification and repair budget, and the one a host
+/// whose memory cannot be read gets.
+pub const DEFAULT_MEMORY_MIN_BYTES: usize = 128 << 20;
+/// The largest default verification and repair budget.
+pub const DEFAULT_MEMORY_MAX_BYTES: usize = 512 << 20;
+/// The smallest default creation budget, and the one a host whose memory
+/// cannot be read gets.
+pub const DEFAULT_CREATION_MEMORY_MIN_BYTES: usize = 256 << 20;
+/// The largest default creation budget on a 32-bit target.
+pub const DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES: usize = 1 << 30;
+
+/// The memory budget [`ExecutionOptions::default`] gives verification and
+/// repair: an eighth of the memory the host gives this process
+/// ([`hostmem_rs::host_memory`], its cgroup limit when that is smaller), held
+/// between [`DEFAULT_MEMORY_MIN_BYTES`] and [`DEFAULT_MEMORY_MAX_BYTES`].
+/// That is 512 MiB on a host with 4 GiB or more and 128 MiB on one with
+/// 1 GiB or less, the derivation `par2-rs` repair uses. Read once per
+/// process.
+#[must_use]
+pub fn default_memory_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| memory_bytes_for(hostmem_rs::host_memory()))
+}
+
+/// The memory budget [`ExecutionOptions::for_creation`] gives creation: an
+/// eighth of the memory the host gives this process, at least
+/// [`DEFAULT_CREATION_MEMORY_MIN_BYTES`], and at most
+/// [`DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES`] on a 32-bit target, the
+/// derivation `par2-rs` creation uses. Read once per process.
+#[must_use]
+pub fn default_creation_memory_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| creation_memory_bytes_for(hostmem_rs::host_memory(), usize::BITS))
+}
+
+fn memory_bytes_for(host: Option<u64>) -> usize {
+    host.map(|bytes| usize::try_from(bytes / 8).unwrap_or(usize::MAX))
+        .unwrap_or(DEFAULT_MEMORY_MIN_BYTES)
+        .clamp(DEFAULT_MEMORY_MIN_BYTES, DEFAULT_MEMORY_MAX_BYTES)
+}
+
+fn creation_memory_bytes_for(host: Option<u64>, address_bits: u32) -> usize {
+    let limit = host
+        .and_then(|bytes| usize::try_from(bytes / 8).ok())
+        .unwrap_or(DEFAULT_CREATION_MEMORY_MIN_BYTES)
+        .max(DEFAULT_CREATION_MEMORY_MIN_BYTES);
+    if address_bits < 64 {
+        limit.min(DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES)
+    } else {
+        limit
     }
 }
 
@@ -912,6 +965,19 @@ impl Drop for WorkerPool {
 }
 
 impl ExecutionOptions {
+    /// The defaults with the memory budget creation takes by default,
+    /// [`default_creation_memory_bytes`]; [`CreationOptions::default`] uses
+    /// them. Verification and repair take [`Self::default`].
+    ///
+    /// [`CreationOptions::default`]: crate::creation::CreationOptions
+    #[must_use]
+    pub fn for_creation() -> Self {
+        Self {
+            memory: MemoryBudget::new(default_creation_memory_bytes()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn validate(&self) -> EngineResult<()> {
         if self.workers == 0 || self.open_handles == 0 || self.stripe_bytes == 0 {
             return Err(EngineError::InvalidState(
@@ -925,6 +991,28 @@ impl ExecutionOptions {
 #[cfg(test)]
 mod stripe_tests {
     use super::*;
+
+    #[test]
+    fn default_budgets_take_an_eighth_of_the_host_within_their_bounds() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_bytes_for(None), 128 << 20);
+        assert_eq!(memory_bytes_for(Some(GIB / 2)), 128 << 20);
+        assert_eq!(memory_bytes_for(Some(2 * GIB)), 256 << 20);
+        assert_eq!(memory_bytes_for(Some(4 * GIB)), 512 << 20);
+        assert_eq!(memory_bytes_for(Some(64 * GIB)), 512 << 20);
+        assert_eq!(memory_bytes_for(Some(u64::MAX)), 512 << 20);
+        assert_eq!(creation_memory_bytes_for(None, 64), 256 << 20);
+        assert_eq!(creation_memory_bytes_for(Some(GIB), 64), 256 << 20);
+        assert_eq!(creation_memory_bytes_for(Some(16 * GIB), 64), 2 << 30);
+        assert_eq!(creation_memory_bytes_for(Some(64 * GIB), 64), 8 << 30);
+        assert_eq!(creation_memory_bytes_for(Some(u64::MAX), 32), 1 << 30);
+        let creation = ExecutionOptions::for_creation();
+        assert_eq!(creation.memory.limit(), default_creation_memory_bytes());
+        assert_eq!(
+            ExecutionOptions::default().memory.limit(),
+            default_memory_bytes()
+        );
+    }
 
     /// PR #73 round 2, finding 6. `cause` filed every refusal with a zero
     /// ceiling as `Unmeasured`, so a budget of zero — which refuses everything

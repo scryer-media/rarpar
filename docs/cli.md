@@ -370,7 +370,8 @@ curl -s "$URL" | rarpar par verify release.par2 --name part01.rar
 ```
 
 The stream is hashed one slice at a time in memory that does not depend on its
-length. That slice must fit `--par3-memory-mib` (default 256 MiB) and the file
+length. That slice must fit `--par3-memory-mib` (by default an eighth of the host's
+memory, 128 to 512 MiB) and the file
 may have at most 32768 slices; a set that declares more exits 1 before any
 slice is allocated. The report names the damaged slices, how many are missing from a short
 stream or trail a long one, and whether the set's recovery blocks could repair
@@ -486,7 +487,9 @@ the same `-C` data root as repair. Auto mode retains discovery packets and tries
 available PAR2 recovery before returning a deferred PAR3 deficit.
 
 PAR3 commands use the bounded session engine, including FFT and Data-only
-recovery. Global `--par3-memory-mib` (default 256), `--par3-workers`, and
+recovery. Global `--par3-memory-mib` (by default an eighth of the host's memory or
+cgroup limit: 128 to 512 MiB for verify and repair, at least 256 MiB for
+creation), `--par3-workers`, and
 `--par3-max-lost-blocks` (default 4096 for Cauchy) control resources. The memory
 budget covers engine allocations; CLI path/report storage is bounded separately
 by `--max-files` and metadata limits. `auto` repairs before rediscovering and

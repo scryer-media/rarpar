@@ -89,7 +89,15 @@ pub fn execution_options(
 
 fn options(cli: &Cli) -> Result<ExecutionOptions, RarparError> {
     execution_options(
-        cli.par3_memory_mib,
+        cli.par3_memory_mib(),
+        cli.par3_workers,
+        cli.par3_max_lost_blocks,
+    )
+}
+
+fn creation_options(cli: &Cli) -> Result<ExecutionOptions, RarparError> {
+    execution_options(
+        cli.par3_create_memory_mib(),
         cli.par3_workers,
         cli.par3_max_lost_blocks,
     )
@@ -1088,7 +1096,7 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
             "--name names a file read from standard input; give `-` as the input".into(),
         ));
     }
-    let execution = options(cli)?;
+    let execution = creation_options(cli)?;
     if args.files.len() > cli.max_files {
         return Err(RarparError::Resource(
             "creation exceeded --max-files".into(),

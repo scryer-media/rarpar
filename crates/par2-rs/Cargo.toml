@@ -65,6 +65,7 @@ crc-turbo = { workspace = true }
 blake3 = { workspace = true, optional = true }
 rayon = { workspace = true, default-features = false }
 libc = { workspace = true }
+hostmem-rs = { path = "../hostmem-rs", version = "0.1.0" }
 
 # Native-only dependencies.
 #

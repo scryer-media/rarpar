@@ -4,6 +4,7 @@ members = [
     "crates/unrar-rs",
     "crates/par2-rs",
     "crates/par3-rs",
+    "crates/hostmem-rs",
     "tools/rarpar",
     "xtask",
 ]

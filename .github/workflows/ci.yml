@@ -1810,9 +1810,9 @@ jobs:
           PY
           )
 
-          # Cargo's temporary registry verifies PAR3 against the sibling archive
-          # containing its new arithmetic APIs before those APIs are published.
-          package_and_list reedsolomon-rs par3-rs
+          # Cargo's temporary registry verifies PAR3 against the sibling archives
+          # (its arithmetic and host-memory crates) before they are published.
+          package_and_list reedsolomon-rs hostmem-rs par3-rs
 
           if registry_has_version reedsolomon-rs "$reed_version"; then
             package_and_list unrar-rs

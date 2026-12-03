@@ -150,7 +150,10 @@ sync the output paths the call returns, and their directories.
 
 The streaming engine has default budgets:
 
-- **256 MiB** of memory, shared, including what sessions keep.
+- **An eighth of the host's memory**, shared, including what sessions keep:
+  128 to 512 MiB for verification and repair, at least 256 MiB for creation
+  (`ExecutionOptions::for_creation`). A cgroup memory limit counts as the
+  host's memory when it is smaller.
 - **64 MiB** kept per session.
 - **32** open file handles.
 - **1 TiB** of recovery files scanned in total.

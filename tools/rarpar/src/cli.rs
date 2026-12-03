@@ -110,8 +110,11 @@ pub struct Cli {
     pub permanent_delete: bool,
 
     /// Total PAR3 engine allocation budget in MiB, including retained state.
-    #[arg(long, global = true, default_value_t = 256)]
-    pub par3_memory_mib: usize,
+    /// Defaults to an eighth of the host's memory (its cgroup limit when that
+    /// is smaller): 128 to 512 MiB for verify and repair, at least 256 MiB for
+    /// creation.
+    #[arg(long = "par3-memory-mib", global = true, value_name = "MIB")]
+    pub par3_memory: Option<usize>,
 
     /// Maximum PAR3 arithmetic workers (defaults to available CPUs).
     #[arg(long, global = true)]
@@ -130,6 +133,20 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// The PAR3 budget in MiB for verification, repair and scans:
+    /// `--par3-memory-mib`, or the engine's host-derived default.
+    pub fn par3_memory_mib(&self) -> usize {
+        self.par3_memory
+            .unwrap_or(par3_rs::runtime::default_memory_bytes() >> 20)
+    }
+
+    /// The PAR3 budget in MiB for creation: `--par3-memory-mib`, or the
+    /// engine's host-derived creation default.
+    pub fn par3_create_memory_mib(&self) -> usize {
+        self.par3_memory
+            .unwrap_or(par3_rs::runtime::default_creation_memory_bytes() >> 20)
+    }
+
     /// Where a command's positional OUTPUT lands: under the global `-o`
     /// directory when one is given and OUTPUT is relative (so `sub/out` lands
     /// in `DIR/sub/out`), as given otherwise. An absolute OUTPUT wins over

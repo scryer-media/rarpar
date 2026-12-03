@@ -1306,6 +1306,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostmem-rs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2039,6 +2046,7 @@ dependencies = [
  "cap-std",
  "crc-turbo",
  "criterion",
+ "hostmem-rs",
  "libc",
  "md-5",
  "memmap2",
@@ -2057,6 +2065,7 @@ dependencies = [
  "blake3",
  "cap-std",
  "crc-turbo",
+ "hostmem-rs",
  "libc",
  "rayon",
  "reedsolomon-rs",

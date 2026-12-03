@@ -189,6 +189,8 @@ each volume while a set is still downloading. See
 - [`par2-rs`](crates/par2-rs): creates, verifies and repairs PAR2 sets.
 - [`par3-rs`](crates/par3-rs): creates, verifies and repairs PAR3 sets.
 - [`reedsolomon-rs`](crates/reedsolomon-rs): the recovery math they share.
+- [`hostmem-rs`](crates/hostmem-rs): the host memory their default budgets
+  are sized from.
 - [`tools/rarpar`](tools/rarpar): this command.
 
 ## Development
@@ -224,8 +226,8 @@ More in `docs/`: [publishing](docs/publishing.md),
 - `unrar-rs` is Apache-2.0 plus the UnRAR licence restriction, from 0.11.0 on.
   Its RAR engine was developed from RARLAB's UnRAR source, and the restriction
   still governs that code ([LICENSE](crates/unrar-rs/LICENSE)).
-- `par2-rs` (from 0.10.11), `par3-rs` (from 0.5.1) and `reedsolomon-rs`
-  (from 0.4.10) are Apache-2.0. The par2-rs tests adapted from par2cmdline's
+- `par2-rs` (from 0.10.11), `par3-rs` (from 0.5.1), `reedsolomon-rs`
+  (from 0.4.10) and `hostmem-rs` are Apache-2.0. The par2-rs tests adapted from par2cmdline's
   GPL-2.0-or-later suite stay GPL-3.0-or-later and are not published with
   the crate. `reedsolomon-rs` includes GF(2¹⁶) kernels ported from
   [ParPar](https://github.com/animetosho/ParPar), which its author released as

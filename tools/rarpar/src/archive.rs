@@ -898,7 +898,7 @@ pub fn run(cli: &Cli, args: &Par3ArchiveArgs) -> Result<(bool, Value), RarparErr
     };
     let par2 = par2_sidecar(args, zip)?;
     if let Some(sidecar) = &par2 {
-        sidecar.check_budget(cli.par3_memory_mib)?;
+        sidecar.check_budget(cli.par3_create_memory_mib())?;
     }
     let stem = output.with_extension("");
     let mut outputs = vec![output.clone()];
@@ -962,7 +962,7 @@ pub fn run(cli: &Cli, args: &Par3ArchiveArgs) -> Result<(bool, Value), RarparErr
     };
     let consumed = Arc::new(AtomicU64::new(0));
     let failure = Arc::new(Mutex::new(None));
-    let budget = (cli.par3_memory_mib as u64).saturating_mul(MIB);
+    let budget = (cli.par3_create_memory_mib() as u64).saturating_mul(MIB);
     let protect = Protect {
         plan,
         outlook: Outlook {

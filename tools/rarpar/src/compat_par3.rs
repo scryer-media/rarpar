@@ -39,8 +39,6 @@ const RET_FILE_IO_ERROR: u8 = 6;
 const RET_LOGIC_ERROR: u8 = 7;
 const RET_MEMORY_ERROR: u8 = 8;
 
-/// The allocation budget when `-m` is not given, matching `rarpar`'s default.
-const DEFAULT_MEMORY_BYTES: u64 = 256 << 20;
 /// The largest Cauchy solve the facade accepts, matching `rarpar`'s default.
 const MAX_LOST_BLOCKS: u64 = 4096;
 
@@ -867,17 +865,24 @@ fn prepare(invocation: &Invocation) -> Result<Context, Failure> {
     Ok(Context {
         base,
         par_path,
-        execution: execution_options(options.memory_limit)?,
+        execution: execution_options(options.memory_limit, invocation.operation)?,
     })
 }
 
-fn execution_options(memory_limit: u64) -> Result<ExecutionOptions, Failure> {
-    let bytes = if memory_limit == 0 {
-        DEFAULT_MEMORY_BYTES
+/// Without `-m`, the budget `rarpar` defaults to for the operation: the
+/// engine's host-derived creation budget when it writes recovery data, its
+/// verification and repair budget otherwise.
+fn execution_options(memory_limit: u64, operation: Operation) -> Result<ExecutionOptions, Failure> {
+    let bytes = if memory_limit != 0 {
+        usize::try_from(memory_limit).unwrap_or(usize::MAX)
+    } else if matches!(
+        operation,
+        Operation::Create | Operation::Extend | Operation::Insert
+    ) {
+        par3_rs::runtime::default_creation_memory_bytes()
     } else {
-        memory_limit
+        par3_rs::runtime::default_memory_bytes()
     };
-    let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
     let mut options = ExecutionOptions::default();
     options.memory = MemoryBudget::new(bytes);
     options.retained_bytes = bytes.min(64 << 20);

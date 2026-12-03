@@ -118,8 +118,11 @@ Missing essential metadata remains an error; filenames cannot supply it.
 
 ## Resources and operational outcomes
 
-The default shared allocation budget is 256 MiB, with a per-session retained
-ceiling of 64 MiB. Reservations are conservative engine accounting, not measured
+The default shared allocation budget is an eighth of the host's memory (its
+cgroup limit when that is smaller): `runtime::default_memory_bytes`, between
+128 and 512 MiB, for `ExecutionOptions::default`, and
+`runtime::default_creation_memory_bytes`, at least 256 MiB, for
+`ExecutionOptions::for_creation`. The per-session retained ceiling is 64 MiB. Reservations are conservative engine accounting, not measured
 process RSS; provider storage and allocator bookkeeping are outside that count.
 `retained_bytes`, `reserved_bytes`, and the memory budget's peak support eviction
 and measurement. Set explicit worker limits when Weaver schedules concurrent

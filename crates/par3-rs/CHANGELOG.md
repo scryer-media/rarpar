@@ -4,6 +4,15 @@
 
 ### Changed
 
+- The default memory budget is sized from the host instead of a fixed
+  256 MiB, the way `par2-rs` sizes its own: `ExecutionOptions::default`
+  takes an eighth of the memory the host gives the process (its cgroup limit
+  when that is smaller), between 128 MiB and 512 MiB, and
+  `CreationOptions::default` takes `ExecutionOptions::for_creation`, an
+  eighth of it and at least 256 MiB, at most 1 GiB on 32-bit targets. A host
+  with 4 GiB or more verifies and repairs within 512 MiB; one whose memory
+  cannot be read gets 128 MiB and 256 MiB. Host memory comes from the new
+  `hostmem-rs` crate.
 - FFT repair selects its decoder per cohort. The direct matrix handles up to
   24 losses. Where the matrix cannot retain its multiplication maps and
   full-width FFT scratch fits, a cohort switches to full FFT earlier: from 16
@@ -67,6 +76,9 @@
 
 ### Added
 
+- `runtime::default_memory_bytes` and `runtime::default_creation_memory_bytes`,
+  the host-derived default budgets, their bounds as `runtime::DEFAULT_*`
+  constants, and `ExecutionOptions::for_creation`.
 - `PacketScanner::defer_recovery_payloads` steps over the data of each
   Recovery Data packet whose header length is exactly the one its set's block
   size implies, once the scan has authenticated that set's Start packet,

@@ -1461,7 +1461,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     };
     let expected = set.file_description(&file_id).map_or(0, |desc| desc.length);
     let slice_size = set.slice_size;
-    let slice = stream_slice_bytes(slice_size, expected, cli.par3_memory_mib)?;
+    let slice = stream_slice_bytes(slice_size, expected, cli.par3_memory_mib())?;
 
     let mut verifier = embedded_verifier(
         &mut resolved,
@@ -1517,7 +1517,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     let mut session = par2_rs::VerificationSession::with_par2_set(
         set,
         par2_rs::VerificationSessionOptions::new()
-            .with_memory_budget(stream_budget(cli.par3_memory_mib, slice)),
+            .with_memory_budget(stream_budget(cli.par3_memory_mib(), slice)),
     );
     let set = std::sync::Arc::clone(
         session

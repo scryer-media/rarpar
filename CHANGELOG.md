@@ -5,6 +5,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.11.0
 
+- `--par3-memory-mib` defaults to an eighth of the host's memory, or of its cgroup limit when that is smaller, where it was 256 MiB everywhere: between 128 MiB and 512 MiB for PAR3 verify, repair and scans, and at least 256 MiB for PAR3 creation (`par3 create`, `par3 archive`, sidecars and `par3 inside insert`). The `par3` facade without `-m` uses the same defaults. Give `--par3-memory-mib` to set the budget.
 - PAR3 commands check each recovery file's metadata about twice while scanning it, instead of after every read: a clean `par3 verify` of a 20 GiB file protected by 13 recovery files makes 73 metadata calls in all instead of 2,166. A recovery file that changes during the scan still stops the command.
 - `par3 verify` of a clean set no longer reads the data of its recovery packets: it counts them from their headers and reports them as unchecked, as `recovery_checked: false` and `unchecked_recovery_packets` under `--json` and a line in the text output. When verification finds damage, and with `--strict`, it hashes every recovery packet and does not count a damaged one, so repairability is reported from checked data. `par3 repair` hashes every recovery packet it uses, as before.
 - `par3 repair` uses full FFT above 24 losses per cohort. For lighter GF16 repairs, it also uses full FFT when stripes exceed 64 KiB, multiplication maps would spill, and the full-width FFT fits the memory budget.

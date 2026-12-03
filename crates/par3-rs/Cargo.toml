@@ -32,6 +32,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.5.1", default-features = false }
 rayon = { workspace = true, default-features = false }
+hostmem-rs = { path = "../hostmem-rs", version = "0.1.0" }
 unicode-normalization = { workspace = true }
 
 [target.'cfg(not(any(target_os = "wasi", target_os = "unknown")))'.dependencies]

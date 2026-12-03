@@ -479,7 +479,7 @@ fn sidecar_target(
     }
     crate::par3::reject_symlinks(&stem)?;
     sidecar::preflight_set(cli, &plan, &stem)?;
-    plan.check_budget(cli.par3_memory_mib)?;
+    plan.check_budget(cli.par3_create_memory_mib())?;
     Ok(Some((plan, name, stem)))
 }
 
