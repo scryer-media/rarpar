@@ -2756,8 +2756,9 @@ impl PositionedReads {
     /// sequential reader reads it: under [`ReadStrategy::Sequential`], for an
     /// access without [`SourceAccess::positioned_reads`], when the pool or the
     /// strategy admits fewer than two readers, and under
-    /// [`ReadStrategy::Prefetch`] when the access gives no advice. The
-    /// sources this is asked about are those the hash pass hashes on a pool.
+    /// [`ReadStrategy::Prefetch`] when the access gives no advice or its
+    /// first advice fails. The sources this is asked about are those the
+    /// hash pass hashes on a pool.
     ///
     /// [`ReadStrategy::Sequential`]: crate::runtime::ReadStrategy::Sequential
     /// [`ReadStrategy::Prefetch`]: crate::runtime::ReadStrategy::Prefetch
