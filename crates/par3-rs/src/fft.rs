@@ -315,7 +315,9 @@ impl FftCodec {
         (1..=24).contains(&losses)
     }
 
-    fn matrix_route(
+    /// Whether a decode of `losses` rows from `recovery` supplied rows takes
+    /// the matrix decoder rather than full FFT.
+    pub(crate) fn matrix_route(
         &self,
         block: u64,
         losses: usize,
