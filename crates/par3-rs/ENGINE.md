@@ -65,13 +65,16 @@ source with no snapshot counts as damaged whole. Then:
   chooses.
 - `execute_column_repair` reads only the damaged columns of each surviving
   block and of the chosen recovery rows. It decodes each window, then checks
-  every damaged extent against its fingerprint, reading that extent's intact
-  bytes. Only after every check passes does it hand each damaged range to the
-  host's writer callback, once. It writes no path itself and synchronises
-  nothing; durability is the host's.
-- An under-reported map makes an extent fail its check:
-  `EngineError::DamageNotCovered` names it and nothing is written. Ranges
-  outside any named extent are not examined.
+  every extent the map names against its fingerprint, reading that extent's
+  intact bytes. Only after every check passes does it hand each damaged range
+  to the host's writer callback, once. It writes no path itself and
+  synchronises nothing; durability is the host's.
+- An under-reported map makes a named extent fail its check when the missed
+  damage lies inside it or in a column it is rebuilt from:
+  `EngineError::DamageNotCovered` names it and nothing is written. Extents
+  the map does not name are not examined, so `Ok` means the named ranges
+  were rebuilt and their extents verified, not that the set is intact;
+  verify afterwards when that matters.
 
 Unchanged reassessment reads snapshots only. Recovery-only merges preserve
 source evidence and Data admissions. Identical packet replay does not increase

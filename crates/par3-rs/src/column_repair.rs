@@ -5,8 +5,9 @@
 //! GF(2^16)). When the damaged byte ranges are known, a repair therefore needs
 //! at any column only as many recovery blocks as there are input blocks
 //! damaged at that column, and it reads, decodes and writes only those
-//! columns. The rebuilt bytes of every damaged extent are checked against the
-//! extent's fingerprint before anything is written.
+//! columns. The rebuilt bytes of every extent the damage names are checked
+//! against the extent's fingerprint before anything is written; extents it
+//! does not name are not examined.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
@@ -41,10 +42,15 @@ type ColumnWriter<'a> = dyn FnMut(SourceId, u64, &[u8]) -> std::io::Result<()> +
 ///
 /// Ranges are in file coordinates. They may over-report: an intact byte
 /// named as damaged is rebuilt to the value it already has. They must not
-/// under-report: a damaged byte left out makes its extent fail its
-/// fingerprint check, and [`Par3RepairSession::execute_column_repair`] then
-/// returns [`EngineError::DamageNotCovered`] having written nothing. A bound
-/// source with no snapshot (a missing file) is treated as damaged whole.
+/// under-report, and the repair catches under-reporting only in part. The
+/// extents the map names (the targets) are checked against their
+/// fingerprints, so a damaged byte left out inside a target, or in a column
+/// of another block a target is rebuilt from, makes
+/// [`Par3RepairSession::execute_column_repair`] return
+/// [`EngineError::DamageNotCovered`] having written nothing. Damage in an
+/// extent the map does not name, at columns no target is rebuilt from, is not
+/// examined: it is neither repaired nor reported. A bound source with no
+/// snapshot (a missing file) is treated as damaged whole.
 #[derive(Clone, Debug, Default)]
 pub struct DamageMap {
     ranges: BTreeMap<SourceId, Vec<Range<u64>>>,
@@ -759,9 +765,16 @@ impl Par3RepairSession {
 
     /// Execute a column repair, handing each rebuilt damaged range to `write`
     /// as `(source, file offset, bytes)`: one call per damaged range within
-    /// each extent, and only after every damaged extent's rebuilt bytes match
-    /// its fingerprint. A mismatch returns [`EngineError::DamageNotCovered`]
-    /// with nothing written. Only the damaged columns of each cohort are read,
+    /// each extent, and only after the rebuilt bytes of every extent the plan
+    /// targets match its fingerprint. A mismatch returns
+    /// [`EngineError::DamageNotCovered`] with nothing written.
+    ///
+    /// `Ok` means every range the map named was rebuilt and every extent it
+    /// touches verified. It does not mean the set is intact: extents the map
+    /// does not name are not examined (see [`DamageMap`]), and a caller that
+    /// needs that assurance verifies the files afterwards.
+    ///
+    /// Only the damaged columns of each cohort are read,
     /// from the sources through the session's [`crate::source::SourceAccess`]
     /// and from the chosen recovery packets, plus the intact remainder of each
     /// damaged extent for its check. Nothing is synchronized to storage;

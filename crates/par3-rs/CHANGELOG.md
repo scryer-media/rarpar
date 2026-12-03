@@ -87,10 +87,12 @@
   windows, and `ColumnRepairPlan::cost_estimate` prices the repair against
   ordinary repair (bytes read, read calls, field multiplications).
   `execute_column_repair` decodes only the damaged columns, Cauchy or FFT,
-  GF(2⁸) or GF(2¹⁶), checks every rebuilt extent against its fingerprint,
-  and only then hands each damaged range to a writer callback once. Damage
-  missing from the map returns the new `EngineError::DamageNotCovered` with
-  nothing written. The `engine_perf` example gains a `column` operation
+  GF(2⁸) or GF(2¹⁶), checks every extent the map names against its
+  fingerprint, and only then hands each damaged range to a writer callback
+  once. Damage the map misses inside a named extent, or in a column a named
+  extent is rebuilt from, returns the new `EngineError::DamageNotCovered`
+  with nothing written; extents the map does not name are not examined, so
+  success does not mean the set is intact. The `engine_perf` example gains a `column` operation
   reading `PAR3_BENCH_DAMAGE`.
 - `runtime::default_memory_bytes` and `runtime::default_creation_memory_bytes`,
   the host-derived default budgets, their bounds as `runtime::DEFAULT_*`

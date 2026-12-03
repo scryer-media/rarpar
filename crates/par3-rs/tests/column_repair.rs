@@ -406,6 +406,59 @@ fn damage_left_out_of_the_map_is_caught_before_anything_is_written() {
     }
 }
 
+/// Only the extents the map names are checked: damage in an extent it does
+/// not name is neither repaired nor reported, unless it lies in a column a
+/// named extent is rebuilt from, where that extent's check catches it.
+#[test]
+fn damage_in_an_extent_the_map_does_not_name_is_not_examined() {
+    let damaged = |bytes: &mut Vec<u8>| {
+        flip(bytes, 4 * 1024 + 10..4 * 1024 + 20);
+        flip(bytes, 9 * 1024 + 500..9 * 1024 + 510);
+        true
+    };
+    let mut case = open(&advanced(FFT), |_| fft_input(), |_, bytes| damaged(bytes));
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 4 * 1024 + 10..4 * 1024 + 20);
+    let plan = case.session.plan_column_repair(&damage).unwrap();
+    let mut repaired = case.damaged[0].clone();
+    let outcome = case
+        .session
+        .execute_column_repair(&plan, &mut |_, offset, bytes| {
+            repaired[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+        .expect("the named extent checks out");
+    assert_eq!(outcome.checked_extents, 1);
+    let original = &case.original[0];
+    assert_eq!(repaired[4 * 1024..5 * 1024], original[4 * 1024..5 * 1024]);
+    assert_ne!(
+        repaired[9 * 1024..10 * 1024],
+        original[9 * 1024..10 * 1024],
+        "the unnamed extent is left as it was"
+    );
+
+    // Unnamed damage in a column the named extent is rebuilt from.
+    let mut case = open(
+        &advanced(FFT),
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 4 * 1024 + 10..4 * 1024 + 20);
+            flip(bytes, 9 * 1024 + 10..9 * 1024 + 20);
+            true
+        },
+    );
+    let plan = case.session.plan_column_repair(&damage).unwrap();
+    match case.session.execute_column_repair(&plan, &mut |_, _, _| {
+        panic!("nothing is written when a check fails")
+    }) {
+        Err(EngineError::DamageNotCovered { source_id, range }) => {
+            assert_eq!((source_id, range), (input, 4 * 1024..5 * 1024));
+        }
+        other => panic!("expected DamageNotCovered, got {other:?}"),
+    }
+}
+
 #[test]
 fn too_little_recovery_is_refused_at_plan_time() {
     let carriers = advanced(&["fft.par3", "fft.vol0+1.par3"]);

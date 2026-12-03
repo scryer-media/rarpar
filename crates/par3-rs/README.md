@@ -193,9 +193,10 @@ shortfall, and how files are identified without rereading them.
   columns of the damaged blocks. It needs as many recovery blocks per cohort
   as the most blocks damaged at any one column, not one per damaged block,
   reads only the damaged columns of each surviving block, checks every
-  rebuilt extent against its fingerprint before anything is written, and
-  hands the bytes to a writer callback, so it opens no path. The plan
-  estimates its cost against ordinary repair; the caller picks.
+  extent the map names against its fingerprint before anything is written,
+  and hands the bytes to a writer callback, so it opens no path. Extents the
+  map does not name are not examined. The plan estimates its cost against
+  ordinary repair; the caller picks.
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.

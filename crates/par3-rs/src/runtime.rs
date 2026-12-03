@@ -89,9 +89,11 @@ pub enum EngineError {
         #[source]
         cause: Box<EngineError>,
     },
-    /// Column repair rebuilt a protected extent that still disagrees with its
-    /// fingerprint: the [`crate::session::DamageMap`] left out damage inside
-    /// it. Nothing was written.
+    /// Column repair rebuilt an extent the [`crate::session::DamageMap`]
+    /// names and it still disagrees with its fingerprint: the map left out
+    /// damage inside that extent, or in a column of another block it was
+    /// rebuilt from. Nothing was written. Damage in extents the map does not
+    /// name, at other columns, is not examined and does not raise this.
     #[error("PAR3 damage map missed damage in {source_id:?} at {range:?}")]
     DamageNotCovered {
         /// Source holding the extent.
