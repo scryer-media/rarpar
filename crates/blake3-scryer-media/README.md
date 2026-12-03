@@ -4,9 +4,9 @@
 `par3-rs`) and is published only so they can depend on it. Its API carries no
 stability promise and outside use is not supported; use the [`blake3`] crate.
 
-BLAKE3 over a whole buffer, as a subtree of a longer message, and over a
-stream of pieces, built on the public API of the [`blake3`] crate. The output
-is BLAKE3; only the speed differs.
+BLAKE3 over a whole buffer, as a subtree of a longer message, over a stream
+of pieces, and in parts hashed apart and joined in order, built on the public
+API of the [`blake3`] crate. The output is BLAKE3; only the speed differs.
 
 On little-endian AArch64, inputs of 16 KiB or more run on a NEON kernel that
 compresses several interleaved four-lane states at once: eight chunks at a
@@ -30,7 +30,9 @@ assert_eq!(hasher.finalize_non_root(), blake3_scryer_media::subtree(1 << 20, &da
 ```
 
 `Hasher::update_rayon` gives the same result as `update`, hashing the input as
-subtrees side by side on the current Rayon pool.
+subtrees side by side on the current Rayon pool. `Piece` hashes the bytes at
+any offset of a message on its own, on any thread; `Assembler` joins the
+pieces in order into the hash of the whole message.
 
 `subtree` and `Hasher::with_input_offset` follow the conditions of the
 `blake3` crate's `hazmat::HasherExt::set_input_offset`. This crate enables

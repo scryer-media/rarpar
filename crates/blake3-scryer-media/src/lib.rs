@@ -4,8 +4,9 @@
 //! [`blake3`] crate.
 //!
 //! BLAKE3 over a whole buffer ([`hash`]), as a subtree of a longer message
-//! ([`subtree`]), and over a stream of pieces ([`Hasher`]), built on the
-//! [`blake3`] crate's public API.
+//! ([`subtree`]), over a stream of pieces ([`Hasher`]), and in parts hashed
+//! apart, on any thread, and joined in order afterwards ([`Piece`],
+//! [`Assembler`]), built on the [`blake3`] crate's public API.
 //!
 //! On little-endian AArch64 this runs its own NEON kernel, which compresses
 //! several interleaved four-lane states at a time: four (sixteen chunks) on
@@ -36,6 +37,9 @@
 //! ```
 
 use blake3::hazmat::{ChainingValue, HasherExt};
+
+mod piece;
+pub use piece::{Assembler, Piece};
 
 /// BLAKE3 of `bytes` as one message.
 #[must_use]

@@ -16,6 +16,8 @@
   them side by side on the wide kernel and merges them in order; other targets
   call the `blake3` crate's `update_rayon`. The crate now depends on `rayon`
   and enables the `blake3` crate's `rayon` feature.
+- `Piece` and `Assembler`: a message hashed in parts at any byte offsets,
+  each part on any thread, and joined in order into the hash of the whole.
 - An internal crate of the scryer-media archive crates (`par2-rs`,
   `par3-rs`), published only so they can depend on it. Its API carries no
   stability promise and outside use is not supported.
