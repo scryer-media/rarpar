@@ -278,9 +278,16 @@ pub struct StreamingVerifier {
     verdicts: ExtentVerdicts,
     partial: BTreeMap<usize, Box<PartialExtent>>,
     whole: FingerprintHasher,
-    /// Whether whole-file hashing may fork onto the caller's admitted pool.
-    /// Only a caller that is already inside one may set it.
+    /// Whether hashing may fork onto the Rayon pool the calling thread is in:
+    /// [`Self::set_pool_hashing`], or the crate's own pooled verification.
     parallel_hash: bool,
+    /// Whether [`Self::set_pool_hashing`] turned pool hashing on, which
+    /// holds forks to the [`crate::POOL_HASH_BYTES`] floors. The crate's own
+    /// pooled verification sizes its reads itself and forks below them.
+    caller_pool: bool,
+    /// The budget charge for the list of whole blocks one feed hashes side by
+    /// side, and the feed length it covers.
+    block_list: Option<(usize, Reservation)>,
     whole_next: u64,
     whole_ordered: bool,
     /// The end of the bytes [`Self::feed_whole`] has already reported as
@@ -333,6 +340,8 @@ impl StreamingVerifier {
             partial: BTreeMap::new(),
             whole: FingerprintHasher::new(),
             parallel_hash: false,
+            caller_pool: false,
+            block_list: None,
             whole_next: 0,
             whole_ordered: true,
             reported: 0,
@@ -341,9 +350,87 @@ impl StreamingVerifier {
         })
     }
 
+    /// Let [`Self::feed`] hash on the Rayon pool the calling thread is in.
+    /// Off by default.
+    ///
+    /// Hashing forks onto whatever pool `feed` is called from, or Rayon's
+    /// global pool when it is called from no pool, so turn this on only
+    /// when every `feed` call is made from inside the pool that should do
+    /// the work (inside its `install`, or from one of its tasks).
+    ///
+    /// A piece of at least [`POOL_HASH_BYTES`](crate::POOL_HASH_BYTES) that
+    /// holds whole blocks hashes the whole-file hash and those blocks side
+    /// by side, two tasks. A piece of at least `POOL_HASH_BYTES` per pool
+    /// thread is also split across the whole pool. Anything smaller stays
+    /// on the calling thread. Every fork wakes the pool's idle workers, so
+    /// the CPU a split costs grows with the pool's width: size the pool, and
+    /// the pieces, for the work. The list of whole blocks a piece holds is
+    /// charged to the budget as [`MemoryCategory::SourceScratch`], and a
+    /// piece whose list the budget refuses is hashed on the calling thread.
+    /// Verdicts, hashes and evidence are the same either way.
+    pub fn set_pool_hashing(&mut self, enabled: bool) {
+        self.parallel_hash = enabled;
+        self.caller_pool = enabled;
+        if !enabled {
+            self.block_list = None;
+        }
+    }
+
+    /// Whether [`Self::set_pool_hashing`] is on.
+    #[must_use]
+    pub fn pool_hashing(&self) -> bool {
+        self.parallel_hash
+    }
+
+    /// Whether a piece or update of `len` bytes may be split across the
+    /// pool.
+    fn split_across_pool(parallel: bool, caller_pool: bool, len: usize) -> bool {
+        parallel
+            && (!caller_pool
+                || len >= crate::POOL_HASH_BYTES.saturating_mul(rayon::current_num_threads()))
+    }
+
+    /// Charge the list of whole blocks a feed of `len` bytes can hash side
+    /// by side, unless a charge already covers it. Returns whether the
+    /// budget holds it.
+    fn admit_block_list(&mut self, len: usize) -> EngineResult<bool> {
+        if self
+            .block_list
+            .as_ref()
+            .is_some_and(|(covered, _)| *covered >= len)
+        {
+            return Ok(true);
+        }
+        match self.options.memory.reserve_as(
+            MemoryCategory::SourceScratch,
+            whole_block_bytes(len, self.layout.block_size),
+        ) {
+            Ok(reservation) => {
+                self.block_list = Some((len, reservation));
+                Ok(true)
+            }
+            Err(EngineError::ResourceLimit(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Supply bytes at their decoded file offset. The source generation must
     /// satisfy `SourceSnapshot`'s immutable-publication contract.
+    ///
+    /// Bytes are hashed on the calling thread unless
+    /// [`Self::set_pool_hashing`] is on.
     pub fn feed(&mut self, offset: u64, bytes: &[u8]) -> EngineResult<()> {
+        let refused = self.parallel_hash && !self.admit_block_list(bytes.len())?;
+        if !refused {
+            return self.feed_bytes(offset, bytes);
+        }
+        self.parallel_hash = false;
+        let result = self.feed_bytes(offset, bytes);
+        self.parallel_hash = true;
+        result
+    }
+
+    fn feed_bytes(&mut self, offset: u64, bytes: &[u8]) -> EngineResult<()> {
         let mut progress = self.options.stage(crate::runtime::Stage::Verify)?;
         let end = offset
             .checked_add(bytes.len() as u64)
@@ -421,28 +508,44 @@ impl StreamingVerifier {
             index += 1;
         }
         runs.extend(run);
-        if whole_blocks.is_empty() {
+        let split = Self::split_across_pool(self.parallel_hash, self.caller_pool, bytes.len());
+        let join = !whole_blocks.is_empty()
+            && (!self.caller_pool || bytes.len() >= crate::POOL_HASH_BYTES);
+        if !join {
             for closed in &runs {
-                self.hash_run(closed, offset, bytes);
+                let data = &bytes[(closed.start - offset) as usize..(closed.end - offset) as usize];
+                self.whole.update_admitted(data, split);
+            }
+            for (index, data, expected) in whole_blocks {
+                self.verdicts.set(
+                    index,
+                    if crate::fingerprint(data) == expected {
+                        ExtentVerdict::Intact
+                    } else {
+                        ExtentVerdict::Damaged
+                    },
+                );
             }
         } else {
             use rayon::prelude::*;
-            let (whole, parallel) = (&mut self.whole, self.parallel_hash);
+            let whole = &mut self.whole;
+            let check = |&(index, data, expected): &(usize, &[u8], Fingerprint)| {
+                (index, crate::fingerprint(data) == expected)
+            };
             let ((), matched) = rayon::join(
                 || {
                     for closed in &runs {
                         let data = &bytes
                             [(closed.start - offset) as usize..(closed.end - offset) as usize];
-                        whole.update_admitted(data, parallel);
+                        whole.update_admitted(data, split);
                     }
                 },
                 || {
-                    whole_blocks
-                        .par_iter()
-                        .map(|&(index, data, expected)| {
-                            (index, crate::fingerprint(data) == expected)
-                        })
-                        .collect::<Vec<_>>()
+                    if split {
+                        whole_blocks.par_iter().map(check).collect::<Vec<_>>()
+                    } else {
+                        whole_blocks.iter().map(check).collect::<Vec<_>>()
+                    }
                 },
             );
             for (index, intact) in matched {
@@ -467,7 +570,8 @@ impl StreamingVerifier {
     /// whole-file hash.
     fn hash_run(&mut self, run: &Range<u64>, offset: u64, bytes: &[u8]) {
         let data = &bytes[(run.start - offset) as usize..(run.end - offset) as usize];
-        self.whole.update_admitted(data, self.parallel_hash);
+        let split = Self::split_across_pool(self.parallel_hash, self.caller_pool, data.len());
+        self.whole.update_admitted(data, split);
     }
 
     /// [`Self::feed`] for the whole-file hash alone: no extent is hashed and
@@ -582,9 +686,10 @@ impl StreamingVerifier {
             return Ok(());
         }
         let skip = (partial.next - offset).min(bytes.len() as u64) as usize;
-        partial
-            .hasher
-            .update_admitted(&bytes[skip..], self.parallel_hash);
+        partial.hasher.update_admitted(
+            &bytes[skip..],
+            Self::split_across_pool(self.parallel_hash, self.caller_pool, bytes.len() - skip),
+        );
         partial.next += (bytes.len() - skip) as u64;
         while let Some((&at, _)) = partial.pending.first_key_value() {
             if at > partial.next {
@@ -592,9 +697,14 @@ impl StreamingVerifier {
             }
             let fragment = partial.pending.pop_first().expect("pending fragment").1;
             let skip = (partial.next - at).min(fragment.bytes.len() as u64) as usize;
-            partial
-                .hasher
-                .update_admitted(&fragment.bytes[skip..], self.parallel_hash);
+            partial.hasher.update_admitted(
+                &fragment.bytes[skip..],
+                Self::split_across_pool(
+                    self.parallel_hash,
+                    self.caller_pool,
+                    fragment.bytes.len() - skip,
+                ),
+            );
             partial.next += (fragment.bytes.len() - skip) as u64;
         }
         let extents = &self.layout.files[self.file].extents;
@@ -906,19 +1016,10 @@ pub(crate) fn verify_source_in_pool(
     // Blocks a read holds whole are hashed side by side from a list of them
     // and their verdicts, as long as one read; that list is charged here,
     // and the read is hashed serially when it cannot be.
-    let whole_block_list = if parallel && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES {
-        match options.memory.reserve_as(
-            MemoryCategory::SourceScratch,
-            whole_block_bytes(buffers[0].len(), verifier.layout.block_size),
-        ) {
-            Ok(reservation) => Some(reservation),
-            Err(EngineError::ResourceLimit(_)) => None,
-            Err(error) => return Err(error),
-        }
-    } else {
-        None
-    };
-    verifier.parallel_hash = whole_block_list.is_some();
+    verifier.caller_pool = false;
+    verifier.parallel_hash = parallel
+        && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES
+        && verifier.admit_block_list(buffers[0].len())?;
     let overlap = verifier.parallel_hash;
     let description = &verifier.layout.files[verifier.file];
     // The first pass begins from here, so that what it asks the provider is
@@ -1898,5 +1999,188 @@ mod whole_file_first_tests {
                 assert_eq!(read, damaged.len() as u64, "{case}: two passes");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_hashing_tests {
+    use super::*;
+    use crate::hash::POOL_HASH_BYTES;
+    use crate::runtime::MemoryBudget;
+    use crate::test_reference::{TempTree, cauchy_files_set};
+
+    /// A one-file Cauchy set made by this crate's creation engine from
+    /// regenerated input, and its file's bytes.
+    fn layout(bytes: usize, block: u64, label: &str) -> (Arc<BlockLayout>, Vec<u8>) {
+        let tree = TempTree::new(label);
+        let built = cauchy_files_set(1, bytes, block, 2, label.as_bytes(), &tree);
+        let mut packets = Vec::new();
+        for path in &built.paths {
+            packets.extend(
+                crate::scan::scan_packets_from_path(path)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, packet)| packet),
+            );
+        }
+        let set = crate::set::Par3Set::from_packets_for(packets, built.id).unwrap();
+        let layout = Arc::new(BlockLayout::new(&set, &ExecutionOptions::default()).unwrap());
+        (layout, built.contents[0].1.clone())
+    }
+
+    /// Feed `bytes` in `piece`-byte pieces, in order or last piece first,
+    /// from inside `pool`.
+    fn fed(
+        layout: &Arc<BlockLayout>,
+        bytes: &[u8],
+        piece: usize,
+        reversed: bool,
+        pool_hashing: bool,
+        pool: &rayon::ThreadPool,
+        options: ExecutionOptions,
+    ) -> FileEvidence {
+        let snapshot = SourceSnapshot {
+            len: bytes.len() as u64,
+            generation: 1,
+        };
+        pool.install(|| {
+            let mut verifier =
+                StreamingVerifier::new(Arc::clone(layout), 0, SourceId(1), snapshot, options)
+                    .unwrap();
+            verifier.set_pool_hashing(pool_hashing);
+            assert_eq!(verifier.pool_hashing(), pool_hashing);
+            let mut pieces: Vec<_> = bytes.chunks(piece).enumerate().collect();
+            if reversed {
+                pieces.reverse();
+            }
+            for (index, chunk) in pieces {
+                verifier.feed((index * piece) as u64, chunk).unwrap();
+            }
+            assert_eq!(verifier.dropped_frontiers(), 0);
+            verifier.finish()
+        })
+    }
+
+    fn pools() -> Vec<rayon::ThreadPool> {
+        [1, 2, 4]
+            .into_iter()
+            .map(|threads| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn options() -> ExecutionOptions {
+        ExecutionOptions {
+            memory: MemoryBudget::new(256 << 20),
+            retained_bytes: 64 << 20,
+            ..ExecutionOptions::default()
+        }
+    }
+
+    /// Pool hashing gives the one-thread evidence for pieces just under, at
+    /// and over the side-by-side floor and the split floors of pools of one,
+    /// two and four threads, for blocks smaller and larger than a piece,
+    /// fed in order and out of order, intact and damaged.
+    #[test]
+    fn pool_hashing_gives_the_one_thread_evidence_around_the_floors() {
+        let floor = POOL_HASH_BYTES;
+        let pools = pools();
+        // 64 KiB blocks: pieces hold many whole blocks. Blocks a little over
+        // two floors: pieces fall inside a block and split it.
+        for (block, label) in [
+            (64 << 10, "pool-hash-small"),
+            (2 * floor as u64 + 1000, "pool-hash-large"),
+        ] {
+            let (layout, intact) = layout(4 * floor + 4321, block, label);
+            let mut damaged = intact.clone();
+            for at in [0, 3 * floor + 17, intact.len() - 1] {
+                damaged[at] ^= 0x20;
+            }
+            for (case, bytes) in [("intact", &intact), ("damaged", &damaged)] {
+                for piece in [
+                    floor - 1,
+                    floor,
+                    floor + 1,
+                    2 * floor - 1,
+                    2 * floor,
+                    2 * floor + 1,
+                    4 * floor,
+                ] {
+                    for reversed in [false, true] {
+                        let expected =
+                            fed(&layout, bytes, piece, reversed, false, &pools[0], options());
+                        if !reversed {
+                            assert_eq!(
+                                expected.whole_matches(),
+                                Some(*case == *"intact"),
+                                "{label} {case} {piece}"
+                            );
+                        }
+                        for pool in &pools {
+                            let found = fed(&layout, bytes, piece, reversed, true, pool, options());
+                            let what = format!(
+                                "{label} {case} piece {piece} reversed {reversed} on {}",
+                                pool.current_num_threads()
+                            );
+                            assert_eq!(found.verdicts(), expected.verdicts(), "{what}");
+                            assert_eq!(found.whole_matches(), expected.whole_matches(), "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The list of whole blocks a piece hashes side by side is charged to the
+    /// budget; a piece whose list the budget refuses is hashed on the calling
+    /// thread with the same evidence, and every charge is returned.
+    #[test]
+    fn a_refused_block_list_hashes_the_piece_on_one_thread() {
+        let (layout, mut bytes) = layout(3 << 20, 1024, "pool-hash-budget");
+        bytes[(1 << 20) + 5] ^= 1;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let expected = fed(&layout, &bytes, 3 << 19, false, false, &pool, options());
+        let cost = evidence_bytes(layout.files[0].extents.len()).unwrap();
+        // Room for the evidence and one extent frontier, not for the list of
+        // 1536 blocks a piece holds.
+        let tight = ExecutionOptions {
+            memory: MemoryBudget::new(cost + (16 << 10)),
+            retained_bytes: cost,
+            ..ExecutionOptions::default()
+        };
+        assert!(whole_block_bytes(3 << 19, 1024) > 16 << 10);
+        let memory = tight.memory.clone();
+        let found = fed(&layout, &bytes, 3 << 19, false, true, &pool, tight);
+        assert_eq!(found.verdicts(), expected.verdicts());
+        assert_eq!(found.whole_matches(), expected.whole_matches());
+        assert_eq!(found.whole_matches(), Some(false));
+        drop(found);
+        assert_eq!(memory.used(), 0);
+        // With room, the list is charged once, for the widest piece, and
+        // returned when the verifier is dropped.
+        let roomy = options();
+        let memory = roomy.memory.clone();
+        let snapshot = SourceSnapshot {
+            len: bytes.len() as u64,
+            generation: 1,
+        };
+        pool.install(|| {
+            let mut verifier =
+                StreamingVerifier::new(Arc::clone(&layout), 0, SourceId(1), snapshot, roomy)
+                    .unwrap();
+            verifier.set_pool_hashing(true);
+            verifier.feed(0, &bytes[..3 << 19]).unwrap();
+            assert_eq!(memory.used(), cost + whole_block_bytes(3 << 19, 1024));
+            verifier.set_pool_hashing(false);
+            assert_eq!(memory.used(), cost);
+        });
+        assert_eq!(memory.used(), 0);
     }
 }

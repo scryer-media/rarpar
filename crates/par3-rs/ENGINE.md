@@ -98,6 +98,21 @@ constructed from caller-supplied verdict bits.
 
 Out-of-order buffering is bounded. Exhaustion drops incomplete hashing work and
 leaves its extent unknown for later reading. CRC64 supports localization only.
+
+`feed` hashes each byte twice while its extent is undecided, once into the
+whole-file hash and once into its extent's, and by default both on the calling
+thread. `StreamingVerifier::set_pool_hashing(true)` lets it hash on the Rayon
+pool the calling thread is in. A piece of at least `POOL_HASH_BYTES` (1 MiB)
+that holds whole blocks hashes the whole-file hash beside those blocks, two
+tasks; a piece of at least `POOL_HASH_BYTES` per pool thread is also split
+across the whole pool; smaller pieces stay on the calling thread. Each fork
+wakes the pool's idle workers, so the CPU a split costs grows with the pool's
+width, and the floors keep that cost small next to the hashing. The fork goes
+to whatever pool `feed` is called from, so call it from inside the pool that
+should do the work. The list of whole blocks is charged to the budget as
+`SourceScratch`; a piece whose list does not fit is hashed on the calling
+thread. Evidence is the same either way. The crate's own pooled verification
+sizes its reads itself and is not held to these floors.
 yEnc CRC32, archive-member CRCs, and independently finalized fragment digests do
 not replace PAR3 BLAKE3 fingerprints.
 

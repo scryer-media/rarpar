@@ -27,8 +27,19 @@ pub const FINGERPRINT_LEN: usize = 16;
 /// verification read buffer.
 ///
 /// A parallel BLAKE3 update pays a fork and a join; below a mebibyte the
-/// serial SIMD path finishes first at every core count measured on this host.
+/// serial SIMD path finishes first at every core count measured.
 pub(crate) const PARALLEL_HASH_BYTES: usize = 1 << 20;
+
+/// Pool hashing floor for
+/// [`StreamingVerifier::set_pool_hashing`](crate::StreamingVerifier::set_pool_hashing).
+///
+/// A fed piece of at least this many bytes that holds whole blocks hashes
+/// the whole-file hash beside those blocks, two tasks side by side. A
+/// single hash, or the blocks among themselves, are split across the pool
+/// only when the piece holds at least this many bytes per pool thread.
+/// Every fork wakes the pool's idle workers, whose CPU cost grows with the
+/// pool's width; this floor keeps that cost small next to the hashing.
+pub const POOL_HASH_BYTES: usize = 1 << 20;
 
 /// Smallest single source that justifies starting a private pool solely to
 /// hash it. Below this the pool's own startup dominates the hash.

@@ -314,8 +314,8 @@ pub use create::{
 pub use error::{Par3Error, Result};
 pub use gf::{AnyField, Field, Gf8, Gf16};
 pub use hash::{
-    FINGERPRINT_LEN, Fingerprint, FingerprintHasher, QUICK_HASH_LEN, RollingHasher, TAIL_HASH_LEN,
-    fingerprint, quick_rolling_hash, rolling_hash,
+    FINGERPRINT_LEN, Fingerprint, FingerprintHasher, POOL_HASH_BYTES, QUICK_HASH_LEN,
+    RollingHasher, TAIL_HASH_LEN, fingerprint, quick_rolling_hash, rolling_hash,
 };
 pub use packet::{
     BlockChecksum, ChunkDescription, ChunkTail, CommentPacket, CreatorPacket, DataPacket,

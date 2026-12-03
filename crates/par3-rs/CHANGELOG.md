@@ -139,6 +139,14 @@
 
 ### Added
 
+- `StreamingVerifier::set_pool_hashing` and `pool_hashing`: off by default;
+  on, `feed` hashes on the Rayon pool the calling thread is in. A piece of at
+  least `POOL_HASH_BYTES` (1 MiB, newly public) that holds whole blocks hashes
+  the whole-file hash beside those blocks; a piece of at least
+  `POOL_HASH_BYTES` per pool thread is also split across the pool; smaller
+  pieces stay on the calling thread. The list of whole blocks a piece holds is
+  charged to the budget as `SourceScratch`, and a piece whose list the budget
+  refuses is hashed on the calling thread. Evidence is identical either way.
 - A `read_pattern` example, a storage probe for Linux and macOS: it reads one
   file once in 1 MiB reads from one reader, from several readers taking
   adjacent windows in order, from several readers at far-apart positions, or
