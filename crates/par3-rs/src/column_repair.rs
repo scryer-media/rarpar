@@ -27,6 +27,11 @@ use crate::source::{SourceId, SourceSnapshot, read_exact_at};
 /// when no more than this many intact columns lie between them.
 const MERGE_GAP: u64 = 64 << 10;
 
+/// A plan names a Data packet the session no longer holds, as after its
+/// carrier changed: the damage has to be planned again.
+const STALE_DATA: EngineError =
+    EngineError::InvalidState("column repair plan uses a Data packet the session no longer holds");
+
 /// Rebuilt columns of each damaged block, by start column.
 type Rebuilt = HashMap<u64, Vec<(Range<u64>, Vec<u8>)>>;
 
@@ -782,6 +787,11 @@ impl Par3RepairSession {
     ///
     /// A missing file (a bound source with no snapshot) is rebuilt over its
     /// protected extents; its unprotected ranges are not written.
+    ///
+    /// A bound source that changed since planning returns
+    /// [`EngineError::SourceChanged`], and a plan that rebuilds a block from
+    /// a Data packet the session has since forgotten (its carrier changed)
+    /// returns [`EngineError::InvalidState`]; plan again in either case.
     pub fn execute_column_repair(
         &mut self,
         plan: &ColumnRepairPlan,
@@ -802,6 +812,13 @@ impl Par3RepairSession {
             if self.access.snapshot(*source)? != *snapshot {
                 return Err(EngineError::SourceChanged(*source));
             }
+        }
+        if plan
+            .data_blocks
+            .iter()
+            .any(|block| !self.data_payloads().contains_key(block))
+        {
+            return Err(STALE_DATA);
         }
         let _held = self.options.memory.reserve_as(
             MemoryCategory::OutputStaging,
@@ -937,7 +954,7 @@ impl Par3RepairSession {
         out: &mut [u8],
     ) -> EngineResult<()> {
         if plan.data_blocks.contains(&block) {
-            let payload = &self.data_payloads()[&block];
+            let payload = self.data_payloads().get(&block).ok_or(STALE_DATA)?;
             return checks.read(payload, offset, out);
         }
         let end = offset + out.len() as u64;

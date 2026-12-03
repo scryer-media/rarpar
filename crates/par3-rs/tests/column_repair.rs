@@ -459,6 +459,105 @@ fn damage_in_an_extent_the_map_does_not_name_is_not_examined() {
     }
 }
 
+/// Sources from `carriers` up are carriers whose generation moves on when
+/// `changed` is set.
+struct Shifting {
+    inner: MemorySourceAccess,
+    carriers: u64,
+    changed: std::sync::atomic::AtomicBool,
+}
+
+impl par3_rs::source::SourceAccess for Shifting {
+    fn snapshot(
+        &self,
+        source: SourceId,
+    ) -> std::io::Result<Option<par3_rs::source::SourceSnapshot>> {
+        let mut snapshot = self.inner.snapshot(source)?;
+        if source.0 >= self.carriers
+            && self.changed.load(std::sync::atomic::Ordering::Relaxed)
+            && let Some(snapshot) = &mut snapshot
+        {
+            snapshot.generation += 1;
+        }
+        Ok(snapshot)
+    }
+    fn read_at(&self, source: SourceId, offset: u64, out: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read_at(source, offset, out)
+    }
+    fn next_available(&self, source: SourceId, offset: u64) -> std::io::Result<Option<Range<u64>>> {
+        self.inner.next_available(source, offset)
+    }
+}
+
+/// A plan that rebuilds a block from its Data packet, executed after that
+/// packet's carrier changed and the session forgot it, is refused, not a
+/// panic.
+#[test]
+fn a_data_packet_forgotten_after_planning_refuses_the_repair() {
+    let names = [
+        "data-dedup.par3",
+        "data-dedup.part0+1.par3",
+        "data-dedup.part1+2.par3",
+        "data-dedup.part3+1.par3",
+    ];
+    let input: Vec<u8> = (0..3300).map(|i| ((i * 29 + i / 31) % 256) as u8).collect();
+    let mut damaged = input.clone();
+    flip(&mut damaged, 1024 + 10..1024 + 20);
+    let mut inner = MemorySourceAccess::default();
+    inner.insert(SourceId(1), 1, damaged.into());
+    inner.insert(SourceId(2), 1, input.clone().into());
+    for (index, name) in names.iter().enumerate() {
+        inner.insert(
+            SourceId(100 + index as u64),
+            1,
+            common::advanced_fixture(name).into(),
+        );
+    }
+    let access = Arc::new(Shifting {
+        inner,
+        carriers: 100,
+        changed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let options = ExecutionOptions::default();
+    let mut packets = Vec::new();
+    for index in 0..names.len() {
+        let mut scanner = par3_rs::ingest::PacketScanner::new(
+            access.clone(),
+            SourceId(100 + index as u64),
+            options.clone(),
+            par3_rs::ScanLimits::default(),
+        )
+        .unwrap();
+        while let par3_rs::ingest::ScanEvent::Packet(packet) = scanner.poll().unwrap() {
+            packets.push(packet);
+        }
+    }
+    let id = packets[0].input_set_id();
+    let mut session = Par3RepairSession::new(id, access.clone(), options).unwrap();
+    session.bind_file("input.bin", SourceId(1)).unwrap();
+    session.bind_file("copy.bin", SourceId(2)).unwrap();
+    for packet in packets {
+        session.merge(packet).unwrap();
+    }
+    let mut damage = DamageMap::new();
+    damage.add_range(SourceId(1), 1024 + 10..1024 + 20);
+    let plan = session.plan_column_repair(&damage).unwrap();
+    assert_eq!(plan.damaged_blocks(), 1);
+
+    access
+        .changed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // The assessment forgets the payloads of the changed carriers.
+    let _ = session.assess();
+    let outcome = session.execute_column_repair(&plan, &mut |_, _, _| {
+        panic!("nothing is written without the Data packet")
+    });
+    assert!(
+        matches!(outcome, Err(EngineError::InvalidState(_))),
+        "{outcome:?}"
+    );
+}
+
 #[test]
 fn too_little_recovery_is_refused_at_plan_time() {
     let carriers = advanced(&["fft.par3", "fft.vol0+1.par3"]);
