@@ -34,15 +34,6 @@ pub(crate) const PARALLEL_HASH_BYTES: usize = 1 << 20;
 /// hash it. Below this the pool's own startup dominates the hash.
 pub(crate) const PARALLEL_SOURCE_BYTES: u64 = 8 << 20;
 
-/// Widest pool a single file's hash is split across.
-///
-/// Measured on this host (`tests/verification_timing.rs`): against the serial
-/// path, four workers verify a large source at 1.51x the wall time for 1.09x
-/// the CPU, eight reach 1.57x for 1.33x, and all eighteen fall back to 1.23x
-/// for 4.0x — the recursive split gets finer than the serial SIMD path it is
-/// racing. Four is the point where the extra wall time is nearly free.
-pub(crate) const PARALLEL_HASH_WORKERS: usize = 4;
-
 /// A 16-byte BLAKE3 fingerprint, the checksum PAR3 uses everywhere.
 pub type Fingerprint = [u8; FINGERPRINT_LEN];
 
@@ -84,7 +75,7 @@ pub fn fingerprint(data: &[u8]) -> Fingerprint {
 /// ```
 #[derive(Clone, Default)]
 pub struct FingerprintHasher {
-    inner: blake3::Hasher,
+    inner: blake3_scryer_media::Hasher,
 }
 
 impl FingerprintHasher {
@@ -100,9 +91,11 @@ impl FingerprintHasher {
     }
 
     /// Feed more bytes, splitting the work across the caller's admitted worker
-    /// pool when the update is large enough to pay for the fork.
+    /// pool when the update is large enough to pay for the fork: the update is
+    /// cut into aligned BLAKE3 subtrees, an even share per pool thread, hashed
+    /// side by side and merged in order.
     ///
-    /// Call this only from inside a pool the ledger already admitted: BLAKE3
+    /// Call this only from inside a pool the ledger already admitted: the hash
     /// forks onto whatever Rayon pool is installed, so a call made outside one
     /// would silently borrow the global pool and its unaccounted stacks. Small
     /// updates keep the serial SIMD path; owning a pool is not by itself a

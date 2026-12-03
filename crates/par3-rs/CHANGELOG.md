@@ -7,6 +7,15 @@
 - Block fingerprints are hashed with the new `blake3-scryer-media` crate, which
   `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON
   kernel when hashed on one thread. Fingerprints are unchanged.
+- Parallel BLAKE3 hashing uses every worker the caller allows, where it was
+  capped at four, and runs on the `blake3-scryer-media` kernel: an update of
+  1 MiB or more is cut into aligned subtrees, an even share per pool thread,
+  hashed side by side and merged. Verification and creation read into a pair
+  of 8 MiB buffers when the memory budget has room to spare, still issuing
+  1 MiB reads, so read counts are unchanged. On an 18-core Apple silicon host
+  a dry-run creation of a 20 GiB file used about 10% less CPU and a creation
+  about 8% less; peak memory rises by up to 16 MiB. Fingerprints and created
+  sets are unchanged.
 - The default memory budget is sized from the host instead of a fixed
   256 MiB, the way `par2-rs` sizes its own: `ExecutionOptions::default`
   takes an eighth of the memory the host gives the process (its cgroup limit

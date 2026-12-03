@@ -447,7 +447,7 @@ impl CreationPlan {
         let pool = if large {
             match crate::runtime::WorkerPool::for_work(
                 &options.execution,
-                crate::hash::PARALLEL_HASH_WORKERS,
+                usize::MAX,
                 crate::hash::PARALLEL_HASH_BYTES + (128 << 10),
             ) {
                 Ok(pool) => pool,
@@ -457,19 +457,39 @@ impl CreationPlan {
         } else {
             None
         };
+        // Each buffer is as wide as verification's, so every pool thread
+        // takes a share of the file hash and the blocks in it; a budget with
+        // no room for that keeps the mebibyte the parallel hash needs. Reads
+        // into them stay `stripe` bytes each.
         let mut ahead_buffers = Vec::new();
         let mut _ahead_memory = Vec::new();
-        while pool.is_some() && ahead_buffers.len() < 2 {
-            match options.execution.memory.reserve_as(
-                MemoryCategory::SourceScratch,
-                crate::hash::PARALLEL_HASH_BYTES,
-            ) {
-                Ok(reservation) if options.execution.memory.available() >= 128 << 10 => {
-                    _ahead_memory.push(reservation);
-                    ahead_buffers.push(vec![0; crate::hash::PARALLEL_HASH_BYTES]);
+        if pool.is_some() {
+            let longest = usize::try_from(longest).unwrap_or(usize::MAX);
+            let wide = crate::evidence::WIDE_VERIFY_BYTES
+                .min(longest)
+                .max(crate::hash::PARALLEL_HASH_BYTES);
+            for width in [wide, crate::hash::PARALLEL_HASH_BYTES] {
+                while ahead_buffers.len() < 2 {
+                    match options
+                        .execution
+                        .memory
+                        .reserve_as(MemoryCategory::SourceScratch, width)
+                    {
+                        Ok(reservation) if options.execution.memory.available() >= 128 << 10 => {
+                            _ahead_memory.push(reservation);
+                            ahead_buffers.push(vec![0; width]);
+                        }
+                        Ok(_) | Err(EngineError::ResourceLimit(_)) => break,
+                        Err(error) => return Err(error),
+                    }
                 }
-                Ok(_) | Err(EngineError::ResourceLimit(_)) => break,
-                Err(error) => return Err(error),
+                if ahead_buffers.len() == 2 || width == crate::hash::PARALLEL_HASH_BYTES {
+                    break;
+                }
+                // Too little room for a wide pair: return what was taken and
+                // try the narrow pair, so the two buffers stay one width.
+                ahead_buffers.clear();
+                _ahead_memory.clear();
             }
         }
         let pool = pool.filter(|_| !ahead_buffers.is_empty());

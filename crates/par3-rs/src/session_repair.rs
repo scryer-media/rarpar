@@ -2591,14 +2591,14 @@ fn verify_staged(
     tree: Option<&RepairTree>,
     target: &StagedFile,
 ) -> EngineResult<()> {
-    // A large output is hashed in mebibyte reads split across a small
-    // admitted pool, as disk verification hashes a large source; the
+    // A large output is hashed in mebibyte reads split across an admitted
+    // pool of every worker, as disk verification hashes a large source; the
     // fingerprint is the same either way.
     let large = layout.files[target.index].len >= crate::hash::PARALLEL_SOURCE_BYTES;
     let pool = if large {
         match crate::runtime::WorkerPool::for_work(
             &session.options,
-            crate::hash::PARALLEL_HASH_WORKERS,
+            usize::MAX,
             crate::hash::PARALLEL_HASH_BYTES + (128 << 10),
         ) {
             Ok(pool) => pool,

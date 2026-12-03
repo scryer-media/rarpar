@@ -759,22 +759,20 @@ pub(crate) fn verification_buffer(
         .reserve_as(MemoryCategory::SourceScratch, small)
 }
 
-/// Widest verification buffer a parallel hash takes: enough for a few blocks
-/// at the block sizes sets are made with, so the blocks inside one buffer are
-/// hashed side by side.
-const WIDE_VERIFY_BYTES: usize = 8 << 20;
+/// Widest verification buffer a parallel hash takes: enough for every pool
+/// thread to take a share of the whole-file hash, or a block, per buffer.
+pub(crate) const WIDE_VERIFY_BYTES: usize = 8 << 20;
 
 /// The verification buffers: [`verification_buffer`]'s alone, or, for a
 /// parallel hash with room left in the budget, two, so that one is read while
-/// the other is hashed. Each of the two is widened to hold
-/// [`PARALLEL_HASH_WORKERS`](crate::hash::PARALLEL_HASH_WORKERS) blocks, up to
-/// [`WIDE_VERIFY_BYTES`], when that fits too. Every growth is taken only from
-/// what is spare, so none of it ever refuses a verification.
+/// the other is hashed. Each of the two is widened up to
+/// [`WIDE_VERIFY_BYTES`] when that fits too; reads into them stay the
+/// sequential read size. Every growth is taken only from what is spare, so
+/// none of it ever refuses a verification.
 fn verification_buffers(
     options: &ExecutionOptions,
     len: u64,
     parallel: bool,
-    block_size: u64,
 ) -> EngineResult<(Vec<Vec<u8>>, Vec<Reservation>)> {
     let first = verification_buffer(options, len)?;
     let size = first.bytes();
@@ -782,11 +780,7 @@ fn verification_buffers(
     if !parallel || size < crate::hash::PARALLEL_HASH_BYTES {
         return Ok((vec![vec![0; size]], reservations));
     }
-    let blocks = usize::try_from(block_size)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(crate::hash::PARALLEL_HASH_WORKERS);
-    let wide = blocks
-        .min(WIDE_VERIFY_BYTES)
+    let wide = WIDE_VERIFY_BYTES
         .min(usize::try_from(len).unwrap_or(usize::MAX))
         .div_ceil(size)
         .max(1)
@@ -842,7 +836,7 @@ pub fn verify_source(
     let pool = if large {
         match crate::runtime::WorkerPool::for_work(
             options,
-            crate::hash::PARALLEL_HASH_WORKERS,
+            usize::MAX,
             crate::hash::PARALLEL_HASH_BYTES + (128 << 10),
         ) {
             Ok(pool) => pool,
@@ -875,10 +869,8 @@ pub(crate) fn verify_source_in_pool(
         source_id: source,
         offset: 0,
     })?;
-    let block_size = layout.block_size();
     let mut verifier = StreamingVerifier::new(layout, file, source, snapshot, options.clone())?;
-    let (mut buffers, _reservations) =
-        verification_buffers(options, snapshot.len, parallel, block_size)?;
+    let (mut buffers, _reservations) = verification_buffers(options, snapshot.len, parallel)?;
     verifier.parallel_hash = parallel && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES;
     let overlap = verifier.parallel_hash;
     let description = &verifier.layout.files[verifier.file];
@@ -1443,21 +1435,21 @@ mod order_tests {
         for (limit, expected) in [
             (mib + (128 << 10), vec![mib]),
             (2 * mib + (128 << 10), vec![mib, mib]),
-            (16 * mib, vec![3 * mib, 3 * mib]),
+            (16 * mib, vec![mib, mib]),
+            (20 * mib, vec![8 * mib, 8 * mib]),
         ] {
             let options = ExecutionOptions {
                 memory: MemoryBudget::new(limit),
                 ..ExecutionOptions::default()
             };
-            // Four 700 KiB blocks round up to three mebibytes.
             let (buffers, reservations) =
-                verification_buffers(&options, 64 * mib as u64, true, 716_800).unwrap();
+                verification_buffers(&options, 64 * mib as u64, true).unwrap();
             let widths: Vec<usize> = buffers.iter().map(Vec::len).collect();
             assert_eq!(widths, expected, "limit {limit}");
             drop(reservations);
             assert_eq!(options.memory.used(), 0);
             let (serial, _) =
-                verification_buffers(&options, 64 * mib as u64, false, 716_800).unwrap();
+                verification_buffers(&options, 64 * mib as u64, false).unwrap();
             assert_eq!(serial.len(), 1, "a serial walk keeps one buffer");
         }
     }

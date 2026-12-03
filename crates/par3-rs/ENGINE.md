@@ -498,24 +498,35 @@ pool, and every gate is a number in the code rather than a heuristic:
   runs first so a set of small archive blocks is still hashed in long updates;
 * at least 8 MiB of source before a private pool is started for it
   (`hash::PARALLEL_SOURCE_BYTES`);
-* at most four workers in that pool (`hash::PARALLEL_HASH_WORKERS`), because
-  wider pools cost CPU out of proportion to the wall time they save;
-* the verification buffer grows from 64 KiB to 1 MiB only when the shared budget
-  admits it, charged to `SourceScratch`, and falls back to 64 KiB when it does
-  not. Session verification reuses the pool it was already admitted; under
-  pressure it falls back to serial hashing without reacquiring workers.
+* as many workers in that pool as the caller's worker limit and the budget
+  admit; there is no separate cap for hashing;
+* a parallel update cuts its bytes into complete, aligned BLAKE3 subtrees of at
+  most an even share per pool thread (at least 64 KiB), hashes them side by side
+  with the `blake3-scryer-media` kernel and merges them in order
+  (`blake3_scryer_media::Hasher::update_rayon`), so the whole-file hash and the
+  blocks that straddle a buffer edge use the same kernel as single blocks;
+* the verification buffer grows from 64 KiB to 1 MiB when the shared budget
+  admits it, charged to `SourceScratch`; a parallel pass then takes a pair of
+  8 MiB buffers (`evidence::WIDE_VERIFY_BYTES`, at most the source length) when
+  the budget has that much to spare, else a pair of 1 MiB buffers, else keeps
+  the one buffer. Reads are still issued 1 MiB at a time,
+  so the number of read calls does not change with the buffer width. Creation
+  sizes its read-ahead pair the same way. Session verification reuses the pool
+  it was already admitted; under pressure it falls back to serial hashing
+  without reacquiring workers.
 
-Measured on this host (Apple silicon, 18 cores, release profile, 64 KiB blocks,
-`tests/verification_timing.rs`), verifying one 512 MiB source against the serial
-path: two workers 1.31x wall, four workers 1.51x wall for 1.09x the CPU, eight
-1.57x for 1.33x, and all eighteen 1.23x for 4.0x. Four is what is in the code.
-End to end with that setting, and with every core configured so the cap is what
-bounds the pool: 64 MiB in one file 1.49x, 512 MiB in one file 1.49x, 512 MiB
-across 64 files 1.43x, and two sessions sharing one budget 1.21x to 1.53x, all
-at about 1.06x the CPU of the serial run. A 64 MiB set spread over 64 files is
-1 MiB a file, below the 8 MiB gate, so no pool is started for it and the numbers
-are the serial ones (1.00x). These are measurements on one host, not a promise
-about any other.
+Measured on Apple silicon with 18 cores (release build, one 20 GiB sparse file,
+716,800-byte blocks, two interleaved rounds on a host with a load average of
+25 to 45, so wall times are noisy): against a pool capped at four workers with
+BLAKE3's own Rayon path, a clean verify took 8.9 to 9.0 s of user CPU instead of
+9.8 to 10.4 s, a dry-run creation 17.6 s instead of 19.2 to 20.1 s (wall 6.3 to
+6.8 s instead of 9.9 to 17.2 s), and a creation 30.3 s instead of 32.3 to
+34.3 s (wall 12.6 to 13.2 s instead of 17.3 to 22.5 s). System time rose by
+0.5 to 2 s; peak memory rose by the 8 MiB buffer pair, 11 to 16 MiB. Read,
+open and metadata call counts were identical, and the created sets were
+byte-identical. With every hash on the wide kernel, the pool workers are
+mostly idle and the single reader bounds a clean verify. These are
+measurements on one host, not a promise about any other.
 
 FFT repair handles a single-input cohort by copying and a capacity-one cohort
 by XOR. For other geometries it chooses a decoder independently for each

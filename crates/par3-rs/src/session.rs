@@ -1163,16 +1163,16 @@ impl Par3RepairSession {
                                 && self.bindings.contains_key(&file.path)
                         })
                         .count();
-                    // A source large enough to hash in parallel earns workers a
-                    // narrow batch would otherwise leave idle — but only up to
-                    // the hash's own measured width, never the whole pool.
+                    // A source large enough to hash in parallel earns every
+                    // worker, which a narrow batch would otherwise leave idle:
+                    // its hash is split into an even share per pool thread.
                     let large = layout.files[index..].iter().any(|file| {
                         file.len >= crate::hash::PARALLEL_SOURCE_BYTES
                             && !self.evidence.contains_key(&file.path)
                             && self.bindings.contains_key(&file.path)
                     });
                     let maximum = if large {
-                        remaining.max(crate::hash::PARALLEL_HASH_WORKERS)
+                        usize::MAX
                     } else {
                         remaining
                     };

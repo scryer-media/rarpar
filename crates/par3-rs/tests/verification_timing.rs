@@ -180,10 +180,7 @@ fn parallel_verification_timing_on_this_host() {
         "--- verification timing: {} cores, blake3 rayon, 64 KiB blocks ---",
         cores
     );
-    println!(
-        "a parallel row configures every core; the hash pool itself is capped at \
-         four (hash::PARALLEL_HASH_WORKERS)"
-    );
+    println!("a parallel row configures every core, and the hash pool takes them all");
     println!(
         "{:<40} {:>7} {:>10} {:>10} {:>10} {:>8}",
         "case", "cfg thr", "wall ms", "cpu ms", "MiB/s", "vs base"
@@ -214,9 +211,9 @@ fn parallel_verification_timing_on_this_host() {
         let built = build(&geometry);
         let mib = built.bytes as f64 / (1 << 20) as f64;
         let mut baseline: Option<f64> = None;
-        // `workers` is what a host would configure; `verify_source` caps the
-        // width it actually forks across at `PARALLEL_HASH_WORKERS`, so the
-        // parallel rows measure the shipped gates, not an unbounded pool.
+        // `workers` is what a host would configure; `verify_source` admits a
+        // pool of that many workers when the budget allows it, so the
+        // parallel rows measure the shipped gates.
         for (label, workers, sessions) in [
             ("serial", 1, 1),
             ("parallel", cores, 1),
