@@ -766,6 +766,15 @@ pub(crate) fn verification_buffer(
 /// thread to take a share of the whole-file hash, or a block, per buffer.
 pub(crate) const WIDE_VERIFY_BYTES: usize = 8 << 20;
 
+/// Most bytes a read of `read` bytes takes to list the blocks it holds whole
+/// and their verdicts, one entry for each block it can hold whole.
+fn whole_block_bytes(read: usize, block_size: u64) -> usize {
+    let blocks = usize::try_from(block_size).map_or(0, |block| read / block.max(1));
+    blocks.saturating_mul(
+        std::mem::size_of::<(usize, &[u8], Fingerprint)>() + std::mem::size_of::<(usize, bool)>(),
+    )
+}
+
 /// The verification buffers: [`verification_buffer`]'s alone, or, for a
 /// parallel hash with room left in the budget, two, so that one is read while
 /// the other is hashed. Each of the two is widened up to
@@ -894,7 +903,22 @@ pub(crate) fn verify_source_in_pool(
         );
     }
     let (mut buffers, _reservations) = verification_buffers(options, snapshot.len, parallel)?;
-    verifier.parallel_hash = parallel && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES;
+    // Blocks a read holds whole are hashed side by side from a list of them
+    // and their verdicts, as long as one read; that list is charged here,
+    // and the read is hashed serially when it cannot be.
+    let whole_block_list = if parallel && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES {
+        match options.memory.reserve_as(
+            MemoryCategory::SourceScratch,
+            whole_block_bytes(buffers[0].len(), verifier.layout.block_size),
+        ) {
+            Ok(reservation) => Some(reservation),
+            Err(EngineError::ResourceLimit(_)) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    verifier.parallel_hash = whole_block_list.is_some();
     let overlap = verifier.parallel_hash;
     let description = &verifier.layout.files[verifier.file];
     // The first pass begins from here, so that what it asks the provider is

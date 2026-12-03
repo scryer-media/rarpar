@@ -752,7 +752,8 @@ impl ScanWorkBudget {
 /// pool, under sliding deduplication in creation, for an access without
 /// [`crate::source::SourceAccess::positioned_reads`] (a stream, or disk
 /// reads with handle caching off), when the memory budget admits fewer than
-/// two window buffers, and, under [`ReadStrategy::Prefetch`], when the
+/// two window buffers (in verification, with the hashes of the windows
+/// queued for each reader), and, under [`ReadStrategy::Prefetch`], when the
 /// access gives no readahead advice or its first advice fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

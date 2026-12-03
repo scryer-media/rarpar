@@ -15,14 +15,18 @@
   caller picks. Every shape issues the same reads and gives the same
   evidence. Sources that cannot take several readers (under 8 MiB, outside a
   pool, an access without the new `SourceAccess::positioned_reads`, a budget
-  with room for fewer than two window buffers, or Prefetch on an access that
+  with room for fewer than two readers' window buffers and the hashes of the
+  windows queued for them, or Prefetch on an access that
   gives no advice through the new `SourceAccess::advise`) keep the single
   reader. `DiskSourceAccess` reports positioned reads while it caches read
   handles and advises with `posix_fadvise(WILLNEED)` on Linux and
   `fcntl(F_RDADVISE)` on macOS, and opens nothing for advice on other
   targets, so Prefetch there reads as `Sequential` does, with the same
   opens. A source whose first advice fails with an error is read
-  sequentially too, rather than failing verification or creation.
+  sequentially too, rather than failing verification or creation. The
+  single reader's list of the blocks a read holds whole, which the pool
+  hashes side by side, is charged to the memory budget too; when it does not
+  fit, that read is hashed serially.
   `ExecutionDiagnostics::source_advice` counts the advice given, one system
   call per window per pass. A source pinned on
   Windows reads at offsets without a lock and keeps the registry's read

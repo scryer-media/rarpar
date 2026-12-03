@@ -26,6 +26,23 @@ use crate::source::{SourceAccess, SourceId, SourceSnapshot, ensure_snapshot};
 /// bounds the pieces held at once.
 const WINDOWS_PER_READER: usize = 8;
 
+/// Most bytes a [`Piece`] holds: under a chunk of bytes on each side, and a
+/// chaining value with its length for each complete subtree between them,
+/// generously above what a window has.
+const PIECE_BYTES: usize = std::mem::size_of::<Piece>() + 2 * 1024 + 64 * (8 + 32);
+
+/// Most bytes one window's hashes hold until they are joined: a result for
+/// each extent it can meet, and pieces of the whole-file hash and of the two
+/// extents that can cross its edges.
+fn window_result_bytes(window: usize, block_size: u64) -> usize {
+    let extents = usize::try_from(block_size)
+        .map_or(0, |block| window / block.max(1))
+        .saturating_add(2);
+    extents
+        .saturating_mul(std::mem::size_of::<ExtentResult>())
+        .saturating_add(3 * PIECE_BYTES)
+}
+
 /// How one source is read by several workers.
 pub(super) struct Plan {
     readers: usize,
@@ -116,7 +133,8 @@ impl Advice {
 /// pool, for a source under the parallel size or whose length differs from
 /// the layout's, for a file with unprotected extents, for an access without
 /// [`SourceAccess::positioned_reads`], when the budget admits fewer than two
-/// window buffers, and under [`ReadStrategy::Prefetch`] when the access gives
+/// readers' window buffers and the hashes of the windows queued for them,
+/// and under [`ReadStrategy::Prefetch`] when the access gives
 /// no advice or its first advice fails.
 pub(super) fn plan(
     verifier: &StreamingVerifier,
@@ -142,13 +160,18 @@ pub(super) fn plan(
     let mut readers = readers
         .min(options.workers)
         .min(rayon::current_num_threads());
+    // Each reader's buffer, and the hashes of the windows queued for it,
+    // which are held until a batch is joined.
+    let per_reader = window.saturating_add(
+        WINDOWS_PER_READER.saturating_mul(window_result_bytes(window, verifier.layout.block_size)),
+    );
     let buffers = loop {
         if readers < 2 {
             return Ok(None);
         }
         match options
             .memory
-            .reserve_as(MemoryCategory::SourceScratch, readers * window)
+            .reserve_as(MemoryCategory::SourceScratch, readers * per_reader)
         {
             Ok(reservation) if options.memory.available() >= 128 << 10 => break reservation,
             Ok(_) | Err(EngineError::ResourceLimit(_)) => readers /= 2,
