@@ -49,6 +49,13 @@ fn packet_offset(file: &[u8], kind: PacketType) -> Option<(usize, PacketHeader)>
     None
 }
 
+/// `set` without the index it was loaded with, so that opening a verifier
+/// authenticates the extension copies in the parity files as they are now.
+fn without_loaded_index(mut set: Par2FileSet) -> Par2FileSet {
+    set.extension = Default::default();
+    set
+}
+
 fn rewrite_md5(packet: &mut [u8]) {
     let hash = md5(&packet[32..]);
     packet[16..32].copy_from_slice(&hash);
@@ -520,7 +527,7 @@ fn batched_scan_retries_duplicates_and_counts_only_verified_exponents() {
 fn bad_or_conflicting_pins_and_changed_standard_metadata_are_rejected() {
     let directory = tempfile::tempdir().unwrap();
     let (made, pin, _) = create(directory.path());
-    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let set = without_loaded_index(Par2FileSet::from_paths(&made.output_paths).unwrap());
     let originals: Vec<_> = made
         .output_paths
         .iter()
@@ -667,7 +674,7 @@ fn every_output_carries_one_identical_index_after_the_standard_bytes() {
 fn pinned_open_skips_a_damaged_or_foreign_copy_for_a_matching_one() {
     let directory = tempfile::tempdir().unwrap();
     let (made, pin, _) = create(directory.path());
-    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let set = without_loaded_index(Par2FileSet::from_paths(&made.output_paths).unwrap());
     let original = fs::read(&made.main_path).unwrap();
     let (ext, _) = packet_offset(&original, PacketType::Unknown(PACKET_TYPE)).unwrap();
     // Leave the index file and one volume, so exactly one other copy remains.
@@ -1320,7 +1327,8 @@ fn set_with_wrong_digests(
     let (made, _) = create_set(directory, vec![source.clone()], 4096, 4);
     let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
     let mut verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
-    let core = std::sync::Arc::get_mut(&mut verifier.core).expect("the index is not shared yet");
+    // The verifier shares the set's loaded index; change only its copy.
+    let core = std::sync::Arc::make_mut(&mut verifier.core);
     for &slice in wrong {
         core.index.slices[slice] = [0x5a; 32];
     }

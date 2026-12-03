@@ -17,6 +17,9 @@ mod hashing;
 mod index;
 #[cfg(test)]
 mod index_tests;
+mod loaded;
+#[cfg(test)]
+mod loaded_tests;
 mod placement;
 mod scan;
 mod stream;
@@ -27,6 +30,10 @@ pub(crate) use capture::Capture;
 pub use index::{
     Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3RecoveryCheck,
     PacketOffer,
+};
+pub(crate) use loaded::{
+    IndexedFileStream, MAX_EXTENSION_BODY, MAX_LOADED_COPIES, authenticate_loaded,
+    is_extension_type,
 };
 pub use stream::Blake3IndexStream;
 pub use verify::RepairedFileCheck;
@@ -138,6 +145,7 @@ struct FileDigests {
     prefix: Digest,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Index {
     files: Vec<FileDigests>,
     metadata: Digest,
@@ -442,6 +450,12 @@ impl Blake3Verifier {
     /// when no usable extension copy is found, when two usable copies differ,
     /// or when the clean critical packets do not match the extension's
     /// metadata digest and the loaded set.
+    ///
+    /// A set loaded with an authenticated index (see
+    /// [`Par2FileSet::extension`]) that still describes the set supplies
+    /// that index, and the parity files are not authenticated again; their
+    /// recovery packets are still scanned. The same holds for
+    /// [`Self::open`] when the loaded index matches the pin.
     pub fn open_unpinned(paths: &[PathBuf], set: &Par2FileSet) -> Result<Self> {
         Self::open_with_pin(paths, set, None)
     }
@@ -452,6 +466,12 @@ impl Blake3Verifier {
             return Err(unavailable("at most 1024 parity inputs may be opened"));
         }
         let mut budget = MAX_PACKETS;
+        // The index the set was loaded with, when it describes this set and
+        // is the copy the pin names: the scan then only locates recovery
+        // packets.
+        let loaded = set.extension.index.clone().filter(|index| {
+            same_metadata(&index.metadata, set) && pin.is_none_or(|pin| index.pin() == pin)
+        });
         // Copies are judged by the same rules as for callers that offer
         // packets as bytes.
         let mut builder = match pin {
@@ -482,6 +502,11 @@ impl Blake3Verifier {
                 let mut next = candidate.end();
                 match header.packet_type {
                     _ if header.recovery_set_id != set.recovery_set_id => {}
+                    PacketType::Main
+                    | PacketType::FileDescription
+                    | PacketType::InputFileSliceChecksum
+                    | PacketType::Unknown(PACKET_TYPE)
+                        if loaded.is_some() => {}
                     // A copy whose header names the accepted copy's packet
                     // hash cannot add anything: it is not read.
                     PacketType::Unknown(PACKET_TYPE) if builder.repeats_extension(header) => {}
@@ -542,7 +567,10 @@ impl Blake3Verifier {
             }
             volumes.push(scan.into_file());
         }
-        let core = builder.finish(set)?;
+        let core = match loaded {
+            Some(index) => index,
+            None => std::sync::Arc::new(builder.finish(set)?),
+        };
         let uncovered = rows
             .keys()
             .copied()
@@ -558,7 +586,7 @@ impl Blake3Verifier {
             !locations.is_empty()
         });
         Ok(Self {
-            core: std::sync::Arc::new(core),
+            core,
             volumes,
             rows,
             uncovered,

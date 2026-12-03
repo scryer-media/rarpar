@@ -236,6 +236,7 @@ impl Blake3IndexBuilder {
 /// files. Built by [`Blake3IndexBuilder`]; a
 /// [`Blake3Verifier`](super::Blake3Verifier) holds one too
 /// ([`Blake3Verifier::index`](super::Blake3Verifier::index)).
+#[cfg_attr(test, derive(Clone))]
 pub struct Blake3Index {
     pub(super) metadata: Par2FileSet,
     pub(super) index: Index,
@@ -321,6 +322,9 @@ impl Blake3Index {
     /// The digest is a BLAKE3 of the set ID, the recovery packet type and
     /// the exponent followed by the payload, so the payload can be fed in
     /// pieces of any size and is never held whole.
+    ///
+    /// It judges by the index alone. [`crate::RecoveryBlockCheck`] checks a
+    /// block whichever hash its set carries.
     pub fn recovery_check(&self, exponent: u32) -> Option<Blake3RecoveryCheck> {
         let (_, expected) = self.index.rows.get(&exponent)?;
         let mut hasher = blake3_scryer_media::Hasher::new();
@@ -335,6 +339,10 @@ impl Blake3Index {
 
     /// An incremental check of file `id` against its slice digests and its
     /// full-file and 16 KiB digests, or `None` for a file outside the index.
+    ///
+    /// It judges by the index alone, with none of the IFSC cross-checks of
+    /// the path verification. [`crate::FileChecksumStream`] checks a file
+    /// whichever hash its set carries, under those checks.
     pub fn file_check(&self, id: &FileId) -> Option<Blake3FileCheck<'_>> {
         let length = self.metadata.files.get(id)?.length;
         let digests = self.file_digests(id)?;

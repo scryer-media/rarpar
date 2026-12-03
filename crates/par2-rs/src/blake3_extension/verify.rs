@@ -75,7 +75,7 @@ pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Re
 /// written wrong by its creator disagrees with the standard checksums on
 /// every slice it got wrong, so the first failed slices already show it; a
 /// heavily damaged set does not pay a standard hash for every damaged slice.
-const CROSS_CHECK_CONFIRMATIONS: usize = 4;
+pub(super) const CROSS_CHECK_CONFIRMATIONS: usize = 4;
 
 /// Checks slices that failed their BLAKE3 digest against the set's IFSC
 /// entries, until [`CROSS_CHECK_CONFIRMATIONS`] of them fail both.

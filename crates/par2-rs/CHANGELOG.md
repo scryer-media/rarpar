@@ -7,8 +7,36 @@
   piece of at least `POOL_HASH_BYTES` (1 MiB, new) per pool thread across the
   pool, whole slices side by side. Smaller pieces stay on the calling thread.
   Verdicts are identical either way. `FileChecksumStream` gains the same
-  two methods so a caller sets the switch whichever hash a set carries; it
-  changes nothing there, since an MD5 chain cannot be split.
+  two methods; they change nothing on a file checked by MD5, since an MD5
+  chain cannot be split.
+- `FileChecksumStream` checks a file with the BLAKE3 index the set was
+  loaded with, when it authenticates and still describes the file, and with
+  CRC32 and MD5 otherwise. It applies the trust checks of
+  `Blake3Verifier::verify`: a self-contradicting full-file digest drops the
+  index, a slice the index rejects is cross-checked against its IFSC entry
+  until four are confirmed damaged, and an IFSC entry that accepts a
+  rejected slice drops the index for that slice and every later one. A
+  wrong 16 KiB digest gives way to the 16 KiB MD5.
+- **Breaking:** `FileChecksumVerdict` reports `prefix_matches` and
+  `full_matches` instead of the `hash_16k` and `hash_full` MD5s, so the
+  verdict is the same whichever hash judged the file.
+- Add `RecoveryBlockCheck`: check a recovery block's payload, fed in pieces,
+  against the set's BLAKE3 index when it has one and against the packet
+  hash from its header otherwise.
+- **Breaking:** `Par2FileSet` gains the public field `extension` of the
+  opaque type `SetExtension`. A set built as a struct literal adds
+  `extension: SetExtension::default()` (or `Default::default()`); struct
+  update syntax keeps working.
+- `Par2FileSet::from_paths`, `from_files`, `from_packets` and
+  `Par2FileSetScanner` keep the BLAKE3 extension packet (at most four
+  distinct copies) and authenticate it against the set's Main, File
+  Description and IFSC packets, re-encoded from their fields. A set whose
+  index does not authenticate carries none. Loading performs no extra
+  reads, opens or stats. `parse_packet` and the scanners keep the body of
+  an extension packet instead of dropping it as an unknown type.
+- `Blake3Verifier::open` and `open_unpinned` reuse the set's loaded index
+  when it still describes the set and matches the pin, instead of
+  authenticating the parity files' copies again.
 - Add `ReadStrategy` and `ReadDiagnostics`, the same shapes `par3-rs` takes:
   how one file is read while a worker pool hashes it. `Positioned { readers }`,
   the default with every worker, has workers take adjacent pieces of the file

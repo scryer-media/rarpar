@@ -314,6 +314,7 @@ pub fn locate_displaced_slices(
         recovery_slices: Default::default(),
         creator: set.creator.clone(),
         unicode_names: set.unicode_names.clone(),
+        extension: set.extension.clone(),
     };
     let mut state = RepairState::from_set(directory, scan_set)?;
     let mut trust = EvidenceScanTrust::default();
