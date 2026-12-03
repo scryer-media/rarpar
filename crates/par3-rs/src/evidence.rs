@@ -1448,8 +1448,7 @@ mod order_tests {
             assert_eq!(widths, expected, "limit {limit}");
             drop(reservations);
             assert_eq!(options.memory.used(), 0);
-            let (serial, _) =
-                verification_buffers(&options, 64 * mib as u64, false).unwrap();
+            let (serial, _) = verification_buffers(&options, 64 * mib as u64, false).unwrap();
             assert_eq!(serial.len(), 1, "a serial walk keeps one buffer");
         }
     }

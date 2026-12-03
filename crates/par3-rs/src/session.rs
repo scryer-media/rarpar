@@ -1171,11 +1171,7 @@ impl Par3RepairSession {
                             && !self.evidence.contains_key(&file.path)
                             && self.bindings.contains_key(&file.path)
                     });
-                    let maximum = if large {
-                        usize::MAX
-                    } else {
-                        remaining
-                    };
+                    let maximum = if large { usize::MAX } else { remaining };
                     match crate::runtime::WorkerPool::for_work_with_scratch(
                         &self.options,
                         maximum,
