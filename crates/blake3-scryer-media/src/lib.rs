@@ -13,7 +13,9 @@
 //! shape. One four-lane state is a chain of dependent vector operations, so
 //! a core with several vector units spends most of them idle on it;
 //! independent states side by side fill those units. The `blake3` crate's
-//! NEON kernel hashes four chunks at a time. Parent nodes go through the
+//! NEON kernel hashes four chunks at a time. On non-Apple targets a CPU with
+//! SVE2 runs the same kernel built for SVE2, where each xor and rotate by
+//! 12, 8 or 7 is one `XAR` instruction. Parent nodes go through the
 //! same kernel, and the few left at the top of the tree and any chunk that is
 //! not whole go to the `blake3` crate. Inputs shorter than sixteen chunks
 //! (16 KiB) go to the `blake3` crate whole. Every other target calls the
@@ -429,11 +431,23 @@ mod neon {
             // SAFETY: as above.
             self.map(|x| unsafe { vsriq_n_u32::<7>(vshlq_n_u32::<25>(x), x) })
         }
+
+        /// `self ^ other` rotated right by `R`, with `L` = `32 - R`. Written
+        /// as two shifts, which code built with SVE2 compiles to one `XAR`
+        /// (and the rotation by 16 to `EOR` and `REV32`).
+        #[inline(always)]
+        fn xar<const L: i32, const R: i32>(self, other: Self) -> Self {
+            // SAFETY: as above.
+            self.xor(other)
+                .map(|x| unsafe { vorrq_u32(vshlq_n_u32::<L>(x), vshrq_n_u32::<R>(x)) })
+        }
     }
 
+    /// The quarter-round, with the rotations in the shift form for `XAR`
+    /// when `XAR` is set.
     #[inline(always)]
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
-    fn g<const W: usize>(
+    fn g<const W: usize, const XAR: bool>(
         v: &mut [Word<W>; 16],
         a: usize,
         b: usize,
@@ -444,13 +458,29 @@ mod neon {
         rot8: uint8x16_t,
     ) {
         v[a] = v[a].add(x).add(v[b]);
-        v[d] = v[d].xor(v[a]).rot16();
+        v[d] = if XAR {
+            v[d].xar::<16, 16>(v[a])
+        } else {
+            v[d].xor(v[a]).rot16()
+        };
         v[c] = v[c].add(v[d]);
-        v[b] = v[b].xor(v[c]).rot12();
+        v[b] = if XAR {
+            v[b].xar::<20, 12>(v[c])
+        } else {
+            v[b].xor(v[c]).rot12()
+        };
         v[a] = v[a].add(y).add(v[b]);
-        v[d] = v[d].xor(v[a]).rot8(rot8);
+        v[d] = if XAR {
+            v[d].xar::<24, 8>(v[a])
+        } else {
+            v[d].xor(v[a]).rot8(rot8)
+        };
         v[c] = v[c].add(v[d]);
-        v[b] = v[b].xor(v[c]).rot7();
+        v[b] = if XAR {
+            v[b].xar::<25, 7>(v[c])
+        } else {
+            v[b].xor(v[c]).rot7()
+        };
     }
 
     /// Rows `r` of four lanes turned into four vectors of one word each, or
@@ -489,6 +519,45 @@ mod neon {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn hash_many<const W: usize>(
+        input: *const u8,
+        blocks: usize,
+        counter: u64,
+        count: bool,
+        flags: u32,
+        first: u32,
+        last: u32,
+        out: *mut u8,
+    ) {
+        // SAFETY: the caller's contract.
+        unsafe { compress::<W, false>(input, blocks, counter, count, flags, first, last, out) }
+    }
+
+    /// [`hash_many`] built for SVE2.
+    ///
+    /// # Safety
+    ///
+    /// As [`hash_many`], on a CPU with SVE2.
+    #[cfg(not(target_vendor = "apple"))]
+    #[inline(never)]
+    #[target_feature(enable = "sve2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn hash_many_sve2<const W: usize>(
+        input: *const u8,
+        blocks: usize,
+        counter: u64,
+        count: bool,
+        flags: u32,
+        first: u32,
+        last: u32,
+        out: *mut u8,
+    ) {
+        // SAFETY: the caller's contract.
+        unsafe { compress::<W, true>(input, blocks, counter, count, flags, first, last, out) }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn compress<const W: usize, const XAR: bool>(
         input: *const u8,
         blocks: usize,
         counter: u64,
@@ -561,20 +630,20 @@ mod neon {
                 ];
                 macro_rules! round {
                     ($s:expr) => {
-                        g(&mut v, 0, 4, 8, 12, m[$s[0]], m[$s[1]], rot8);
-                        g(&mut v, 1, 5, 9, 13, m[$s[2]], m[$s[3]], rot8);
-                        g(&mut v, 2, 6, 10, 14, m[$s[4]], m[$s[5]], rot8);
-                        g(&mut v, 3, 7, 11, 15, m[$s[6]], m[$s[7]], rot8);
-                        g(&mut v, 0, 5, 10, 15, m[$s[8]], m[$s[9]], rot8);
-                        g(&mut v, 1, 6, 11, 12, m[$s[10]], m[$s[11]], rot8);
-                        g(&mut v, 2, 7, 8, 13, m[$s[12]], m[$s[13]], rot8);
-                        g(&mut v, 3, 4, 9, 14, m[$s[14]], m[$s[15]], rot8);
+                        g::<W, XAR>(&mut v, 0, 4, 8, 12, m[$s[0]], m[$s[1]], rot8);
+                        g::<W, XAR>(&mut v, 1, 5, 9, 13, m[$s[2]], m[$s[3]], rot8);
+                        g::<W, XAR>(&mut v, 2, 6, 10, 14, m[$s[4]], m[$s[5]], rot8);
+                        g::<W, XAR>(&mut v, 3, 7, 11, 15, m[$s[6]], m[$s[7]], rot8);
+                        g::<W, XAR>(&mut v, 0, 5, 10, 15, m[$s[8]], m[$s[9]], rot8);
+                        g::<W, XAR>(&mut v, 1, 6, 11, 12, m[$s[10]], m[$s[11]], rot8);
+                        g::<W, XAR>(&mut v, 2, 7, 8, 13, m[$s[12]], m[$s[13]], rot8);
+                        g::<W, XAR>(&mut v, 3, 4, 9, 14, m[$s[14]], m[$s[15]], rot8);
                     };
                 }
                 // The two shapes are tuned apart. Apple cores are fastest
                 // with one round body looped over the schedule; Neoverse
-                // cores are fastest with seven bodies whose message words
-                // are constants.
+                // cores, with NEON or SVE2, are fastest with seven bodies
+                // whose message words are constants.
                 #[cfg(target_vendor = "apple")]
                 for s in &SCHEDULE {
                     round!(s);
@@ -605,15 +674,38 @@ mod neon {
         }
     }
 
-    /// Run `hash_many` over `count` inputs in batches of sixteen (Apple
-    /// targets only), eight and four,
-    /// and return how many were hashed; fewer than four are left.
+    /// Whether the kernel runs its SVE2 build: on non-Apple targets, when the
+    /// CPU has SVE2.
+    fn sve2() -> bool {
+        #[cfg(test)]
+        if NEON_ONLY.get() {
+            return false;
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        return std::arch::is_aarch64_feature_detected!("sve2");
+        #[cfg(target_vendor = "apple")]
+        false
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Keeps this thread on the NEON build, so the tests reach both.
+        pub(super) static NEON_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Calls of the SVE2 build on this thread.
+        pub(super) static SVE2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Run `hash_many`, or its SVE2 build with `sve2`, over `count` inputs
+    /// in batches of sixteen (Apple targets only), eight and four, and
+    /// return how many were hashed; fewer than four are left.
     ///
     /// # Safety
     ///
-    /// As [`hash_many`], for `count` inputs and outputs.
+    /// As [`hash_many`], for `count` inputs and outputs; `sve2` only where
+    /// [`sve2`] says so.
     #[allow(clippy::too_many_arguments)]
     unsafe fn batches(
+        sve2: bool,
         input: *const u8,
         blocks: usize,
         count: usize,
@@ -625,13 +717,15 @@ mod neon {
     ) -> usize {
         let stride = blocks * 64;
         let mut done = 0;
+        #[cfg(target_vendor = "apple")]
+        let _ = sve2;
         // SAFETY: each call stays inside the caller's `count` inputs and
-        // outputs.
+        // outputs, and the SVE2 build runs only where the CPU has SVE2.
         unsafe {
             macro_rules! run {
                 ($width:literal) => {
                     while count - done >= 4 * $width {
-                        hash_many::<$width>(
+                        let args = (
                             input.add(done * stride),
                             blocks,
                             counter.map_or(0, |base| base + done as u64),
@@ -640,6 +734,19 @@ mod neon {
                             first,
                             last,
                             out.add(done * CV),
+                        );
+                        #[cfg(not(target_vendor = "apple"))]
+                        if sve2 {
+                            #[cfg(test)]
+                            SVE2_CALLS.set(SVE2_CALLS.get() + 1);
+                            hash_many_sve2::<$width>(
+                                args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7,
+                            );
+                            done += 4 * $width;
+                            continue;
+                        }
+                        hash_many::<$width>(
+                            args.0, args.1, args.2, args.3, args.4, args.5, args.6, args.7,
                         );
                         done += 4 * $width;
                     }
@@ -675,6 +782,7 @@ mod neon {
         let whole = bytes.len() / CHUNK;
         let mut nodes = bytes.len().div_ceil(CHUNK);
         let first_chunk = start / CHUNK as u64;
+        let sve2 = sve2();
         LEVEL.with_borrow_mut(|level| {
             level.clear();
             level.resize(nodes * CV, 0);
@@ -682,6 +790,7 @@ mod neon {
             // value for each; chunk input and `level` do not overlap.
             let hashed = unsafe {
                 batches(
+                    sve2,
                     bytes.as_ptr(),
                     CHUNK / 64,
                     whole,
@@ -709,6 +818,7 @@ mod neon {
                 // read and reads all of its own input first.
                 let merged = unsafe {
                     batches(
+                        sve2,
                         level.as_ptr(),
                         1,
                         pairs,
@@ -1006,6 +1116,46 @@ mod tests {
             });
             assert_eq!(libc::munmap(address, room + 2 * page), 0);
         }
+    }
+
+    /// The NEON build and, on a CPU with SVE2, the SVE2 build, each against
+    /// the `blake3` crate at the batch boundaries, a partial last chunk,
+    /// unaligned starts and subtree offsets.
+    #[test]
+    fn kernel_matches_blake3_on_each_path() {
+        let bytes = pattern(1 + 300 * 1024 + 7);
+        let mut lengths = BOUNDS_LENGTHS.to_vec();
+        lengths.extend([
+            64 * 1024,
+            65 * 1024 + 1,
+            100 * 1024 + 517,
+            256 * 1024,
+            300 * 1024 + 7,
+        ]);
+        let check = || {
+            for skew in [0usize, 1] {
+                for &len in &lengths {
+                    assert_all_match(&bytes[skew..skew + len]);
+                }
+            }
+        };
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            neon::NEON_ONLY.set(true);
+            let before = neon::SVE2_CALLS.get();
+            assert_kernel_ran(check);
+            neon::NEON_ONLY.set(false);
+            assert_eq!(neon::SVE2_CALLS.get(), before, "the NEON pass ran SVE2");
+            #[cfg(not(target_vendor = "apple"))]
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                assert_kernel_ran(check);
+                assert!(neon::SVE2_CALLS.get() > before, "SVE2 did not run");
+            } else {
+                eprintln!("SKIP the SVE2 pass: the host has no SVE2");
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        check();
     }
 
     #[test]

@@ -328,6 +328,21 @@ Round forms, at two states:
 - **Shipped instead:** the shape is picked per target at compile time. Apple targets run four states with looped rounds; other AArch64 targets run two states with unrolled rounds.
 - **Try again if:** a wider form is written that does not spill.
 
+### SVE2 `XAR` for the BLAKE3 rotate by 16 on Neoverse V2
+
+- **Tried:** in the SVE2 build of the AArch64 BLAKE3 kernel, one `XAR #16` for the xor and rotate by 16, emitted with `asm!`, in place of the `EOR` and `REV32` the compiler picks there. The rotates by 12, 8 and 7 are `XAR` in both forms.
+- **Measured:** Neoverse V2 (8 cores), GB/s, median of 7 interleaved runs, two interleaved states:
+
+| Shape | NEON | SVE2, `EOR`+`REV32` for 16 | SVE2, `XAR` for 16 |
+|---|---|---|---|
+| hash 716,800 B, 1 thread | 2.09 | 2.68 | 2.43 |
+| hash 64 MiB, 1 thread | 2.09 | 2.66 | 2.38 |
+| 716,800 B buffers, 8 threads | 13.7 | 18.1 | 18.7 |
+| `update_rayon` 256 MiB, 8 threads | 11.7 | 15.6 | 15.6 |
+
+- **Why it lost:** 9 to 10% slower on one thread for 3% at eight. The `EOR` and `REV32` pair is already short, and an `asm!` block is opaque to the compiler's scheduling.
+- **Try again if:** Rust gains SVE intrinsics the compiler can schedule, or a core issues `XAR` faster than `REV32`.
+
 ### Asking Apple's allocator to give back verification's buffers before a repair
 
 - **Tried:** a `malloc_zone_pressure_relief` call on Apple targets beside the `malloc_trim` call that glibc builds make before the repair workspace is allocated.
