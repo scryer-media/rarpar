@@ -135,6 +135,7 @@ pub struct Cli {
 impl Cli {
     /// The PAR3 budget in MiB for verification, repair and scans:
     /// `--par3-memory-mib`, or the engine's host-derived default.
+    #[cfg(feature = "runtime")]
     pub fn par3_memory_mib(&self) -> usize {
         self.par3_memory
             .unwrap_or(par3_rs::runtime::default_memory_bytes() >> 20)
@@ -142,6 +143,7 @@ impl Cli {
 
     /// The PAR3 budget in MiB for creation: `--par3-memory-mib`, or the
     /// engine's host-derived creation default.
+    #[cfg(feature = "runtime")]
     pub fn par3_create_memory_mib(&self) -> usize {
         self.par3_memory
             .unwrap_or(par3_rs::runtime::default_creation_memory_bytes() >> 20)
