@@ -1,3 +1,7 @@
+//! **Internal crate.** It is part of the scryer-media archive crates
+//! (`par2-rs`, `par3-rs`) and is published only so they can depend on it. Its
+//! API carries no stability promise and outside use is not supported.
+//!
 //! How much memory this host gives the process.
 //!
 //! [`host_memory`] is the machine's physical memory, narrowed by the memory

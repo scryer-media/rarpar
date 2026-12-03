@@ -8,3 +8,6 @@
   wide NEON kernel that compresses eight chunks at a time (sixteen on Apple
   targets); everything else calls the `blake3` crate. Moved out of `par2-rs`
   so `par3-rs` and other callers can use the kernel.
+- An internal crate of the scryer-media archive crates (`par2-rs`,
+  `par3-rs`), published only so they can depend on it. Its API carries no
+  stability promise and outside use is not supported.

@@ -1,5 +1,9 @@
 # blake3-scryer-media
 
+**Internal crate.** It is part of the scryer-media archive crates (`par2-rs`,
+`par3-rs`) and is published only so they can depend on it. Its API carries no
+stability promise and outside use is not supported; use the [`blake3`] crate.
+
 BLAKE3 over a whole buffer, as a subtree of a longer message, and over a
 stream of pieces, built on the public API of the [`blake3`] crate. The output
 is BLAKE3; only the speed differs.
