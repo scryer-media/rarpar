@@ -565,7 +565,7 @@ impl CreationPlan {
                     access.as_ref(),
                     source.source,
                     snapshot.len,
-                    stripe,
+                    (ahead_buffers[0].len(), stripe),
                     pool,
                     &options.execution,
                 )?,
@@ -2749,13 +2749,17 @@ struct PositionedReads {
     readers: usize,
     /// Readahead advice in file order, under Prefetch.
     advice: Option<crate::evidence::Advice>,
+    /// The bookkeeping of one buffer's reads, [`BufferReads`].
+    _reads: crate::runtime::Reservation,
 }
 
 impl PositionedReads {
-    /// The plan for reading `source` with several workers, or `None` when the
-    /// sequential reader reads it: under [`ReadStrategy::Sequential`], for an
-    /// access without [`SourceAccess::positioned_reads`], when the pool or the
-    /// strategy admits fewer than two readers, and under
+    /// The plan for reading `source` with several workers into buffers of
+    /// `buffer` bytes, or `None` when the sequential reader reads it: under
+    /// [`ReadStrategy::Sequential`], for an access without
+    /// [`SourceAccess::positioned_reads`], when the pool or the strategy
+    /// admits fewer than two readers, when the budget has no room for the
+    /// bookkeeping of a buffer's reads, and under
     /// [`ReadStrategy::Prefetch`] when the access gives no advice or its
     /// first advice fails. The sources this is asked about are those the
     /// hash pass hashes on a pool.
@@ -2766,7 +2770,7 @@ impl PositionedReads {
         access: &dyn SourceAccess,
         source: SourceId,
         len: u64,
-        stripe: usize,
+        (buffer, stripe): (usize, usize),
         pool: &crate::runtime::WorkerPool,
         options: &ExecutionOptions,
     ) -> EngineResult<Option<Self>> {
@@ -2777,6 +2781,14 @@ impl PositionedReads {
         if readers < 2 || !access.positioned_reads(source) {
             return Ok(None);
         }
+        let reads = match options.memory.reserve_as(
+            MemoryCategory::SourceScratch,
+            BufferReads::bookkeeping_bytes(buffer, stripe),
+        ) {
+            Ok(reservation) => reservation,
+            Err(EngineError::ResourceLimit(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
         let advice = match options.read_strategy.ahead() {
             Some(ahead) => {
                 match crate::evidence::Advice::start(options, access, source, len, stripe, ahead)? {
@@ -2786,7 +2798,11 @@ impl PositionedReads {
             }
             None => None,
         };
-        Ok(Some(Self { readers, advice }))
+        Ok(Some(Self {
+            readers,
+            advice,
+            _reads: reads,
+        }))
     }
 }
 
@@ -2802,6 +2818,18 @@ struct BufferReads<'b> {
 }
 
 impl<'b> BufferReads<'b> {
+    /// Most bytes the reads of a `buffer`-byte buffer in `stripe`-byte reads
+    /// take to plan and track: each read's size, its queue entry and its
+    /// result. One buffer's reads are planned at a time.
+    fn bookkeeping_bytes(buffer: usize, stripe: usize) -> usize {
+        let reads = (buffer / stripe.max(1)).saturating_add(1);
+        reads.saturating_mul(
+            std::mem::size_of::<(u64, usize)>()
+                + std::mem::size_of::<(usize, u64, &mut [u8])>()
+                + std::mem::size_of::<std::sync::Mutex<Option<EngineResult<()>>>>(),
+        )
+    }
+
     /// Plan the reads [`fill_ahead`] would make into `buffer` from `*read`,
     /// advancing `*read` past them as it does.
     fn plan(

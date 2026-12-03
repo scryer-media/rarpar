@@ -278,3 +278,59 @@ fn an_inline_tail_wider_than_the_stripe_is_read_across_windows() {
     }
     assert!(found.iter().all(|sets| *sets == found[0]));
 }
+
+/// Under a positioned shape, the bookkeeping of a buffer's reads (one entry
+/// per stripe) is charged to the memory budget; a budget with room for the
+/// hash pass's buffers but not for that bookkeeping reads sequentially and
+/// writes the same set.
+#[test]
+fn a_narrow_stripe_charges_its_read_bookkeeping_or_reads_sequentially() {
+    let tree = common::TempTree::new("creation-read-bookkeeping");
+    let len = (9usize << 20) + 4321;
+    let bytes: Vec<u8> = (0..len).map(|i| (i * 131 + i / 977) as u8).collect();
+    let path = tree.write("data.bin", &bytes);
+    let run = |strategy: ReadStrategy, limit: usize, label: &str| {
+        let mut options = CreationOptions {
+            block_size: 64 << 10,
+            recovery_count: 2,
+            codec: CreationCodec::Cauchy,
+            ..CreationOptions::default()
+        };
+        options.execution.workers = 4;
+        options.execution.stripe_bytes = 16;
+        options.execution.read_strategy = strategy;
+        options.execution.memory = par3_rs::runtime::MemoryBudget::new(limit);
+        let budget = options.execution.memory.clone();
+        let mut disk = DiskSourceAccess::with_options(options.execution.clone());
+        disk.insert(SourceId(1), path.clone());
+        let sources = [CreationSource {
+            name: "data.bin".into(),
+            source: SourceId(1),
+        }];
+        let plan = CreationPlan::build(Arc::new(disk), &sources, options)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let scratch = budget
+            .ledger()
+            .category(par3_rs::runtime::MemoryCategory::SourceScratch)
+            .peak;
+        let out = tree.path().join(label);
+        std::fs::create_dir_all(&out).unwrap();
+        let carriers: Vec<Vec<u8>> = plan
+            .execute(&out.join("set"), &out)
+            .unwrap()
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect();
+        (carriers, scratch)
+    };
+    let positioned = ReadStrategy::Positioned { readers: 2 };
+    let (serial, _) = run(ReadStrategy::Sequential, 1 << 30, "sequential");
+    // Two 8 MiB buffers and, for 16-byte reads, more than 24 MiB of entries.
+    let (ample, scratch) = run(positioned, 1 << 30, "ample");
+    assert!(ample == serial, "ample: bytes differ");
+    assert!(scratch >= 40 << 20, "ample: scratch peak {scratch}");
+    // Room for the buffers, not for the entries.
+    let (tight, scratch) = run(positioned, 32 << 20, "tight");
+    assert!(tight == serial, "tight: bytes differ");
+    assert!(scratch < 24 << 20, "tight: scratch peak {scratch}");
+}

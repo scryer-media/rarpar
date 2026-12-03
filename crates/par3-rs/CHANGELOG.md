@@ -45,7 +45,9 @@
   no forward reader is opened: the reads go through the provider's cached
   handle, which execution reuses. Created sets are byte-identical under every
   shape, and a source that changes during the pass is still reported. The
-  same fallbacks as verification keep the single reader. PAR-inside and
+  same fallbacks as verification keep the single reader, as does a budget
+  with no room for the list of a buffer's reads, which takes one entry per
+  read and is charged to the memory budget. PAR-inside and
   embedded insertion plans read the same way. `create::create` is unchanged.
   The `engine_perf` example takes the shape from `PAR3_BENCH_READ_STRATEGY`,
   records advice calls, and its counting provider now forwards
