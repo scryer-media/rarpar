@@ -1045,12 +1045,20 @@ fn cancelling_decode_refunds(losses: usize) {
         let codec = FftCodec::new(geometry, options.clone()).unwrap();
         let reads = AtomicUsize::new(0);
         let cancel = options.cancel.clone();
+        let mut first_read_scratch = None;
         let error = codec
             .decode(
                 block,
                 &lost,
                 &recovery,
                 |row, offset, out| {
+                    first_read_scratch.get_or_insert_with(|| {
+                        options
+                            .memory
+                            .ledger()
+                            .category(MemoryCategory::CodecScratch)
+                            .current
+                    });
                     if let Some(limit) = after
                         && reads.fetch_add(1, Ordering::Relaxed) + 1 >= limit
                     {
@@ -1070,6 +1078,19 @@ fn cancelling_decode_refunds(losses: usize) {
             matches!(error, EngineError::Cancelled),
             "{after:?}: {error:?}"
         );
+        // Full FFT admits two capacity-wide banks before its first read; the
+        // matrix decoder admits less than one.
+        if let Some(scratch) = first_read_scratch {
+            let bank = (geometry.capacity() as u64) * block;
+            if losses <= 24 {
+                assert!(scratch < bank, "{after:?}: the light decode took full FFT");
+            } else {
+                assert!(
+                    scratch >= 2 * bank,
+                    "{after:?}: the heavy decode took the matrix"
+                );
+            }
+        }
         drop(codec);
         assert_eq!(options.memory.used(), 0, "{after:?} leaked bytes");
         assert_eq!(options.memory.available(), before);

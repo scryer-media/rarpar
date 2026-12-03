@@ -1663,6 +1663,37 @@ mod lane_tests {
         }
     }
 
+    /// Light damage over a GF16 stripe wider than 64 KiB takes full FFT when
+    /// the budget holds its two banks but not the matrix maps beside the
+    /// matrix banks, and recovers the lost rows exactly.
+    #[test]
+    fn a_light_wide_fft_decode_recovers_the_lost_rows() {
+        let inputs = 260;
+        let block = 66 << 10;
+        let geometry = FftGeometry::new(inputs, 2).unwrap();
+        assert_eq!(geometry.bits, 16);
+        for workers in [1, 4] {
+            let codec = codec(geometry, block, workers, false);
+            let data: Vec<_> = (0..inputs).map(|i| bytes(block, i + 7)).collect();
+            let (encoded, _) = encode_both(&codec, block, &data);
+            let lost = [3, 100, 259];
+            let recovery = [0, 1, 3];
+            let budget = &codec.options.memory;
+            assert!(codec.matrix_route(block as u64, lost.len(), recovery.len(), None));
+            let fft_bytes = codec.encode_stripe_bytes(block as u64) + geometry.domain * 32;
+            let peer = budget.reserve(budget.available() - fft_bytes).unwrap();
+            assert!(
+                !codec.matrix_route(block as u64, lost.len(), recovery.len(), None),
+                "{workers} workers: the decode must take full FFT"
+            );
+            let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+            for i in lost {
+                assert_eq!(decoded[i], data[i], "{workers} workers: row {i}");
+            }
+            drop(peer);
+        }
+    }
+
     /// A codec takes four-step exactly where the CPU gate admits it: never
     /// with the scalar kernels, and with the detected ones only on an AMD
     /// CPU running the AVX2 kernels.
