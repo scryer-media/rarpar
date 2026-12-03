@@ -765,8 +765,9 @@ mod tests {
 
     /// On a real file: no shape opens, stats or reads more than the
     /// sequential reader, Prefetch advises once per window where the
-    /// platform can, and with cached read handles off every shape is the
-    /// sequential reader, op for op.
+    /// platform can and is the sequential reader where it cannot, and with
+    /// cached read handles off every shape is the sequential reader, op for
+    /// op.
     #[test]
     fn disk_shapes_take_no_more_opens_stats_or_reads() {
         let tree = TempTree::new("read-strategy-disk");
@@ -829,14 +830,15 @@ mod tests {
                     assert!(ops.1 <= serial.1, "{label}: stats {ops:?} {serial:?}");
                     assert!(ops.0 <= serial.0, "{label}: opens {ops:?} {serial:?}");
                     let cached = handles == 32;
-                    if cached {
+                    let prefetch = matches!(strategy, ReadStrategy::Prefetch { .. });
+                    // Prefetch where the platform gives no advice is the
+                    // sequential reader, op for op.
+                    if cached && (!prefetch || crate::runtime::EngineFile::ADVISES) {
                         assert_eq!(ops.0, 1, "{label}");
                     } else {
                         assert_eq!(ops, serial, "{label}");
                     }
-                    let advises = cfg!(any(target_os = "linux", target_os = "macos"))
-                        && cached
-                        && matches!(strategy, ReadStrategy::Prefetch { .. });
+                    let advises = crate::runtime::EngineFile::ADVISES && cached && prefetch;
                     let expected_advice = if advises { passes * windows } else { 0 };
                     assert_eq!(advice, expected_advice, "{label}");
                     eprintln!(

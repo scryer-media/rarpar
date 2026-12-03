@@ -404,11 +404,7 @@ mod tests {
             let actual =
                 hash_files(std::slice::from_ref(&source), SPAN_BYTES, None, reads).unwrap();
             assert_eq!(actual, expected);
-            if cfg!(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos"
-            )) {
+            if crate::read_strategy::ADVISES {
                 assert_eq!(diagnostics.source_advice(), 8);
             } else {
                 assert_eq!(diagnostics.source_advice(), 0);

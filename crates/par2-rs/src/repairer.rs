@@ -11565,11 +11565,7 @@ mod tests {
             )
         });
         assert_eq!(locations, serial_locations);
-        if cfg!(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos"
-        )) {
+        if crate::read_strategy::ADVISES {
             assert_eq!(stats.mode, FileScanMode::OrderedCanonicalParallel);
             assert_eq!(diagnostics.source_advice(), 10);
         } else {
