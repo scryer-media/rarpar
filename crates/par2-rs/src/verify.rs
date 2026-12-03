@@ -1106,7 +1106,7 @@ enum RecoveryCheckInner {
         expected: [u8; 16],
     },
     #[cfg(feature = "blake3")]
-    Indexed(crate::Blake3RecoveryCheck),
+    Indexed(Box<crate::Blake3RecoveryCheck>),
     #[cfg(feature = "blake3")]
     Uncovered,
 }
@@ -1120,7 +1120,9 @@ impl RecoveryBlockCheck {
             let inner = match index.recovery_packet_hash(exponent) {
                 Some(recorded) if recorded == packet_hash => index
                     .recovery_check(exponent)
-                    .map_or(RecoveryCheckInner::Uncovered, RecoveryCheckInner::Indexed),
+                    .map_or(RecoveryCheckInner::Uncovered, |check| {
+                        RecoveryCheckInner::Indexed(Box::new(check))
+                    }),
                 _ => RecoveryCheckInner::Uncovered,
             };
             return Self {
