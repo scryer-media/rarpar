@@ -104,6 +104,9 @@
   use, and `IncrementalSet::check_payloads` and
   `Par3RepairSession::check_payloads` hash every unchecked payload and drop
   the ones that fail, as a scan without deferral would have refused them.
+  An unchecked payload that arrives again from another carrier or offset is
+  kept beside the first copy, and the check falls back to it when the first
+  copy fails.
   `unchecked_payloads` counts the payloads still unchecked. Other packets are
   hashed as before.
 - `ExecutionOptions::fft_decoder` and `fft::FftDecoder`: `Auto`, the

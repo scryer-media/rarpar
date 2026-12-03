@@ -1634,6 +1634,10 @@ pub enum MergeEffect {
 pub struct IncrementalSet {
     id: InputSetId,
     packets: BTreeMap<Fingerprint, IngestedPacket>,
+    /// Further unchecked copies of a payload whose kept copy is unchecked
+    /// too, from other origins, in arrival order. A check that drops the
+    /// kept copy promotes the next one; a check that passes it drops these.
+    alternates: BTreeMap<Fingerprint, Vec<IngestedPacket>>,
     retained: usize,
     options: ExecutionOptions,
     /// Monotonic tallies of the work this set threw away. Atomic because a
@@ -1649,6 +1653,7 @@ impl IncrementalSet {
         Ok(Self {
             id,
             packets: BTreeMap::new(),
+            alternates: BTreeMap::new(),
             retained: 0,
             options,
             failed_hash_bytes: AtomicU64::new(0),
@@ -1657,6 +1662,10 @@ impl IncrementalSet {
     }
 
     /// Admit one authenticated packet, deduplicating by fingerprint.
+    ///
+    /// A later copy of an unchecked payload from another carrier or offset
+    /// is a [`MergeEffect::Replay`], but is kept for
+    /// [`Self::check_payloads`] to fall back to; see there.
     ///
     /// Every refusal is counted once on [`Self::rejected_packets`], whatever
     /// its cause, so a host does not have to keep that tally itself.
@@ -1675,13 +1684,15 @@ impl IncrementalSet {
                 "packet belongs to another input set",
             ));
         }
-        if let Some(previous) = self.packets.get(&packet.hash()) {
-            // A checked copy replaces an unchecked one, so that a damaged
-            // first copy cannot shadow a sound one found later.
-            let checked_copy = previous
+        let hash = packet.hash();
+        if let Some(previous) = self.packets.get(&hash) {
+            // A checked copy replaces an unchecked one, and the unchecked
+            // copies kept beside it are no longer needed.
+            let previous_unchecked = previous
                 .payload()
-                .is_some_and(|payload| !payload.is_checked())
-                && packet.payload().is_some_and(PayloadRef::is_checked);
+                .is_some_and(|payload| !payload.is_checked());
+            let checked_copy =
+                previous_unchecked && packet.payload().is_some_and(PayloadRef::is_checked);
             if let Some(payload) = previous.payload()
                 && (checked_copy
                     || !payload
@@ -1690,8 +1701,40 @@ impl IncrementalSet {
                         .is_ok_and(|current| current == Some(payload.snapshot)))
             {
                 packet.rehome(&self.options)?;
-                self.packets.insert(packet.hash(), packet);
+                self.packets.insert(hash, packet);
+                if checked_copy {
+                    self.drop_alternates(&hash);
+                }
                 return Ok(MergeEffect::Payload);
+            }
+            // Two unchecked copies from different origins cannot be told
+            // apart until they are hashed, and either may be the damaged
+            // one, so the later copy is kept beside the first rather than
+            // discarded: `check_payloads` falls back to it if the first
+            // fails. Availability does not change, so this is a replay.
+            if previous_unchecked
+                && let Some(payload) = packet.payload()
+                && !payload.is_checked()
+                && !std::iter::once(previous)
+                    .chain(self.alternates.get(&hash).into_iter().flatten())
+                    .filter_map(IngestedPacket::payload)
+                    .any(|kept| kept.same_binding(payload))
+            {
+                let retained = self
+                    .retained
+                    .checked_add(packet.retained_bytes())
+                    .ok_or(EngineError::resource_limit("retained metadata"))?;
+                if retained > self.options.retained_bytes {
+                    return Err(EngineError::budget_limit(
+                        "retained metadata",
+                        retained,
+                        self.options.retained_bytes,
+                        self.options.retained_bytes.saturating_sub(self.retained),
+                    ));
+                }
+                packet.rehome(&self.options)?;
+                self.alternates.entry(hash).or_default().push(packet);
+                self.retained = retained;
             }
             return Ok(MergeEffect::Replay);
         }
@@ -1852,7 +1895,33 @@ impl IncrementalSet {
     /// reads of the scan's size, and confirms the carrier's generation before
     /// its first packet and after its last; a packet is dropped only once
     /// that second check shows the carrier unchanged.
+    ///
+    /// When an unchecked payload arrived more than once from different
+    /// carriers or offsets, only the first copy is read. If it fails, the next
+    /// copy takes its place and is checked in a further pass, so a damaged
+    /// first copy does not cost a sound later one; once a copy passes, the
+    /// others are forgotten unread. Every copy that fails counts as dropped.
     pub fn check_payloads(&mut self) -> EngineResult<usize> {
+        let mut dropped = 0;
+        loop {
+            let (failed, promoted) = self.check_payloads_once()?;
+            dropped += failed;
+            if !promoted {
+                return Ok(dropped);
+            }
+        }
+    }
+
+    /// Forget the unchecked copies kept beside `hash`'s payload.
+    fn drop_alternates(&mut self, hash: &Fingerprint) {
+        for packet in self.alternates.remove(hash).into_iter().flatten() {
+            self.retained -= packet.retained_bytes();
+        }
+    }
+
+    /// One pass of [`Self::check_payloads`]: the copies dropped, and whether
+    /// any dropped copy was replaced by another still to check.
+    fn check_payloads_once(&mut self) -> EngineResult<(usize, bool)> {
         let mut unchecked: Vec<(Arc<PayloadRef>, Fingerprint)> = self
             .packets
             .iter()
@@ -1871,7 +1940,7 @@ impl IncrementalSet {
             .map(|(payload, _)| payload.header.length)
             .max()
         else {
-            return Ok(0);
+            return Ok((0, false));
         };
         self.options.validate()?;
         let small = self.options.stripe_bytes.clamp(HEADER_SIZE, 64 << 10);
@@ -1892,6 +1961,7 @@ impl IncrementalSet {
         };
         let mut buffer = vec![0; size];
         let mut dropped = 0;
+        let mut promoted = false;
         for group in unchecked.chunk_by(|(a, _), (b, _)| carrier(a) == carrier(b)) {
             let first = &group[0].0;
             ensure_snapshot(first.access.as_ref(), first.source, first.snapshot)?;
@@ -1906,6 +1976,7 @@ impl IncrementalSet {
                     if let IngestedContents::Payload(payload) = &mut packet.contents {
                         Arc::make_mut(payload).checked = true;
                     }
+                    self.drop_alternates(hash);
                 } else {
                     let packet = self.packets.remove(hash).expect("unchecked packet");
                     self.retained -= packet.retained_bytes();
@@ -1913,10 +1984,25 @@ impl IncrementalSet {
                         .fetch_add(payload.packet_length(), Ordering::Relaxed);
                     self.note_rejected();
                     dropped += 1;
+                    if let Some(next) = self.next_alternate(hash) {
+                        self.packets.insert(*hash, next);
+                        promoted = true;
+                    }
                 }
             }
         }
-        Ok(dropped)
+        Ok((dropped, promoted))
+    }
+
+    /// Take the oldest unchecked copy kept beside `hash`, still charged to
+    /// `retained`.
+    fn next_alternate(&mut self, hash: &Fingerprint) -> Option<IngestedPacket> {
+        let copies = self.alternates.get_mut(hash)?;
+        let next = copies.remove(0);
+        if copies.is_empty() {
+            self.alternates.remove(hash);
+        }
+        Some(next)
     }
 
     /// Forget lazy payloads whose published source generation disappeared or
@@ -1931,9 +2017,9 @@ impl IncrementalSet {
         // the same instantaneous check as asking once per payload.
         let mut seen: std::collections::HashMap<(*const (), SourceId), Option<SourceSnapshot>> =
             std::collections::HashMap::new();
-        self.packets.retain(|_, packet| {
+        let mut stale = |packet: &IngestedPacket| {
             let Some(payload) = packet.payload() else {
-                return true;
+                return false;
             };
             let key = (Arc::as_ptr(&payload.access).cast::<()>(), payload.source);
             let current = match seen.get(&key) {
@@ -1943,20 +2029,47 @@ impl IncrementalSet {
                 }),
             };
             match current {
-                Ok(snapshot) if snapshot != Some(payload.snapshot) => {
-                    self.retained -= packet.retained_bytes();
-                    removed += 1;
-                    false
-                }
+                Ok(snapshot) => snapshot != Some(payload.snapshot),
                 Err(error) => {
                     failure = Some(error);
+                    false
+                }
+            }
+        };
+        self.packets.retain(|_, packet| {
+            if stale(packet) {
+                self.retained -= packet.retained_bytes();
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        // Unchecked copies kept beside a payload go the same way, and the
+        // oldest one left replaces a payload that went.
+        self.alternates.retain(|_, copies| {
+            copies.retain(|packet| {
+                if stale(packet) {
+                    self.retained -= packet.retained_bytes();
+                    false
+                } else {
                     true
                 }
-                _ => true,
-            }
+            });
+            !copies.is_empty()
         });
         if let Some(error) = failure {
             return Err(error.into());
+        }
+        let orphaned: Vec<Fingerprint> = self
+            .alternates
+            .keys()
+            .copied()
+            .filter(|hash| !self.packets.contains_key(hash))
+            .collect();
+        for hash in orphaned {
+            let next = self.next_alternate(&hash).expect("kept copies");
+            self.packets.insert(hash, next);
         }
         Ok(removed)
     }
@@ -2855,7 +2968,46 @@ mod admission_tests {
             set.merge(packet).unwrap();
         }
         set.check_payloads().unwrap();
+        assert_eq!(set.unchecked_payloads(), 0);
         set.payloads().count()
+    }
+
+    /// Two copies of one carrier, the first damaged in a recovery payload:
+    /// the hashing scan refuses the damaged copy and keeps the sound one. A
+    /// deferring scan admits both unchecked, and the check must keep the
+    /// sound copy when it drops the damaged one.
+    #[test]
+    fn a_sound_unchecked_copy_survives_a_damaged_first_copy() {
+        for archive in [
+            crate::test_reference::set_vol0_par3(),
+            crate::test_reference::set16_vol0_par3(),
+        ] {
+            let (clean, _) = packets(&archive, false);
+            let rows = recovery(&clean).len();
+            let first = recovery(&clean)[0].origin.offset as usize;
+            let mut damaged = archive.clone();
+            damaged[first + crate::packet::HEADER_SIZE + 41] ^= 0x01;
+            let both = |defer: bool| {
+                let mut all = packets(&damaged, defer).0;
+                all.extend(packets(&archive, defer).0);
+                all
+            };
+            let hashed = checked_payloads(both(false));
+            assert_eq!(hashed, rows);
+            assert_eq!(checked_payloads(both(true)), hashed);
+
+            // The sound copy first: the damaged one is never needed.
+            let id = clean[0].input_set_id();
+            let mut set = super::IncrementalSet::new(id, ExecutionOptions::default()).unwrap();
+            for packet in packets(&archive, true).0 {
+                set.merge(packet).unwrap();
+            }
+            for packet in packets(&damaged, true).0 {
+                set.merge(packet).unwrap();
+            }
+            assert_eq!(set.check_payloads().unwrap(), 0);
+            assert_eq!(set.payloads().count(), rows);
+        }
     }
 
     /// A recovery packet whose header survived but whose body lost or gained
