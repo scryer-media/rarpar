@@ -16,6 +16,12 @@
   of stopping with `EngineError::ResourceLimit`. The matrix decoder builds and
   charges no multiplication maps for supplied recovery rows beyond the loss
   count; it reads them after the surviving inputs.
+- Verifying a large source in a worker pool reads the next span while the
+  current one is hashed, and the per-block pass that follows a whole-file
+  mismatch hashes the blocks of each span side by side instead of on one
+  thread. The second read buffer, up to four blocks or 8 MiB wide, is taken
+  only from spare memory budget; without it verification reads one 1 MiB
+  span at a time as before. Read sizes, counts and offsets are unchanged.
 
 ### Fixed
 

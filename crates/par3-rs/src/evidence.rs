@@ -357,6 +357,10 @@ impl StreamingVerifier {
         // often far smaller than a read, and splitting the read at every block
         // boundary would keep every update under the parallel gate.
         let mut run: Option<Range<u64>> = None;
+        // Inside a pool, blocks that start and end in this read are hashed
+        // side by side once the walk is done, beside the whole-file runs.
+        let mut runs = Vec::new();
+        let mut whole_blocks = Vec::new();
         while index < self.layout.files[self.file].extents.len() {
             self.options.cancel.check()?;
             let extents = &self.layout.files[self.file].extents;
@@ -373,31 +377,81 @@ impl StreamingVerifier {
                     (Some(open), false) if open.end == start => open.end = stop,
                     (open, false) => {
                         if let Some(closed) = open.take() {
-                            self.hash_run(&closed, offset, bytes);
+                            runs.push(closed);
                         }
                         *open = Some(start..stop);
                     }
                     (open, true) => {
                         if let Some(closed) = open.take() {
-                            self.hash_run(&closed, offset, bytes);
+                            runs.push(closed);
                         }
                     }
                 }
             }
             if self.verdicts.get(index) == Some(ExtentVerdict::Unknown) {
                 let relative = start - range.start;
-                match self.feed_extent(index, relative, data) {
-                    Err(EngineError::ResourceLimit(_)) => {
-                        self.partial.remove(&index);
-                        self.dropped += 1;
+                let whole_block = match extents.get(index).expect("bounded extent").kind {
+                    ExtentKind::Block {
+                        fingerprint: Some(fingerprint),
+                        ..
+                    } if self.parallel_hash
+                        && start == range.start
+                        && stop == range.end
+                        && !self.partial.contains_key(&index) =>
+                    {
+                        Some(fingerprint)
                     }
-                    result => result?,
+                    _ => None,
+                };
+                if let Some(fingerprint) = whole_block {
+                    whole_blocks.push((index, data, fingerprint));
+                } else {
+                    match self.feed_extent(index, relative, data) {
+                        Err(EngineError::ResourceLimit(_)) => {
+                            self.partial.remove(&index);
+                            self.dropped += 1;
+                        }
+                        result => result?,
+                    }
                 }
             }
             index += 1;
         }
-        if let Some(closed) = run {
-            self.hash_run(&closed, offset, bytes);
+        runs.extend(run);
+        if whole_blocks.is_empty() {
+            for closed in &runs {
+                self.hash_run(closed, offset, bytes);
+            }
+        } else {
+            use rayon::prelude::*;
+            let (whole, parallel) = (&mut self.whole, self.parallel_hash);
+            let ((), matched) = rayon::join(
+                || {
+                    for closed in &runs {
+                        let data = &bytes
+                            [(closed.start - offset) as usize..(closed.end - offset) as usize];
+                        whole.update_admitted(data, parallel);
+                    }
+                },
+                || {
+                    whole_blocks
+                        .par_iter()
+                        .map(|&(index, data, expected)| {
+                            (index, crate::fingerprint(data) == expected)
+                        })
+                        .collect::<Vec<_>>()
+                },
+            );
+            for (index, intact) in matched {
+                self.verdicts.set(
+                    index,
+                    if intact {
+                        ExtentVerdict::Intact
+                    } else {
+                        ExtentVerdict::Damaged
+                    },
+                );
+            }
         }
         if self.whole_ordered {
             self.whole_next = end;
@@ -701,6 +755,58 @@ fn verification_buffer(options: &ExecutionOptions, len: u64) -> EngineResult<Res
         .reserve_as(MemoryCategory::SourceScratch, small)
 }
 
+/// Widest verification buffer a parallel hash takes: enough for a few blocks
+/// at the block sizes sets are made with, so the blocks inside one buffer are
+/// hashed side by side.
+const WIDE_VERIFY_BYTES: usize = 8 << 20;
+
+/// The verification buffers: [`verification_buffer`]'s alone, or, for a
+/// parallel hash with room left in the budget, two, so that one is read while
+/// the other is hashed. Each of the two is widened to hold
+/// [`PARALLEL_HASH_WORKERS`](crate::hash::PARALLEL_HASH_WORKERS) blocks, up to
+/// [`WIDE_VERIFY_BYTES`], when that fits too. Every growth is taken only from
+/// what is spare, so none of it ever refuses a verification.
+fn verification_buffers(
+    options: &ExecutionOptions,
+    len: u64,
+    parallel: bool,
+    block_size: u64,
+) -> EngineResult<(Vec<Vec<u8>>, Vec<Reservation>)> {
+    let first = verification_buffer(options, len)?;
+    let size = first.bytes();
+    let mut reservations = vec![first];
+    if !parallel || size < crate::hash::PARALLEL_HASH_BYTES {
+        return Ok((vec![vec![0; size]], reservations));
+    }
+    let blocks = usize::try_from(block_size)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(crate::hash::PARALLEL_HASH_WORKERS);
+    let wide = blocks
+        .min(WIDE_VERIFY_BYTES)
+        .min(usize::try_from(len).unwrap_or(usize::MAX))
+        .div_ceil(size)
+        .max(1)
+        * size;
+    for width in [wide, size] {
+        let extra = width * 2 - size;
+        match options
+            .memory
+            .reserve_as(MemoryCategory::SourceScratch, extra)
+        {
+            Ok(reservation) if options.memory.available() >= 128 << 10 => {
+                reservations.push(reservation);
+                return Ok((vec![vec![0; width]; 2], reservations));
+            }
+            Ok(_) | Err(EngineError::ResourceLimit(_)) => {}
+            Err(error) => return Err(error),
+        }
+        if width == size {
+            break;
+        }
+    }
+    Ok((vec![vec![0; size]], reservations))
+}
+
 /// Verify through a source provider, using a forward reader when it is offered.
 /// Real I/O errors propagate; holes leave extents unknown.
 ///
@@ -765,12 +871,12 @@ pub(crate) fn verify_source_in_pool(
         source_id: source,
         offset: 0,
     })?;
+    let block_size = layout.block_size();
     let mut verifier = StreamingVerifier::new(layout, file, source, snapshot, options.clone())?;
-    let reservation = verification_buffer(options, snapshot.len)?;
-    let size = reservation.bytes();
-    verifier.parallel_hash = parallel && size >= crate::hash::PARALLEL_HASH_BYTES;
-    let _reservation = reservation;
-    let mut buffer = vec![0; size];
+    let (mut buffers, _reservations) =
+        verification_buffers(options, snapshot.len, parallel, block_size)?;
+    verifier.parallel_hash = parallel && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES;
+    let overlap = verifier.parallel_hash;
     let description = &verifier.layout.files[verifier.file];
     // The first pass begins from here, so that what it asks the provider is
     // asked once.
@@ -817,7 +923,8 @@ pub(crate) fn verify_source_in_pool(
             snapshot,
             end,
             options,
-            &mut buffer,
+            &mut buffers,
+            overlap,
             std::mem::replace(&mut start, Start::Probe),
             &mut |offset, bytes| {
                 if gap.is_none() {
@@ -852,7 +959,8 @@ pub(crate) fn verify_source_in_pool(
         snapshot,
         end,
         options,
-        &mut buffer,
+        &mut buffers,
+        overlap,
         start,
         &mut |offset, bytes| verifier.feed(offset, bytes),
     )?;
@@ -876,6 +984,11 @@ enum Start {
 /// Read a source generation in order up to `end`, through its forward reader
 /// when it offers one and through `next_available` past that prefix, handing
 /// each filled buffer to `feed`.
+///
+/// With two buffers and `parallel` (set only from inside an admitted pool),
+/// the next buffer is read while `feed` hashes the current one, so the read
+/// waits no longer behind the hash, nor the hash behind the read. The reads
+/// are the same reads, in the same order and sizes, either way.
 #[allow(clippy::too_many_arguments)]
 fn read_source(
     access: &dyn SourceAccess,
@@ -883,88 +996,157 @@ fn read_source(
     snapshot: SourceSnapshot,
     end: u64,
     options: &ExecutionOptions,
-    buffer: &mut [u8],
+    buffers: &mut [Vec<u8>],
+    parallel: bool,
     start: Start,
-    feed: &mut dyn FnMut(u64, &[u8]) -> EngineResult<()>,
+    feed: &mut (dyn FnMut(u64, &[u8]) -> EngineResult<()> + Send),
 ) -> EngineResult<()> {
-    let mut offset = 0;
-    let (reader, mut first) = match start {
+    let (reader, first) = match start {
         Start::Probe => (access.open_sequential(source)?, None),
         Start::Reader(reader) => (Some(reader), None),
         Start::Range(range) => (None, Some(range)),
     };
-    if let Some(mut reader) = reader {
-        while offset < end {
-            options.cancel.check()?;
-            let take = (end - offset).min(buffer.len() as u64) as usize;
-            // Fill the buffer before hashing it. A provider is free to return
-            // short reads, and a megabyte buffer fed 17 bytes at a time would
-            // never reach the parallel gate.
-            let mut read = 0;
-            while read < take {
-                options.cancel.check()?;
-                let count = options
-                    .diagnostics
-                    .read(reader.as_mut(), &mut buffer[read..take])?;
-                if count == 0 {
-                    break;
-                }
-                if count > take - read {
-                    return Err(EngineError::InvalidState("invalid source read length"));
-                }
-                read += count;
+    let mut cursor = ReadCursor {
+        access,
+        source,
+        snapshot,
+        end,
+        options,
+        reader,
+        first,
+        offset: 0,
+        stop: None,
+    };
+    match buffers {
+        [current, spare, ..] if parallel => {
+            let (mut current, mut spare) = (current.as_mut_slice(), spare.as_mut_slice());
+            let mut filled = cursor.fill(current)?;
+            while let Some((offset, read)) = filled {
+                let (fed, next) =
+                    rayon::join(|| feed(offset, &current[..read]), || cursor.fill(spare));
+                // A failing hash outranks a failing read ahead of it.
+                fed?;
+                filled = next?;
+                std::mem::swap(&mut current, &mut spare);
             }
-            if read == 0 {
-                break;
-            }
-            feed(offset, &buffer[..read])?;
-            offset += read as u64;
         }
-    }
-    while offset < end {
-        let range = match first.take() {
-            Some(range) => range,
-            None => access.next_available(source, offset)?,
-        };
-        let Some(range) = range else {
-            break;
-        };
-        if range.start < offset || range.end <= range.start || range.end > snapshot.len {
-            return Err(EngineError::InvalidState(
-                "invalid source availability range",
-            ));
-        }
-        offset = range.start;
-        let stop = range.end.min(end);
-        while offset < stop {
-            options.cancel.check()?;
-            let take = (stop - offset).min(buffer.len() as u64) as usize;
-            let mut read = 0;
-            while read < take {
-                options.cancel.check()?;
-                let count = options.diagnostics.read_at(
-                    access,
-                    source,
-                    offset + read as u64,
-                    &mut buffer[read..take],
-                )?;
-                if count == 0 {
-                    break;
-                }
-                if count > take - read {
-                    return Err(EngineError::InvalidState("invalid source read length"));
-                }
-                read += count;
+        [buffer, ..] => {
+            while let Some((offset, read)) = cursor.fill(buffer)? {
+                feed(offset, &buffer[..read])?;
             }
-            if read == 0 {
-                break;
-            }
-            feed(offset, &buffer[..read])?;
-            offset += read as u64;
         }
-        offset = range.end;
+        [] => return Err(EngineError::InvalidState("no verification buffer")),
     }
     Ok(())
+}
+
+/// The read position of [`read_source`]: the forward reader while it lasts,
+/// then the available ranges `next_available` reports.
+struct ReadCursor<'a> {
+    access: &'a dyn SourceAccess,
+    source: SourceId,
+    snapshot: SourceSnapshot,
+    end: u64,
+    options: &'a ExecutionOptions,
+    reader: Option<Box<dyn std::io::Read + Send>>,
+    /// An answer to `next_available` already asked for, not yet used.
+    first: Option<Option<Range<u64>>>,
+    offset: u64,
+    /// While inside an available range: where reading stops, and the
+    /// range's own end, where the next range is looked for.
+    stop: Option<(u64, u64)>,
+}
+
+impl ReadCursor<'_> {
+    /// Fill as much of `buffer` as one read pass gives, returning the file
+    /// offset and length filled, or `None` once nothing is left before `end`.
+    ///
+    /// The buffer is filled before it is handed on: a provider is free to
+    /// return short reads, and a megabyte buffer fed 17 bytes at a time would
+    /// never reach the parallel gate. A single read never asks for more than
+    /// the sequential read size, so a larger buffer costs no larger request.
+    fn fill(&mut self, buffer: &mut [u8]) -> EngineResult<Option<(u64, usize)>> {
+        let request = crate::source::sequential_read_bytes(self.options, u64::MAX).max(1);
+        if let Some(reader) = self.reader.as_mut() {
+            if self.offset < self.end {
+                let take = (self.end - self.offset).min(buffer.len() as u64) as usize;
+                let mut read = 0;
+                while read < take {
+                    self.options.cancel.check()?;
+                    let want = (take - read).min(request);
+                    let count = self
+                        .options
+                        .diagnostics
+                        .read(reader.as_mut(), &mut buffer[read..read + want])?;
+                    if count == 0 {
+                        break;
+                    }
+                    if count > want {
+                        return Err(EngineError::InvalidState("invalid source read length"));
+                    }
+                    read += count;
+                }
+                if read != 0 {
+                    let at = self.offset;
+                    self.offset += read as u64;
+                    return Ok(Some((at, read)));
+                }
+            }
+            self.reader = None;
+        }
+        while self.offset < self.end {
+            let Some((stop, range_end)) = self.stop else {
+                let range = match self.first.take() {
+                    Some(range) => range,
+                    None => self.access.next_available(self.source, self.offset)?,
+                };
+                let Some(range) = range else {
+                    return Ok(None);
+                };
+                if range.start < self.offset
+                    || range.end <= range.start
+                    || range.end > self.snapshot.len
+                {
+                    return Err(EngineError::InvalidState(
+                        "invalid source availability range",
+                    ));
+                }
+                self.offset = range.start;
+                self.stop = Some((range.end.min(self.end), range.end));
+                continue;
+            };
+            if self.offset < stop {
+                self.options.cancel.check()?;
+                let take = (stop - self.offset).min(buffer.len() as u64) as usize;
+                let mut read = 0;
+                while read < take {
+                    self.options.cancel.check()?;
+                    let want = (take - read).min(request);
+                    let count = self.options.diagnostics.read_at(
+                        self.access,
+                        self.source,
+                        self.offset + read as u64,
+                        &mut buffer[read..read + want],
+                    )?;
+                    if count == 0 {
+                        break;
+                    }
+                    if count > want {
+                        return Err(EngineError::InvalidState("invalid source read length"));
+                    }
+                    read += count;
+                }
+                if read != 0 {
+                    let at = self.offset;
+                    self.offset += read as u64;
+                    return Ok(Some((at, read)));
+                }
+            }
+            self.offset = range_end;
+            self.stop = None;
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -1163,6 +1345,117 @@ mod order_tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(damaged, [0, 3, 17, 40, 63]);
+    }
+
+    /// Inside a pool, with room for two buffers, the next read overlaps the
+    /// hash and whole blocks are hashed side by side; the evidence, the bytes
+    /// read and the read calls are the serial walk's.
+    #[test]
+    fn a_pooled_verification_reads_ahead_and_hashes_blocks_side_by_side() {
+        let tree = TempTree::new("verify-pooled");
+        // 1000-byte blocks put a block across every mebibyte buffer boundary.
+        let built = cauchy_block_set(2200, 1000, 4, b"PAR3 pooled verify", &tree);
+        let mut packets = Vec::new();
+        for path in &built.paths {
+            packets.extend(
+                crate::scan::scan_packets_from_path(path)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, packet)| packet),
+            );
+        }
+        let set = crate::set::Par3Set::from_packets_for(packets, built.id).unwrap();
+        let layout = Arc::new(BlockLayout::new(&set, &ExecutionOptions::default()).unwrap());
+        let intact = built.contents[0].1.clone();
+        let mut damaged = intact.clone();
+        // The first block, one across the first buffer boundary, one inside
+        // the second buffer and the last block.
+        for block in [0usize, 1048, 1500, 2199] {
+            damaged[block * 1000 + 7] ^= 0x40;
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for (case, bytes) in [("intact", &intact), ("damaged", &damaged)] {
+            let expected = single_pass(&layout, 0, bytes);
+            for positioned in [false, true] {
+                let mut memory = MemorySourceAccess::default();
+                memory.insert(SourceId(1), 1, bytes.to_vec().into());
+                let access = Positioned(memory);
+                let access: &dyn SourceAccess = if positioned { &access } else { &access.0 };
+                let run = |parallel: bool| {
+                    let options = ExecutionOptions::default();
+                    let evidence = pool
+                        .install(|| {
+                            verify_source_in_pool(
+                                Arc::clone(&layout),
+                                0,
+                                access,
+                                SourceId(1),
+                                &options,
+                                parallel,
+                            )
+                        })
+                        .unwrap();
+                    (evidence, options.diagnostics.source_io())
+                };
+                let (pooled, pooled_io) = run(true);
+                let (serial, serial_io) = run(false);
+                assert_same(&pooled, &expected, case);
+                assert_same(&serial, &expected, case);
+                assert_eq!(pooled_io.read_bytes, serial_io.read_bytes, "{case}");
+                assert_eq!(pooled_io.read_calls, serial_io.read_calls, "{case}");
+            }
+        }
+        let evidence = pool
+            .install(|| {
+                let mut memory = MemorySourceAccess::default();
+                memory.insert(SourceId(1), 1, damaged.clone().into());
+                verify_source_in_pool(
+                    Arc::clone(&layout),
+                    0,
+                    &memory,
+                    SourceId(1),
+                    &ExecutionOptions::default(),
+                    true,
+                )
+            })
+            .unwrap();
+        let found: Vec<usize> = evidence
+            .verdicts()
+            .iter()
+            .enumerate()
+            .filter(|(_, verdict)| *verdict == ExtentVerdict::Damaged)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(found, [0, 1048, 1500, 2199]);
+    }
+
+    #[test]
+    fn a_wide_pair_is_taken_only_from_spare_budget() {
+        use crate::runtime::MemoryBudget;
+        let mib = 1usize << 20;
+        for (limit, expected) in [
+            (mib + (128 << 10), vec![mib]),
+            (2 * mib + (128 << 10), vec![mib, mib]),
+            (16 * mib, vec![3 * mib, 3 * mib]),
+        ] {
+            let options = ExecutionOptions {
+                memory: MemoryBudget::new(limit),
+                ..ExecutionOptions::default()
+            };
+            // Four 700 KiB blocks round up to three mebibytes.
+            let (buffers, reservations) =
+                verification_buffers(&options, 64 * mib as u64, true, 716_800).unwrap();
+            let widths: Vec<usize> = buffers.iter().map(Vec::len).collect();
+            assert_eq!(widths, expected, "limit {limit}");
+            drop(reservations);
+            assert_eq!(options.memory.used(), 0);
+            let (serial, _) =
+                verification_buffers(&options, 64 * mib as u64, false, 716_800).unwrap();
+            assert_eq!(serial.len(), 1, "a serial walk keeps one buffer");
+        }
     }
 
     #[test]
