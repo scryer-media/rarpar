@@ -81,7 +81,16 @@ fn open_packets(
     input: impl Fn(&str) -> Vec<u8>,
     damage: impl Fn(&str, &mut Vec<u8>) -> bool,
 ) -> Case {
-    let options = ExecutionOptions::default();
+    open_packets_with(packets, ExecutionOptions::default(), input, damage)
+}
+
+/// [`open_packets`] under `options`.
+fn open_packets_with(
+    packets: Vec<par3_rs::ingest::IngestedPacket>,
+    options: ExecutionOptions,
+    input: impl Fn(&str) -> Vec<u8>,
+    damage: impl Fn(&str, &mut Vec<u8>) -> bool,
+) -> Case {
     let id = packets[0].input_set_id();
     let mut probe =
         Par3RepairSession::new(id, Arc::new(MemorySourceAccess::default()), options.clone())
@@ -783,4 +792,82 @@ fn a_few_damaged_columns_of_wide_blocks_prefer_column_repair() {
     let cost = plan.cost_estimate();
     assert!(!cost.ordinary_is_cheaper(), "{cost:?}");
     assert_eq!(plan.rebuilt_bytes(), 4096 + 100);
+}
+
+/// A Cauchy window's solve charges its coefficient inverse and bookkeeping,
+/// as ordinary repair does, and a budget one byte short of everything the
+/// repair charges refuses it with nothing written.
+#[test]
+fn a_cauchy_window_charges_its_inverse_and_a_tight_budget_refuses() {
+    use par3_rs::runtime::{MemoryBudget, MemoryCategory};
+    let tree = common::TempTree::new("column-cauchy-budget");
+    let set = common::cauchy_block_set(16, 1 << 16, 8, b"column budget", &tree);
+    let carriers: Vec<Vec<u8>> = set
+        .paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let input = set.contents[0].1.clone();
+    let lost = 8usize;
+    let damaged: Vec<Range<usize>> = (0..lost)
+        .map(|block| (block << 16) + 1000..(block << 16) + 33_000)
+        .collect();
+    let case = |limit: usize| {
+        let mut options = ExecutionOptions::default();
+        options.memory = MemoryBudget::new(limit);
+        let packets: Vec<_> = carriers
+            .iter()
+            .flat_map(|bytes| common::scanned_packets(bytes.clone(), &options))
+            .collect();
+        let mut case = open_packets_with(
+            packets,
+            options.clone(),
+            |_| input.clone(),
+            |_, bytes| {
+                for range in &damaged {
+                    flip(bytes, range.clone());
+                }
+                true
+            },
+        );
+        let source = case.source("input.bin");
+        let mut damage = DamageMap::new();
+        for range in &damaged {
+            damage.add_range(source, range.start as u64..range.end as u64);
+        }
+        let plan = case.session.plan_column_repair(&damage).unwrap();
+        (case, plan, options.memory)
+    };
+
+    let (mut ample, plan, budget) = case(256 << 20);
+    let opened = budget.used();
+    ample
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| Ok(()))
+        .unwrap();
+    let ledger = budget.ledger();
+    let tables = ledger.category(MemoryCategory::CodecTables);
+    // n² GF(2^8) coefficients and 64 bytes a row, a flag per input block and
+    // the row indices.
+    let inverse = (lost * lost + 64 * lost + 16 + 8 * lost) as u64;
+    assert_eq!((tables.reservations, tables.peak), (1, inverse));
+    // The window's syndromes and read buffer.
+    let window = ledger.category(MemoryCategory::CodecScratch).peak;
+    assert_eq!(window, 32_000 * (lost as u64 + 1));
+
+    // While the window decodes, the session holds what it opened with, the
+    // rebuilt bytes, the window and the inverse. One byte short of that
+    // refuses the repair; the window alone would have fitted.
+    let during = opened as u64 + plan.rebuilt_bytes() + window + inverse;
+    let (mut tight, plan, budget) = case(during as usize - 1);
+    assert_eq!(budget.used(), opened);
+    let refused = tight
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| panic!("nothing is written"));
+    assert!(refused.is_err(), "{refused:?}");
+    let (mut exact, plan, _) = case(during as usize);
+    exact
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| Ok(()))
+        .unwrap();
 }

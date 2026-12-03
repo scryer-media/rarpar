@@ -697,8 +697,11 @@ impl Par3RepairSession {
     /// The plan's own bookkeeping (the damaged ranges per block and extent,
     /// the windows and the chosen rows), like the [`DamageMap`] it is built
     /// from, is not charged to the session's memory budget; it grows with
-    /// the number of damaged ranges, not with their size. The rebuilt bytes
-    /// and the extent buffer of [`Self::execute_column_repair`] are charged.
+    /// the number of damaged ranges, not with their size. The rebuilt bytes,
+    /// the extent buffer and each window's decode buffers of
+    /// [`Self::execute_column_repair`] are charged, a Cauchy window's
+    /// coefficient inverse and solve bookkeeping included, so a budget too
+    /// tight for them refuses the repair.
     pub fn plan_column_repair(&mut self, damage: &DamageMap) -> EngineResult<ColumnRepairPlan> {
         let resolved = self.resolve_damage(damage)?;
         let Choice {
@@ -1148,6 +1151,15 @@ impl Par3RepairSession {
             MemoryCategory::CodecScratch,
             usize::try_from(len.saturating_mul(lost.saturating_add(1)))
                 .map_err(|_| EngineError::resource_limit("Cauchy window"))?,
+        )?;
+        // The solve's inverse and its bookkeeping, as ordinary repair charges
+        // them, plus the decoder's flag per input block and the row indices.
+        let _coefficients = self.options.memory.reserve_as(
+            MemoryCategory::CodecTables,
+            crate::session_repair::cauchy_coefficient_bytes::<F>(window.lost.len())
+                .and_then(|bytes| bytes.checked_add(usize::try_from(coverage.end).ok()?))
+                .and_then(|bytes| bytes.checked_add(rows.len().checked_mul(size_of::<u64>())?))
+                .ok_or(EngineError::resource_limit("Cauchy coefficients"))?,
         )?;
         let geometry = crate::Geometry {
             block_size: len,

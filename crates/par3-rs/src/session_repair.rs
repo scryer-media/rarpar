@@ -1146,7 +1146,7 @@ enum StagedWork {
 /// while it computes it, holds four vectors of `n` symbols — the two node sets
 /// and their weight vectors. The per-row allowance also covers the recovery row
 /// bookkeeping the solve is driven from.
-fn cauchy_coefficient_bytes<F: Field>(n: usize) -> Option<usize> {
+pub(crate) fn cauchy_coefficient_bytes<F: Field>(n: usize) -> Option<usize> {
     n.checked_mul(n)?
         .checked_mul(F::SYMBOL_BYTES)?
         .checked_add(n.checked_mul(64)?)
