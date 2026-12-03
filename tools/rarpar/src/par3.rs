@@ -1265,7 +1265,10 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
         }
     }
     let requirements = plan.requirements();
-    let report = json!({"operation":"par3_create", "success":true,"dry_run":cli.dry_run,"set_id":plan.input_set_id().to_string(),"outputs":outputs,"output_sizes":requirements.output_sizes,"blocks":requirements.blocks,"source_bytes":requirements.source_bytes,"reused_blocks":requirements.reused_blocks,"scratch_bytes":requirements.scratch_bytes,"metadata_bytes":requirements.metadata_bytes,"cohorts":requirements.cohorts,"field_bytes":requirements.field.size,"codec":codec,"capacity_log2":capacity_log2,"interleave":interleave,"recovery_blocks":requirements.recovery_count,"fsync":args.fsync});
+    let mut report = json!({"operation":"par3_create", "success":true,"dry_run":cli.dry_run,"set_id":plan.input_set_id().to_string(),"outputs":outputs,"output_sizes":requirements.output_sizes,"blocks":requirements.blocks,"source_bytes":requirements.source_bytes,"reused_blocks":requirements.reused_blocks,"scratch_bytes":requirements.scratch_bytes,"metadata_bytes":requirements.metadata_bytes,"cohorts":requirements.cohorts,"field_bytes":requirements.field.size,"codec":codec,"capacity_log2":capacity_log2,"interleave":interleave,"recovery_blocks":requirements.recovery_count,"fsync":args.fsync});
+    if let Some(resolution) = crate::medium::resolved() {
+        report["read_strategy"] = resolution.json();
+    }
     if !cli.dry_run {
         let directory = parent(&stem);
         std::fs::create_dir_all(&directory)?;
