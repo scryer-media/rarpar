@@ -28,7 +28,8 @@
 - `DiskFileAccess`, `PlacementFileAccess` and `MultiDirectoryFileAccess`
   report positioned reads for the files they resolve and advise with
   `posix_fadvise(WILLNEED)` on Linux and `fcntl(F_RDADVISE)` on macOS; on
-  other targets they open no file for advice. `VerifiedRecoveryAccess`
+  other targets they, and the read-back of staged repair output, open no
+  file for advice. `VerifiedRecoveryAccess`
   passes both through to the access it wraps.
 - `DiskFileAccess` and `PlacementFileAccess` (and so
   `MultiDirectoryFileAccess`) keep up to 32 source files open for reading

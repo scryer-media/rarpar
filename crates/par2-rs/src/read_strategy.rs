@@ -29,7 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// thread, for an access without
 /// [`FileAccess::positioned_reads`](crate::verify::FileAccess::positioned_reads),
 /// when the memory budget admits fewer than two read buffers, and, under
-/// [`ReadStrategy::Prefetch`], when the file gives no readahead advice. A
+/// [`ReadStrategy::Prefetch`], when the file gives no readahead advice or its
+/// first advice fails. A
 /// reader count of zero also reads with one reader, since the verification
 /// entry points report no option errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,7 +199,8 @@ pub(crate) struct Prefetcher<'a> {
 
 impl<'a> Prefetcher<'a> {
     /// Probe advice on the first piece to be read, at `offset` of `input`,
-    /// whose length is `len`. `None` when the file gives no advice, so the
+    /// whose length is `len`. `None` when the file gives no advice or the
+    /// advice fails, so the
     /// caller reads sequentially instead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
@@ -286,6 +288,14 @@ mod tests {
     fn refused_advice_stops_advice() {
         let diagnostics = ReadDiagnostics::default();
         assert!(Prefetcher::start(8, 2, 0, 0, 9, &diagnostics, |_, _| Ok(false)).is_none());
+        // A first hint that fails is a refusal too: the file reads
+        // sequentially and nothing fails.
+        assert!(
+            Prefetcher::start(8, 2, 0, 0, 9, &diagnostics, |_, _| Err(io::Error::other(
+                "no"
+            )))
+            .is_none()
+        );
         let prefetch = Prefetcher::start(8, 2, 0, 0, 9, &diagnostics, |_, _| Ok(true)).unwrap();
         prefetch.before(0, 2, 9, |_, _| Err(io::Error::other("no")));
         let mut later = 0;

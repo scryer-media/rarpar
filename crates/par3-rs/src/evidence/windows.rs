@@ -87,7 +87,12 @@ pub(super) fn plan(
     let mut advised = 0;
     if ahead.is_some() {
         let first = (window as u64).min(snapshot.len);
-        if !options.diagnostics.advise(access, source, 0, first)? {
+        // Advice is a hint: a source that refuses it or fails to take it is
+        // read sequentially, as a later failed hint stops the hints.
+        if !matches!(
+            options.diagnostics.advise(access, source, 0, first),
+            Ok(true)
+        ) {
             return Ok(None);
         }
         advised = first;
@@ -449,6 +454,8 @@ mod tests {
     struct Disk {
         inner: MemorySourceAccess,
         advice: bool,
+        /// Advice fails with an I/O error while reads still work.
+        advice_fails: bool,
         advised: AtomicU64,
         short_at: Option<u64>,
         fail_at: Vec<u64>,
@@ -461,6 +468,7 @@ mod tests {
             Self {
                 inner,
                 advice: true,
+                advice_fails: false,
                 advised: AtomicU64::new(0),
                 short_at: None,
                 fail_at: Vec::new(),
@@ -492,6 +500,9 @@ mod tests {
             true
         }
         fn advise(&self, _source: SourceId, _offset: u64, _len: u64) -> std::io::Result<bool> {
+            if self.advice_fails {
+                return Err(std::io::Error::other("advice unavailable"));
+            }
             if self.advice {
                 self.advised.fetch_add(1, Ordering::Relaxed);
             }
@@ -639,22 +650,28 @@ mod tests {
         }
     }
 
-    /// Prefetch on an access that gives no advice, and any shape whose
-    /// budget admits fewer than two window buffers, read sequentially.
+    /// Prefetch on an access that gives no advice or fails to take it, and
+    /// any shape whose budget admits fewer than two window buffers, read
+    /// sequentially.
     #[test]
     fn shapes_that_cannot_run_fall_back_to_one_reader() {
         let tree = TempTree::new("read-strategy-fallback");
         let (layout, bytes) = layout_of(4000, (8 << 20) + 1, &tree);
         let mut access = Disk::new(&bytes);
         let serial = run(&layout, &access, ReadStrategy::Sequential, None, None);
-        access.advice = false;
-        let found = run(&layout, &access, ReadStrategy::prefetch(), None, None);
-        assert_eq!(found.advice, 0);
-        assert_eq!(found.io, serial.io);
-        assert_eq!(
-            found.evidence.unwrap().verdicts(),
-            serial.evidence.as_ref().unwrap().verdicts()
-        );
+        for fails in [false, true] {
+            access.advice = false;
+            access.advice_fails = fails;
+            let found = run(&layout, &access, ReadStrategy::prefetch(), None, None);
+            assert_eq!(found.advice, 0, "{fails}");
+            assert_eq!(found.io, serial.io, "{fails}");
+            assert_eq!(
+                found.evidence.unwrap().verdicts(),
+                serial.evidence.as_ref().unwrap().verdicts(),
+                "{fails}"
+            );
+        }
+        access.advice_fails = false;
         let tight = 3 << 20;
         let narrow = run(
             &layout,

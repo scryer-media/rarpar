@@ -2999,6 +2999,10 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         if let Some(access) = self.unstaged(file_id) {
             return access.advise(file_id, offset, len);
         }
+        // Where the platform has no advice, open nothing to be told so.
+        if !crate::read_strategy::ADVISES {
+            return Ok(false);
+        }
         crate::read_strategy::advise_file(&File::open(self.path_for(file_id)?)?, offset, len)
     }
 

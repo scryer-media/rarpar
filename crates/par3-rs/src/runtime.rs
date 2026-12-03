@@ -751,7 +751,7 @@ impl ScanWorkBudget {
 /// [`crate::source::SourceAccess::positioned_reads`] (a stream, or disk
 /// reads with handle caching off), when the memory budget admits fewer than
 /// two window buffers, and, under [`ReadStrategy::Prefetch`], when the
-/// access gives no readahead advice.
+/// access gives no readahead advice or its first advice fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ReadStrategy {

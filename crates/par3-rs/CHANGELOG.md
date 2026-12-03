@@ -20,9 +20,11 @@
   reader. `DiskSourceAccess` reports positioned reads while it caches read
   handles and advises with `posix_fadvise(WILLNEED)` on Linux and
   `fcntl(F_RDADVISE)` on macOS, and opens nothing for advice on other
-  targets, so Prefetch there opens a file no more often than `Sequential`; it
-  opens a damaged file once per verification instead of once per pass. `ExecutionDiagnostics::source_advice` counts the
-  advice given, one system call per window per pass. A source pinned on
+  targets, so Prefetch there reads as `Sequential` does, with the same
+  opens. A source whose first advice fails with an error is read
+  sequentially too, rather than failing verification.
+  `ExecutionDiagnostics::source_advice` counts the advice given, one system
+  call per window per pass. A source pinned on
   Windows reads at offsets without a lock and keeps the registry's read
   shape, the PAR-inside archive and host views read as the file under them
   does, and `MemorySourceAccess` reports positioned reads. The crate now
