@@ -8,6 +8,12 @@
   wide NEON kernel that compresses eight chunks at a time (sixteen on Apple
   targets); everything else calls the `blake3` crate. Moved out of `par2-rs`
   so `par3-rs` and other callers can use the kernel.
+- `Hasher::update_rayon`: the same result as `update`, hashed on the current
+  Rayon pool. On little-endian AArch64 it cuts the input into complete
+  subtrees of at most an even share per pool thread (at least 64 KiB), hashes
+  them side by side on the wide kernel and merges them in order; other targets
+  call the `blake3` crate's `update_rayon`. The crate now depends on `rayon`
+  and enables the `blake3` crate's `rayon` feature.
 - An internal crate of the scryer-media archive crates (`par2-rs`,
   `par3-rs`), published only so they can depend on it. Its API carries no
   stability promise and outside use is not supported.

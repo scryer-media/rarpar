@@ -14,7 +14,8 @@ categories = ["cryptography", "algorithms"]
 name = "blake3_scryer_media"
 
 [dependencies]
-blake3 = { workspace = true }
+blake3 = { workspace = true, features = ["rayon"] }
+rayon = { workspace = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = { workspace = true }

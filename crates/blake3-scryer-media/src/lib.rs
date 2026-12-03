@@ -114,6 +114,24 @@ impl Hasher {
         self
     }
 
+    /// Feed more bytes, hashing them on the current Rayon pool.
+    ///
+    /// On little-endian AArch64 the bytes are cut into complete subtrees no
+    /// larger than an even share of them per pool thread
+    /// ([`rayon::current_num_threads`], and at least 64 KiB each). The
+    /// subtrees are hashed side by side with [`subtree`], and their chaining
+    /// values are merged in order. Every other target calls the `blake3`
+    /// crate's `update_rayon`. The result is the one [`Self::update`] gives.
+    ///
+    /// Called outside a pool, this runs on Rayon's global pool.
+    pub fn update_rayon(&mut self, bytes: &[u8]) -> &mut Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        self.tree.update_rayon(bytes);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        self.hasher.update_rayon(bytes);
+        self
+    }
+
     /// The BLAKE3 hash of the bytes fed, as a whole message.
     #[must_use]
     pub fn finalize(&self) -> blake3::Hash {
@@ -194,33 +212,85 @@ mod stream {
             }
         }
 
-        pub(super) fn update(&mut self, mut bytes: &[u8]) {
-            if !self.tail.is_empty() {
-                if self.tail.len() + bytes.len() <= CHUNK {
-                    self.tail.extend_from_slice(bytes);
-                    return;
-                }
-                let take = CHUNK - self.tail.len();
-                self.tail.extend_from_slice(&bytes[..take]);
-                bytes = &bytes[take..];
-                let value = super::subtree(self.offset(), &self.tail);
-                self.tail.clear();
-                self.push(value, 1);
+        /// Complete a held partial chunk from the front of `bytes`. Returns
+        /// what is left, or `None` when `bytes` fit in the held chunk.
+        fn top_up<'a>(&mut self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+            if self.tail.is_empty() {
+                return Some(bytes);
             }
-            // Keep at least one byte back. The largest subtree that may
-            // follow `chunks` chunks is as long as their lowest set bit.
-            while bytes.len() > CHUNK {
-                let fits = ((bytes.len() - 1) / CHUNK) as u64;
-                let mut count = 1u64 << fits.ilog2();
-                if self.chunks != 0 {
-                    count = count.min(1 << self.chunks.trailing_zeros());
-                }
+            if self.tail.len() + bytes.len() <= CHUNK {
+                self.tail.extend_from_slice(bytes);
+                return None;
+            }
+            let take = CHUNK - self.tail.len();
+            self.tail.extend_from_slice(&bytes[..take]);
+            let value = super::subtree(self.offset(), &self.tail);
+            self.tail.clear();
+            self.push(value, 1);
+            Some(&bytes[take..])
+        }
+
+        /// The next complete subtree, in chunks, that `len` bytes following
+        /// `chunks` chunks can start with, at most `cap` chunks. It keeps at
+        /// least one byte back, and the largest subtree that may follow
+        /// `chunks` chunks is as long as their lowest set bit.
+        fn next_subtree(chunks: u64, len: usize, cap: u64) -> Option<u64> {
+            if len <= CHUNK {
+                return None;
+            }
+            let fits = ((len - 1) / CHUNK) as u64;
+            let mut count = (1u64 << fits.ilog2()).min(cap);
+            if chunks != 0 {
+                count = count.min(1 << chunks.trailing_zeros());
+            }
+            Some(count)
+        }
+
+        pub(super) fn update(&mut self, bytes: &[u8]) {
+            let Some(mut bytes) = self.top_up(bytes) else {
+                return;
+            };
+            while let Some(count) = Self::next_subtree(self.chunks, bytes.len(), u64::MAX) {
                 let len = count as usize * CHUNK;
                 let value = super::subtree(self.offset(), &bytes[..len]);
                 self.push(value, count);
                 bytes = &bytes[len..];
             }
             self.tail.extend_from_slice(bytes);
+        }
+
+        /// [`Self::update`] with the subtrees capped at an even share per
+        /// pool thread and hashed side by side on the current Rayon pool.
+        pub(super) fn update_rayon(&mut self, bytes: &[u8]) {
+            use rayon::prelude::*;
+            /// Smallest subtree worth handing to a worker.
+            const MIN_CHUNKS: u64 = 64;
+            let Some(bytes) = self.top_up(bytes) else {
+                return;
+            };
+            let share = (bytes.len() / CHUNK) as u64 / rayon::current_num_threads().max(1) as u64;
+            let cap = 1u64 << share.max(MIN_CHUNKS).ilog2();
+            let mut tiles = Vec::new();
+            let (mut chunks, mut at) = (self.chunks, 0usize);
+            while let Some(count) = Self::next_subtree(chunks, bytes.len() - at, cap) {
+                tiles.push((at, count));
+                at += count as usize * CHUNK;
+                chunks += count;
+            }
+            let base = self.offset();
+            let values: Vec<Digest> = tiles
+                .par_iter()
+                .map(|&(start, count)| {
+                    super::subtree(
+                        base + start as u64,
+                        &bytes[start..start + count as usize * CHUNK],
+                    )
+                })
+                .collect();
+            for (value, &(_, count)) in values.into_iter().zip(&tiles) {
+                self.push(value, count);
+            }
+            self.tail.extend_from_slice(&bytes[at..]);
         }
 
         pub(super) fn finalize(&self, root: bool) -> Digest {
@@ -784,6 +854,47 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn update_rayon_matches_blake3_at_any_pool_width() {
+        let bytes = pattern(3 * 1024 * 1024 + 517);
+        for threads in [1usize, 2, 3, 7] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for start in [0u64, 1 << 22, (1 << 32) + (1 << 22)] {
+                    for len in [1usize, 1024, 1025, 65 * 1024 + 3, 1 << 20, bytes.len()] {
+                        let mut reference = blake3::Hasher::new();
+                        reference.set_input_offset(start).update(&bytes[..len]);
+                        let root = (start == 0).then(|| blake3::hash(&bytes[..len]));
+                        for piece in [len.max(1), 1 << 20, 300_001, 4097, 333] {
+                            let mut stream = Hasher::with_input_offset(start);
+                            for (index, part) in bytes[..len].chunks(piece).enumerate() {
+                                // Alternate the two paths so each continues
+                                // from the other's state.
+                                if index % 2 == 0 {
+                                    stream.update_rayon(part);
+                                } else {
+                                    stream.update(part);
+                                }
+                            }
+                            let shape = format!("{threads} threads, {len} at {start} by {piece}");
+                            assert_eq!(
+                                stream.finalize_non_root(),
+                                reference.finalize_non_root(),
+                                "{shape}"
+                            );
+                            if let Some(root) = root {
+                                assert_eq!(stream.finalize(), root, "{shape}");
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 

@@ -27,10 +27,13 @@ for piece in data.chunks(100_000) {
 assert_eq!(hasher.finalize_non_root(), blake3_scryer_media::subtree(1 << 20, &data));
 ```
 
+`Hasher::update_rayon` gives the same result as `update`, hashing the input as
+subtrees side by side on the current Rayon pool.
+
 `subtree` and `Hasher::with_input_offset` follow the conditions of the
-`blake3` crate's `hazmat::HasherExt::set_input_offset`. The `blake3` crate's
-features (`rayon`, `pure`, `wasm32_simd`) are chosen by the caller's own
-dependency on it.
+`blake3` crate's `hazmat::HasherExt::set_input_offset`. This crate enables
+the `blake3` crate's `rayon` feature; its other features (`pure`,
+`wasm32_simd`) are chosen by the caller's own dependency on it.
 
 `par2-rs` and `par3-rs` hash with it.
 
