@@ -152,11 +152,28 @@ every entry point with the `blake3` crate across tree shapes, subtree offsets
 and stream piece sizes, on inputs in exactly sized heap allocations at six
 alignments and on inputs that start and end at an inaccessible page. On
 AArch64 the bounds tests also require that the kernel ran.
+`every_entry_point_matches_blake3_at_each_boundary` runs every entry point
+(`hash`, `subtree`, `Hasher` whole, in parts, at an offset and through
+`update_rayon` on pools of one, two and three threads, and three `Piece`s
+joined by an `Assembler`) at every length to two chunks and a byte, and a
+byte and half a chunk either side of each chunk count to 80, each
+power-of-two subtree to 1 MiB and `update_rayon`'s 64-chunk share per
+thread, on each kernel build the CPU has.
+`every_entry_point_matches_the_official_test_vectors` checks the same entry
+points against the official BLAKE3 test vectors (`tests/test_vectors.json`,
+vendored from the BLAKE3 repository). The exhaustive sweep,
+`every_length_matches_blake3_exhaustively` (every length to 24 chunks and
+each boundary to 4 MiB, on every pool), is behind the `slow-tests` feature
+and runs in the release profile, the inlined code that ships, on the ARM64
+Linux and ARM64 macOS `platform-tests` jobs.
 `.github/scripts/ci/blake3-scryer-media-coverage.py` checks nextest's listing in the
 `blake3-scryer-media` Memcheck and AddressSanitizer jobs on both architectures and fails
 when one of those tests is missing, ignored or filtered out. On x86-64 the
 same tests run against the `blake3` crate, which every entry point calls
-there.
+there. Both jobs print the runner's `/proc/cpuinfo` feature line and each
+test's output, so the log shows whether the SVE2 build ran or was skipped.
+The ARM64 AddressSanitizer job also fuzzes the kernel for two minutes with
+`blake3_differential` ([fuzzing](fuzzing.md)).
 
 Miri interprets the kernel too. `kernel_is_sound_at_each_batch_width` hashes
 inputs of sixteen, twenty and thirty-three chunks through every entry point,
@@ -200,9 +217,12 @@ reference, since Miri cannot call its C or assembly backends.
   are from Miri on an aarch64-apple-darwin host; the x86-64 Linux selection
   was not run locally (its C build dependencies need a Linux cross
   compiler), so the first CI run is its first run.
-- **ThreadSanitizer for `reedsolomon-rs` and `par2-rs`.** Their threading is
-  rayon over disjoint slices; the shared-row FFT pool in `reedsolomon-rs` is
-  reached through `par3-rs`'s TSan selection (`fft`).
+- **ThreadSanitizer for `reedsolomon-rs`, `par2-rs` and
+  `blake3-scryer-media`.** Their threading is rayon over disjoint slices
+  (in `blake3-scryer-media`, `Hasher::update_rayon`'s subtrees and `Piece`s
+  made on any thread); the shared-row FFT pool in `reedsolomon-rs` is reached
+  through `par3-rs`'s TSan selection (`fft`), and `update_rayon` and `Piece`
+  through its `hash` and `evidence` selections.
 
 ## Not instrumented
 

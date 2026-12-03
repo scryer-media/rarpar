@@ -41,6 +41,31 @@ the `blake3` crate's `rayon` feature; its other features (`pure`,
 
 `par2-rs` and `par3-rs` hash with it.
 
+## Testing
+
+The output is checked against the `blake3` crate, which is the reference:
+
+- Every entry point (`hash`, `subtree`, `Hasher` whole, in parts, at an
+  offset and through `update_rayon` on pools of one, two and three threads,
+  and `Piece`s joined by an `Assembler`) at every length to two chunks and at
+  each boundary the code switches at: the batch widths, each chunk count to
+  80, each power-of-two subtree to 1 MiB and `update_rayon`'s per-thread
+  share. With the `slow-tests` feature, every length to 24 chunks and each
+  boundary to 4 MiB on every pool.
+- The official BLAKE3 test vectors through every entry point.
+- On AArch64, the NEON build and, on a CPU with SVE2, the SVE2 build, each
+  required to have run; on a 256 KiB thread stack; on inputs in exactly
+  sized allocations and against inaccessible pages; under Memcheck,
+  AddressSanitizer and (one test) Miri.
+- A differential fuzz target, `blake3_differential` (`fuzz/`), over
+  fuzzed lengths, piece sizes, pools and subtree offsets.
+
+`tests/test_vectors.json` is the official BLAKE3 test vector file, copied
+unchanged from the [BLAKE3 repository](https://github.com/BLAKE3-team/BLAKE3)
+(`test_vectors/test_vectors.json`, tag `1.8.9`) under CC0-1.0, or
+alternatively Apache-2.0 or Apache-2.0 WITH LLVM-exception;
+`tests/test_vectors.json.license` records its origin.
+
 ## License
 
 Apache-2.0.

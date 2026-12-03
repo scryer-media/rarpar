@@ -9,9 +9,14 @@ license = "Apache-2.0"
 repository.workspace = true
 keywords = ["blake3", "hash", "neon", "simd"]
 categories = ["cryptography", "algorithms"]
+exclude = ["fuzz/**"]
 
 [lib]
 name = "blake3_scryer_media"
+
+[features]
+# The exhaustive boundary sweep: minutes unoptimised.
+slow-tests = []
 
 [dependencies]
 blake3 = { workspace = true, features = ["rayon"] }

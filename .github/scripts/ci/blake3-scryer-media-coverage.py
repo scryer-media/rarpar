@@ -22,6 +22,9 @@ REQUIRED = {
         "kernel_matches_blake3_on_each_path",
         "kernel_runs_on_a_small_stack",
         "kernel_stops_at_guard_page",
+        "update_rayon_matches_blake3_at_any_pool_width",
+        "every_entry_point_matches_blake3_at_each_boundary",
+        "every_entry_point_matches_the_official_test_vectors",
     )
 }
 
