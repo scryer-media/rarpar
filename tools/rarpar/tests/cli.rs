@@ -1363,6 +1363,61 @@ fn a_rebuilt_slice_the_index_rejects_reports_no_pin() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
 }
 
+/// A file that placement moves to another description's name is not also
+/// realigned under its own: `b` holds `a`'s content, so it is renamed to `a`
+/// and `b` is rebuilt, though `b`'s slices sit in that content swapped. The
+/// displacement scan places those bytes as `a`'s slices, at their own
+/// offsets, and does not locate them a second time as `b`'s.
+#[test]
+fn a_placement_move_source_is_not_realigned() {
+    for (index, mirrored) in [(true, false), (true, true), (false, false), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let x: Vec<u8> = (0..65_536u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        let y: Vec<u8> = (0..65_536u32)
+            .map(|i| (i * 13 + i / 97 + 5) as u8)
+            .collect();
+        let a = [x.as_slice(), y.as_slice()].concat();
+        let b = [y.as_slice(), x.as_slice()].concat();
+        std::fs::write(dir.join("a.bin"), &a).unwrap();
+        std::fs::write(dir.join("b.bin"), &b).unwrap();
+        let mut create = vec![
+            "par",
+            "create",
+            "--quiet",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "4",
+        ];
+        if !index {
+            create.push("--no-blake3");
+        }
+        create.extend(["set.par2", "a.bin", "b.bin"]);
+        let made = Command::new(bin())
+            .current_dir(dir)
+            .args(&create)
+            .output()
+            .unwrap();
+        assert_success(&made, "create");
+        if mirrored {
+            std::fs::remove_file(dir.join("b.bin")).unwrap();
+            std::fs::write(dir.join("a.bin"), &b).unwrap();
+        } else {
+            std::fs::remove_file(dir.join("a.bin")).unwrap();
+            std::fs::write(dir.join("b.bin"), &a).unwrap();
+        }
+        let repair = Command::new(bin())
+            .current_dir(dir)
+            .args(["par", "repair", "set.par2"])
+            .output()
+            .unwrap();
+        assert_success(&repair, &format!("repair, index={index}"));
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b);
+    }
+}
+
 /// A damaged Creator length that spans intact recovery packets hides them
 /// from the BLAKE3 open, which steps over the packet by that length. The
 /// standard scan still finds them, and the BLAKE3 path uses them once their
