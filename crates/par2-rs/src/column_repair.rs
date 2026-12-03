@@ -1710,6 +1710,28 @@ fn decode_matrix(columns: &[u16], rows: &[u32]) -> Matrix {
     }
 }
 
+/// Peak bytes of the square matrices planning holds for `erased_sets` on
+/// `threads` workers: every class keeps its inverse, and each inversion in
+/// flight also holds its decode matrix and a working copy of it. The largest
+/// classes are taken as the ones inverted at once.
+fn matrix_workspace_bytes(erased_sets: &[Vec<usize>], threads: usize) -> u64 {
+    let mut each: Vec<u64> = erased_sets
+        .iter()
+        .map(|erased| {
+            let k = erased.len() as u64;
+            k.saturating_mul(k)
+                .saturating_mul(std::mem::size_of::<u16>() as u64)
+        })
+        .collect();
+    let retained = each.iter().fold(0u64, |sum, &m| sum.saturating_add(m));
+    each.sort_unstable_by(|a, b| b.cmp(a));
+    let in_flight = each
+        .iter()
+        .take(threads.max(1))
+        .fold(0u64, |sum, &m| sum.saturating_add(m.saturating_mul(2)));
+    retained.saturating_add(in_flight)
+}
+
 /// The inverse of the decode matrix of `rows` over the `erased` slices, or
 /// `None` when it is singular. Tries ordinary repair's eliminator first: it
 /// runs on the SIMD region kernels, in parallel for large matrices, but does
@@ -1770,7 +1792,9 @@ fn independent_rows(columns: &[u16], candidates: impl IntoIterator<Item = u32>) 
 /// choice among them or nothing is damaged, and with
 /// [`Par2Error::ResourceLimitExceeded`] when the rebuilt bytes and the
 /// smallest working area do not fit `memory_limit` (the crate default when
-/// `None`).
+/// `None`). The decode matrices are checked against the same limit before
+/// any is built: every inverse the plan keeps, and the decode matrix and
+/// working copy of each inversion that runs at once on the current pool.
 pub fn plan_column_repair(
     set: &Par2FileSet,
     damage: &DamageMap,
@@ -1818,6 +1842,19 @@ fn plan_with_kernel(
             erased_sets.push(segment.erased.clone());
         }
         segment_class.push(class);
+    }
+
+    // The square matrices are sized by the erased sets alone; check them
+    // before building any, as the rest of the plan is checked below.
+    let limit = memory_limit.unwrap_or_else(default_repair_memory_limit);
+    let matrices = matrix_workspace_bytes(&erased_sets, rayon::current_num_threads());
+    if matrices > limit as u64 {
+        return Err(Par2Error::ResourceLimitExceeded {
+            reason: format!(
+                "column repair inverts decode matrices of up to {} erased slices, needing {matrices} bytes of matrix workspace; the memory limit is {limit} bytes",
+                erased_sets.iter().map(Vec::len).max().unwrap_or(0)
+            ),
+        });
     }
 
     let constants = gf::input_slice_constants(layout.spans.len());
@@ -2008,7 +2045,6 @@ fn plan_with_kernel(
         max_rows,
         max_batch: kernel.batch(),
     };
-    let limit = memory_limit.unwrap_or_else(default_repair_memory_limit);
     if plan.memory_bytes(Some(limit)).is_none() {
         return Err(Par2Error::ResourceLimitExceeded {
             reason: format!(
@@ -3667,6 +3703,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Matrix workspace is checked against the limit before any matrix is
+    /// built: every class keeps its inverse, and each concurrent inversion
+    /// also holds two more matrices of its size.
+    #[test]
+    fn matrix_workspace_is_checked_before_inversion() {
+        let mib = |k: u64| k * k * 2;
+        let sets = vec![vec![0; 512], vec![0; 256], vec![0; 128]];
+        let retained = mib(512) + mib(256) + mib(128);
+        assert_eq!(matrix_workspace_bytes(&sets, 1), retained + 2 * mib(512));
+        assert_eq!(
+            matrix_workspace_bytes(&sets, 2),
+            retained + 2 * (mib(512) + mib(256))
+        );
+        assert_eq!(
+            matrix_workspace_bytes(&sets, 64),
+            retained + 2 * (mib(512) + mib(256) + mib(128))
+        );
+
+        let (set, id, _) = fixture_of(600, 4, 512);
+        let mut damage = DamageMap::new();
+        for k in 0..512u32 {
+            damage.add_slice(id, k);
+        }
+        let error = plan_with_kernel(&set, &damage, Some(1 << 20), Kernel::Prepared)
+            .expect_err("1.5 MiB of matrices exceed a 1 MiB limit");
+        match error {
+            Par2Error::ResourceLimitExceeded { reason } => {
+                assert!(reason.contains("matrix workspace"), "{reason}");
+            }
+            other => panic!("expected a resource limit, got {other:?}"),
+        }
+    }
+
+    /// The buffer rebuilt slices are checked in counts against the limit: 32
+    /// partially damaged slices need 32 slice buffers beside the rest of the
+    /// plan, and a limit below that is refused rather than exceeded.
+    #[test]
+    fn the_check_buffer_counts_against_the_limit() {
+        let slice = 65536u64;
+        let (set, id, _) = fixture(slice, 32);
+        let mut damage = DamageMap::new();
+        for k in 0..32u64 {
+            let at = k * slice + 100;
+            damage.add_range(id, at..at + 200);
+        }
+        let plan = plan_with_kernel(&set, &damage, None, Kernel::Prepared).unwrap();
+        let checks = 32 * slice;
+        assert!(plan.memory_bytes(None).unwrap() > checks);
+        assert_eq!(plan.memory_bytes(Some(checks as usize)), None);
     }
 
     /// A transform that would make more read calls than the ceiling is not
