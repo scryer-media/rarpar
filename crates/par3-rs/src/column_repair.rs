@@ -1004,8 +1004,12 @@ impl Par3RepairSession {
         Ok(())
     }
 
-    /// A damaged extent's bytes: rebuilt columns where the windows hold them,
-    /// the source's bytes elsewhere.
+    /// A damaged extent as the repair leaves it: the rebuilt bytes over the
+    /// ranges the writer is handed, the source's bytes everywhere else. The
+    /// windows, symbol-aligned and merged across small gaps, and a Data
+    /// packet rebuild more than those ranges; the extra is not written, so it
+    /// is not in the image either, and damage the map left out of it fails
+    /// the check.
     #[allow(clippy::too_many_arguments)]
     fn extent_bytes(
         &self,
@@ -1017,36 +1021,35 @@ impl Par3RepairSession {
         offset: u64,
         out: &mut [u8],
     ) -> EngineResult<()> {
-        if plan.data_blocks.contains(&block) {
-            return self.rebuilt_bytes(checks, plan, rebuilt, block, offset, out);
-        }
-        let end = offset + out.len() as u64;
-        let mut done = offset;
+        let mut done = target.range.start;
         let fill = |from: u64, to: u64, out: &mut [u8]| -> EngineResult<()> {
             if from < to {
                 read_exact_at(
                     &self.options.diagnostics,
                     self.access.as_ref(),
                     target.source,
-                    target.range.start + from - offset,
-                    &mut out[(from - offset) as usize..(to - offset) as usize],
+                    from,
+                    &mut out
+                        [(from - target.range.start) as usize..(to - target.range.start) as usize],
                 )?;
             }
             Ok(())
         };
-        for (range, bytes) in rebuilt.get(&block).into_iter().flatten() {
-            if range.end <= done || range.start >= end {
-                continue;
-            }
-            fill(done, range.start.max(done), out)?;
-            let start = range.start.max(done);
-            let stop = range.end.min(end);
-            out[(start - offset) as usize..(stop - offset) as usize].copy_from_slice(
-                &bytes[(start - range.start) as usize..(stop - range.start) as usize],
-            );
-            done = stop;
+        // The damaged ranges are sorted, disjoint and inside the extent.
+        for damaged in &target.damaged {
+            fill(done, damaged.start, out)?;
+            let at = damaged.start - target.range.start;
+            self.rebuilt_bytes(
+                checks,
+                plan,
+                rebuilt,
+                block,
+                offset + at,
+                &mut out[at as usize..(damaged.end - target.range.start) as usize],
+            )?;
+            done = damaged.end;
         }
-        fill(done, end, out)
+        fill(done, target.range.end, out)
     }
 
     /// Columns `offset..offset + out.len()` of an intact block: from its Data

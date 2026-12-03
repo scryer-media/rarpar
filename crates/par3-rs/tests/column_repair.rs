@@ -871,3 +871,139 @@ fn a_cauchy_window_charges_its_inverse_and_a_tight_budget_refuses() {
         .execute_column_repair(&plan, &mut |_, _, _| Ok(()))
         .unwrap();
 }
+
+/// Damage the map leaves out of a named extent is caught even where the
+/// decode rebuilds it: the check sees the extent as the writes leave it, not
+/// as the decode window holds it. `damage(bytes)` corrupts the input; `named`
+/// is all the map reports. Nothing may be written.
+fn left_out_damage_is_not_covered(
+    carriers: &[Vec<u8>],
+    input: &[u8],
+    name: &str,
+    damage: impl Fn(&mut Vec<u8>),
+    named: &[Range<u64>],
+) {
+    let mut case = open(
+        carriers,
+        |_| input.to_vec(),
+        |file, bytes| {
+            if file == name {
+                damage(bytes);
+            }
+            true
+        },
+    );
+    let source = case.source(name);
+    let mut map = DamageMap::new();
+    for range in named {
+        map.add_range(source, range.clone());
+    }
+    let plan = case.session.plan_column_repair(&map).unwrap();
+    let mut writes = 0;
+    let error = case
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(writes, 0);
+    assert!(
+        matches!(error, EngineError::DamageNotCovered { source_id, .. } if source_id == source),
+        "{error:?}"
+    );
+}
+
+/// A created FFT set of eight 4 KiB blocks, with its carriers and input.
+fn created_fft_set(label: &str) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let tree = common::TempTree::new(label);
+    let set = common::fft_block_set(8, 4096, 4, label.as_bytes(), &tree);
+    let carriers = set
+        .paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    (carriers, set.contents[0].1.clone())
+}
+
+#[test]
+fn damage_left_out_between_merged_ranges_is_not_covered() {
+    // Bytes 100, 110 and 120 of the first block are damaged; the map names
+    // 100 and 120, which one window decodes together with 110 between them.
+    let (carriers, input) = created_fft_set("column-merged-gap");
+    left_out_damage_is_not_covered(
+        &carriers,
+        &input,
+        "input.bin",
+        |bytes| {
+            for at in [100, 110, 120] {
+                bytes[at] ^= 0x5a;
+            }
+        },
+        &[100..101, 120..121],
+    );
+}
+
+#[test]
+fn damage_left_out_of_an_aligned_symbol_is_not_covered() {
+    // Both bytes of one GF(2^16) symbol are damaged; the map names the first,
+    // and the decode rebuilds the whole symbol. 300 blocks need GF(2^16).
+    let tree = common::TempTree::new("column-aligned-symbol");
+    let set = common::cauchy_block_set(300, 256, 2, b"column aligned symbol", &tree);
+    let carriers: Vec<Vec<u8>> = set
+        .paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let input = set.contents[0].1.clone();
+    left_out_damage_is_not_covered(
+        &carriers,
+        &input,
+        "input.bin",
+        |bytes| {
+            bytes[200] ^= 0x5a;
+            bytes[201] ^= 0x5a;
+        },
+        std::slice::from_ref(&(200..201)),
+    );
+}
+
+#[test]
+fn damage_left_out_of_a_block_a_data_packet_carries_is_not_covered() {
+    use par3_rs::creation::{CreationOptions, CreationPlan, CreationSource, VolumeLayout};
+    // A set created here that stores its blocks in Data packets as well.
+    let tree = common::TempTree::new("column-data-packet");
+    let input: Vec<u8> = (0..4 * 1024u32)
+        .map(|i| ((i * 37 + i / 13) % 256) as u8)
+        .collect();
+    let mut access = MemorySourceAccess::default();
+    access.insert(SourceId(1), 1, input.clone().into());
+    let options = CreationOptions {
+        block_size: 1024,
+        recovery_count: 2,
+        store_data: true,
+        volumes: VolumeLayout::Uniform(1),
+        ..CreationOptions::default()
+    };
+    let sources = [CreationSource {
+        name: "input.bin".to_owned(),
+        source: SourceId(1),
+    }];
+    let plan = CreationPlan::build(Arc::new(access), &sources, options).unwrap();
+    let carriers: Vec<Vec<u8>> = plan
+        .execute(&tree.path().join("set"), tree.path())
+        .unwrap()
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    left_out_damage_is_not_covered(
+        &carriers,
+        &input,
+        "input.bin",
+        |bytes| {
+            bytes[1024 + 10] ^= 0x5a;
+            bytes[1024 + 20] ^= 0x5a;
+        },
+        std::slice::from_ref(&(1024 + 10..1024 + 11)),
+    );
+}
