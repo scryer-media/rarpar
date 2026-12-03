@@ -6207,19 +6207,21 @@ mod tests {
                     );
                     // The plan rounds each staged lane up to 64 bytes, a buffer
                     // rounds once: they meet when the stripe is on that grid.
-                    // There the stripe buffers are held in full beside at least
-                    // one read window and at most `tasks`: how many windows are
-                    // live at once depends on how many workers the global pool
-                    // has free beside the encode, which varies with the host.
+                    // There the stripe buffers are held in full beside at most
+                    // `tasks` read windows: how many windows are live at once
+                    // depends on how many workers the global pool has free
+                    // beside the encode, which varies with the host, and a
+                    // short read can end before the last stripe buffer exists,
+                    // so the peak may hold none.
                     if buffers.aligned_chunk_len % 64 == 0 {
                         let hashing = peak.checked_sub(buffers.data_bytes);
                         let live = hashing
                             .filter(|bytes| bytes % reads.window.bytes == 0)
                             .map(|bytes| bytes / reads.window.bytes);
                         assert!(
-                            live.is_some_and(|live| (1..=reads.tasks).contains(&live)),
+                            live.is_some_and(|live| live <= reads.tasks),
                             "{slice_size} {stripe:?} {limit}: create phase allocated {peak}, \
-                             planned {} stripe + {} x {} hashing ({reads:?})",
+                             planned {} stripe + up to {} x {} hashing ({reads:?})",
                             buffers.data_bytes,
                             reads.tasks,
                             reads.window.bytes
