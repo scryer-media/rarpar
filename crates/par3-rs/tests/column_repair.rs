@@ -1,6 +1,8 @@
-//! Column repair against reference sets: damage is made in memory on copies
-//! of the inputs, the repair is handed to an in-memory writer, and the result
-//! must equal the original bytes.
+//! Column repair against reference sets, and sets this crate creates from
+//! regenerated inputs: damage is made in memory on copies of the inputs, or
+//! of a created set's carriers, the repair is handed to an in-memory writer,
+//! and the result must equal the original bytes. Reference carriers are never
+//! edited.
 mod common;
 
 use par3_rs::runtime::{EngineError, ExecutionOptions};
@@ -635,28 +637,47 @@ fn deferred_packets(carrier: Vec<u8>) -> Vec<par3_rs::ingest::IngestedPacket> {
 /// damaged one, and the repair then uses another.
 #[test]
 fn a_damaged_unchecked_row_refuses_the_repair_until_payloads_are_checked() {
-    let [index, volume] = advanced(&["fft.par3", "fft.vol1+2.par3"])
-        .try_into()
-        .unwrap();
+    // A set created here from regenerated input, one recovery packet per
+    // volume; the damage is a byte flipped in memory in the volume of the
+    // first row, never in a reference carrier.
+    let tree = common::TempTree::new("column-unchecked-row");
+    let built = common::fft_block_set(14, 1024, 4, b"PAR3 unchecked row", &tree);
+    let input = built.contents[0].1.clone();
     let options = ExecutionOptions::default();
-    let first_row = common::scanned_packets(volume.clone(), &options)
-        .into_iter()
-        .filter_map(|packet| match packet.payload()?.kind() {
-            par3_rs::ingest::PayloadKind::Recovery { index, .. } => {
-                Some((index, packet.origin().offset))
-            }
-            _ => None,
-        })
+    let mut carriers = Vec::new();
+    for path in &built.paths {
+        let bytes = std::fs::read(path).unwrap();
+        let row = common::scanned_packets(bytes.clone(), &options)
+            .into_iter()
+            .find_map(|packet| match packet.payload()?.kind() {
+                par3_rs::ingest::PayloadKind::Recovery { index, .. } => {
+                    Some((index, packet.origin().offset))
+                }
+                _ => None,
+            });
+        carriers.push((row, bytes));
+    }
+    let first = carriers
+        .iter()
+        .filter_map(|(row, _)| *row)
         .min()
-        .expect("the volume holds recovery packets");
-    let mut damaged_volume = volume;
-    // Inside the payload, past the 48-byte header and the 40 identity bytes.
-    damaged_volume[first_row.1 as usize + 48 + 40 + 5] ^= 0x01;
-    let mut packets = common::scanned_packets(index, &options);
-    packets.extend(deferred_packets(damaged_volume));
+        .expect("the set has recovery packets");
+    let mut packets = Vec::new();
+    for (row, mut bytes) in carriers {
+        if row.is_none() {
+            packets.extend(common::scanned_packets(bytes, &options));
+            continue;
+        }
+        if row == Some(first) {
+            // Inside the payload, past the 48-byte header and the 40
+            // identity bytes.
+            bytes[first.1 as usize + 48 + 40 + 5] ^= 0x01;
+        }
+        packets.extend(deferred_packets(bytes));
+    }
     let mut case = open_packets(
         packets,
-        |_| fft_input(),
+        |_| input.clone(),
         |_, bytes| {
             flip(bytes, 3 * 1024 + 10..3 * 1024 + 20);
             true

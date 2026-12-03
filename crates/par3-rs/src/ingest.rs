@@ -2886,8 +2886,8 @@ mod admission_tests {
     /// Every packet of `archive`, scanned with or without deferred recovery
     /// payloads, and the bytes the scan read.
     fn packets(archive: &[u8], defer: bool) -> (Vec<super::IngestedPacket>, u64) {
-        // A narrow stripe keeps the read-ahead from covering the small
-        // reference carrier in one fill.
+        // A narrow stripe keeps the read-ahead from covering a small carrier
+        // in one fill.
         let options = ExecutionOptions {
             stripe_bytes: 64,
             ..ExecutionOptions::default()
@@ -2907,6 +2907,48 @@ mod admission_tests {
         (seen, options.diagnostics.source_io().read_bytes)
     }
 
+    /// The first recovery volume of two Cauchy sets this crate creates from
+    /// regenerated inputs: 20 blocks, over GF(2^8), and 300 blocks, which
+    /// with their recovery need GF(2^16). Each volume holds four recovery
+    /// packets. Damage cases flip bytes of these in memory; the reference
+    /// carriers are never edited.
+    fn regenerated_volumes() -> Vec<Vec<u8>> {
+        use crate::creation::{
+            CreationCodec, CreationOptions, CreationPlan, CreationSource, VolumeLayout,
+        };
+        [(20_000usize, 1000u64), (30_000, 100)]
+            .into_iter()
+            .map(|(len, block_size)| {
+                let tree = crate::test_reference::TempTree::new("ingest-regenerated");
+                let mut bytes = vec![0; len];
+                blake3::Hasher::new()
+                    .update(b"PAR3 deferred scan")
+                    .finalize_xof()
+                    .fill(&mut bytes);
+                let mut access = MemorySourceAccess::default();
+                access.insert(SourceId(1), 1, bytes.into());
+                let options = CreationOptions {
+                    block_size,
+                    recovery_count: 4,
+                    volumes: VolumeLayout::Uniform(4),
+                    codec: CreationCodec::Cauchy,
+                    ..CreationOptions::default()
+                };
+                let sources = [CreationSource {
+                    name: "input.bin".to_owned(),
+                    source: SourceId(1),
+                }];
+                let plan = CreationPlan::build(Arc::new(access), &sources, options).unwrap();
+                let paths = plan.execute(&tree.path().join("set"), tree.path()).unwrap();
+                paths
+                    .iter()
+                    .map(|path| std::fs::read(path).unwrap())
+                    .find(|bytes| recovery(&packets(bytes, false).0).len() > 1)
+                    .expect("a volume of several recovery packets")
+            })
+            .collect()
+    }
+
     fn recovery(packets: &[super::IngestedPacket]) -> Vec<&super::IngestedPacket> {
         packets
             .iter()
@@ -2924,10 +2966,7 @@ mod admission_tests {
     /// one, and dropped by the check that a damaged verification runs.
     #[test]
     fn a_deferring_scan_steps_over_recovery_data_and_a_check_drops_damage() {
-        for archive in [
-            crate::test_reference::set_vol0_par3(),
-            crate::test_reference::set16_vol0_par3(),
-        ] {
+        for archive in regenerated_volumes() {
             let (hashed, hashed_bytes) = packets(&archive, false);
             let (deferred, deferred_bytes) = packets(&archive, true);
             let origins = |packets: &[super::IngestedPacket]| {
@@ -2995,10 +3034,7 @@ mod admission_tests {
     /// sound copy when it drops the damaged one.
     #[test]
     fn a_sound_unchecked_copy_survives_a_damaged_first_copy() {
-        for archive in [
-            crate::test_reference::set_vol0_par3(),
-            crate::test_reference::set16_vol0_par3(),
-        ] {
+        for archive in regenerated_volumes() {
             let (clean, _) = packets(&archive, false);
             let rows = recovery(&clean).len();
             let first = recovery(&clean)[0].origin.offset as usize;
@@ -3033,10 +3069,7 @@ mod admission_tests {
     /// it must keep every packet a hashing scan keeps.
     #[test]
     fn a_deferring_scan_keeps_the_neighbour_of_a_resized_recovery_packet() {
-        for archive in [
-            crate::test_reference::set_vol0_par3(),
-            crate::test_reference::set16_vol0_par3(),
-        ] {
+        for archive in regenerated_volumes() {
             let (clean, _) = packets(&archive, false);
             let first = recovery(&clean)[0].origin.offset as usize;
             let inside = first + crate::packet::HEADER_SIZE + 41;
