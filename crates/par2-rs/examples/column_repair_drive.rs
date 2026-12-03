@@ -108,17 +108,25 @@ fn heap_mark() -> (u64, u64) {
 }
 
 /// The process's peak resident set so far, in MiB.
-fn max_rss() -> u64 {
+#[cfg(unix)]
+fn max_rss() -> String {
     // SAFETY: getrusage fills the zeroed struct it is given.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
     let raw = usage.ru_maxrss as u64;
     // Bytes on macOS, KiB elsewhere.
-    if cfg!(target_os = "macos") {
+    let mib = if cfg!(target_os = "macos") {
         raw >> 20
     } else {
         raw >> 10
-    }
+    };
+    format!("{mib} MiB")
+}
+
+/// Peak resident set is read through `getrusage`, which only Unix has.
+#[cfg(not(unix))]
+fn max_rss() -> String {
+    "unavailable".to_owned()
 }
 
 /// File operations made through the access: opens, read calls and bytes,
@@ -293,12 +301,12 @@ fn run() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     pool.install(|| -> Result<(), String> {
-        println!("  max rss before loading the set: {} MiB", max_rss());
+        println!("  max rss before loading the set: {}", max_rss());
         let t = Instant::now();
         let set = Par2FileSet::from_paths(&par2_files).map_err(|e| e.to_string())?;
         let (live, peak) = heap_mark();
         println!(
-            "  heap after loading the set: live {live} MiB, peak {peak} MiB, max rss {} MiB",
+            "  heap after loading the set: live {live} MiB, peak {peak} MiB, max rss {}",
             max_rss()
         );
         println!(
@@ -444,7 +452,7 @@ fn run() -> Result<(), String> {
             let mut last = last_stage.lock().unwrap();
             if trace {
                 println!(
-                    "    {:?} {}/{} at {:.3}s heap live {} MiB max rss {} MiB",
+                    "    {:?} {}/{} at {:.3}s heap live {} MiB max rss {}",
                     update.stage,
                     update.current,
                     update.total,
@@ -456,7 +464,7 @@ fn run() -> Result<(), String> {
             if *last != Some(update.stage) {
                 let (live, peak) = heap_mark();
                 println!(
-                    "  stage {:?} at {:.3}s (heap live {live} MiB, peak before {peak} MiB, max rss {} MiB)",
+                    "  stage {:?} at {:.3}s (heap live {live} MiB, peak before {peak} MiB, max rss {})",
                     update.stage,
                     t.elapsed().as_secs_f64(),
                     max_rss()
@@ -470,11 +478,11 @@ fn run() -> Result<(), String> {
             ..Default::default()
         };
         let (live, peak) = heap_mark();
-        println!("  heap before execute: live {live} MiB, peak so far {peak} MiB, max rss {} MiB", max_rss());
+        println!("  heap before execute: live {live} MiB, peak so far {peak} MiB, max rss {}", max_rss());
         let result = execute_column_repair(&plan, &set, &mut access, &options);
         let wall = t.elapsed().as_secs_f64();
         let (live, peak) = heap_mark();
-        println!("  heap after execute: live {live} MiB, peak in last stage {peak} MiB, max rss {} MiB", max_rss());
+        println!("  heap after execute: live {live} MiB, peak in last stage {peak} MiB, max rss {}", max_rss());
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
         println!(
             "io: opens {} reads {} read_bytes {} seeks {} writes {} write_bytes {}",
