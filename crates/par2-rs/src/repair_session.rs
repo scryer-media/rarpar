@@ -1439,6 +1439,7 @@ mod tests {
                 recovery_slices: BTreeMap::new(),
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         )
     }
@@ -1477,6 +1478,7 @@ mod tests {
             recovery_slices: BTreeMap::new(),
             creator: None,
             unicode_names: Default::default(),
+            extension: Default::default(),
         }
     }
 
@@ -1988,6 +1990,7 @@ mod tests {
                 recovery_slices: BTreeMap::new(),
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         );
         let evidence =
@@ -2076,6 +2079,7 @@ mod tests {
                 recovery_slices,
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         );
 
@@ -2127,6 +2131,7 @@ mod tests {
                 recovery_slices: BTreeMap::new(),
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         );
         let ambiguous = CommittedFileEvidence::from_full_md5_path(
@@ -2305,6 +2310,7 @@ mod tests {
             recovery_slices: BTreeMap::new(),
             creator: None,
             unicode_names: Default::default(),
+            extension: Default::default(),
         };
 
         let preflight = RepairState::estimated_retained_bytes_from_set(Path::new("."), &set);

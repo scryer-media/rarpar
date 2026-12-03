@@ -196,17 +196,50 @@ volumes themselves and feed them as they arrive. None of them opens, reads,
 seeks or syncs anything.
 
 - `FileChecksumStream::new(&set, &file_id)` checks one file in a single pass.
-  Feed its bytes in order with `update`, in pieces of any size. Each slice's
-  CRC32 and MD5 are judged as soon as the slice is complete (the last slice
-  zero-padded). `finish` judges the 16 KiB and whole-file MD5. Where the
-  native MD5 backend is built and the slice size is a multiple of 64 bytes,
-  the slice and file MD5s run together in the paired kernel. Otherwise whole
+  Feed its bytes in order with `update`, in pieces of any size. Each slice is
+  judged as soon as it is complete, and `finish` judges the first 16 KiB and
+  the whole file. The verdict does not say which hash judged it. With the
+  `blake3` feature, a set loaded with a BLAKE3 index that authenticates is
+  checked by that index, under the trust checks of `Blake3Verifier::verify`:
+  an index whose full-file digest contradicts its slice digests is not
+  used, a slice the index rejects is checked against its IFSC entry until
+  four damaged slices are confirmed, and once the IFSC accepts a slice the
+  index rejected, that slice and every later one are judged by the IFSC
+  alone. Otherwise each slice's CRC32 and MD5 are checked (the last slice
+  zero-padded) together with the 16 KiB and whole-file MD5. Where the native
+  MD5 backend is built and the slice size is a multiple of 64 bytes, the
+  slice and file MD5s run together in the paired kernel. Otherwise whole
   slices are hashed in multi-buffer lanes next to the file hash. After the
   first bad slice the whole-file hash is skipped, since the file cannot match.
+  `set_pool_hashing(true)` lets BLAKE3 hashing use the Rayon pool the caller
+  is in: a piece of at least `POOL_HASH_BYTES` (1 MiB) per pool thread is
+  split across the pool, whole slices side by side. It changes nothing on
+  MD5, since an MD5 chain cannot be split.
+- `RecoveryBlockCheck::new(&set, exponent, packet_hash)` checks a recovery
+  block's payload, fed in pieces of any size, so the block never has to be
+  held whole. A set loaded with a BLAKE3 index checks it against the index,
+  and a block the index does not cover, or whose header carries another
+  packet hash than the index records, does not match. Otherwise it is
+  checked against the packet hash from its header.
 - `check_slices(&slices, &expected, slice_size)` checks a batch of slices
   from anywhere in the set against their IFSC checksums. MD5 runs in
   multi-buffer lanes and CRC32 comes from `crc-turbo`. A short last slice is
   zero-padded without the padding being copied.
+
+The set's loaders (`Par2FileSet::from_paths`, `from_files`, `from_packets`
+and `Par2FileSetScanner`) keep the BLAKE3 extension packet they meet and
+authenticate it against the set's Main, File Description and IFSC packets,
+re-encoded from their parsed fields, as `Blake3IndexBuilder` does. A set
+whose index does not authenticate, or whose packets were not encoded as the
+specification lays them out, carries none and is checked with the standard
+checksums. The index lives in the opaque `Par2FileSet::extension` field; a
+set built field by field takes `SetExtension::default()`. Loading reads,
+opens and stats nothing more, and a set without the extension pays nothing.
+A set with it holds about 52 bytes per slice, 64 bytes and a copy of the
+description per file, and about 48 bytes per recovery block. `Par2FileSet::merge_packets` does not add an index.
+`Blake3Verifier::open` and `open_unpinned` reuse the set's index when it
+still describes the set (and matches the pin), instead of authenticating
+the parity files again.
 
 With the `blake3` feature, `Blake3IndexBuilder` builds a `Blake3Index`
 without parity paths. Offer it every complete packet you meet: the index
@@ -221,16 +254,15 @@ each, and the decoded index. It ignores recovery packets and copies nothing
 from them.
 
 `Blake3Index` has `file_hashes`, `file_digests` and `slice_matches`, like the
-verifier, plus three more:
+verifier, plus three more. `file_check` and `recovery_check` judge by the
+index alone, with no fallback to the standard checksums; they are for a
+caller that wants BLAKE3 verdicts only. Other callers use
+`FileChecksumStream` and `RecoveryBlockCheck`.
 
 - `file_check` takes a file's bytes in order and returns per-slice verdicts,
   then the 16 KiB and full-file verdicts. Each byte is hashed once, for
   either digest layout, on the calling thread unless `set_pool_hashing`
-  lets it use the Rayon pool the caller is in: a piece of at least
-  `POOL_HASH_BYTES` (1 MiB) per pool thread is split across the pool, whole
-  slices side by side. `FileChecksumStream` has the same switch, so a
-  caller sets it whichever hash a set carries, but it changes nothing
-  there: an MD5 chain cannot be split.
+  lets it use the Rayon pool the caller is in, as above.
 - `recovery_check` checks a recovery block's payload, fed in pieces of any
   size. The digest covers the set ID, the packet type, the exponent and the
   payload, so the block never has to be held whole.

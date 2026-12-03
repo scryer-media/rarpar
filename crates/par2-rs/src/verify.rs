@@ -832,19 +832,35 @@ pub fn check_slices_into(
     }
 }
 
-/// Incremental check of one file against its PAR2 checksums, for callers
+/// Incremental check of one file against the set's checksums, for callers
 /// that read the file's bytes themselves and feed them in order.
 ///
 /// Feed the file in pieces of any size, a piece may span slice boundaries.
-/// Each slice's CRC-32 and MD5 are judged against its IFSC entry as soon as
-/// its last byte arrives (the last slice zero-padded to the slice size), and
-/// the 16 KiB and whole-file MD5 against the File Description at
-/// [`finish`](Self::finish). One pass covers both: where the native MD5
-/// backend is built and the slice size is a multiple of 64 bytes, the slice
-/// and file MD5 chains run together through the paired kernel; otherwise
-/// whole slices within a piece are hashed in multi-buffer lanes beside a
-/// single-stream file chain. Once a slice fails, the file cannot match, so
-/// the file chain stops and only the slice checks continue.
+/// Each slice is judged as soon as its last byte arrives, and the first
+/// 16 KiB and the whole file at [`finish`](Self::finish). The caller never
+/// says which hash to use, and the verdicts mean the same either way.
+///
+/// When the set was loaded with a BLAKE3 extension index that authenticated
+/// against its packets (feature `blake3`), and the index still describes
+/// this file, the file is checked against the index's digests, each byte
+/// hashed once, with the trust checks of the default path verification: an
+/// index whose full-file digest contradicts its slice digests is not used,
+/// and a slice that fails its digest is checked against its IFSC CRC32 and
+/// MD5 until four such slices fail both. When the IFSC accepts a slice the
+/// index rejected, the slice counts as valid and every later slice is
+/// judged by its IFSC entry alone. Slices judged before that keep the
+/// index's verdict, and the whole-file verdict then follows from the slice
+/// verdicts, since the bytes are not fed again.
+///
+/// Otherwise each slice's CRC32 and MD5 are judged against its IFSC entry
+/// (the last slice zero-padded to the slice size), and the 16 KiB and
+/// whole-file MD5 against the File Description. One pass covers both: where
+/// the native MD5 backend is built and the slice size is a multiple of 64
+/// bytes, the slice and file MD5 chains run together through the paired
+/// kernel; otherwise whole slices within a piece are hashed in multi-buffer
+/// lanes beside a single-stream file chain. Once a slice fails, the file
+/// cannot match, so the file chain stops and only the slice checks
+/// continue.
 pub struct FileChecksumStream<'a> {
     length: u64,
     hash_16k: [u8; 16],
@@ -862,6 +878,8 @@ enum ChecksumStreamInner<'a> {
         quick: checksum::FileHashState,
         full: Option<checksum::FileHashState>,
     },
+    #[cfg(feature = "blake3")]
+    Indexed(Box<crate::blake3_extension::IndexedFileStream<'a>>),
 }
 
 /// Outcome of [`FileChecksumStream::finish`].
@@ -869,14 +887,14 @@ enum ChecksumStreamInner<'a> {
 pub struct FileChecksumVerdict {
     /// One verdict per described slice; a slice not fed in full is `false`.
     pub valid_slices: Vec<bool>,
-    /// MD5 of the first 16 KiB (the whole file when shorter), when the file
-    /// chain reached that far.
-    pub hash_16k: Option<[u8; 16]>,
-    /// MD5 of the bytes fed, when the file chain ran to the end: `None` once
-    /// a slice failed or past the described length.
-    pub hash_full: Option<[u8; 16]>,
-    /// Exactly the described length was fed and both file hashes match the
-    /// File Description.
+    /// The first 16 KiB (the whole file when shorter) were fed and match
+    /// the set's 16 KiB digest.
+    pub prefix_matches: bool,
+    /// Exactly the described length was fed and the file matches the set's
+    /// full-file digest.
+    pub full_matches: bool,
+    /// Exactly the described length was fed, every slice is valid, and the
+    /// first 16 KiB and the whole file match.
     pub complete: bool,
 }
 
@@ -899,19 +917,28 @@ impl<'a> FileChecksumStream<'a> {
         if checksums.len() as u64 != count {
             return None;
         }
-        let inner = if checksum::paired_slice_md5(slice_size) {
-            ChecksumStreamInner::Paired(StitchedVerdictStream::new(
-                checksums,
-                slice_size,
-                desc.length,
-            ))
-        } else {
-            ChecksumStreamInner::Lanes {
-                slices: SliceVerdictStream::new(checksums, slice_size, desc.length),
-                quick: checksum::FileHashState::new(),
-                full: None,
+        let standard = || {
+            if checksum::paired_slice_md5(slice_size) {
+                ChecksumStreamInner::Paired(StitchedVerdictStream::new(
+                    checksums,
+                    slice_size,
+                    desc.length,
+                ))
+            } else {
+                ChecksumStreamInner::Lanes {
+                    slices: SliceVerdictStream::new(checksums, slice_size, desc.length),
+                    quick: checksum::FileHashState::new(),
+                    full: None,
+                }
             }
         };
+        #[cfg(feature = "blake3")]
+        let inner = crate::blake3_extension::IndexedFileStream::new(set, id, checksums)
+            .map_or_else(standard, |stream| {
+                ChecksumStreamInner::Indexed(Box::new(stream))
+            });
+        #[cfg(not(feature = "blake3"))]
+        let inner = standard();
         Some(Self {
             length: desc.length,
             hash_16k: desc.hash_16k,
@@ -922,13 +949,27 @@ impl<'a> FileChecksumStream<'a> {
         })
     }
 
-    /// The same switch as `Blake3FileCheck::set_pool_hashing` (feature
-    /// `blake3`), so a caller sets it without asking which hash a set carries. Off by
-    /// default. It changes nothing here: an MD5 chain takes its blocks one
-    /// after another and cannot be split across a pool, so
-    /// [`Self::update`] hashes on the calling thread either way.
+    /// Let [`Self::update`] hash on the Rayon pool the calling thread is in,
+    /// where the hash allows it. Off by default.
+    ///
+    /// Only a file checked against a BLAKE3 index (see the type's
+    /// documentation) uses it: a piece of at least
+    /// [`POOL_HASH_BYTES`](crate::POOL_HASH_BYTES) per pool thread is split
+    /// across the pool, whole slices side by side, and anything smaller
+    /// stays on the calling thread. Hashing forks onto whatever pool `update`
+    /// is called from, or Rayon's global pool when it is called from no
+    /// pool, so turn this on only when every `update` call is made from
+    /// inside the pool that should do the work. Every fork wakes the pool's
+    /// idle workers, so the CPU a split costs grows with the pool's width.
+    /// An MD5 chain takes its blocks one after another and cannot be split,
+    /// so a file checked by MD5 hashes on the calling thread either way.
+    /// Verdicts are the same either way.
     pub fn set_pool_hashing(&mut self, enabled: bool) {
         self.pool_hash = enabled;
+        #[cfg(feature = "blake3")]
+        if let ChecksumStreamInner::Indexed(stream) = &mut self.inner {
+            stream.set_pool_hashing(enabled);
+        }
     }
 
     /// Whether [`Self::set_pool_hashing`] is on.
@@ -958,6 +999,8 @@ impl<'a> FileChecksumStream<'a> {
                 }
                 slices.feed(bytes);
             }
+            #[cfg(feature = "blake3")]
+            ChecksumStreamInner::Indexed(stream) => stream.update(bytes),
         }
     }
 
@@ -971,6 +1014,8 @@ impl<'a> FileChecksumStream<'a> {
         match &self.inner {
             ChecksumStreamInner::Paired(stream) => &stream.slices.valid,
             ChecksumStreamInner::Lanes { slices, .. } => &slices.valid,
+            #[cfg(feature = "blake3")]
+            ChecksumStreamInner::Indexed(stream) => stream.slice_verdicts(),
         }
     }
 
@@ -1001,19 +1046,131 @@ impl<'a> FileChecksumStream<'a> {
                     ran.then(|| full.map_or_else(|| quick.finalize(), |full| full.finalize()));
                 (slices, quick_hash, full_hash)
             }
+            #[cfg(feature = "blake3")]
+            ChecksumStreamInner::Indexed(stream) => {
+                let (valid_slices, prefix_matches, full_matches) = (*stream).finish(exact);
+                let complete = exact
+                    && valid_slices.iter().all(|&valid| valid)
+                    && prefix_matches
+                    && full_matches;
+                return FileChecksumVerdict {
+                    valid_slices,
+                    prefix_matches,
+                    full_matches,
+                    complete,
+                };
+            }
         };
         let count = slices.checksums.len();
         let mut valid_slices = slices.valid;
         valid_slices.resize(count, false);
-        let complete = exact
-            && valid_slices.iter().all(|&valid| valid)
-            && hash_16k == Some(self.hash_16k)
-            && hash_full == Some(self.hash_full);
+        let prefix_matches = hash_16k == Some(self.hash_16k);
+        let full_matches = hash_full == Some(self.hash_full);
+        let complete =
+            exact && valid_slices.iter().all(|&valid| valid) && prefix_matches && full_matches;
         FileChecksumVerdict {
             valid_slices,
-            hash_16k,
-            hash_full,
+            prefix_matches,
+            full_matches,
             complete,
+        }
+    }
+}
+
+/// Incremental check of one recovery block, for callers that read recovery
+/// packets themselves and feed the payload in order.
+///
+/// Built from the packet's exponent and the packet hash its header carries;
+/// feed the payload (the bytes after the header and the 4-byte exponent) in
+/// pieces of any size, then ask [`matches`](Self::matches). The caller never
+/// says which hash to use.
+///
+/// When the set was loaded with a BLAKE3 extension index that authenticated
+/// against its packets (feature `blake3`), the block is checked against the
+/// index's digest for that exponent, which covers the set ID, the packet
+/// type, the exponent and the payload. As in the BLAKE3 path verification,
+/// a block the index has no digest for, or whose header names another
+/// packet hash than the index records, is not the block the index describes
+/// and does not match. Otherwise the block is checked against its packet
+/// hash: the MD5 of the set ID, the packet type, the exponent and the
+/// payload.
+pub struct RecoveryBlockCheck {
+    inner: RecoveryCheckInner,
+    fed: u64,
+    size: u64,
+}
+
+enum RecoveryCheckInner {
+    Md5 {
+        state: checksum::FileHashState,
+        expected: [u8; 16],
+    },
+    #[cfg(feature = "blake3")]
+    Indexed(crate::Blake3RecoveryCheck),
+    #[cfg(feature = "blake3")]
+    Uncovered,
+}
+
+impl RecoveryBlockCheck {
+    /// A check of recovery block `exponent` of `set`, whose packet header
+    /// carries `packet_hash`.
+    pub fn new(set: &Par2FileSet, exponent: u32, packet_hash: [u8; 16]) -> Self {
+        #[cfg(feature = "blake3")]
+        if let Some(index) = set.blake3_index_for_rows() {
+            let inner = match index.recovery_packet_hash(exponent) {
+                Some(recorded) if recorded == packet_hash => index
+                    .recovery_check(exponent)
+                    .map_or(RecoveryCheckInner::Uncovered, RecoveryCheckInner::Indexed),
+                _ => RecoveryCheckInner::Uncovered,
+            };
+            return Self {
+                inner,
+                fed: 0,
+                size: set.slice_size,
+            };
+        }
+        let mut state = checksum::FileHashState::new();
+        state.update(set.recovery_set_id.as_bytes());
+        state.update(crate::packet::header::TYPE_RECOVERY);
+        state.update(&exponent.to_le_bytes());
+        Self {
+            inner: RecoveryCheckInner::Md5 {
+                state,
+                expected: packet_hash,
+            },
+            fed: 0,
+            size: set.slice_size,
+        }
+    }
+
+    /// Feed the next payload bytes.
+    pub fn update(&mut self, payload: &[u8]) {
+        self.fed += payload.len() as u64;
+        match &mut self.inner {
+            RecoveryCheckInner::Md5 { state, .. } => state.update(payload),
+            #[cfg(feature = "blake3")]
+            RecoveryCheckInner::Indexed(check) => check.update(payload),
+            #[cfg(feature = "blake3")]
+            RecoveryCheckInner::Uncovered => {}
+        }
+    }
+
+    /// Payload bytes fed so far.
+    pub fn bytes_fed(&self) -> u64 {
+        self.fed
+    }
+
+    /// Whether exactly one slice of payload was fed and the block matches.
+    pub fn matches(self) -> bool {
+        if self.fed != self.size {
+            return false;
+        }
+        match self.inner {
+            RecoveryCheckInner::Md5 { state, expected } => state.finalize() == expected,
+            #[cfg(feature = "blake3")]
+            RecoveryCheckInner::Indexed(check) => check.matches(),
+            #[cfg(feature = "blake3")]
+            RecoveryCheckInner::Uncovered => false,
         }
     }
 }

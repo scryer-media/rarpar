@@ -7344,6 +7344,7 @@ pub(crate) mod tests {
             recovery_slices,
             creator: None,
             unicode_names: Default::default(),
+            extension: Default::default(),
         };
         let result = VerificationResult {
             files: verifications,

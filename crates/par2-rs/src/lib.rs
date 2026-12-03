@@ -230,7 +230,7 @@ pub use packet::{
 };
 pub use par2_set::{
     FileDescription, MergeResult, Par2Diagnostic, Par2FileSet, Par2ParseResult, RecoverySlice,
-    UnicodeNames,
+    SetExtension, UnicodeNames,
 };
 pub use path::{translate_par2_name_to_local_path, translate_par2_name_to_relative};
 pub use placement::{PlacementEntry, PlacementPlan, apply_placement_plan, scan_placement};
@@ -270,8 +270,8 @@ pub use types::{
 pub use types::{FileId, RecoveryExponent, RecoverySetId, SliceChecksum, SliceIndex};
 pub use verify::{
     FileAccess, FileChecksumStream, FileChecksumVerdict, FileStatus, FileVerification,
-    MemoryFileAccess, Repairability, VerificationResult, VerifyOptions, check_slices,
-    check_slices_into, quick_check_16k, verify_all, verify_all_with_options, verify_full_hash,
-    verify_selected_file_ids, verify_selected_file_ids_with_options, verify_slices,
-    verify_slices_from_crcs,
+    MemoryFileAccess, RecoveryBlockCheck, Repairability, VerificationResult, VerifyOptions,
+    check_slices, check_slices_into, quick_check_16k, verify_all, verify_all_with_options,
+    verify_full_hash, verify_selected_file_ids, verify_selected_file_ids_with_options,
+    verify_slices, verify_slices_from_crcs,
 };

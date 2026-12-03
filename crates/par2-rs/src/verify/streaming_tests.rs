@@ -152,9 +152,7 @@ fn file_checksum_stream_matches_path_and_single_stream_verdicts() {
                     "slice {slice} piece {piece}"
                 );
                 assert!(verdict.complete, "slice {slice} piece {piece}");
-                let desc = set.file_description(id).unwrap();
-                assert_eq!(verdict.hash_full, Some(desc.hash_full));
-                assert_eq!(verdict.hash_16k, Some(desc.hash_16k));
+                assert!(verdict.full_matches && verdict.prefix_matches);
             }
         }
     }
@@ -182,10 +180,7 @@ fn file_checksum_stream_finds_a_flipped_byte_in_each_slice() {
                     "slice {slice} piece {piece}"
                 );
                 assert!(!verdict.complete);
-                assert_eq!(
-                    verdict.hash_full, None,
-                    "the file chain stops at a bad slice"
-                );
+                assert!(!verdict.full_matches);
             }
         }
     }
@@ -205,7 +200,7 @@ fn file_checksum_stream_judges_short_and_long_input() {
     let long = stream(&set, id, &long, 4096);
     assert_eq!(long.valid_slices, vec![true; 4]);
     assert!(!long.complete);
-    assert_eq!(long.hash_full, None);
+    assert!(!long.full_matches);
 }
 
 #[test]
@@ -305,7 +300,7 @@ fn file_checksum_stream_handles_an_empty_description_and_empty_pieces() {
     stream_.update(&[]);
     let verdict = stream_.finish();
     assert_eq!(verdict.valid_slices, Vec::<bool>::new());
-    assert_eq!(verdict.hash_full, Some(empty));
+    assert!(verdict.full_matches);
     assert!(verdict.complete);
 }
 
