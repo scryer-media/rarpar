@@ -790,6 +790,12 @@ impl SourceAccess for PlacementSources {
     fn mount_kind(&self, id: SourceId) -> par3_rs::mount::MountKind {
         self.registry().mount_kind(id)
     }
+    fn positioned_reads(&self, id: SourceId) -> bool {
+        self.registry().positioned_reads(id)
+    }
+    fn advise(&self, id: SourceId, offset: u64, len: u64) -> std::io::Result<bool> {
+        self.registry().advise(id, offset, len)
+    }
     fn pin(
         &self,
         id: SourceId,
@@ -1305,6 +1311,32 @@ mod tests {
         /// The paths [`is_carrier_candidate`] read a magic from, on this thread.
         pub(super) static SNIFFED: std::cell::RefCell<Vec<PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The placement wrapper passes on what the read strategies need: without
+    /// it every `par3 verify` and `par3 repair` read one reader per file
+    /// whatever `--read-strategy` said.
+    #[test]
+    fn placement_sources_offer_positioned_reads_and_advice() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.bin");
+        std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+        let disk = || {
+            let mut disk = DiskSourceAccess::with_options(ExecutionOptions::default());
+            disk.insert(SourceId(0), path.clone());
+            disk
+        };
+        let placed = PlacementSources(disk().into());
+        assert_eq!(
+            placed.positioned_reads(SourceId(0)),
+            disk().positioned_reads(SourceId(0))
+        );
+        #[cfg(unix)]
+        assert!(placed.positioned_reads(SourceId(0)));
+        assert_eq!(
+            placed.advise(SourceId(0), 0, 64 << 10).unwrap(),
+            disk().advise(SourceId(0), 0, 64 << 10).unwrap()
+        );
     }
 
     /// Selecting the set of a named carrier sniffed the magic of every sibling
