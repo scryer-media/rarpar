@@ -2934,7 +2934,9 @@ fn inline_tail(length: u64, block_size: u64) -> bool {
 /// Read forward from `*read` into `buffer` while reads fit, at most `stripe`
 /// bytes each. Reads run across chunk boundaries, since the hash step splits
 /// a buffer into its chunks, but stop at an inline tail, which is read whole
-/// in one read so that it lands in one buffer.
+/// in one read so that it lands in one buffer. A buffer narrower than the
+/// tail (the serial walk's window under a stripe below the tail's length)
+/// takes it in parts, a buffer at a time; the pool's buffers always hold it.
 fn fill_ahead(
     fetch: &mut impl FnMut(u64, &mut [u8]) -> EngineResult<()>,
     buffer: &mut [u8],
@@ -2954,6 +2956,8 @@ fn fill_ahead(
         let room = (buffer.len() - filled) as u64;
         let end = if *read < tail {
             tail.min(*read + (stripe as u64).min(room))
+        } else if filled == 0 {
+            len.min(*read + room)
         } else {
             len
         };

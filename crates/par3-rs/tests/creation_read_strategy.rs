@@ -2,7 +2,7 @@
 //! byte, with no more opens, stats or reads than the sequential reader.
 mod common;
 
-use par3_rs::creation::{CreationOptions, CreationPlan, CreationSource};
+use par3_rs::creation::{CreationCodec, CreationOptions, CreationPlan, CreationSource};
 use par3_rs::runtime::{ExecutionOptions, IoSnapshot, ReadStrategy};
 use par3_rs::source::{DiskSourceAccess, SourceAccess, SourceId, SourceSnapshot};
 use std::sync::Arc;
@@ -226,4 +226,55 @@ fn every_shape_creates_the_same_set_with_no_more_opens_stats_or_reads() {
             );
         }
     }
+}
+
+/// A stripe narrower than a file's inline tail still creates the set: the
+/// serial walk takes the tail across several reads. Every shape writes the
+/// same bytes.
+#[test]
+fn an_inline_tail_wider_than_the_stripe_is_read_across_windows() {
+    let tree = common::TempTree::new("creation-narrow-stripe");
+    let mut found = Vec::new();
+    for (index, strategy) in [
+        ReadStrategy::Sequential,
+        ReadStrategy::positioned(),
+        ReadStrategy::prefetch(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut sets = Vec::new();
+        for (name, len) in [("tail.bin", 31usize), ("blocks.bin", 3 * 1024 + 31)] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let path = tree.write(&format!("{index}-{name}"), &bytes);
+            let mut options = CreationOptions {
+                block_size: 1024,
+                // A file of only an inline tail has no blocks to recover.
+                recovery_count: u64::from(len >= 1024),
+                codec: CreationCodec::Cauchy,
+                ..CreationOptions::default()
+            };
+            options.execution.stripe_bytes = 16;
+            options.execution.read_strategy = strategy;
+            let mut disk = DiskSourceAccess::with_options(options.execution.clone());
+            disk.insert(SourceId(1), path);
+            let sources = [CreationSource {
+                name: name.into(),
+                source: SourceId(1),
+            }];
+            let plan = CreationPlan::build(Arc::new(disk), &sources, options)
+                .unwrap_or_else(|error| panic!("{strategy:?} {name}: {error}"));
+            let out = tree.path().join(format!("{index}-{name}-out"));
+            std::fs::create_dir_all(&out).unwrap();
+            let paths = plan.execute(&out.join("set"), &out).unwrap();
+            sets.push(
+                paths
+                    .iter()
+                    .map(|path| std::fs::read(path).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        found.push(sets);
+    }
+    assert!(found.iter().all(|sets| *sets == found[0]));
 }
