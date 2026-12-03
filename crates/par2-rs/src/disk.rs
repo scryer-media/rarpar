@@ -131,7 +131,9 @@ const READ_HANDLES: usize = 32;
 /// advice for one file goes through one open instead of opening the file
 /// each time. The oldest handle closes when another file would exceed
 /// [`READ_HANDLES`]. Reads through a cached handle are positioned, so
-/// workers reading one file share it without sharing a cursor; on targets
+/// workers reading one file share it without sharing a cursor. A handle
+/// lasts one pass over its file: asking the file's length drops it, so a
+/// file replaced between passes is read anew. On targets
 /// without positioned reads nothing is cached and each read opens the file.
 #[derive(Default)]
 struct ReadHandles {
@@ -966,6 +968,10 @@ impl FileAccess for DiskFileAccess {
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
         let path = self.path_for(file_id)?;
+        // A pass asks a file's length before it reads the file, so this is
+        // where a handle kept from an earlier pass is dropped: the reads
+        // that follow open the file the path names now.
+        self.reads.forget(file_id);
         fs::metadata(&path).ok().map(|m| m.len())
     }
 
@@ -1118,6 +1124,10 @@ impl FileAccess for PlacementFileAccess {
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
         let path = self.path_for(file_id)?;
+        // A pass asks a file's length before it reads the file, so this is
+        // where a handle kept from an earlier pass is dropped: the reads
+        // that follow open the file the path names now.
+        self.reads.forget(file_id);
         fs::metadata(&path).ok().map(|m| m.len())
     }
 
@@ -1565,6 +1575,27 @@ mod tests {
         access.write_file_range(&file_id, 0, b"hello").unwrap();
         assert!(access.reads.open.lock().unwrap().is_empty());
         assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"hello");
+    }
+
+    /// A file replaced between two passes: the length check that opens the
+    /// second pass drops the kept handle, so its reads see the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn disk_access_reads_a_replaced_file_after_a_length_check() {
+        let dir = TempDir::new().unwrap();
+        let file_data = b"Hello, PAR2 world!";
+        let filename = "test.dat";
+        let path = dir.path().join(filename);
+        std::fs::write(&path, file_data).unwrap();
+        let (par2_set, file_id) = setup_par2_set(file_data, 1024, filename);
+        let access = DiskFileAccess::new(dir.path().to_path_buf(), &par2_set);
+        assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"Hello");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"HELLO, par2 WORLD!").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(access.file_length(&file_id), Some(file_data.len() as u64));
+        assert!(access.reads.open.lock().unwrap().is_empty());
+        assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"HELLO");
     }
 
     /// A file replaced while it is read: reads already under way keep reading
