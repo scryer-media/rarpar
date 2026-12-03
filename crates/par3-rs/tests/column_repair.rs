@@ -558,6 +558,49 @@ fn a_data_packet_forgotten_after_planning_refuses_the_repair() {
     );
 }
 
+/// A source shorter than its recorded length is damaged from its end on,
+/// whether or not the map says so. One longer than recorded keeps its extra
+/// bytes: column repair never truncates.
+#[test]
+fn a_truncated_source_is_repaired_and_a_longer_one_is_not_cut() {
+    let mut case = open(
+        &advanced(FFT),
+        |_| fft_input(),
+        |_, bytes| {
+            bytes.truncate(12 * 1024 + 300);
+            flip(bytes, 2 * 1024..2 * 1024 + 8);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 2 * 1024..2 * 1024 + 8);
+    let (_, writes) = case.repair(&damage);
+    // One write per damaged range within each extent.
+    assert_eq!(
+        writes,
+        vec![
+            (input, 2 * 1024..2 * 1024 + 8),
+            (input, 12 * 1024 + 300..13 * 1024),
+            (input, 13 * 1024..14000),
+        ]
+    );
+
+    let mut case = open(
+        &advanced(FFT),
+        |_| fft_input(),
+        |_, bytes| {
+            bytes.extend_from_slice(b"trailing");
+            flip(bytes, 2 * 1024..2 * 1024 + 8);
+            true
+        },
+    );
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 2 * 1024..2 * 1024 + 8);
+    let (_, writes) = case.repair(&damage);
+    assert_eq!(writes, vec![(input, 2 * 1024..2 * 1024 + 8)]);
+}
+
 #[test]
 fn too_little_recovery_is_refused_at_plan_time() {
     let carriers = advanced(&["fft.par3", "fft.vol0+1.par3"]);

@@ -53,7 +53,8 @@ providers cannot establish an exact carrier manifest.
 When the host knows which bytes are bad, for example the ranges of articles
 that failed to download, column repair is the alternative to step 6. Build a
 `session::DamageMap` of file-coordinate ranges per bound source. A bound
-source with no snapshot counts as damaged whole. Then:
+source with no snapshot counts as damaged whole, and a short one as damaged
+from its end on; a source longer than recorded is not truncated. Then:
 
 - `column_repair_need` reports per cohort the recovery blocks needed: the
   most blocks of that cohort damaged at any one column. Use it to decide
@@ -68,7 +69,10 @@ source with no snapshot counts as damaged whole. Then:
   every extent the map names against its fingerprint, reading that extent's
   intact bytes. Only after every check passes does it hand each damaged range
   to the host's writer callback, once. It writes no path itself and
-  synchronises nothing; durability is the host's.
+  synchronises nothing; durability is the host's. A writer error stops the
+  repair with the ranges already handed over written, each one verified.
+- The rebuilt bytes and the extent buffer are charged to the memory budget;
+  the map and the plan's per-range bookkeeping are not.
 - An under-reported map makes a named extent fail its check when the missed
   damage lies inside it or in a column it is rebuilt from:
   `EngineError::DamageNotCovered` names it and nothing is written. Extents

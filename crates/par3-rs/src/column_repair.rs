@@ -55,7 +55,10 @@ type ColumnWriter<'a> = dyn FnMut(SourceId, u64, &[u8]) -> std::io::Result<()> +
 /// [`EngineError::DamageNotCovered`] having written nothing. Damage in an
 /// extent the map does not name, at columns no target is rebuilt from, is not
 /// examined: it is neither repaired nor reported. A bound source with no
-/// snapshot (a missing file) is treated as damaged whole.
+/// snapshot (a missing file) is treated as damaged whole, and one shorter
+/// than its recorded length as damaged from its end on, whether or not the
+/// map names those bytes. A source longer than recorded keeps its extra
+/// bytes: column repair writes only damaged ranges and never truncates.
 #[derive(Clone, Debug, Default)]
 pub struct DamageMap {
     ranges: BTreeMap<SourceId, Vec<Range<u64>>>,
@@ -451,10 +454,16 @@ impl Par3RepairSession {
             let Some(&source) = self.bindings.get(&file.path) else {
                 continue;
             };
-            let ranges = if snapshots[&source].is_none() {
-                std::iter::once(0..file.len).collect()
-            } else {
-                damage.merged(source)
+            // A missing source is damaged whole, and a short one from its
+            // end on, named in the map or not.
+            let ranges = match snapshots[&source] {
+                None => std::iter::once(0..file.len).collect(),
+                Some(snapshot) if snapshot.len < file.len => {
+                    let mut ranges = damage.ranges.get(&source).cloned().unwrap_or_default();
+                    ranges.push(snapshot.len..file.len);
+                    merge(ranges)
+                }
+                Some(_) => damage.merged(source),
             };
             let mut touched = false;
             for range in ranges {
@@ -684,6 +693,12 @@ impl Par3RepairSession {
     /// Fails with [`crate::Par3Error::InsufficientRecovery`] when a cohort
     /// holds fewer recovery blocks than it needs; [`Self::column_repair_need`]
     /// says how many.
+    ///
+    /// The plan's own bookkeeping (the damaged ranges per block and extent,
+    /// the windows and the chosen rows), like the [`DamageMap`] it is built
+    /// from, is not charged to the session's memory budget; it grows with
+    /// the number of damaged ranges, not with their size. The rebuilt bytes
+    /// and the extent buffer of [`Self::execute_column_repair`] are charged.
     pub fn plan_column_repair(&mut self, damage: &DamageMap) -> EngineResult<ColumnRepairPlan> {
         let resolved = self.resolve_damage(damage)?;
         let Choice {
@@ -792,6 +807,12 @@ impl Par3RepairSession {
     /// [`EngineError::SourceChanged`], and a plan that rebuilds a block from
     /// a Data packet the session has since forgotten (its carrier changed)
     /// returns [`EngineError::InvalidState`]; plan again in either case.
+    ///
+    /// Every check runs before the first write, but the writes themselves
+    /// are not atomic: if `write` fails, its error is returned and the ranges
+    /// handed to it before were already written. Each of those holds bytes
+    /// whose extent was verified, so a later run over the same damage
+    /// rewrites them with the same values.
     pub fn execute_column_repair(
         &mut self,
         plan: &ColumnRepairPlan,

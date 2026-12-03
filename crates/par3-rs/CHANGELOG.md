@@ -92,7 +92,9 @@
   once. Damage the map misses inside a named extent, or in a column a named
   extent is rebuilt from, returns the new `EngineError::DamageNotCovered`
   with nothing written; extents the map does not name are not examined, so
-  success does not mean the set is intact. The `engine_perf` example gains a `column` operation
+  success does not mean the set is intact. A source shorter than recorded
+  is damaged from its end on; one longer is not truncated. A writer error
+  leaves the ranges already handed over written. The `engine_perf` example gains a `column` operation
   reading `PAR3_BENCH_DAMAGE`.
 - `runtime::default_memory_bytes` and `runtime::default_creation_memory_bytes`,
   the host-derived default budgets, their bounds as `runtime::DEFAULT_*`
