@@ -102,6 +102,8 @@ sweep() {
             done
         done
     done
+    # Keep only the intact data and carriers between groups.
+    rm -rf "$work/$2/damaged" "$work/$2/out"
 }
 
 # Workers sweep on the uncapped engine, with the shipping engine at WORKERS.
@@ -117,6 +119,7 @@ cap_sweep() {
             done
         done
     done
+    rm -rf "$work/$1/damaged" "$work/$1/out"
 }
 
 fine="8 10 12 14 16 18 20 22 24 26 28 30 32 34 36 38 40 42 44 46 48 64 96 128"
@@ -143,6 +146,7 @@ for group in "$@"; do
     spill)
         for inputs in 1024 2016 3072 4096; do
             PAR3_BENCH_STRIPE_BYTES=1048576 sweep spill "w$inputs" "$inputs" 1048576 32 0 "8 12 16 20 24" "matrix full auto"
+            rm -rf "$work/w$inputs"
         done
         ;;
     cap)
