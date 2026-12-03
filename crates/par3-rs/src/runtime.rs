@@ -738,6 +738,82 @@ impl ScanWorkBudget {
     }
 }
 
+/// How verification reads one source file of 8 MiB or more while a worker
+/// pool hashes it. The engine never inspects the storage: the caller, which
+/// knows what its files sit on, picks the shape. Every shape issues the same
+/// reads, at the same offsets and sizes, and gives the same evidence; only
+/// the order and the concurrency of the reads differ.
+///
+/// The default is [`ReadStrategy::Positioned`] on every worker. Where a
+/// shape cannot run, the file is read by one reader in file order, as under
+/// [`ReadStrategy::Sequential`]: for a source under 8 MiB, outside a worker
+/// pool, for an access without
+/// [`crate::source::SourceAccess::positioned_reads`] (a stream, or disk
+/// reads with handle caching off), when the memory budget admits fewer than
+/// two window buffers, and, under [`ReadStrategy::Prefetch`], when the
+/// access gives no readahead advice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadStrategy {
+    /// One reader in file order, hashing on every worker. Suited to storage
+    /// that serves one stream best and gives no readahead advice.
+    Sequential,
+    /// Up to `readers` workers take adjacent windows of the file (the
+    /// sequential read size, 1 MiB by default) from a shared queue in file
+    /// order, read each at its offset and hash it, so several reads of one
+    /// file are in flight at once. Suited to flash storage and to files in
+    /// the page cache. The count is capped by the worker count and by what
+    /// the memory budget admits for one window buffer per reader.
+    Positioned {
+        /// Most reads of one file in flight at once.
+        readers: usize,
+    },
+    /// [`ReadStrategy::Positioned`], with readahead advice
+    /// ([`crate::source::SourceAccess::advise`]) given in file order, one
+    /// window at a time, up to `ahead` bytes in front of the windows being
+    /// read, so the storage sees one ordered stream and the readers copy
+    /// from the page cache. Suited to rotating disks. Each advice is one
+    /// extra system call per window, counted by
+    /// [`crate::runtime::ExecutionDiagnostics::source_advice`]. On macOS the
+    /// advised pages enter the page cache even for handles opened to bypass
+    /// it.
+    Prefetch {
+        /// Most workers copying and hashing windows at once.
+        readers: usize,
+        /// Bytes the advice runs ahead of the windows being read.
+        ahead: u64,
+    },
+}
+
+impl Default for ReadStrategy {
+    fn default() -> Self {
+        Self::positioned()
+    }
+}
+
+impl ReadStrategy {
+    /// [`ReadStrategy::Prefetch`]'s distance ahead unless a caller picks one.
+    pub const DEFAULT_PREFETCH_AHEAD: u64 = 64 << 20;
+
+    /// Positioned reads on every worker.
+    #[must_use]
+    pub fn positioned() -> Self {
+        Self::Positioned {
+            readers: usize::MAX,
+        }
+    }
+
+    /// Prefetch [`Self::DEFAULT_PREFETCH_AHEAD`] ahead, copying on every
+    /// worker.
+    #[must_use]
+    pub fn prefetch() -> Self {
+        Self::Prefetch {
+            readers: usize::MAX,
+            ahead: Self::DEFAULT_PREFETCH_AHEAD,
+        }
+    }
+}
+
 /// Synchronous execution controls for a session.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -770,6 +846,10 @@ pub struct ExecutionOptions {
     /// both orders on the same build; the evidence is identical either way.
     #[doc(hidden)]
     pub disk_verify_whole_first: Option<bool>,
+    /// How verification reads a source file. The engine never inspects the
+    /// storage: the caller, which knows what the files sit on, picks the
+    /// shape. The default is [`ReadStrategy::Positioned`] on every worker.
+    pub read_strategy: ReadStrategy,
     /// Maximum concurrently open engine-owned handles.
     pub open_handles: usize,
     /// Shared handle ceiling across cloned options and cooperating providers.
@@ -798,6 +878,7 @@ impl Default for ExecutionOptions {
             fft_backend: reedsolomon_rs::gf_simd::LinearBackend::Auto,
             fft_decoder: crate::fft::FftDecoder::Auto,
             disk_verify_whole_first: None,
+            read_strategy: ReadStrategy::positioned(),
             open_handles: 32,
             handles: HandleBudget::new(32),
             stripe_bytes: 64 << 10,
@@ -1010,7 +1091,14 @@ impl ExecutionOptions {
     }
 
     pub(crate) fn validate(&self) -> EngineResult<()> {
-        if self.workers == 0 || self.open_handles == 0 || self.stripe_bytes == 0 {
+        if self.workers == 0
+            || self.open_handles == 0
+            || self.stripe_bytes == 0
+            || matches!(
+                self.read_strategy,
+                ReadStrategy::Positioned { readers: 0 } | ReadStrategy::Prefetch { readers: 0, .. }
+            )
+        {
             return Err(EngineError::InvalidState(
                 "execution limits must be nonzero",
             ));

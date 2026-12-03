@@ -9,6 +9,8 @@ use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory
 use crate::source::{SourceAccess, SourceId, SourceSnapshot, ensure_snapshot};
 use crate::{Fingerprint, FingerprintHasher};
 
+mod windows;
+
 #[path = "evidence_checkpoint.rs"]
 mod checkpoint;
 pub use checkpoint::EvidenceCheckpoint;
@@ -870,6 +872,26 @@ pub(crate) fn verify_source_in_pool(
         offset: 0,
     })?;
     let mut verifier = StreamingVerifier::new(layout, file, source, snapshot, options.clone())?;
+    if let Some(plan) = windows::plan(&verifier, access, source, snapshot, options, parallel)? {
+        let description = &verifier.layout.files[verifier.file];
+        let whole_first = description.fingerprint != [0; 16] && {
+            let kind = access.mount_kind(source);
+            let whole_first = options
+                .disk_verify_whole_first
+                .unwrap_or_else(|| crate::mount::whole_file_first(kind));
+            options.diagnostics.note_verify_order(kind, whole_first);
+            whole_first
+        };
+        return windows::verify(
+            verifier,
+            plan,
+            access,
+            source,
+            snapshot,
+            options,
+            whole_first,
+        );
+    }
     let (mut buffers, _reservations) = verification_buffers(options, snapshot.len, parallel)?;
     verifier.parallel_hash = parallel && buffers[0].len() >= crate::hash::PARALLEL_HASH_BYTES;
     let overlap = verifier.parallel_hash;

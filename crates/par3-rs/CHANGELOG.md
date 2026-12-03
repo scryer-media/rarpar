@@ -4,6 +4,25 @@
 
 ### Changed
 
+- Verification reads a source of 8 MiB or more inside a worker pool in the
+  shape `ExecutionOptions::read_strategy` names, a new `ReadStrategy`:
+  `Positioned { readers }`, the default with every worker, where workers take
+  adjacent 1 MiB windows from a shared queue in file order, read each with a
+  positioned read and hash it; `Prefetch { readers, ahead }`, the same windows
+  with readahead advice in file order up to `ahead` bytes (64 MiB by default)
+  in front of them, for rotating disks; and `Sequential`, the single reader
+  verification used before. The engine never inspects the storage; the
+  caller picks. Every shape issues the same reads and gives the same
+  evidence. Sources that cannot take several readers (under 8 MiB, outside a
+  pool, an access without the new `SourceAccess::positioned_reads`, a budget
+  with room for fewer than two window buffers, or Prefetch on an access that
+  gives no advice through the new `SourceAccess::advise`) keep the single
+  reader. `DiskSourceAccess` reports positioned reads while it caches read
+  handles and advises with `posix_fadvise(WILLNEED)` on Linux and
+  `fcntl(F_RDADVISE)` on macOS; it opens a damaged file once per verification
+  instead of once per pass. `ExecutionDiagnostics::source_advice` counts the
+  advice given, one system call per window per pass.
+
 - Block fingerprints are hashed with the new `blake3-scryer-media` crate, which
   `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON
   kernel when hashed on one thread. Fingerprints are unchanged.

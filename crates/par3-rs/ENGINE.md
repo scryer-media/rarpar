@@ -528,6 +528,49 @@ byte-identical. With every hash on the wide kernel, the pool workers are
 mostly idle and the single reader bounds a clean verify. These are
 measurements on one host, not a promise about any other.
 
+### How verification reads a source
+
+`ExecutionOptions::read_strategy` picks how verification reads one source of
+8 MiB or more inside a worker pool. The engine never inspects the storage; the
+host, which knows what its files sit on, picks the shape. Every shape issues
+the same reads at the same offsets and sizes and gives the same evidence:
+
+* `ReadStrategy::Positioned { readers }`, the default with every worker: the
+  file is cut into windows of the sequential read size (1 MiB unless the stripe
+  is narrowed), and up to `readers` workers take adjacent windows from a shared
+  queue in file order, read each with a positioned read and hash it where it
+  landed: a piece of the whole-file hash, the fingerprints of the extents inside
+  it, and pieces of the extents that cross its edges, joined in file order
+  (`blake3_scryer_media::Piece` and `Assembler`). Suited to flash storage and to
+  files in the page cache.
+* `ReadStrategy::Prefetch { readers, ahead }`: the same windows, with
+  readahead advice (`SourceAccess::advise`: `posix_fadvise(WILLNEED)` on Linux,
+  `fcntl(F_RDADVISE)` on macOS) given in file order, one window at a time, up to
+  `ahead` bytes (64 MiB by default) in front of the windows being read, so a
+  rotating disk sees one ordered stream and the readers copy from the page
+  cache. Each advice is one extra system call per window per pass, counted by
+  `ExecutionDiagnostics::source_advice` and not by `source_io`. On macOS
+  advised pages enter the page cache even for a handle opened with
+  `F_NOCACHE`.
+* `ReadStrategy::Sequential`: one reader in file order, hashing on every
+  worker, as described above.
+
+`readers` is capped by the worker count, so `--par3-workers` in `rarpar`
+bounds the reads of one file in flight at once, and by what the budget admits
+for one window buffer per reader, charged to `SourceScratch`. A source falls
+back to the one reader when it is under 8 MiB, outside a pool, when its length
+differs from the layout's or the file has unprotected extents, when its access
+does not report `SourceAccess::positioned_reads` (streams and other providers,
+and `DiskSourceAccess` with read-handle caching off), when the budget admits
+fewer than two window buffers, and, under Prefetch, when the access gives no
+advice. A read that comes up short while the source's snapshot still holds
+discards the windows' work and verifies the source again with the one reader;
+a changed snapshot is `SourceChanged`, as before. Of several failing windows,
+the lowest one's error is returned. Against the one reader, `DiskSourceAccess`
+opens the file once per verification instead of once per pass (its cached
+read handle serves every window), takes the same snapshots, and reads the same
+bytes in the same number of calls.
+
 FFT repair handles a single-input cohort by copying and a capacity-one cohort
 by XOR. For other geometries it chooses a decoder independently for each
 damaged cohort. Above 24 losses it uses full FFT. At lighter damage it estimates

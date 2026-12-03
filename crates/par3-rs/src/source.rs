@@ -73,6 +73,25 @@ pub trait SourceAccess: Send + Sync {
         Ok(None)
     }
 
+    /// Whether every byte below the snapshot length of `source` can be read
+    /// with [`Self::read_at`] from several threads at once, without an open
+    /// per call and without asking [`Self::next_available`] first. Only then
+    /// do [`crate::runtime::ReadStrategy::Positioned`] and
+    /// [`crate::runtime::ReadStrategy::Prefetch`] apply to it; otherwise it
+    /// is read sequentially.
+    fn positioned_reads(&self, _source: SourceId) -> bool {
+        false
+    }
+
+    /// Ask the storage behind `source` to start reading `len` bytes at
+    /// `offset` into the page cache, without waiting for them. Returns
+    /// whether the advice was given; `false` means this access or platform
+    /// has no such advice, and [`crate::runtime::ReadStrategy::Prefetch`]
+    /// then reads the source sequentially.
+    fn advise(&self, _source: SourceId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Optionally the open local file behind `source`, so that an output
     /// which begins with the source's bytes can be staged as a clone of it
     /// where the filesystem shares extents. The engine uses the file only
@@ -627,6 +646,25 @@ impl SourceAccess for DiskSourceAccess {
         self.handles
             .offer(source, epoch, &file, capacity, &self.options.handles);
         Ok(Some(SourceFile(file)))
+    }
+
+    /// A registered source read through cached handles. With handle caching
+    /// off (fewer than four open handles allowed), every positioned read
+    /// would open the file, so the source reads sequentially instead.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.paths.contains_key(&source) && self.cached_handles() != 0
+    }
+
+    /// Advice through the cached read handle, opening and caching it as a
+    /// positioned read would when there is none yet.
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+        if self.cached_handles() == 0 {
+            return Ok(false);
+        }
+        match self.open_file(source)? {
+            Some(file) => file.0.advise(offset, len),
+            None => Ok(false),
+        }
     }
 
     /// Probed once per directory, never per file: sources of one set share a

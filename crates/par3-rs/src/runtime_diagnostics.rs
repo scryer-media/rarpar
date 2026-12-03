@@ -369,6 +369,7 @@ struct State {
     source: IoCounters,
     files: IoCounters,
     opens: AtomicU64,
+    advice: AtomicU64,
     clones: AtomicU64,
     copies: AtomicU64,
     in_place: AtomicU64,
@@ -427,6 +428,26 @@ impl ExecutionDiagnostics {
     /// cooperating disk providers. Directory capabilities are not counted.
     pub fn file_opens(&self) -> u64 {
         self.0.opens.load(Ordering::Relaxed)
+    }
+    /// Readahead advice given to source storage ahead of reads, under
+    /// [`crate::runtime::ReadStrategy::Prefetch`]. Advice is not a read and
+    /// is not in [`Self::source_io`].
+    pub fn source_advice(&self) -> u64 {
+        self.0.advice.load(Ordering::Relaxed)
+    }
+    /// Give readahead advice through `access`, counting it when given.
+    pub(crate) fn advise(
+        &self,
+        access: &dyn SourceAccess,
+        source: SourceId,
+        offset: u64,
+        len: u64,
+    ) -> io::Result<bool> {
+        let given = access.advise(source, offset, len)?;
+        if given {
+            add(&self.0.advice, 1);
+        }
+        Ok(given)
     }
     pub(crate) fn note_open(&self) {
         add(&self.0.opens, 1);
