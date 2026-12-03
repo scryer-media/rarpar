@@ -851,6 +851,8 @@ pub struct FileChecksumStream<'a> {
     hash_full: [u8; 16],
     fed: u64,
     inner: ChecksumStreamInner<'a>,
+    /// What [`Self::set_pool_hashing`] was last given.
+    pool_hash: bool,
 }
 
 enum ChecksumStreamInner<'a> {
@@ -916,7 +918,23 @@ impl<'a> FileChecksumStream<'a> {
             hash_full: desc.hash_full,
             fed: 0,
             inner,
+            pool_hash: false,
         })
+    }
+
+    /// The same switch as `Blake3FileCheck::set_pool_hashing` (feature
+    /// `blake3`), so a caller sets it without asking which hash a set carries. Off by
+    /// default. It changes nothing here: an MD5 chain takes its blocks one
+    /// after another and cannot be split across a pool, so
+    /// [`Self::update`] hashes on the calling thread either way.
+    pub fn set_pool_hashing(&mut self, enabled: bool) {
+        self.pool_hash = enabled;
+    }
+
+    /// Whether [`Self::set_pool_hashing`] is on.
+    #[must_use]
+    pub fn pool_hashing(&self) -> bool {
+        self.pool_hash
     }
 
     /// Hash the next bytes of the file. Bytes past the described length are

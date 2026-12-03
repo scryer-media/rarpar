@@ -6,7 +6,9 @@
   on, `update` hashes on the Rayon pool the calling thread is in, splitting a
   piece of at least `POOL_HASH_BYTES` (1 MiB, new) per pool thread across the
   pool, whole slices side by side. Smaller pieces stay on the calling thread.
-  Verdicts are identical either way. The MD5 streams have no such switch.
+  Verdicts are identical either way. `FileChecksumStream` gains the same
+  two methods so a caller sets the switch whichever hash a set carries; it
+  changes nothing there, since an MD5 chain cannot be split.
 - Add `ReadStrategy` and `ReadDiagnostics`, the same shapes `par3-rs` takes:
   how one file is read while a worker pool hashes it. `Positioned { readers }`,
   the default with every worker, has workers take adjacent pieces of the file

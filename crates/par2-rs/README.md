@@ -228,8 +228,9 @@ verifier, plus three more:
   either digest layout, on the calling thread unless `set_pool_hashing`
   lets it use the Rayon pool the caller is in: a piece of at least
   `POOL_HASH_BYTES` (1 MiB) per pool thread is split across the pool, whole
-  slices side by side. The MD5 streams (`FileHashState`,
-  `FileChecksumStream`) are one serial chain and have no such switch.
+  slices side by side. `FileChecksumStream` has the same switch, so a
+  caller sets it whichever hash a set carries, but it changes nothing
+  there: an MD5 chain cannot be split.
 - `recovery_check` checks a recovery block's payload, fed in pieces of any
   size. The digest covers the set ID, the packet type, the exponent and the
   payload, so the block never has to be held whole.

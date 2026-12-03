@@ -107,6 +107,27 @@ fn stream(set: &Par2FileSet, id: &FileId, data: &[u8], piece: usize) -> FileChec
     stream.finish()
 }
 
+/// The pool-hashing switch is off by default, reads back what it was given,
+/// and leaves the MD5 verdicts as they are.
+#[test]
+fn file_checksum_stream_takes_the_pool_hashing_switch_and_judges_the_same() {
+    let slice = 4096usize;
+    let directory = tempfile::tempdir().unwrap();
+    let (set, files) = make_set(directory.path(), slice as u64, &files(slice));
+    for (id, data) in &files {
+        let mut plain = FileChecksumStream::new(&set, id).unwrap();
+        let mut switched = FileChecksumStream::new(&set, id).unwrap();
+        assert!(!switched.pool_hashing());
+        switched.set_pool_hashing(true);
+        assert!(switched.pool_hashing());
+        for piece in data.chunks(700_000) {
+            plain.update(piece);
+            switched.update(piece);
+        }
+        assert_eq!(plain.finish(), switched.finish());
+    }
+}
+
 #[test]
 fn file_checksum_stream_matches_path_and_single_stream_verdicts() {
     for slice in [4096usize, 768_000, 1024 * 1024] {
