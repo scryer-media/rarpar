@@ -1007,3 +1007,31 @@ fn damage_left_out_of_a_block_a_data_packet_carries_is_not_covered() {
         std::slice::from_ref(&(1024 + 10..1024 + 11)),
     );
 }
+
+#[test]
+fn a_plan_made_before_a_file_was_rebound_is_refused() {
+    let (carriers, input) = created_fft_set("column-rebound");
+    let mut case = open(
+        &carriers,
+        |_| input.clone(),
+        |_, bytes| {
+            flip(bytes, 100..110);
+            true
+        },
+    );
+    let source = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(source, 100..110);
+    let plan = case.session.plan_column_repair(&damage).unwrap();
+    case.session.bind_file("input.bin", SourceId(99)).unwrap();
+    let refused = case
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| panic!("nothing is written"));
+    assert!(
+        matches!(refused, Err(EngineError::InvalidState(_))),
+        "{refused:?}"
+    );
+    // Bound back as planned, the plan runs.
+    case.session.bind_file("input.bin", source).unwrap();
+    case.repair(&damage);
+}

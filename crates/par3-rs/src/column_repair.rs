@@ -289,6 +289,8 @@ pub struct ColumnRepairPlan {
     data_blocks: BTreeSet<u64>,
     targets: Vec<Target>,
     snapshots: BTreeMap<SourceId, Option<SourceSnapshot>>,
+    /// The file bindings the plan was made under, one per bound file.
+    bindings: BTreeMap<String, SourceId>,
     rebuilt_bytes: u64,
     cost: ColumnRepairCost,
 }
@@ -695,7 +697,7 @@ impl Par3RepairSession {
     /// says how many.
     ///
     /// The plan's own bookkeeping (the damaged ranges per block and extent,
-    /// the windows and the chosen rows), like the [`DamageMap`] it is built
+    /// the windows, the chosen rows and the file bindings), like the [`DamageMap`] it is built
     /// from, is not charged to the session's memory budget; it grows with
     /// the number of damaged ranges, not with their size. The rebuilt bytes,
     /// the extent buffer and each window's decode buffers of
@@ -774,6 +776,7 @@ impl Par3RepairSession {
             data_blocks: resolved.data_blocks,
             targets: resolved.targets,
             snapshots: resolved.snapshots,
+            bindings: self.bindings.clone(),
             rebuilt_bytes,
             cost: ColumnRepairCost {
                 column_reads,
@@ -808,8 +811,10 @@ impl Par3RepairSession {
     ///
     /// A bound source that changed since planning returns
     /// [`EngineError::SourceChanged`], and a plan that rebuilds a block from
-    /// a Data packet the session has since forgotten (its carrier changed)
-    /// returns [`EngineError::InvalidState`]; plan again in either case.
+    /// a Data packet the session has since forgotten (its carrier changed),
+    /// or one made before a file was bound or rebound with
+    /// [`Self::bind_file`], returns [`EngineError::InvalidState`]; plan again
+    /// in either case.
     ///
     /// Every check runs before the first write, but the writes themselves
     /// are not atomic: if `write` fails, its error is returned and the ranges
@@ -830,6 +835,11 @@ impl Par3RepairSession {
         if layout.identity != plan.identity {
             return Err(EngineError::InvalidState(
                 "column repair plan is for another layout",
+            ));
+        }
+        if self.bindings != plan.bindings {
+            return Err(EngineError::InvalidState(
+                "a file was bound to another source after the column repair was planned",
             ));
         }
         for (source, snapshot) in &plan.snapshots {

@@ -156,7 +156,8 @@
   with nothing written; extents the map does not name are not examined, so
   success does not mean the set is intact. A source shorter than recorded
   is damaged from its end on; one longer is not truncated. A writer error
-  leaves the ranges already handed over written. The repair is charged to
+  leaves the ranges already handed over written. A plan made before a file
+  was bound or rebound is refused with `EngineError::InvalidState`. The repair is charged to
   the session's memory budget: the rebuilt bytes, the extent buffer, each
   window's decode buffers and, for a Cauchy window, the coefficient inverse
   and its bookkeeping as ordinary repair charges them, so a budget too tight
