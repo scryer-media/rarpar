@@ -423,11 +423,16 @@ impl CreationPlan {
             .execution
             .memory
             .reserve_as(MemoryCategory::Caches, estimate)?;
-        let stripe = options.execution.stripe_bytes.min(64 << 10);
-        let _scratch = options
-            .execution
-            .memory
-            .reserve_as(MemoryCategory::SourceScratch, stripe)?;
+        // The walk reads each source front to back through one window, a
+        // sequential read at a time and across chunk boundaries, as
+        // verification reads; a tight budget keeps the small read.
+        let longest = snapshots
+            .iter()
+            .map(|snapshot| snapshot.len)
+            .max()
+            .unwrap_or(0);
+        let _scratch = crate::evidence::verification_buffer(&options.execution, longest)?;
+        let stripe = _scratch.bytes().max(1);
         let mut buffer = vec![0; stripe];
         // A source of at least `PARALLEL_SOURCE_BYTES` may start one pool for
         // the whole plan, admitted as verification admits one; a refusal, or
@@ -550,6 +555,10 @@ impl CreationPlan {
                     .map(|pool| {
                         HashAhead::new(pool.pool(), &mut ahead_buffers, options.block_size, stripe)
                     }),
+                window: &mut buffer,
+                window_at: 0,
+                window_len: 0,
+                block_size: options.block_size,
             };
             let mut chunks = Vec::new();
             let mut at = 0;
@@ -582,8 +591,7 @@ impl CreationPlan {
                     offset: 0,
                 };
                 if length == options.block_size {
-                    let (hash, rolling_hash) =
-                        reader.hash_chunk(at, length, length, &mut buffer)?;
+                    let (hash, rolling_hash) = reader.hash_chunk(at, length, length)?;
                     let alias = (options.deduplication != Deduplication::None)
                         .then(|| full.get(&hash).copied())
                         .flatten();
@@ -618,7 +626,7 @@ impl CreationPlan {
                         options.block_size,
                     );
                 } else {
-                    let (hash, rolling_hash) = reader.hash_chunk(at, length, 40, &mut buffer)?;
+                    let (hash, rolling_hash) = reader.hash_chunk(at, length, 40)?;
                     let alias = (options.deduplication != Deduplication::None)
                         .then(|| tails.get(&(length, hash)).copied())
                         .flatten();
@@ -2561,8 +2569,16 @@ struct PlanningReader<'a> {
     quick_crc: RollingHasher,
     /// The whole source, filled as it is read, when the plan keeps it.
     keep: Option<Vec<u8>>,
-    /// Set only while a pool is held; otherwise every read is the walk's own.
+    /// Set only while a pool is held; otherwise the walk reads through
+    /// `window`.
     ahead: Option<HashAhead<'a>>,
+    /// The serial walk's read window, filled as [`fill_ahead`] fills a
+    /// read-ahead buffer, so a pool changes no read.
+    window: &'a mut [u8],
+    /// File offset of `window[0]` and bytes of it filled.
+    window_at: u64,
+    window_len: usize,
+    block_size: u64,
 }
 
 /// Copy bytes just read at `start` into the kept source, if there is one.
@@ -2614,8 +2630,8 @@ fn fetch(
 
 /// Planning with an admitted worker pool: the chunk walk is fixed in advance
 /// (every chunk is a block, the last one short), so the reader reads ahead of
-/// it, packing the very reads the serial walk makes into parallel-hash
-/// buffers. The pool hashes one buffer, file hash and chunk hashes side by
+/// it in sequential reads that run across chunk boundaries, filling
+/// parallel-hash buffers. The pool hashes one buffer, file hash and chunk hashes side by
 /// side, while the calling thread computes its CRCs and reads the next one.
 /// Finished chunks wait here until the walk asks for them, at most two
 /// buffers' worth, each inside the per-block plan estimate.
@@ -2624,7 +2640,7 @@ struct HashAhead<'a> {
     /// One or two buffers; reads overlap hashing only with two.
     buffers: &'a mut [Vec<u8>],
     block_size: u64,
-    /// The serial walk's read size.
+    /// The largest single read.
     stripe: usize,
     /// A buffer read and not yet hashed: index, file offset and length.
     filled: Option<(usize, u64, usize)>,
@@ -2700,9 +2716,10 @@ fn inline_tail(length: u64, block_size: u64) -> bool {
     length < TAIL_HASH_LEN as u64 && length != block_size
 }
 
-/// Read whole serial-walk reads from `*read` into `buffer` while they fit:
-/// a chunk is read a stripe at a time from its start, and an inline tail in
-/// one read, exactly as [`PlanningReader::hash_chunk`] and the walk do.
+/// Read forward from `*read` into `buffer` while reads fit, at most `stripe`
+/// bytes each. Reads run across chunk boundaries, since the hash step splits
+/// a buffer into its chunks, but stop at an inline tail, which is read whole
+/// in one read so that it lands in one buffer.
 fn fill_ahead(
     fetch: &mut impl FnMut(u64, &mut [u8]) -> EngineResult<()>,
     buffer: &mut [u8],
@@ -2711,16 +2728,22 @@ fn fill_ahead(
     block_size: u64,
     stripe: usize,
 ) -> EngineResult<usize> {
+    let last = len.saturating_sub(1) / block_size * block_size;
+    let tail = if inline_tail(len - last, block_size) {
+        last
+    } else {
+        len
+    };
     let mut filled = 0;
-    while *read < len {
-        let chunk = *read / block_size * block_size;
-        let length = (len - chunk).min(block_size);
-        let take = if length < TAIL_HASH_LEN as u64 {
-            length as usize
+    while *read < len && filled < buffer.len() {
+        let room = (buffer.len() - filled) as u64;
+        let end = if *read < tail {
+            tail.min(*read + (stripe as u64).min(room))
         } else {
-            (chunk + length - *read).min(stripe as u64) as usize
+            len
         };
-        if filled + take > buffer.len() {
+        let take = (end - *read) as usize;
+        if take as u64 > room {
             break;
         }
         fetch(*read, &mut buffer[filled..filled + take])?;
@@ -2740,19 +2763,53 @@ impl PlanningReader<'_> {
         if self.ahead.is_some() {
             return self.read_inline_ahead(start, out);
         }
-        fetch(
-            self.access,
-            self.source,
-            self.options,
-            &mut self.forward,
-            start,
-            out,
-        )?;
-        keep_read(&mut self.keep, start, out);
-        self.file_hash.update(out);
-        let quick = (16384u64.saturating_sub(start)).min(out.len() as u64) as usize;
-        self.quick_crc.update(&out[..quick]);
-        self.position += out.len() as u64;
+        let mut done = 0;
+        self.consume(out.len(), |bytes| {
+            out[done..done + bytes.len()].copy_from_slice(bytes);
+            done += bytes.len();
+        })
+    }
+
+    /// Pass the next `want` bytes of the source to `each`, in order, through
+    /// the window, refilling it whenever the walk has used it up. Every byte
+    /// passed on goes into the file hash, the quick CRC and the kept source.
+    fn consume(&mut self, mut want: usize, mut each: impl FnMut(&[u8])) -> EngineResult<()> {
+        while want != 0 {
+            let used = (self.position - self.window_at) as usize;
+            if used == self.window_len {
+                let (access, source, options) = (self.access, self.source, self.options);
+                let forward = &mut self.forward;
+                let stripe = self.window.len();
+                let mut next = self.window_at + self.window_len as u64;
+                self.window_at = next;
+                self.window_len = 0;
+                self.window_len = fill_ahead(
+                    &mut |at, out| fetch(access, source, options, forward, at, out),
+                    self.window,
+                    &mut next,
+                    self.snapshot.len,
+                    self.block_size,
+                    stripe,
+                )?;
+                if self.window_len == 0 {
+                    return Err(EngineError::InvalidState(
+                        "creation hash frontier is discontinuous",
+                    ));
+                }
+                continue;
+            }
+            let take = want.min(self.window_len - used);
+            let bytes = &self.window[used..used + take];
+            keep_read(&mut self.keep, self.position, bytes);
+            self.file_hash.update(bytes);
+            let quick = (QUICK_HASH_LEN as u64)
+                .saturating_sub(self.position)
+                .min(take as u64) as usize;
+            self.quick_crc.update(&bytes[..quick]);
+            each(bytes);
+            self.position += take as u64;
+            want -= take;
+        }
         Ok(())
     }
 
@@ -2772,7 +2829,6 @@ impl PlanningReader<'_> {
         start: u64,
         length: u64,
         crc_length: u64,
-        buffer: &mut [u8],
     ) -> EngineResult<(Fingerprint, u64)> {
         // Planning writes nothing: the check after the file's last chunk
         // vouches for every chunk hash, and execution checks again before
@@ -2781,20 +2837,26 @@ impl PlanningReader<'_> {
         if self.ahead.is_some() {
             return self.hash_chunk_ahead(start, length, crc_length, &mut progress);
         }
+        if start != self.position {
+            return Err(EngineError::InvalidState(
+                "creation hash frontier is discontinuous",
+            ));
+        }
         let mut hash = FingerprintHasher::new();
         let mut crc = RollingHasher::new();
-        let mut offset = 0;
-        while offset < length {
-            let take = (length - offset).min(buffer.len() as u64) as usize;
-            if let Err(error) = self.read(start + offset, &mut buffer[..take]) {
-                ensure_snapshot(self.access, self.source, self.snapshot)?;
-                return Err(error);
-            }
-            hash.update(&buffer[..take]);
-            let crc_take = crc_length.saturating_sub(offset).min(take as u64) as usize;
-            crc.update(&buffer[..crc_take]);
-            progress.advance(take as u64);
-            offset += take as u64;
+        let mut offset = 0u64;
+        let want =
+            usize::try_from(length).map_err(|_| EngineError::resource_limit("creation chunk"))?;
+        let consumed = self.consume(want, |bytes| {
+            hash.update(bytes);
+            let crc_take = crc_length.saturating_sub(offset).min(bytes.len() as u64) as usize;
+            crc.update(&bytes[..crc_take]);
+            progress.advance(bytes.len() as u64);
+            offset += bytes.len() as u64;
+        });
+        if let Err(error) = consumed {
+            ensure_snapshot(self.access, self.source, self.snapshot)?;
+            return Err(error);
         }
         Ok((hash.finalize(), crc.finalize()))
     }
@@ -2866,7 +2928,7 @@ impl PlanningReader<'_> {
     /// Hash the oldest buffer read ahead: the pool runs the file hash and the
     /// chunk hashes side by side while this thread takes the CRCs and, with a
     /// second buffer, reads the next one. Reads stay on this thread, in the
-    /// serial walk's order and sizes. BLAKE3 gives the same digest however
+    /// serial walk's order. BLAKE3 gives the same digest however
     /// its input is split, so the hashes are the serial walk's.
     fn step(&mut self) -> EngineResult<()> {
         let (access, source, options, len) =
@@ -3018,6 +3080,64 @@ mod tests {
                 count,
             ) => (capacity_log2, interleave, count),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// Reads of `len` bytes in `block_size` chunks through one-mebibyte
+    /// buffers, as `(offset, length)` per read.
+    fn ahead_reads(len: u64, block_size: u64, stripe: usize) -> Vec<(u64, usize)> {
+        let mut reads = Vec::new();
+        let mut buffer = vec![0; 1 << 20];
+        let mut read = 0;
+        while read < len {
+            let filled = fill_ahead(
+                &mut |at, out: &mut [u8]| {
+                    reads.push((at, out.len()));
+                    Ok(())
+                },
+                &mut buffer,
+                &mut read,
+                len,
+                block_size,
+                stripe,
+            )
+            .unwrap();
+            assert!(filled > 0);
+        }
+        reads
+    }
+
+    /// The read-ahead reads a sequential read at a time across chunk
+    /// boundaries, covers the file once in order, and reads an inline tail
+    /// whole in one read of its own.
+    #[test]
+    fn read_ahead_spans_chunks_and_keeps_an_inline_tail_whole() {
+        let block = 716_800u64;
+        for (len, stripe) in [
+            (20 * block, 1 << 20),
+            (20 * block + 39, 1 << 20),
+            (20 * block + 40, 1 << 20),
+            (3 * block + 7, 4096),
+            ((1 << 20) * 3 + 5, 1 << 20),
+        ] {
+            let reads = ahead_reads(len, block, stripe);
+            let mut at = 0;
+            for &(offset, length) in &reads {
+                assert_eq!(offset, at);
+                assert!(length > 0 && length <= stripe.max(39));
+                at += length as u64;
+            }
+            assert_eq!(at, len);
+            let last = (len - 1) / block * block;
+            if inline_tail(len - last, block) {
+                assert_eq!(*reads.last().unwrap(), (last, (len - last) as usize));
+            }
+            if stripe == 1 << 20 && len >= 3 << 20 {
+                assert_eq!(
+                    reads.len() as u64,
+                    len.div_ceil(1 << 20) + u64::from(len % block == 39)
+                );
+            }
         }
     }
 

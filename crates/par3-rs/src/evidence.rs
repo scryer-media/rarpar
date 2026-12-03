@@ -733,11 +733,15 @@ pub fn verify_arrivals(
 
 /// The verification read buffer: the sequential read size for the source,
 /// whatever the block size and whether or not the hash runs in parallel, as
-/// long as the shared budget still leaves working room afterwards.
+/// long as the shared budget still leaves working room afterwards. Creation's
+/// hash pass reads through one too.
 ///
 /// A refused growth is not a refused verification: the small buffer is the
 /// documented fallback, and it never reacquires workers.
-fn verification_buffer(options: &ExecutionOptions, len: u64) -> EngineResult<Reservation> {
+pub(crate) fn verification_buffer(
+    options: &ExecutionOptions,
+    len: u64,
+) -> EngineResult<Reservation> {
     let small = options.stripe_bytes.min(64 << 10);
     let large = crate::source::sequential_read_bytes(options, len);
     if large > small {

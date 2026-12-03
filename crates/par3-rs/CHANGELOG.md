@@ -27,6 +27,12 @@
   latency of the strided source reads overlaps. The reads, their sizes and
   offsets are unchanged. Positioned disk reads that miss the handle cache at
   the same moment now open the source once instead of once per reader.
+- The creation hash pass reads each source in 1 MiB sequential reads that
+  run across block boundaries, the read size verification uses, instead of
+  one 64 KiB read at a time within each block. A 20 GiB source at 716,800-byte
+  blocks takes 20,480 reads instead of 329,553. Fingerprints, carriers and
+  the order of reads are unchanged, with or without a worker pool; a budget
+  without room for the larger buffer keeps 64 KiB reads.
 
 ### Fixed
 
