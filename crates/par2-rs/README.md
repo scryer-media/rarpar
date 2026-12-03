@@ -225,7 +225,11 @@ verifier, plus three more:
 
 - `file_check` takes a file's bytes in order and returns per-slice verdicts,
   then the 16 KiB and full-file verdicts. Each byte is hashed once, for
-  either digest layout.
+  either digest layout, on the calling thread unless `set_pool_hashing`
+  lets it use the Rayon pool the caller is in: a piece of at least
+  `POOL_HASH_BYTES` (1 MiB) per pool thread is split across the pool, whole
+  slices side by side. The MD5 streams (`FileHashState`,
+  `FileChecksumStream`) are one serial chain and have no such switch.
 - `recovery_check` checks a recovery block's payload, fed in pieces of any
   size. The digest covers the set ID, the packet type, the exponent and the
   payload, so the block never has to be held whole.

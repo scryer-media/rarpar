@@ -2,6 +2,11 @@
 
 ## 0.15.0
 
+- Add `Blake3FileCheck::set_pool_hashing` and `pool_hashing`: off by default;
+  on, `update` hashes on the Rayon pool the calling thread is in, splitting a
+  piece of at least `POOL_HASH_BYTES` (1 MiB, new) per pool thread across the
+  pool, whole slices side by side. Smaller pieces stay on the calling thread.
+  Verdicts are identical either way. The MD5 streams have no such switch.
 - Add `ReadStrategy` and `ReadDiagnostics`, the same shapes `par3-rs` takes:
   how one file is read while a worker pool hashes it. `Positioned { readers }`,
   the default with every worker, has workers take adjacent pieces of the file

@@ -164,6 +164,14 @@ fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> D
     blake3_scryer_media::subtree(start, bytes)
 }
 
+/// Pool hashing floor for
+/// [`Blake3FileCheck::set_pool_hashing`](crate::Blake3FileCheck::set_pool_hashing):
+/// a fed piece is split across the pool only when it holds at least this
+/// many bytes per pool thread. Every fork wakes the pool's idle workers,
+/// whose CPU cost grows with the pool's width; this floor keeps that cost
+/// small next to the hashing.
+pub const POOL_HASH_BYTES: usize = 1 << 20;
+
 /// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
 #[derive(Clone)]
 pub(crate) struct SliceHasher {

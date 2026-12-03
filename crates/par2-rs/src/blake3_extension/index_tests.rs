@@ -32,7 +32,6 @@ struct Made {
 /// a short last slice, one of exactly two slices and one shorter than a
 /// slice (or only the first, for `single`).
 fn make(slice: usize, single: bool) -> Made {
-    let directory = tempfile::tempdir().unwrap();
     let mut files = vec![
         ("tail.bin", bytes(3 * slice + 1234, 7)),
         ("whole.bin", bytes(2 * slice, 11)),
@@ -41,6 +40,12 @@ fn make(slice: usize, single: bool) -> Made {
     if single {
         files.truncate(1);
     }
+    make_files(slice, files)
+}
+
+/// A set with the extension over `files`, made by the crate's own creator.
+fn make_files(slice: usize, files: Vec<(&str, Vec<u8>)>) -> Made {
+    let directory = tempfile::tempdir().unwrap();
     let sources = files
         .iter()
         .map(|(name, data)| {
@@ -581,4 +586,64 @@ fn planning_from_verified_rows_replaces_a_singular_selection() {
     crate::execute_repair(&plan, &set, &mut rows.access(&mut disk)).unwrap();
     assert_eq!(&fs::read(directory.join("data.bin")).unwrap(), clean);
     let _ = id;
+}
+
+/// Pool hashing gives the one-thread verdicts for pieces just under, at and
+/// over the split floors of pools of one, two and four threads, for slices
+/// smaller and larger than a piece, in the tree layout and outside it,
+/// intact and damaged. The check takes bytes in order only.
+#[test]
+fn pool_hashing_gives_the_one_thread_verdicts_around_the_floors() {
+    let floor = crate::POOL_HASH_BYTES;
+    let pools: Vec<_> = [1, 2, 4]
+        .into_iter()
+        .map(|threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    // 64 KiB: many whole tree-layout slices per piece. 65,600 bytes: many
+    // whole slices outside the tree layout. Two floors and 1000 bytes:
+    // pieces fall inside a slice and split it.
+    for slice in [64 << 10, 65_600, 2 * floor + 1000] {
+        let made = make_files(slice, vec![("data.bin", bytes(4 * floor + 4321, 7))]);
+        let index = build(&made, Some(made.pin)).unwrap();
+        let (id, intact) = &made.files[0];
+        let mut damaged = intact.clone();
+        damaged[slice + 3] ^= 0x10;
+        for (case, data) in [("intact", intact), ("damaged", &damaged)] {
+            for piece in [
+                floor - 1,
+                floor,
+                floor + 1,
+                2 * floor - 1,
+                2 * floor,
+                2 * floor + 1,
+                4 * floor,
+            ] {
+                let mut serial = index.file_check(id).unwrap();
+                assert!(!serial.pool_hashing());
+                feed(&mut serial, data, piece);
+                let expected = serial.finish();
+                assert_eq!(expected.full_matches, case == "intact", "{slice} {case}");
+                for pool in &pools {
+                    let found = pool.install(|| {
+                        let mut check = index.file_check(id).unwrap();
+                        check.set_pool_hashing(true);
+                        assert!(check.pool_hashing());
+                        feed(&mut check, data, piece);
+                        check.finish()
+                    });
+                    assert_eq!(
+                        found,
+                        expected,
+                        "slice {slice} {case} piece {piece} on {}",
+                        pool.current_num_threads()
+                    );
+                }
+            }
+        }
+    }
 }
