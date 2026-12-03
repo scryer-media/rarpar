@@ -22,6 +22,11 @@
   thread. The second read buffer, up to four blocks or 8 MiB wide, is taken
   only from spare memory budget; without it verification reads one 1 MiB
   span at a time as before. Read sizes, counts and offsets are unchanged.
+- FFT creation reads the input stripes of each chunk side by side on the
+  codec's workers instead of one after another on the calling thread, so the
+  latency of the strided source reads overlaps. The reads, their sizes and
+  offsets are unchanged. Positioned disk reads that miss the handle cache at
+  the same moment now open the source once instead of once per reader.
 
 ### Fixed
 

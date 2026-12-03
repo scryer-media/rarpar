@@ -306,7 +306,7 @@ pub struct CreationPlan {
     requirements: CreationRequirements,
     /// Every source as the hash pass read it, when all of them fit; the
     /// encode then reads them from here rather than from the provider.
-    resident: std::sync::Mutex<Option<ResidentSources>>,
+    resident: std::sync::RwLock<Option<ResidentSources>>,
     _reservation: Reservation,
 }
 
@@ -875,7 +875,7 @@ impl CreationPlan {
             data_volumes: Vec::new(),
             repeat_metadata: true,
             requirements,
-            resident: std::sync::Mutex::new(resident.map(|reservation| ResidentSources {
+            resident: std::sync::RwLock::new(resident.map(|reservation| ResidentSources {
                 sources: kept,
                 _reservation: reservation,
             })),
@@ -1373,7 +1373,7 @@ impl CreationPlan {
     /// Drop the resident sources, returning whether there were any.
     fn release_resident(&self) -> bool {
         self.resident
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .is_some()
@@ -1432,7 +1432,7 @@ impl CreationPlan {
                     // Reads are settled before the next spool write, so a
                     // write never precedes a check of the bytes before it.
                     let owed = OwedChecks::default();
-                    codec.encode(
+                    codec.encode_shared(
                         self.options.block_size,
                         (first / cohorts) as usize,
                         count as usize,
@@ -1595,9 +1595,10 @@ impl CreationPlan {
         owed: Option<&OwedChecks>,
     ) -> EngineResult<()> {
         out.fill(0);
+        // A shared lock: the encoder reads the rows of a chunk side by side.
         let resident = self
             .resident
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for piece in &self.blocks[index].pieces {
             let start = offset.max(piece.offset);

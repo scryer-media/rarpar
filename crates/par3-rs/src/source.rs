@@ -125,6 +125,9 @@ pub struct DiskSourceAccess {
     paths: BTreeMap<SourceId, PathBuf>,
     options: ExecutionOptions,
     handles: Arc<ReadHandles>,
+    /// Held while a positioned read opens a handle to cache, so readers
+    /// missing the cache at once open the file once rather than each.
+    opening: Mutex<()>,
     /// Mount kinds by source directory, each probed once.
     mounts: Mutex<HashMap<PathBuf, MountKind>>,
 }
@@ -136,6 +139,7 @@ impl DiskSourceAccess {
             paths: BTreeMap::new(),
             options,
             handles: Arc::default(),
+            opening: Mutex::default(),
             mounts: Mutex::default(),
         }
     }
@@ -570,6 +574,21 @@ impl SourceAccess for DiskSourceAccess {
                 }
             },
             Err(epoch) => epoch,
+        };
+        let _opening = self
+            .opening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another reader may have cached a handle while this one waited.
+        let epoch = match self.handles.lookup(source) {
+            Ok(file) => match file.read_at(offset, out) {
+                Ok(read) => return Ok(read),
+                Err(_) => {
+                    self.handles.forget(source, &file);
+                    self.handles.lookup(source).err().unwrap_or(epoch)
+                }
+            },
+            Err(latest) => latest,
         };
         let file = Arc::new(File::open(path, &self.options).map_err(EngineError::into_io)?);
         self.handles
@@ -1185,6 +1204,33 @@ mod tests {
         // Nor does it keep the file from being deleted.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(access.snapshot(SourceId(1)).unwrap(), None);
+        assert_eq!(options.handles.used(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_positioned_reads_of_a_cold_source_open_it_once() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("source");
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ExecutionOptions::default();
+        let mut access = DiskSourceAccess::with_options(options.clone());
+        access.insert(SourceId(1), path);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for at in 0..8u64 {
+                let (access, start, bytes) = (&access, &start, &bytes);
+                scope.spawn(move || {
+                    let mut out = [0; 8];
+                    start.wait();
+                    assert_eq!(access.read_at(SourceId(1), at * 8, &mut out).unwrap(), 8);
+                    assert_eq!(&out[..], &bytes[at as usize * 8..][..8]);
+                });
+            }
+        });
+        assert_eq!(options.diagnostics.file_opens(), 1);
+        drop(access);
         assert_eq!(options.handles.used(), 0);
     }
 }
