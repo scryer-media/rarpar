@@ -11,7 +11,9 @@ is BLAKE3; only the speed differs.
 On little-endian AArch64, inputs of 16 KiB or more run on a NEON kernel that
 compresses several interleaved four-lane states at once: eight chunks at a
 time, or sixteen on Apple targets. The `blake3` crate's NEON kernel hashes
-four. Shorter inputs, a final partial chunk and the top of the tree go to the
+four. Elsewhere than Apple targets, a CPU with SVE2 runs the same kernel built
+for SVE2, where each xor and rotate by 12, 8 or 7 is one `XAR` instruction.
+Shorter inputs, a final partial chunk and the top of the tree go to the
 `blake3` crate. Every other target calls the `blake3` crate for everything.
 
 ```rust

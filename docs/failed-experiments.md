@@ -328,6 +328,53 @@ Round forms, at two states:
 - **Shipped instead:** the shape is picked per target at compile time. Apple targets run four states with looped rounds; other AArch64 targets run two states with unrolled rounds.
 - **Try again if:** a wider form is written that does not spill.
 
+### SVE2 `XAR` for the BLAKE3 rotate by 16 on Neoverse V2
+
+- **Tried:** in the SVE2 build of the AArch64 BLAKE3 kernel, one `XAR #16` for the xor and rotate by 16, emitted with `asm!`, in place of the `EOR` and `REV32` the compiler picks there. The rotates by 12, 8 and 7 are `XAR` in both forms.
+- **Measured:** Neoverse V2 (8 cores), GB/s, median of 7 interleaved runs, two interleaved states:
+
+| Shape | NEON | SVE2, `EOR`+`REV32` for 16 | SVE2, `XAR` for 16 |
+|---|---|---|---|
+| hash 716,800 B, 1 thread | 2.09 | 2.68 | 2.43 |
+| hash 64 MiB, 1 thread | 2.09 | 2.66 | 2.38 |
+| 716,800 B buffers, 8 threads | 13.7 | 18.1 | 18.7 |
+| `update_rayon` 256 MiB, 8 threads | 11.7 | 15.6 | 15.6 |
+
+- **Why it lost:** 9 to 10% slower on one thread for 3% at eight. The `EOR` and `REV32` pair is already short, and an `asm!` block is opaque to the compiler's scheduling.
+- **Try again if:** Rust gains SVE intrinsics the compiler can schedule, or a core issues `XAR` faster than `REV32`.
+
+### Interleaved-state BLAKE3 kernels for x86-64
+
+- **Tried:** the AArch64 kernel's shape on x86-64, as Rust intrinsics: one, two, three or four interleaved states per call of eight-lane AVX2 or sixteen-lane AVX-512 vectors (8 to 64 chunks a pass), with unrolled rounds, against the `blake3` crate's assembly.
+- **Measured:** GB/s, median of 7 interleaved runs. Zen 4 (8 cores) and Sapphire Rapids (4 cores, 8 threads). Whole chunks hashed by `hash` or `subtree`; "8 threads" hashes separate 716,800-byte buffers side by side, and `update_rayon` is each crate's own.
+
+Zen 4:
+
+| Shape | `blake3` | AVX-512, 1 state | AVX-512, 2 states | AVX2, 2 states |
+|---|---|---|---|---|
+| hash 716,800 B, 1 thread | 6.59 | 6.10 | 6.06 | 3.87 |
+| hash 1 MiB, 1 thread | 6.57 | 6.22 | 6.19 | 3.91 |
+| hash 64 MiB, 1 thread | 5.30 | 3.62 | 4.23 | 3.20 |
+| subtree 16 MiB, 1 thread | 6.43 | 5.75 | 5.75 | 3.75 |
+| 716,800 B buffers, 8 threads | 49.5 | 44.3 | 44.5 | 29.7 |
+| `update_rayon` 256 MiB, 8 threads | 36.6 | 21.9 | 24.6 | 19.9 |
+
+Sapphire Rapids:
+
+| Shape | `blake3` | AVX-512, 1 state | AVX-512, 2 states | AVX2, 2 states |
+|---|---|---|---|---|
+| hash 716,800 B, 1 thread | 7.11 | 6.28 | 6.64 | 3.50 |
+| hash 1 MiB, 1 thread | 7.20 | 6.54 | 6.97 | 3.54 |
+| hash 64 MiB, 1 thread | 6.07 | 5.09 | 5.14 | 3.02 |
+| subtree 16 MiB, 1 thread | 6.60 | 5.90 | 6.12 | 3.33 |
+| 716,800 B buffers, 8 threads | 25.6 | 23.3 | 23.7 | 13.4 |
+| `update_rayon` 256 MiB, 8 threads | 24.2 | 17.7 | 17.8 | 10.5 |
+
+Against the `blake3` crate built without AVX-512 (its AVX2 assembly), hash 716,800 B on one thread: Zen 4 4.46 against 3.84, 3.86 and 3.58 for one, two and three AVX2 states; Sapphire Rapids 3.89 against 3.30, 3.48 and 3.22. Three and four AVX-512 states were slower than two on both cores (Zen 4: 5.82 and 5.49).
+
+- **Why it lost:** an x86 vector already holds eight or sixteen chunks, so a second state gains at most 6% (Sapphire Rapids) and nothing on Zen 4 at 716,800 B, where a second four-lane state gains 40 to 60% on Neoverse V2 and Apple cores. The `blake3` crate's assembly stays ahead of the best width on every row, by 3 to 25% on one thread and more under `update_rayon`.
+- **Try again if:** a core gains vector units that a single sixteen-lane chain cannot fill, measured as one AVX-512 state falling behind two by more than upstream's lead.
+
 ### Asking Apple's allocator to give back verification's buffers before a repair
 
 - **Tried:** a `malloc_zone_pressure_relief` call on Apple targets beside the `malloc_trim` call that glibc builds make before the repair workspace is allocated.

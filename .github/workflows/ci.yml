@@ -2651,7 +2651,7 @@ jobs:
             filter: test(/^(mount::|repair_tree::|session_repair::|hash::|fft::|runtime::|gf::)/)
           - crate: blake3-scryer-media
             changed: blake3-scryer-media
-            # The AArch64 NEON BLAKE3 kernel and its guard-page mapping.
+            # The AArch64 NEON BLAKE3 kernel, its SVE2 build and its guard-page mapping.
             filter: test(/^tests::/)
     env:
       CRATE: ${{ matrix.crate }}
