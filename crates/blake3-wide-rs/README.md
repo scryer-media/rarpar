@@ -1,0 +1,37 @@
+# blake3-wide-rs
+
+BLAKE3 over a whole buffer, as a subtree of a longer message, and over a
+stream of pieces, built on the public API of the [`blake3`] crate. The output
+is BLAKE3; only the speed differs.
+
+On little-endian AArch64, inputs of 16 KiB or more run on a NEON kernel that
+compresses several interleaved four-lane states at once: eight chunks at a
+time, or sixteen on Apple targets. The `blake3` crate's NEON kernel hashes
+four. Shorter inputs, a final partial chunk and the top of the tree go to the
+`blake3` crate. Every other target calls the `blake3` crate for everything.
+
+```rust
+let data = vec![7u8; 1 << 20];
+assert_eq!(blake3_wide::hash(&data), blake3::hash(&data));
+
+// The chaining value of the same bytes as the subtree at offset 1 MiB of a
+// longer message, fed in pieces.
+let mut hasher = blake3_wide::Hasher::with_input_offset(1 << 20);
+for piece in data.chunks(100_000) {
+    hasher.update(piece);
+}
+assert_eq!(hasher.finalize_non_root(), blake3_wide::subtree(1 << 20, &data));
+```
+
+`subtree` and `Hasher::with_input_offset` follow the conditions of the
+`blake3` crate's `hazmat::HasherExt::set_input_offset`. The `blake3` crate's
+features (`rayon`, `pure`, `wasm32_simd`) are chosen by the caller's own
+dependency on it.
+
+`par2-rs` and `par3-rs` hash with it.
+
+## License
+
+Apache-2.0.
+
+[`blake3`]: https://crates.io/crates/blake3

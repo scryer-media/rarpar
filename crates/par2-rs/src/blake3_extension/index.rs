@@ -323,7 +323,7 @@ impl Blake3Index {
     /// pieces of any size and is never held whole.
     pub fn recovery_check(&self, exponent: u32) -> Option<Blake3RecoveryCheck> {
         let (_, expected) = self.index.rows.get(&exponent)?;
-        let mut hasher = super::wide::Stream::new();
+        let mut hasher = blake3_wide::Hasher::new();
         hasher.update(&recovery_prefix(self.metadata.recovery_set_id, exponent));
         Some(Blake3RecoveryCheck {
             hasher,
@@ -492,7 +492,7 @@ impl Blake3Index {
 
 /// Recovery payload check from [`Blake3Index::recovery_check`].
 pub struct Blake3RecoveryCheck {
-    hasher: super::wide::Stream,
+    hasher: blake3_wide::Hasher,
     expected: Digest,
     fed: u64,
     size: u64,
@@ -532,7 +532,7 @@ pub struct Blake3FileCheck<'a> {
     length: u64,
     slice_size: u64,
     tree: bool,
-    current: Box<super::wide::Stream>,
+    current: Box<blake3_wide::Hasher>,
     /// Bytes of the slice `current` holds; zero before its first byte.
     filled: u64,
     computed: Vec<Digest>,
@@ -572,9 +572,11 @@ impl Blake3FileCheck<'_> {
         while !bytes.is_empty() {
             if self.filled == 0 {
                 *self.current = if self.tree && !whole_file {
-                    super::wide::Stream::at(self.computed.len() as u64 * self.slice_size)
+                    blake3_wide::Hasher::with_input_offset(
+                        self.computed.len() as u64 * self.slice_size,
+                    )
                 } else {
-                    super::wide::Stream::new()
+                    blake3_wide::Hasher::new()
                 };
             }
             let start = self.computed.len() as u64 * self.slice_size;
@@ -587,7 +589,7 @@ impl Blake3FileCheck<'_> {
                 let digest = if self.tree && !whole_file {
                     self.current.finalize_non_root()
                 } else {
-                    self.current.finalize()
+                    *self.current.finalize().as_bytes()
                 };
                 self.valid
                     .push(self.digests.get(self.computed.len()) == Some(&digest));

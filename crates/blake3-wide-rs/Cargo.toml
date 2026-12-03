@@ -1,0 +1,20 @@
+[package]
+name = "blake3-wide-rs"
+description = "BLAKE3 whole-buffer, subtree and streaming hashing with a wide AArch64 NEON kernel, on the blake3 crate's public API"
+readme = "README.md"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.94"
+license = "Apache-2.0"
+repository.workspace = true
+keywords = ["blake3", "hash", "neon", "simd"]
+categories = ["cryptography", "algorithms"]
+
+[lib]
+name = "blake3_wide"
+
+[dependencies]
+blake3 = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }

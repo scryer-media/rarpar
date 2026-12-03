@@ -23,7 +23,6 @@ mod stream;
 #[cfg(test)]
 mod tests;
 mod verify;
-mod wide;
 pub(crate) use capture::Capture;
 pub use index::{
     Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3RecoveryCheck,
@@ -160,15 +159,15 @@ pub(crate) fn tree_layout(slice_size: u64) -> bool {
 /// otherwise it is the BLAKE3 of the slice alone.
 fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> Digest {
     if !tree_layout(slice_size) || file_length <= slice_size {
-        return wide::hash(bytes);
+        return *blake3_wide::hash(bytes).as_bytes();
     }
-    wide::subtree(start, bytes)
+    blake3_wide::subtree(start, bytes)
 }
 
 /// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
 #[derive(Clone)]
 pub(crate) struct SliceHasher {
-    hasher: wide::Stream,
+    hasher: blake3_wide::Hasher,
     root: bool,
 }
 
@@ -176,9 +175,9 @@ impl SliceHasher {
     pub(crate) fn new(file_length: u64, slice_size: u64, start: u64) -> Self {
         let root = !tree_layout(slice_size) || file_length <= slice_size;
         let hasher = if root {
-            wide::Stream::new()
+            blake3_wide::Hasher::new()
         } else {
-            wide::Stream::at(start)
+            blake3_wide::Hasher::with_input_offset(start)
         };
         Self { hasher, root }
     }
@@ -189,7 +188,7 @@ impl SliceHasher {
 
     pub(crate) fn finalize(&self) -> Digest {
         if self.root {
-            self.hasher.finalize()
+            *self.hasher.finalize().as_bytes()
         } else {
             self.hasher.finalize_non_root()
         }
@@ -751,7 +750,7 @@ impl Blake3Verifier {
                     {
                         continue;
                     }
-                    let mut hash = wide::Stream::new();
+                    let mut hash = blake3_wide::Hasher::new();
                     if hash.update(&prefix).update(bytes).finalize() == expected {
                         return (Some(i), i as u32);
                     }

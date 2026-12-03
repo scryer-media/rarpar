@@ -5,6 +5,7 @@ members = [
     "crates/par2-rs",
     "crates/par3-rs",
     "crates/hostmem-rs",
+    "crates/blake3-wide-rs",
     "tools/rarpar",
     "xtask",
 ]

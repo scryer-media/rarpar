@@ -3005,8 +3005,15 @@ impl PlanningReader<'_> {
                         fingerprints.par_extend(
                             segments[head..segments.len() - tail].par_iter().map(
                                 |(_, _, range)| {
+                                    let block = &data[range.clone()];
+                                    // A block below the split size is hashed on
+                                    // this worker, by the wide kernel where the
+                                    // target has one.
+                                    if block.len() < crate::hash::PARALLEL_HASH_BYTES {
+                                        return crate::fingerprint(block);
+                                    }
                                     let mut hash = FingerprintHasher::new();
-                                    hash.update_admitted(&data[range.clone()], true);
+                                    hash.update_admitted(block, true);
                                     hash.finalize()
                                 },
                             ),

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail closed when the PAR2 BLAKE3 kernel loses its safety coverage."""
+"""Fail closed when the wide BLAKE3 kernel loses its safety coverage."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import unittest
 
-PREFIX = "blake3_extension::wide::tests::"
+PREFIX = "tests::"
 REQUIRED = {
     PREFIX + name
     for name in (
@@ -27,10 +27,10 @@ REQUIRED = {
 def validate_listing(listing):
     suites = [
         suite for suite in listing["rust-suites"].values()
-        if suite["package-name"] == "par2-rs" and suite["kind"] == "lib"
+        if suite["package-name"] == "blake3-wide-rs" and suite["kind"] == "lib"
     ]
     if len(suites) != 1 or suites[0]["status"] != "listed":
-        raise ValueError("expected one listed par2-rs lib test binary")
+        raise ValueError("expected one listed blake3-wide-rs lib test binary")
     cases = suites[0]["testcases"]
     for name in sorted(REQUIRED):
         case = cases.get(name)
@@ -49,8 +49,8 @@ def normalized_arch(value):
 class CoverageChecks(unittest.TestCase):
     @staticmethod
     def listing(names=REQUIRED):
-        return {"rust-suites": {"par2-rs": {
-            "package-name": "par2-rs", "kind": "lib", "status": "listed",
+        return {"rust-suites": {"blake3-wide-rs": {
+            "package-name": "blake3-wide-rs", "kind": "lib", "status": "listed",
             "testcases": {name: {
                 "kind": "test", "ignored": False, "filter-match": {"status": "matches"},
             } for name in names},
@@ -65,13 +65,13 @@ class CoverageChecks(unittest.TestCase):
             validate_listing(self.listing(REQUIRED - {name}))
         for field, value in (("ignored", True), ("filter-match", {"status": "mismatch"})):
             listing = self.listing()
-            listing["rust-suites"]["par2-rs"]["testcases"][name][field] = value
+            listing["rust-suites"]["blake3-wide-rs"]["testcases"][name][field] = value
             with self.assertRaises(ValueError):
                 validate_listing(listing)
 
     def test_skipped_binary_is_an_error(self):
         listing = self.listing()
-        listing["rust-suites"]["par2-rs"]["status"] = "skipped"
+        listing["rust-suites"]["blake3-wide-rs"]["status"] = "skipped"
         with self.assertRaises(ValueError):
             validate_listing(listing)
 

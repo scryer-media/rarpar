@@ -5,6 +5,9 @@
 - Host memory detection (physical memory narrowed by the cgroup v1 or v2
   limit) moved to the new `hostmem-rs` crate, which `par3-rs` shares.
   Default budgets are unchanged.
+- The AArch64 NEON BLAKE3 kernel moved to the new `blake3-wide-rs` crate,
+  which `par3-rs` shares; the `blake3` feature depends on it. Digests and
+  speed are unchanged.
 - **Breaking:** `Par2Error` has a new variant, `Blake3IndexDisagreement { file_id, filename, slice }`. Exhaustive matches on `Par2Error` need an arm for it.
 - **Breaking:** `Par2Error` has a new variant, `Blake3IndexInconsistent { file_id, filename, digest }`. Exhaustive matches on `Par2Error` need an arm for it.
 - `Blake3Verifier` verification with `VerifyOptions::fast_verify` off is a full BLAKE3 verify: besides every slice, it checks that each file's full-file digest is the one its slice digests determine, and that a file whose first 16 KiB match their slice digests matches the 16 KiB digest. A mismatch returns `Par2Error::Blake3IndexInconsistent`. No MD5 is computed for a slice that matches its digest.

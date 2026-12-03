@@ -1,4 +1,6 @@
-//! BLAKE3 over a whole buffer, and over a stream of pieces ([`Stream`]).
+//! BLAKE3 over a whole buffer ([`hash`]), as a subtree of a longer message
+//! ([`subtree`]), and over a stream of pieces ([`Hasher`]), built on the
+//! [`blake3`] crate's public API.
 //!
 //! On little-endian AArch64 this runs its own NEON kernel, which compresses
 //! several interleaved four-lane states at a time: four (sixteen chunks) on
@@ -8,29 +10,41 @@
 //! independent states side by side fill those units. The `blake3` crate's
 //! NEON kernel hashes four chunks at a time. Parent nodes go through the
 //! same kernel, and the few left at the top of the tree and any chunk that is
-//! not whole go to the `blake3` crate. Every other target calls the `blake3`
-//! crate for everything.
+//! not whole go to the `blake3` crate. Inputs shorter than sixteen chunks
+//! (16 KiB) go to the `blake3` crate whole. Every other target calls the
+//! `blake3` crate for everything.
 //!
 //! The output is BLAKE3: the tests compare it with the `blake3` crate at
-//! every length and offset shape the callers use.
+//! every length and offset shape.
+//!
+//! ```
+//! let data = vec![7u8; 1 << 20];
+//! assert_eq!(blake3_wide::hash(&data), blake3::hash(&data));
+//!
+//! let mut hasher = blake3_wide::Hasher::new();
+//! for piece in data.chunks(100_000) {
+//!     hasher.update(piece);
+//! }
+//! assert_eq!(hasher.finalize(), blake3::hash(&data));
+//! ```
 
-use blake3::hazmat::HasherExt;
-
-use super::Digest;
+use blake3::hazmat::{ChainingValue, HasherExt};
 
 /// BLAKE3 of `bytes` as one message.
-pub(crate) fn hash(bytes: &[u8]) -> Digest {
+#[must_use]
+pub fn hash(bytes: &[u8]) -> blake3::Hash {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if bytes.len() >= neon::MIN_BYTES {
-        return neon::tree(bytes, 0, true);
+        return blake3::Hash::from_bytes(neon::tree(bytes, 0, true));
     }
-    *blake3::hash(bytes).as_bytes()
+    blake3::hash(bytes)
 }
 
 /// The chaining value of `bytes` as the subtree at byte offset `start` of a
 /// longer message. The same conditions as
 /// [`HasherExt::set_input_offset`] apply.
-pub(crate) fn subtree(start: u64, bytes: &[u8]) -> Digest {
+#[must_use]
+pub fn subtree(start: u64, bytes: &[u8]) -> ChainingValue {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     if bytes.len() >= neon::MIN_BYTES {
         return neon::tree(bytes, start, false);
@@ -48,28 +62,30 @@ pub(crate) fn subtree(start: u64, bytes: &[u8]) -> Digest {
 /// values, so input that arrives in large pieces runs on the wide kernel.
 /// Every other target wraps the `blake3` crate's hasher.
 #[derive(Clone)]
-pub(crate) struct Stream {
+pub struct Hasher {
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     tree: stream::Tree,
     #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     hasher: blake3::Hasher,
 }
 
-impl Default for Stream {
+impl Default for Hasher {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Stream {
+impl Hasher {
     /// A hasher for a whole message.
-    pub(crate) fn new() -> Self {
-        Self::at(0)
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_input_offset(0)
     }
 
     /// A hasher for the subtree at byte offset `start` of a longer message.
     /// The same conditions as [`HasherExt::set_input_offset`] apply.
-    pub(crate) fn at(start: u64) -> Self {
+    #[must_use]
+    pub fn with_input_offset(start: u64) -> Self {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             Self {
@@ -84,7 +100,8 @@ impl Stream {
         }
     }
 
-    pub(crate) fn update(&mut self, bytes: &[u8]) -> &mut Self {
+    /// Feed more bytes.
+    pub fn update(&mut self, bytes: &[u8]) -> &mut Self {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         self.tree.update(bytes);
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
@@ -93,19 +110,21 @@ impl Stream {
     }
 
     /// The BLAKE3 hash of the bytes fed, as a whole message.
-    pub(crate) fn finalize(&self) -> Digest {
+    #[must_use]
+    pub fn finalize(&self) -> blake3::Hash {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            self.tree.finalize(true)
+            blake3::Hash::from_bytes(self.tree.finalize(true))
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         {
-            *self.hasher.finalize().as_bytes()
+            self.hasher.finalize()
         }
     }
 
     /// The chaining value of the bytes fed, as a subtree of a longer message.
-    pub(crate) fn finalize_non_root(&self) -> Digest {
+    #[must_use]
+    pub fn finalize_non_root(&self) -> ChainingValue {
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             self.tree.finalize(false)
@@ -117,11 +136,17 @@ impl Stream {
     }
 }
 
+impl std::fmt::Debug for Hasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hasher").finish_non_exhaustive()
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod stream {
     use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
 
-    use super::Digest;
+    use super::ChainingValue as Digest;
 
     const CHUNK: usize = 1024;
 
@@ -223,7 +248,7 @@ mod neon {
 
     use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
 
-    use super::Digest;
+    use super::ChainingValue as Digest;
 
     const CHUNK: usize = 1024;
     const CV: usize = 32;
@@ -644,8 +669,6 @@ mod neon {
 
 #[cfg(test)]
 mod tests {
-    use blake3::hazmat::HasherExt;
-
     use super::*;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -676,7 +699,7 @@ mod tests {
             let len = len.min(bytes.len());
             assert_eq!(
                 hash(&bytes[..len]),
-                *blake3::hash(&bytes[..len]).as_bytes(),
+                blake3::hash(&bytes[..len]),
                 "length {len}"
             );
         }
@@ -685,7 +708,7 @@ mod tests {
     #[test]
     fn hash_matches_blake3_at_the_headline_slice_size() {
         let bytes = pattern(716_800);
-        assert_eq!(hash(&bytes), *blake3::hash(&bytes).as_bytes());
+        assert_eq!(hash(&bytes), blake3::hash(&bytes));
     }
 
     #[test]
@@ -711,9 +734,9 @@ mod tests {
             256 * 1024,
             bytes.len(),
         ] {
-            let expected = *blake3::hash(&bytes[..len]).as_bytes();
+            let expected = blake3::hash(&bytes[..len]);
             for limit in [1usize, 37, 1024, 5000, 70_000, 400_000] {
-                let mut stream = Stream::new();
+                let mut stream = Hasher::new();
                 let mut fed = 0;
                 while fed < len {
                     let take = (next(limit) + 1).min(len - fed);
@@ -723,7 +746,7 @@ mod tests {
                 assert_eq!(stream.finalize(), expected, "length {len} limit {limit}");
                 assert_eq!(stream.clone().finalize(), expected);
             }
-            let mut whole = Stream::new();
+            let mut whole = Hasher::new();
             whole.update(&bytes[..len]);
             assert_eq!(whole.finalize(), expected, "length {len} whole");
         }
@@ -745,7 +768,7 @@ mod tests {
                 hasher.set_input_offset(start).update(&bytes[..len]);
                 let expected = hasher.finalize_non_root();
                 for piece in [len.max(1), 100_000, 4097, 333] {
-                    let mut stream = Stream::at(start);
+                    let mut stream = Hasher::with_input_offset(start);
                     for part in bytes[..len].chunks(piece) {
                         stream.update(part);
                     }
@@ -776,13 +799,13 @@ mod tests {
     /// Every entry point over `data`, against the `blake3` crate.
     fn assert_all_match(data: &[u8]) {
         let len = data.len();
-        assert_eq!(hash(data), *blake3::hash(data).as_bytes(), "hash {len}");
+        assert_eq!(hash(data), blake3::hash(data), "hash {len}");
         let start = 1u64 << 26;
         let mut expected = blake3::Hasher::new();
         expected.set_input_offset(start).update(data);
         let expected = expected.finalize_non_root();
         assert_eq!(subtree(start, data), expected, "subtree {len}");
-        let mut stream = Stream::at(start);
+        let mut stream = Hasher::with_input_offset(start);
         let (head, tail) = data.split_at(len / 3);
         stream.update(head).update(tail);
         assert_eq!(stream.finalize_non_root(), expected, "stream {len}");

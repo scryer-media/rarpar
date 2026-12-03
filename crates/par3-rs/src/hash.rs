@@ -62,11 +62,14 @@ pub const TAIL_HASH_LEN: usize = 40;
 ///
 /// For a file whose data is entirely protected, this equals the first 16 bytes
 /// of what `b3sum` reports for the same file.
+///
+/// It hashes on the calling thread; on little-endian AArch64 an input of 16 KiB
+/// or more runs on the wide NEON kernel of `blake3-wide-rs`.
 #[must_use]
 pub fn fingerprint(data: &[u8]) -> Fingerprint {
-    let mut hasher = FingerprintHasher::new();
-    hasher.update(data);
-    hasher.finalize()
+    let mut out = [0u8; FINGERPRINT_LEN];
+    out.copy_from_slice(&blake3_wide::hash(data).as_bytes()[..FINGERPRINT_LEN]);
+    out
 }
 
 /// Incremental form of [`fingerprint`].
