@@ -32,6 +32,10 @@
 //! changed: the prologue and epilogue, which only save registers and load the
 //! state, are replaced by the operand lists. Everything outside the block
 //! function (buffering, padding, length) is ordinary Rust.
+//!
+//! On x86-64 hosts where the AVX-512VL paired routine is selected, the block
+//! function is the AVX-512VL single-stream routine in `md5_avx512_asm.rs`
+//! instead.
 
 use core::arch::asm;
 
@@ -121,6 +125,51 @@ impl Md5 {
         other.buffered = rest.len();
     }
 
+    /// Advance two independent chains over two equally long inputs. Chains
+    /// at different block offsets, or inputs of different lengths, take the
+    /// single-stream path.
+    pub(crate) fn update_two(&mut self, other: &mut Self, mut x: &[u8], mut y: &[u8]) {
+        if self.buffered != other.buffered || x.len() != y.len() {
+            self.update(x);
+            other.update(y);
+            return;
+        }
+        self.length = self.length.wrapping_add(x.len() as u64);
+        other.length = other.length.wrapping_add(y.len() as u64);
+        if self.buffered > 0 {
+            let take = (64 - self.buffered).min(x.len());
+            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&x[..take]);
+            other.buffer[other.buffered..other.buffered + take].copy_from_slice(&y[..take]);
+            self.buffered += take;
+            other.buffered += take;
+            x = &x[take..];
+            y = &y[take..];
+            if self.buffered < 64 {
+                return;
+            }
+            crate::md5_pair_asm::compress_pair(
+                &mut self.state,
+                &mut other.state,
+                &self.buffer,
+                &other.buffer,
+            );
+            self.buffered = 0;
+            other.buffered = 0;
+        }
+        let whole = x.len() & !63;
+        crate::md5_pair_asm::compress_pair(
+            &mut self.state,
+            &mut other.state,
+            &x[..whole],
+            &y[..whole],
+        );
+        let (x, y) = (&x[whole..], &y[whole..]);
+        self.buffer[..x.len()].copy_from_slice(x);
+        other.buffer[..y.len()].copy_from_slice(y);
+        self.buffered = x.len();
+        other.buffered = y.len();
+    }
+
     pub(crate) fn finalize(mut self) -> [u8; 16] {
         let bits = self.length.wrapping_mul(8);
         let mut tail = [0u8; 128];
@@ -137,15 +186,36 @@ impl Md5 {
     }
 }
 
-/// Runs the block function over `data`, whose length is a multiple of 64.
-fn blocks(state: &mut [u32; 4], data: &[u8]) {
+/// Runs the block function over `data`, whose length is a multiple of 64:
+/// on x86-64 the AVX-512VL routine where `md5_pair_asm::avx512vl_selected`
+/// selects the vector pair routine, otherwise the scalar one.
+pub(crate) fn blocks(state: &mut [u32; 4], data: &[u8]) {
     debug_assert_eq!(data.len() % 64, 0);
+    #[cfg(target_arch = "x86_64")]
+    if !data.is_empty() && crate::md5_pair_asm::avx512vl_selected() {
+        // SAFETY: selection establishes AVX2, AVX-512F and AVX-512VL; `data`
+        // holds whole blocks.
+        unsafe { crate::md5_avx512_asm::blocks(state, data) };
+        return;
+    }
     // The AArch64 loop counts blocks in a 32-bit register.
     for chunk in data.chunks(64 << 20) {
         let nblocks = chunk.len() / 64;
         if nblocks > 0 {
             // SAFETY: `chunk` holds exactly `nblocks` 64-byte blocks, and the
             // block function reads only those and the four state words.
+            unsafe { block_data_order(state, chunk.as_ptr(), nblocks) }
+        }
+    }
+}
+
+/// The scalar block function over whole blocks, whatever dispatch selects.
+#[cfg(test)]
+pub(crate) fn blocks_scalar(state: &mut [u32; 4], data: &[u8]) {
+    for chunk in data.chunks(64 << 20) {
+        let nblocks = chunk.len() / 64;
+        if nblocks > 0 {
+            // SAFETY: as in `blocks`.
             unsafe { block_data_order(state, chunk.as_ptr(), nblocks) }
         }
     }

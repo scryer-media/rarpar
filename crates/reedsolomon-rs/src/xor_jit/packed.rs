@@ -1,4 +1,4 @@
-//! Packed reconstruction dispatch for the AVX2 XOR-JIT tier.
+//! Packed reconstruction dispatch for the AVX2 and SSE2 XOR-JIT tiers.
 //!
 //! Ordered single-input bodies deduplicated by coefficient. (The AVX-512
 //! multi-source packed tier was removed after c5 hardware measurement; git
@@ -8,7 +8,7 @@
 
 #[cfg(test)]
 use super::deps;
-use super::{JitWidth, avx2_emitter, memory::JitCode};
+use super::{JitWidth, avx2_emitter, memory::JitCode, sse2};
 use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;
 use std::{collections::HashMap, fmt, io, mem, sync::Arc};
@@ -18,6 +18,26 @@ const CODE_ALIGNMENT: usize = 64;
 const MAPPING_ACCOUNT_ALIGNMENT: usize = 64 * 1024;
 const MISSING_CODEBOOK_ENTRY: u32 = u32::MAX;
 const AVX2_MAX_BODY_BYTES: usize = avx2_emitter::MAX_BODY_BYTES;
+
+/// Fixed arena slot for one generated body of `width`.
+const fn max_body_bytes(width: JitWidth) -> usize {
+    match width {
+        JitWidth::Avx2 => AVX2_MAX_BODY_BYTES,
+        JitWidth::Sse2 => sse2::MAX_BODY_BYTES,
+    }
+}
+
+/// Append the body for nonzero `factor` in `width`'s encoding.
+fn append_body(width: JitWidth, out: &mut Vec<u8>, factor: u16) -> io::Result<()> {
+    match width {
+        JitWidth::Avx2 => avx2_emitter::append_muladd_body_optional_prefetch(out, factor)
+            .map(drop)
+            .map_err(|error| io::Error::other(error.to_string())),
+        JitWidth::Sse2 => sse2::append_muladd_body(out, factor)
+            .map(drop)
+            .map_err(|error| io::Error::other(error.to_string())),
+    }
+}
 
 struct Avx2Body {
     source: usize,
@@ -522,10 +542,10 @@ impl PackedJitBatch {
             // bodies no matter how many rows it spans. Without this cap a
             // 65535-row multi-row build bounds at ~1 GiB while its actual
             // arena cannot exceed ~84 MiB, and admission over-reserves.
-            JitWidth::Avx2 => row_count
+            JitWidth::Avx2 | JitWidth::Sse2 => row_count
                 .checked_mul(factors_per_row)?
                 .min(usize::from(u16::MAX))
-                .checked_mul(AVX2_MAX_BODY_BYTES),
+                .checked_mul(max_body_bytes(width)),
         }
     }
 
@@ -563,7 +583,7 @@ impl PackedJitBatch {
         let code_index_bytes = vector_capacity_bytes(code_count, mem::size_of::<usize>())?;
         let code_factor_bytes = vector_capacity_bytes(code_count, mem::size_of::<u16>())?;
         let generated_bytes = code_index_bytes.checked_add(mem::size_of::<GeneratedBodies>())?;
-        let avx2_planning_bytes = if matches!(width, JitWidth::Avx2) {
+        let avx2_planning_bytes = if matches!(width, JitWidth::Avx2 | JitWidth::Sse2) {
             (usize::from(u16::MAX) + 1)
                 .checked_mul(mem::size_of::<u32>())?
                 .checked_add(code_factor_bytes)?
@@ -577,8 +597,8 @@ impl PackedJitBatch {
             .checked_add(avx2_planning_bytes)?
             .checked_add(mem::size_of::<PackedJitBatch>())?
             .checked_add(code_count.checked_mul(mem::size_of::<JitCode>())?)?;
-        let worker_bytes = if matches!(width, JitWidth::Avx2) {
-            rayon::current_num_threads().checked_mul(AVX2_MAX_BODY_BYTES)?
+        let worker_bytes = if matches!(width, JitWidth::Avx2 | JitWidth::Sse2) {
+            rayon::current_num_threads().checked_mul(max_body_bytes(width))?
         } else {
             0
         };
@@ -648,7 +668,7 @@ impl PackedJitBatch {
         owner: PackedBatchOwner,
     ) -> Self {
         let mut finalized = Some(finalized);
-        let avx2_storage = matches!(width, JitWidth::Avx2).then(|| {
+        let avx2_storage = matches!(width, JitWidth::Avx2 | JitWidth::Sse2).then(|| {
             Arc::new(Avx2CodeStorage {
                 entries: finalized.take().unwrap_or_default().into_boxed_slice(),
             })
@@ -744,7 +764,8 @@ impl PackedJitWorkspace {
         }
         let lease = Arc::new(WorkspaceLease);
         let batch = match width {
-            JitWidth::Avx2 => build_avx2_batch(
+            JitWidth::Avx2 | JitWidth::Sse2 => build_avx2_batch(
+                width,
                 rows,
                 limit_bytes,
                 &mut self.writable,
@@ -795,6 +816,7 @@ fn validate_batch_rows(rows: &[&[u16]]) -> Result<usize, PackedBuildError> {
 fn plan_avx2_batch(
     rows: &[&[u16]],
     limit_bytes: usize,
+    slot_bytes: usize,
 ) -> Result<Avx2BatchLayout, PackedBuildError> {
     validate_batch_rows(rows)?;
 
@@ -819,14 +841,14 @@ fn plan_avx2_batch(
                 let arena_bytes = code_factors
                     .len()
                     .checked_add(1)
-                    .and_then(|count| count.checked_mul(AVX2_MAX_BODY_BYTES))
+                    .and_then(|count| count.checked_mul(slot_bytes))
                     .ok_or_else(|| resource_error(usize::MAX, limit_bytes))?;
                 if arena_bytes > limit_bytes {
                     return Err(resource_error(arena_bytes, limit_bytes));
                 }
                 *slot = code;
                 code_factors.push(factor);
-                offsets.push(code as usize * AVX2_MAX_BODY_BYTES);
+                offsets.push(code as usize * slot_bytes);
             }
             plan.avx2.push(Avx2BodyPlan {
                 source,
@@ -838,7 +860,7 @@ fn plan_avx2_batch(
 
     let arena_bytes = code_factors
         .len()
-        .checked_mul(AVX2_MAX_BODY_BYTES)
+        .checked_mul(slot_bytes)
         .ok_or_else(|| resource_error(usize::MAX, limit_bytes))?;
 
     Ok(Avx2BatchLayout {
@@ -853,15 +875,17 @@ fn plan_avx2_batch(
 }
 
 fn build_avx2_batch(
+    width: JitWidth,
     rows: &[&[u16]],
     limit_bytes: usize,
     reusable: &mut Option<MmapMut>,
     owner: PackedBatchOwner,
 ) -> Result<PackedJitBatch, PackedBuildError> {
-    let mut layout = plan_avx2_batch(rows, limit_bytes)?;
+    let slot_bytes = max_body_bytes(width);
+    let mut layout = plan_avx2_batch(rows, limit_bytes, slot_bytes)?;
     if layout.code_factors.is_empty() {
         return Ok(PackedJitBatch::from_finalized(
-            JitWidth::Avx2,
+            width,
             layout.rows,
             layout.size,
             Vec::new(),
@@ -880,14 +904,13 @@ fn build_avx2_batch(
         _ => MmapMut::map_anon(allocation_bytes)?,
     };
     layout.size.generated_bytes = writable[..layout.size.arena_bytes]
-        .par_chunks_mut(AVX2_MAX_BODY_BYTES)
+        .par_chunks_mut(slot_bytes)
         .zip(layout.code_factors.par_iter())
         .map_init(
-            || Vec::with_capacity(AVX2_MAX_BODY_BYTES),
+            || Vec::with_capacity(slot_bytes),
             |body, (slot, &factor)| -> Result<usize, io::Error> {
                 body.clear();
-                avx2_emitter::append_muladd_body_optional_prefetch(body, factor)
-                    .map_err(|error| io::Error::other(error.to_string()))?;
+                append_body(width, body, factor)?;
                 slot[..body.len()].copy_from_slice(body);
                 Ok(body.len())
             },
@@ -902,7 +925,7 @@ fn build_avx2_batch(
     let (finalized, arena) =
         JitCode::finalize_writable_arena(writable, &layout.offsets, layout.size.arena_bytes)?;
     Ok(PackedJitBatch::from_finalized(
-        JitWidth::Avx2,
+        width,
         layout.rows,
         layout.size,
         finalized,
@@ -927,7 +950,7 @@ fn build_batch_plan(
             avx2: Vec::new(),
         };
         match width {
-            JitWidth::Avx2 => {
+            JitWidth::Avx2 | JitWidth::Sse2 => {
                 for (source, &factor) in factors.iter().enumerate() {
                     if factor == 0 {
                         continue;
@@ -935,9 +958,8 @@ fn build_batch_plan(
                     let code = match avx2_codes.get(&factor) {
                         Some(&code) => code,
                         None => {
-                            let mut body = Vec::with_capacity(AVX2_MAX_BODY_BYTES);
-                            avx2_emitter::append_muladd_body_optional_prefetch(&mut body, factor)
-                                .map_err(|error| io::Error::other(error.to_string()))?;
+                            let mut body = Vec::with_capacity(max_body_bytes(width));
+                            append_body(width, &mut body, factor)?;
                             let code = generated.push(body)?;
                             avx2_codes.insert(factor, code);
                             code
@@ -1090,6 +1112,34 @@ impl PackedJitCode {
                         }
                         None => code.run_muladd(source, run.dst, run.len),
                     }
+                }
+            }
+            JitWidth::Sse2 => {
+                let storage =
+                    self.avx2_storage
+                        .as_ref()
+                        .ok_or(PackedExecutionError::InvalidDispatch(
+                            "SSE2 packed dispatch is missing executable storage",
+                        ))?;
+                // As the reference's packed multiply-add with prefetch: each
+                // source's body covers the whole run in turn.
+                for body in &self.avx2 {
+                    if body.source >= run.live_regions {
+                        break;
+                    }
+                    let source = run.src.add(body.source * run.len);
+                    let prefetch = prefetch_for_source(
+                        body.source,
+                        run.len,
+                        run.prefetch_in,
+                        run.prefetch_out,
+                    );
+                    let code = storage.entries.get(body.code as usize).ok_or(
+                        PackedExecutionError::InvalidDispatch(
+                            "SSE2 packed dispatch contains an invalid code index",
+                        ),
+                    )?;
+                    code.run_muladd_sse2(source, run.dst, run.len, prefetch);
                 }
             }
         }
@@ -1385,7 +1435,7 @@ mod tests {
     fn active_avx2_plan_uses_one_fixed_slot_per_distinct_factor() {
         let first = [1u16, 2, 0];
         let second = [2u16, 3, 0];
-        let layout = plan_avx2_batch(&[&first, &second], usize::MAX).unwrap();
+        let layout = plan_avx2_batch(&[&first, &second], usize::MAX, AVX2_MAX_BODY_BYTES).unwrap();
         assert_eq!(layout.code_factors, [1, 2, 3]);
         assert_eq!(
             layout.offsets,
@@ -1515,6 +1565,64 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(prefetched, expected_prefetched);
+    }
+
+    /// A workspace-built SSE2 batch over several sources, with the input
+    /// prefetch stream, against the planar oracle.
+    #[test]
+    fn workspace_sse2_batch_matches_planar_oracle() {
+        let rows: [[u16; 4]; 3] = [[0x1234, 0, 1, 0xffff], [2, 3, 0x8000, 0x100b], [0, 0, 0, 7]];
+        let row_refs: Vec<&[u16]> = rows.iter().map(|row| &row[..]).collect();
+        let len = 16 * 1024 + 3 * sse2::BLOCK_BYTES;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let source: Vec<u8> = (0..len * 4)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut workspace = PackedJitWorkspace::default();
+        let batch = workspace
+            .build(JitWidth::Sse2, &row_refs, usize::MAX)
+            .unwrap();
+        let before = super::super::sse2_executions();
+        for (index, row) in rows.iter().enumerate() {
+            let mut output = vec![index as u8 ^ 0xa5; len];
+            let mut expected = output.clone();
+            for (region, &factor) in row.iter().enumerate() {
+                if factor != 0 {
+                    deps::muladd_planar_sized(
+                        &deps::compute_deps(factor),
+                        &source[region * len..(region + 1) * len],
+                        &mut expected,
+                        sse2::BLOCK_BYTES,
+                        sse2::PLANE_BYTES,
+                    );
+                }
+            }
+            unsafe {
+                JitWidth::Sse2
+                    .try_run_packed(
+                        batch.row(index).unwrap(),
+                        &mut PackedScratch::new(),
+                        PackedRun {
+                            packed_regions: 4,
+                            live_regions: 4,
+                            dst: output.as_mut_ptr(),
+                            src: source.as_ptr(),
+                            len,
+                            prefetch_in: Some(source.as_ptr()),
+                            prefetch_out: None,
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(output, expected, "row {index}");
+        }
+        assert!(super::super::sse2_executions() > before);
+        workspace.recycle(batch).unwrap();
     }
 
     #[test]

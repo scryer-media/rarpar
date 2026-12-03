@@ -1560,8 +1560,11 @@ func (r *runner) createCommand(config Config, dataset Dataset, dataDir, outDir s
 	args = append(args, "--base-path", dataDir,
 		"-s", strconv.FormatInt(config.BlockSize, 10),
 		"-c", strconv.FormatInt(config.Recovery, 10))
+	// Name the codec either way: FFT is the default from rarpar 0.11.0, Cauchy before it.
 	if config.Codec == "fft" {
 		args = append(args, "--codec", "fft", "--capacity-log2", strconv.Itoa(config.CapacityLog2()))
+	} else {
+		args = append(args, "--codec", "cauchy")
 	}
 	args = append(args, r.bufferedArgs(OpCreate)...)
 	return Command{Path: r.options.Candidate, Args: args, Dir: dataDir, Env: variant.Env, PinCPUs: r.pin(), Timeout: r.timeoutFor(ToolCandidate)}

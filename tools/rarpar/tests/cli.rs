@@ -357,19 +357,35 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
             assert!(serde_json::from_slice::<serde_json::Value>(&output.stdout).is_ok());
         }
     }
-    // Damage the extension packet in the index while preserving the standard packets.
-    let index = temp.path().join("set.par2");
-    let mut packets = std::fs::read(&index).unwrap();
-    let offset = packets
-        .windows(16)
-        .position(|kind| kind == b"BLAKE3v1Manifest")
-        .unwrap();
-    packets[offset + 16] ^= 1;
-    std::fs::write(index, packets).unwrap();
-    // With healthy sources, only the damaged manifest can trigger this fallback.
+    let repair = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&repair, "BLAKE3 repair with valid metadata");
+    assert!(
+        repair.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    // Damage the extension packet in every output while preserving the
+    // standard packets; one damaged copy alone keeps the BLAKE3 path.
+    let outputs: Vec<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "par2"))
+        .collect();
+    assert!(outputs.len() > 1);
+    for path in &outputs {
+        let mut packets = std::fs::read(path).unwrap();
+        let offset = packets
+            .windows(16)
+            .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+            .unwrap();
+        packets[offset + 16] ^= 1;
+        std::fs::write(path, packets).unwrap();
+    }
+    // With healthy sources, only the damaged BLAKE3 index can trigger this fallback.
     std::fs::write(&source, &original).unwrap();
-    let verify = invoke(&["par", "verify", "--experimental-blake3", "set.par2"]);
-    assert_success(&verify, "standard verify with a corrupt manifest");
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert_success(&verify, "standard verify with a corrupt BLAKE3 index");
     assert!(String::from_utf8_lossy(&verify.stderr).contains("using standard PAR2 checks"));
     std::fs::write(&source, &damaged).unwrap();
     let repair = invoke(&["par", "repair", "--experimental-blake3", "set.par2"]);
@@ -380,6 +396,1275 @@ fn experimental_blake3_cli_creates_checks_and_repairs_a_set() {
         &invoke(&["par", "verify", "--strict", "set.par2"]),
         "standard verify",
     );
+}
+
+/// `par create`, `verify` and `repair` report the BLAKE3 index pin, the same
+/// value each time, in text and in `--json`.
+#[test]
+fn par_commands_report_the_blake3_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("data.bin");
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&source, &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let json = |output: &std::process::Output| -> serde_json::Value {
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let create = invoke(&[
+        "--json",
+        "par",
+        "create",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "2",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create");
+    let pin = json(&create)["outcome"]["blake3_pin"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(pin.len(), 64);
+    assert!(pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+    let verify = invoke(&["--json", "par", "verify", "set.par2"]);
+    assert_success(&verify, "verify");
+    assert_eq!(json(&verify)["blake3_pin"], pin.as_str());
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert_success(&verify, "text verify");
+    assert!(String::from_utf8_lossy(&verify.stdout).contains(&format!("blake3 pin: {pin}")));
+
+    let mut damaged = original.clone();
+    damaged[70_000] ^= 1;
+    std::fs::write(&source, &damaged).unwrap();
+    let repair = invoke(&["--json", "par", "repair", "set.par2"]);
+    assert_success(&repair, "repair");
+    assert_eq!(json(&repair)["blake3_pin"], pin.as_str());
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+
+    // Text create prints the pin; a set without the index has none.
+    let again = tempfile::tempdir().unwrap();
+    std::fs::write(again.path().join("data.bin"), &original).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(again.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let text = run(&[
+        "par",
+        "create",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "2",
+        "a.par2",
+        "data.bin",
+    ]);
+    assert_success(&text, "text create");
+    assert!(String::from_utf8_lossy(&text.stderr).contains(&format!("blake3 pin: {pin}")));
+    let standard = run(&[
+        "--json",
+        "par",
+        "create",
+        "--no-blake3",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "2",
+        "b.par2",
+        "data.bin",
+    ]);
+    assert_success(&standard, "create without the index");
+    assert!(json(&standard)["outcome"]["blake3_pin"].is_null());
+    let verify = run(&["--json", "par", "verify", "b.par2"]);
+    assert_success(&verify, "standard verify");
+    assert!(json(&verify)["blake3_pin"].is_null());
+}
+
+/// `par create` embeds the BLAKE3 index unless `--no-blake3` is given, and
+/// writes a standard set when the index cannot cover the plan.
+#[test]
+fn par_create_embeds_the_blake3_index_unless_disabled() {
+    let has_index = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "par2"))
+            .any(|path| {
+                std::fs::read(path)
+                    .unwrap()
+                    .windows(16)
+                    .any(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+            })
+    };
+    let create = |extra: &[&str]| {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("data.bin"), vec![0x5a; 200_000]).unwrap();
+        let mut args = vec!["par", "create", "--quiet", "-s", "65536"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["set.par2", "data.bin"]);
+        let output = Command::new(bin())
+            .current_dir(temp.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        (temp, output)
+    };
+
+    let (dir, output) = create(&["--recovery-count", "2"]);
+    assert_success(&output, "default create");
+    assert!(has_index(dir.path()));
+
+    let (dir, output) = create(&["--recovery-count", "2", "--experimental-blake3"]);
+    assert_success(&output, "create with the former flag");
+    assert!(has_index(dir.path()));
+
+    let (dir, output) = create(&["--recovery-count", "2", "--no-blake3"]);
+    assert_success(&output, "create without the index");
+    assert!(!has_index(dir.path()));
+    let verify = Command::new(bin())
+        .current_dir(dir.path())
+        .args(["par", "verify", "set.par2"])
+        .output()
+        .unwrap();
+    assert_success(&verify, "standard verify");
+    assert!(verify.stderr.is_empty());
+
+    // No recovery rows: outside what the index covers, so a standard set.
+    let (dir, output) = create(&["--recovery-count", "0"]);
+    assert_success(&output, "create without recovery rows");
+    assert!(!has_index(dir.path()));
+
+    let (_dir, output) = create(&["--no-blake3", "--experimental-blake3"]);
+    assert!(!output.status.success());
+}
+
+/// A source that grew is damage on a set without the BLAKE3 index too:
+/// repair rebuilds its damaged slices and trims it to the described length.
+#[test]
+fn par_repair_without_the_index_truncates_a_source_longer_than_described() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--quiet",
+        "--no-blake3",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "4",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create without the index");
+
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    grown[100] ^= 1;
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert!(!verify.status.success());
+    let output = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&output, "repair of an oversized, damaged source");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// On a set with the BLAKE3 index, a source that is only longer than
+/// described, and sits in a search directory, is restored into the set's
+/// directory at its described length.
+#[test]
+fn par_repair_restores_an_oversized_source_from_a_search_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--quiet",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "4",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create");
+
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    std::fs::remove_file(dir.join("data.bin")).unwrap();
+    std::fs::create_dir(dir.join("elsewhere")).unwrap();
+    std::fs::write(dir.join("elsewhere/data.bin"), &grown).unwrap();
+    let output = invoke(&["par", "repair", "--search-dir", "elsewhere", "set.par2"]);
+    assert_success(&output, "repair from a search directory");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(dir.join("elsewhere/data.bin")).unwrap(),
+        grown
+    );
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    assert_success(&verify, "verify after the repair");
+}
+
+/// Every packet of every .par2 file in `dir`, passed to `edit` and re-signed
+/// with the packet MD5 that follows from its new bytes.
+fn rewrite_par2_packets(dir: &Path, mut edit: impl FnMut(&mut [u8])) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(OsStr::to_str) != Some("par2") {
+            continue;
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let mut at = 0;
+        while at + 64 <= bytes.len() {
+            assert_eq!(&bytes[at..at + 8], b"PAR2\0PKT");
+            let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+            let packet = &mut bytes[at..at + len];
+            edit(packet);
+            let digest = par2_rs::checksum::md5(&packet[32..]);
+            packet[16..32].copy_from_slice(&digest);
+            at += len;
+        }
+        std::fs::write(&path, bytes).unwrap();
+    }
+}
+
+/// An index whose whole-file digest is wrong does not fail a repair that
+/// restored the file: the repair is confirmed with the standard checks.
+#[test]
+fn par_repair_succeeds_when_the_index_file_digest_is_wrong() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = invoke(&[
+        "par",
+        "create",
+        "--quiet",
+        "-s",
+        "65536",
+        "--recovery-count",
+        "4",
+        "set.par2",
+        "data.bin",
+    ]);
+    assert_success(&create, "create");
+    // The index body: a 44-byte header, then each file's whole-file and
+    // prefix digests.
+    let mut edited = 0;
+    rewrite_par2_packets(dir, |packet| {
+        if &packet[48..64] == b"b3sumIDXv01\0\0\0\0\0" {
+            packet[64 + 44] ^= 1;
+            edited += 1;
+        }
+    });
+    assert!(edited > 0, "the set carries the index");
+
+    let mut damaged = original.clone();
+    damaged[2 * 65536 + 5] ^= 0x20;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let output = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&output, "repair under a wrong whole-file digest");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("verifying the repair with standard PAR2 checks"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// Repair restores a damaged file and a deleted one byte for byte, with and
+/// without the BLAKE3 index, on one worker thread and on many, in default and
+/// strict mode. Rebuilt slices are checked as they are written.
+#[test]
+fn par_repair_restores_damaged_and_deleted_files_byte_for_byte() {
+    const SLICE: usize = 65536;
+    let generated = |len: usize, mut state: u32| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    };
+    let first = generated(7 * SLICE + 999, 0x1234_5679);
+    let second = generated(6 * SLICE + 3, 0x0bad_cafd);
+    for index in [true, false] {
+        for threads in ["1", "8"] {
+            for strict in [false, true] {
+                let label = format!("index={index} threads={threads} strict={strict}");
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path();
+                std::fs::write(dir.join("a.bin"), &first).unwrap();
+                std::fs::write(dir.join("b.bin"), &second).unwrap();
+                let invoke = |args: &[&str]| {
+                    Command::new(bin())
+                        .current_dir(dir)
+                        .env("RAYON_NUM_THREADS", threads)
+                        .args(args)
+                        .output()
+                        .unwrap()
+                };
+                let mut create = vec!["par", "create", "--quiet", "-s", "65536"];
+                if !index {
+                    create.push("--no-blake3");
+                }
+                create.extend_from_slice(&["--recovery-count", "12", "set.par2", "a.bin", "b.bin"]);
+                assert_success(&invoke(&create), &label);
+
+                let mut damaged = first.clone();
+                damaged[2 * SLICE + 5] ^= 0x20;
+                let last = damaged.len() - 1;
+                damaged[last] ^= 1;
+                std::fs::write(dir.join("a.bin"), &damaged).unwrap();
+                std::fs::remove_file(dir.join("b.bin")).unwrap();
+
+                let mut repair = vec!["par", "repair"];
+                if strict {
+                    repair.push("--strict");
+                }
+                repair.push("set.par2");
+                assert_success(&invoke(&repair), &label);
+                assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), first, "{label}");
+                assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), second, "{label}");
+                assert_success(&invoke(&["par", "verify", "set.par2"]), &label);
+            }
+        }
+    }
+}
+
+/// Bytes inserted into or deleted from a source shift every later slice. A
+/// repair finds those slices at their new offsets, moves them back, and
+/// rebuilds only the slices the edit itself destroyed, with and without the
+/// BLAKE3 index.
+#[test]
+fn par_repair_moves_displaced_slices_back_into_place() {
+    const SLICE: usize = 65536;
+    let mut state = 0x9e37_79b9u32;
+    let original: Vec<u8> = (0..40 * SLICE + 3000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    let edit = |offset: usize, delete: usize, insert: &[u8]| {
+        let mut bytes = original.clone();
+        bytes.splice(offset..offset + delete, insert.iter().copied());
+        bytes
+    };
+    // (case, damaged bytes, displaced slices, rebuilt slices)
+    let cases = [
+        ("insert", edit(10 * SLICE + 5, 0, &[0xa5; 1000]), 30, 1),
+        ("delete", edit(10 * SLICE + 5, 1000, &[]), 30, 1),
+        ("insert at 0", edit(0, 0, &[0x11; 1000]), 41, 0),
+    ];
+    for index in [true, false] {
+        for (case, damaged, moved, rebuilt) in &cases {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            std::fs::write(dir.join("data.bin"), &original).unwrap();
+            std::fs::write(dir.join("other.bin"), &original[..5 * SLICE]).unwrap();
+            let invoke = |args: &[&str]| {
+                Command::new(bin())
+                    .current_dir(dir)
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            let mut create = vec!["par", "create", "--quiet", "-s", "65536"];
+            create.extend_from_slice(&["--recovery-count", "2"]);
+            if !index {
+                create.push("--no-blake3");
+            }
+            create.extend_from_slice(&["set.par2", "data.bin", "other.bin"]);
+            assert_success(&invoke(&create), "create");
+            std::fs::write(dir.join("data.bin"), damaged).unwrap();
+            let label = format!("{case}, index {index}");
+
+            let dry = invoke(&["par", "repair", "--dry-run", "set.par2"]);
+            assert_success(&dry, &label);
+            let stdout = String::from_utf8_lossy(&dry.stdout);
+            assert!(
+                stdout.contains(&format!("would move {moved} displaced slice(s)")),
+                "{label}: {stdout}"
+            );
+            assert_eq!(&std::fs::read(dir.join("data.bin")).unwrap(), damaged);
+
+            let output = invoke(&["par", "repair", "set.par2"]);
+            assert_success(&output, &label);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains(&format!("moved {moved} displaced slice(s) into place")),
+                "{label}: {stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("repairing {rebuilt} slice(s)")),
+                "{label}: {stdout}"
+            );
+            assert!(
+                std::fs::read(dir.join("data.bin")).unwrap() == original,
+                "{label}"
+            );
+            assert_success(&invoke(&["par", "verify", "--strict", "set.par2"]), &label);
+            let leftovers: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".weaver-par2-repair"))
+                .collect();
+            assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
+        }
+    }
+}
+
+/// Displaced slices count towards what a repair has, but slices that are
+/// truly damaged still have to fit the recovery data: past it the repair
+/// reports the deficit and writes nothing.
+#[test]
+fn par_repair_counts_displaced_slices_against_corruption() {
+    const SLICE: usize = 65536;
+    let mut state = 0x2545_f491u32;
+    let original: Vec<u8> = (0..30 * SLICE)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as u8
+        })
+        .collect();
+    // 50 bytes inserted into slice 3, then slices 12 and 20 (and 25)
+    // corrupted at their displaced offsets.
+    let damage = |corrupt: &[usize]| {
+        let mut bytes = original.clone();
+        bytes.splice(3 * SLICE + 100..3 * SLICE + 100, [0x77; 50]);
+        for slice in corrupt {
+            bytes[slice * SLICE + 500] ^= 0xff;
+        }
+        bytes
+    };
+    for (corrupt, success) in [(&[12usize, 20][..], true), (&[12, 20, 25][..], false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+        let invoke = |args: &[&str]| {
+            Command::new(bin())
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert_success(
+            &invoke(&[
+                "par",
+                "create",
+                "--quiet",
+                "--no-blake3",
+                "-s",
+                "65536",
+                "--recovery-count",
+                "3",
+                "set.par2",
+                "data.bin",
+            ]),
+            "create",
+        );
+        let damaged = damage(corrupt);
+        std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+        let output = invoke(&["par", "repair", "set.par2"]);
+        assert_eq!(output.status.success(), success, "{corrupt:?}");
+        if success {
+            assert!(std::fs::read(dir.join("data.bin")).unwrap() == original);
+        } else {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                text.contains("repairability: insufficient (need 4, have 3, deficit 1)"),
+                "{text}"
+            );
+            assert!(std::fs::read(dir.join("data.bin")).unwrap() == damaged);
+        }
+    }
+}
+
+/// A BLAKE3 set of `data.bin` and `tail.bin` in `dir`, with its index and
+/// recovery volumes. Returns the original `data.bin` bytes.
+fn experimental_blake3_set(dir: &Path) -> Vec<u8> {
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    std::fs::write(dir.join("tail.bin"), b"partial slice").unwrap();
+    let create = Command::new(bin())
+        .current_dir(dir)
+        .args([
+            "par",
+            "create",
+            "--quiet",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "4",
+            "set.par2",
+            "data.bin",
+            "tail.bin",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "default create");
+    original
+}
+
+fn experimental_blake3_volumes(dir: &Path) -> Vec<PathBuf> {
+    let mut volumes: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("set.vol"))
+        })
+        .collect();
+    volumes.sort();
+    volumes
+}
+
+fn assert_stayed_on_blake3(output: &Output, context: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("using standard PAR2 checks"),
+        "{context}: {stderr}"
+    );
+}
+
+#[test]
+fn experimental_blake3_cli_keeps_blake3_through_parity_and_source_damage() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let repair = ["par", "repair", "--experimental-blake3", "set.par2"];
+
+    // A renamed source is found by placement and moved back while a missing
+    // one is rebuilt.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    std::fs::rename(dir.join("data.bin"), dir.join("renamed.bin")).unwrap();
+    std::fs::remove_file(dir.join("tail.bin")).unwrap();
+    let output = invoke(dir, &repair);
+    assert_success(&output, "repair of a renamed source");
+    assert_stayed_on_blake3(&output, "renamed source");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("renames=1"), "{stdout}");
+    assert!(stdout.contains("normalized file placement"), "{stdout}");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    assert_eq!(
+        std::fs::read(dir.join("tail.bin")).unwrap(),
+        b"partial slice"
+    );
+    assert!(!dir.join("renamed.bin").exists());
+
+    // Damaged parity files stay on BLAKE3, and repair writes nothing to the
+    // temporary directory.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let index = dir.join("set.par2");
+    let mut bytes = b"PAR2\0PKT junk before the first packet".to_vec();
+    bytes.extend(std::fs::read(&index).unwrap());
+    std::fs::write(&index, bytes).unwrap();
+    let volumes = experimental_blake3_volumes(dir);
+    assert!(volumes.len() >= 2, "{volumes:?}");
+    let first = std::fs::read(&volumes[0]).unwrap();
+    std::fs::write(&volumes[0], &first[..first.len() / 2]).unwrap();
+    let mut damaged = original.clone();
+    damaged[5] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let verify = invoke(dir, &["par", "verify", "--experimental-blake3", "set.par2"]);
+    assert!(!verify.status.success());
+    assert_stayed_on_blake3(&verify, "verify with damaged parity");
+    let scratch = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .current_dir(dir)
+        .env("TMPDIR", scratch.path())
+        .args(repair)
+        .output()
+        .unwrap();
+    assert_success(&output, "repair with damaged parity");
+    assert_stayed_on_blake3(&output, "repair with damaged parity");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+
+    // Verify and repair named by a recovery volume stay on the BLAKE3 path.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let volume = experimental_blake3_volumes(dir)[0].clone();
+    let volume = volume.file_name().unwrap().to_str().unwrap();
+    let verify = invoke(dir, &["par", "verify", "--experimental-blake3", volume]);
+    assert_success(&verify, "verify through a recovery volume");
+    assert_stayed_on_blake3(&verify, "verify through a recovery volume");
+    let mut damaged = original.clone();
+    damaged[200_000] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let output = invoke(dir, &["par", "repair", volume]);
+    assert_success(&output, "repair through a recovery volume");
+    assert_stayed_on_blake3(&output, "repair through a recovery volume");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+
+    // Every recovery volume carries the index: a damaged copy in the index
+    // file, or no index file at all, keeps the BLAKE3 path, which repairs a
+    // source that is only longer than described.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let index = dir.join("set.par2");
+    let mut packets = std::fs::read(&index).unwrap();
+    let at = packets
+        .windows(16)
+        .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+        .unwrap();
+    packets[at + 16] ^= 1;
+    std::fs::write(&index, packets).unwrap();
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    grown[100] ^= 1;
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let output = invoke(dir, &["par", "repair", "set.par2"]);
+    assert_success(&output, "repair with a damaged index-file copy");
+    assert_stayed_on_blake3(&output, "damaged index-file copy");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    std::fs::remove_file(&index).unwrap();
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let volume = experimental_blake3_volumes(dir)[1].clone();
+    let volume = volume.file_name().unwrap().to_str().unwrap();
+    let output = invoke(dir, &["par", "repair", volume]);
+    assert_success(&output, "repair without the index file");
+    assert_stayed_on_blake3(&output, "no index file");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+
+    // A source longer than described is damage; repair truncates it.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let mut grown = original.clone();
+    grown.extend_from_slice(b"appended");
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let verify = invoke(dir, &["par", "verify", "--experimental-blake3", "set.par2"]);
+    assert!(!verify.status.success());
+    assert_stayed_on_blake3(&verify, "verify of an oversized source");
+    let output = invoke(dir, &repair);
+    assert_success(&output, "repair of an oversized source");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("truncated 1 file(s)"));
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    grown[9] ^= 1;
+    std::fs::write(dir.join("data.bin"), &grown).unwrap();
+    let output = invoke(dir, &repair);
+    assert_success(&output, "repair of an oversized, damaged source");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+
+    // A symlinked source is reported missing and its target is not read
+    // or written.
+    #[cfg(unix)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = experimental_blake3_set(dir);
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("data.bin");
+        std::fs::rename(dir.join("data.bin"), &target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("data.bin")).unwrap();
+        let verify = invoke(
+            dir,
+            &[
+                "par",
+                "verify",
+                "--experimental-blake3",
+                "--par-placement",
+                "canonical",
+                "set.par2",
+            ],
+        );
+        assert!(!verify.status.success());
+        assert_stayed_on_blake3(&verify, "verify of a symlinked source");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+    }
+}
+
+/// A parity file that ends in a few stray bytes, a partial packet header
+/// among them, is read as the standard scan reads it.
+#[test]
+fn blake3_open_tolerates_a_partial_trailing_header() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let tails: [&[u8]; 3] = [b"x", b"PAR2\0P", b"PAR2\0PKT\x40\0\0\0\0\0\0\0partial"];
+    for tail in tails {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = experimental_blake3_set(dir);
+        let mut parity = experimental_blake3_volumes(dir);
+        parity.push(dir.join("set.par2"));
+        for path in &parity {
+            let mut bytes = std::fs::read(path).unwrap();
+            bytes.extend_from_slice(tail);
+            std::fs::write(path, bytes).unwrap();
+        }
+        for args in [
+            &["par", "verify", "set.par2"][..],
+            &["par", "verify", "--experimental-blake3", "set.par2"],
+        ] {
+            let verify = invoke(dir, args);
+            assert_success(&verify, "verify with a stray tail");
+            assert_stayed_on_blake3(&verify, "verify with a stray tail");
+        }
+        let mut damaged = original.clone();
+        damaged[70_000] ^= 1;
+        std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+        let repair = invoke(dir, &["par", "repair", "set.par2"]);
+        assert_success(&repair, "repair with a stray tail");
+        assert_stayed_on_blake3(&repair, "repair with a stray tail");
+        assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+    }
+}
+
+/// Make slice digest `slice` of the BLAKE3 index wrong in every parity file
+/// of `dir`, with each packet's MD5 recomputed, as an index written wrong by
+/// its creator would carry it.
+fn break_index_slice_digest(dir: &Path, slice: usize) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "par2") {
+            break_index_slice_digest_in(&path, slice);
+        }
+    }
+}
+
+/// [`break_index_slice_digest`] for one parity file.
+fn break_index_slice_digest_in(path: &Path, slice: usize) {
+    break_index_digest_in(path, |files| files * 64 + slice * 32);
+}
+
+/// Make the first file's full-file digest (`prefix` false) or first-16-KiB
+/// digest (`prefix` true) of the BLAKE3 index wrong in every parity file of
+/// `dir`, as [`break_index_slice_digest`] does for a slice digest.
+fn break_index_file_digest(dir: &Path, prefix: bool) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "par2") {
+            break_index_digest_in(&path, |_| if prefix { 32 } else { 0 });
+        }
+    }
+}
+
+/// Fill the 32-byte digest at `at(files)` bytes past the index body's
+/// counts with a wrong value and recompute the packet MD5.
+fn break_index_digest_in(path: &Path, at: impl Fn(usize) -> usize) {
+    {
+        let mut bytes = std::fs::read(path).unwrap();
+        let mut from = 0;
+        while let Some(found) = bytes[from..]
+            .windows(16)
+            .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+        {
+            // The packet type sits 48 bytes into the 64-byte header; the
+            // body holds a 32-byte metadata digest, three counts, 64 bytes
+            // per file and then the slice digests.
+            let start = from + found - 48;
+            let len = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()) as usize;
+            let files =
+                u32::from_le_bytes(bytes[start + 104..start + 108].try_into().unwrap()) as usize;
+            let at = start + 64 + 44 + at(files);
+            bytes[at..at + 32].fill(0x5a);
+            let hash = par2_rs::checksum::md5(&bytes[start + 32..start + len]);
+            bytes[start + 16..start + 32].copy_from_slice(&hash);
+            from = start + len;
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+
+/// An index whose full-file or first-16-KiB digest contradicts slice digests
+/// that match does not make a strict verify of a correct stream fail: the
+/// stream takes the standard checks, as the disk verify does. A damaged
+/// stream still fails.
+#[test]
+fn a_strict_stream_survives_an_index_that_contradicts_itself() {
+    let original: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for (prefix, notice) in [(false, "full-file digest"), (true, "first-16-KiB digest")] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+        let invoke = |args: &[&str]| {
+            Command::new(bin())
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let create = invoke(&[
+            "par",
+            "create",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "4",
+            "set.par2",
+            "data.bin",
+        ]);
+        assert_success(&create, "create");
+        break_index_file_digest(dir, prefix);
+        let disk = invoke(&["par", "verify", "--strict", "set.par2"]);
+        assert_success(&disk, "strict disk verify");
+        let stream = |bytes: &[u8]| {
+            let mut child = Command::new(bin())
+                .current_dir(dir)
+                .args([
+                    "par", "verify", "--strict", "set.par2", "--name", "data.bin",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let clean = stream(&original);
+        assert_success(&clean, notice);
+        let stderr = String::from_utf8_lossy(&clean.stderr);
+        assert!(
+            stderr.contains(notice) && stderr.contains("contradicts"),
+            "{notice}: {stderr}"
+        );
+        for at in [100, 299_000] {
+            let mut damaged = original.clone();
+            damaged[at] ^= 1;
+            assert!(
+                !stream(&damaged).status.success(),
+                "{notice}: a stream flipped at {at} verified"
+            );
+        }
+    }
+}
+
+/// A deferred volume whose index copy differs from the one the first open
+/// accepted makes the reopen after deferred volumes fail; the flow then uses
+/// the standard checks, as when the first open fails.
+#[test]
+fn a_conflicting_index_in_a_deferred_volume_falls_back_to_standard_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let volume = experimental_blake3_volumes(dir)[0].clone();
+    break_index_slice_digest_in(&volume, 0);
+    // A name the fast pass does not match: the volume is read only once
+    // verification finds damage.
+    std::fs::rename(&volume, dir.join("obfuscated.bin")).unwrap();
+    let mut damaged = original.clone();
+    damaged[70_000] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    for args in [
+        &["par", "verify", "set.par2"][..],
+        &["par", "repair", "set.par2"],
+    ] {
+        let output = Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("BLAKE3 index unavailable")
+                && stderr.contains("using standard PAR2 checks"),
+            "{args:?}: {stderr}"
+        );
+        if args[1] == "repair" {
+            assert_success(&output, "repair after a conflicting deferred index");
+        }
+    }
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// An index that marks an intact slice damaged is dropped: verify and
+/// repair warn once and use the standard checks. A slice that fails both
+/// checks is damage and keeps the BLAKE3 path.
+#[test]
+fn an_index_that_disagrees_with_the_standard_checksums_is_dropped() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let warning = "BLAKE3 index disagrees with standard checksums";
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    let mut damaged = original.clone();
+    damaged[70_000] ^= 1;
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let verify = invoke(dir, &["par", "verify", "set.par2"]);
+    assert_stayed_on_blake3(&verify, "truly damaged slice");
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(
+        stdout.contains("damaged: data.bin (1 bad slice(s))"),
+        "{stdout}"
+    );
+
+    for slice in [0, 3] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let original = experimental_blake3_set(dir);
+        break_index_slice_digest(dir, slice);
+        let verify = invoke(dir, &["par", "verify", "set.par2"]);
+        assert_success(&verify, "verify with a wrong index digest");
+        let stderr = String::from_utf8_lossy(&verify.stderr);
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        assert!(stderr.contains("using standard PAR2 checks"), "{stderr}");
+        let stdout = String::from_utf8_lossy(&verify.stdout);
+        assert!(
+            stdout.contains("summary: 2 complete, 0 damaged, 0 missing"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("blake3 pin:"), "{stdout}");
+
+        let json = invoke(dir, &["--json", "par", "verify", "set.par2"]);
+        assert_success(&json, "json verify with a wrong index digest");
+        let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(report["blake3_pin"].is_null(), "{report}");
+
+        // Slice 1 of data.bin is neither of the slices whose digest is
+        // wrong, whichever file the index lists first.
+        let mut damaged = original.clone();
+        damaged[70_000] ^= 1;
+        std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+        let repair = invoke(dir, &["par", "repair", "set.par2"]);
+        assert_success(&repair, "repair with a wrong index digest");
+        let stderr = String::from_utf8_lossy(&repair.stderr);
+        assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+        assert_eq!(
+            std::fs::read(dir.join("tail.bin")).unwrap(),
+            b"partial slice"
+        );
+    }
+}
+
+/// An index whose digest rejects a correctly rebuilt slice repeats the
+/// repair with the standard checks; the report carries no pin for it.
+#[test]
+fn a_rebuilt_slice_the_index_rejects_reports_no_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    std::fs::write(dir.join("tail.bin"), b"partial slice").unwrap();
+    let create = Command::new(bin())
+        .current_dir(dir)
+        .args([
+            "par",
+            "create",
+            "--quiet",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "6",
+            "set.par2",
+            "data.bin",
+            "tail.bin",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "create");
+    // data.bin's five slices are rebuilt from nothing; digest 2 is one of
+    // them whichever file the index lists first.
+    break_index_slice_digest(dir, 2);
+    std::fs::remove_file(dir.join("data.bin")).unwrap();
+    let repair = Command::new(bin())
+        .current_dir(dir)
+        .args(["--json", "par", "repair", "set.par2"])
+        .output()
+        .unwrap();
+    assert_success(&repair, "repair after the index rejects a rebuilt slice");
+    let report: serde_json::Value = serde_json::from_slice(&repair.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    assert!(report["blake3_pin"].is_null(), "{report}");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// Recovery volumes added to an indexed set without the index hold rows the
+/// index has no digest for. When the indexed rows cannot cover the damage,
+/// verify and repair take the standard checks, which use those rows.
+#[test]
+fn rows_outside_the_index_keep_a_set_repairable() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    std::fs::write(dir.join("tail.bin"), b"partial slice").unwrap();
+    let create = |args: &[&str]| {
+        let output = Command::new(bin())
+            .current_dir(dir)
+            .args(["par", "create", "--quiet", "-s", "65536"])
+            .args(args)
+            .args(["data.bin", "tail.bin"])
+            .output()
+            .unwrap();
+        assert_success(&output, &format!("create {args:?}"));
+    };
+    create(&["--recovery-count", "2", "set.par2"]);
+    create(&[
+        "--no-blake3",
+        "-f",
+        "2",
+        "--recovery-count",
+        "4",
+        "set.more.par2",
+    ]);
+    // data.bin's five slices need five rows: two indexed, four more without
+    // a digest.
+    std::fs::remove_file(dir.join("data.bin")).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(stdout.contains("repairability: repairable"), "{stdout}");
+    let verify = invoke(&["--json", "par", "verify", "set.par2"]);
+    let report: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(report["success"], false, "{report}");
+    assert!(report["blake3_pin"].is_null(), "{report}");
+
+    let repair = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&repair, "repair with rows outside the index");
+    let stderr = String::from_utf8_lossy(&repair.stderr);
+    assert!(
+        stderr.contains("has no digest for") && stderr.contains("using standard PAR2 checks"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// A file that placement moves to another description's name is not also
+/// realigned under its own: `b` holds `a`'s content, so it is renamed to `a`
+/// and `b` is rebuilt, though `b`'s slices sit in that content swapped. The
+/// displacement scan places those bytes as `a`'s slices, at their own
+/// offsets, and does not locate them a second time as `b`'s.
+#[test]
+fn a_placement_move_source_is_not_realigned() {
+    for (index, mirrored) in [(true, false), (true, true), (false, false), (false, true)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let x: Vec<u8> = (0..65_536u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        let y: Vec<u8> = (0..65_536u32)
+            .map(|i| (i * 13 + i / 97 + 5) as u8)
+            .collect();
+        let a = [x.as_slice(), y.as_slice()].concat();
+        let b = [y.as_slice(), x.as_slice()].concat();
+        std::fs::write(dir.join("a.bin"), &a).unwrap();
+        std::fs::write(dir.join("b.bin"), &b).unwrap();
+        let mut create = vec![
+            "par",
+            "create",
+            "--quiet",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "4",
+        ];
+        if !index {
+            create.push("--no-blake3");
+        }
+        create.extend(["set.par2", "a.bin", "b.bin"]);
+        let made = Command::new(bin())
+            .current_dir(dir)
+            .args(&create)
+            .output()
+            .unwrap();
+        assert_success(&made, "create");
+        if mirrored {
+            std::fs::remove_file(dir.join("b.bin")).unwrap();
+            std::fs::write(dir.join("a.bin"), &b).unwrap();
+        } else {
+            std::fs::remove_file(dir.join("a.bin")).unwrap();
+            std::fs::write(dir.join("b.bin"), &a).unwrap();
+        }
+        let repair = Command::new(bin())
+            .current_dir(dir)
+            .args(["par", "repair", "set.par2"])
+            .output()
+            .unwrap();
+        assert_success(&repair, &format!("repair, index={index}"));
+        assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b);
+    }
+}
+
+/// A damaged Creator length that spans intact recovery packets hides them
+/// from the BLAKE3 open, which steps over the packet by that length. The
+/// standard scan still finds them, and the BLAKE3 path uses them once their
+/// index digests match.
+#[test]
+fn blake3_repair_finds_recovery_rows_behind_a_damaged_creator_length() {
+    let invoke = |dir: &Path, args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original = experimental_blake3_set(dir);
+    // Two volumes joined into one: the first part's Creator packet now
+    // precedes the second part's recovery packets.
+    let volumes = experimental_blake3_volumes(dir);
+    assert_eq!(volumes.len(), 3, "{volumes:?}");
+    let mut joined = std::fs::read(&volumes[0]).unwrap();
+    joined.extend(std::fs::read(&volumes[1]).unwrap());
+    std::fs::remove_file(&volumes[0]).unwrap();
+    std::fs::remove_file(&volumes[1]).unwrap();
+    let creators: Vec<usize> = joined
+        .windows(16)
+        .enumerate()
+        .filter(|(_, kind)| *kind == b"PAR 2.0\0Creator\0")
+        .map(|(at, _)| at - 48)
+        .collect();
+    assert_eq!(creators.len(), 2);
+    let span = (creators[1] - creators[0]) as u64;
+    joined[creators[0] + 8..creators[0] + 16].copy_from_slice(&span.to_le_bytes());
+    std::fs::write(dir.join("set.vol0+3.par2"), joined).unwrap();
+
+    // Three of the five data slices damaged; the BLAKE3 open alone sees two
+    // recovery rows.
+    let mut damaged = original.clone();
+    for slice in [0, 2, 4] {
+        damaged[slice * 65536 + 9] ^= 1;
+    }
+    std::fs::write(dir.join("data.bin"), &damaged).unwrap();
+    let verify = invoke(dir, &["par", "verify", "set.par2"]);
+    assert!(!verify.status.success());
+    assert_stayed_on_blake3(&verify, "verify behind a damaged Creator length");
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(stdout.contains("recovery blocks available: 4"), "{stdout}");
+    let repair = invoke(dir, &["par", "repair", "set.par2"]);
+    assert_success(&repair, "repair behind a damaged Creator length");
+    assert_stayed_on_blake3(&repair, "repair behind a damaged Creator length");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
+/// Under a descriptor limit the embedded check exceeds by holding every
+/// source open, verify and repair fall back to the standard checks.
+#[cfg(unix)]
+#[test]
+fn blake3_descriptor_exhaustion_falls_back_to_standard_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let names: Vec<String> = (0..96).map(|index| format!("f{index:03}.bin")).collect();
+    for (index, name) in names.iter().enumerate() {
+        let bytes: Vec<u8> = (0..3000u32)
+            .map(|value| (value.wrapping_mul(31) ^ index as u32) as u8)
+            .collect();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    let mut args = vec![
+        "par",
+        "create",
+        "--quiet",
+        "-s",
+        "4096",
+        "--recovery-count",
+        "2",
+        "set.par2",
+    ];
+    args.extend(names.iter().map(String::as_str));
+    let create = Command::new(bin())
+        .current_dir(dir)
+        .args(&args)
+        .output()
+        .unwrap();
+    assert_success(&create, "create of 96 files");
+    let limited = |args: &str| {
+        Command::new("sh")
+            .current_dir(dir)
+            .arg("-c")
+            .arg(format!("ulimit -n 64 && exec \"$0\" {args}"))
+            .arg(bin())
+            .output()
+            .unwrap()
+    };
+    let verify = limited("par verify set.par2");
+    assert_success(&verify, "verify under a descriptor limit");
+    let stderr = String::from_utf8_lossy(&verify.stderr);
+    assert!(stderr.contains("using standard PAR2 checks"), "{stderr}");
+    let original = std::fs::read(dir.join("f007.bin")).unwrap();
+    let mut damaged = original.clone();
+    damaged[100] ^= 1;
+    std::fs::write(dir.join("f007.bin"), damaged).unwrap();
+    let repair = limited("par repair set.par2");
+    assert_success(&repair, "repair under a descriptor limit");
+    let stderr = String::from_utf8_lossy(&repair.stderr);
+    assert!(stderr.contains("using standard PAR2 checks"), "{stderr}");
+    assert_eq!(std::fs::read(dir.join("f007.bin")).unwrap(), original);
 }
 
 #[test]
@@ -986,9 +2271,12 @@ fn par_defers_recovery_until_strict_or_damaged_and_repairs_only_from_valid_packe
     assert!(
         String::from_utf8_lossy(&verify.stdout).contains("recovery blocks available: unchecked")
     );
+    // Strict checks every recovery block against the set's BLAKE3 index and
+    // rejects each damaged one.
     let strict = run(&["--strict", "par", "verify", "set.par2"]);
     assert!(strict.status.success());
     assert!(String::from_utf8_lossy(&strict.stdout).contains("recovery blocks available: 0"));
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("blake3 pin: "));
     let mut damaged = data.clone();
     damaged[9000] ^= 1;
     std::fs::write(&source, &damaged).unwrap();
@@ -1002,6 +2290,181 @@ fn par_defers_recovery_until_strict_or_damaged_and_repairs_only_from_valid_packe
     std::fs::write(path, original).unwrap();
     assert!(run(&["par", "repair", "set.par2"]).status.success());
     assert_eq!(std::fs::read(source).unwrap(), data);
+}
+
+/// `--strict` is a full verify. With a valid BLAKE3 index it checks every
+/// slice, each file's full-file and 16 KiB digests and every recovery block
+/// with the index, and reports what the standard MD5 checks of the same set
+/// without the index report. With a damaged index it takes the MD5 checks.
+#[test]
+fn par_strict_with_the_index_reports_what_the_md5_checks_report() {
+    let temp = tempfile::tempdir().unwrap();
+    let original: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let indexed = temp.path().join("indexed");
+    let plain = temp.path().join("plain");
+    let in_dir = |dir: &Path, args: &[&str], input: Option<&[u8]>| {
+        let mut command = Command::new(bin());
+        command.current_dir(dir).args(args);
+        match input {
+            None => command.output().unwrap(),
+            Some(input) => {
+                let mut child = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child.stdin.take().unwrap().write_all(input).unwrap();
+                child.wait_with_output().unwrap()
+            }
+        }
+    };
+    for (dir, index) in [(&indexed, true), (&plain, false)] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+        let mut args = vec!["par", "create", "-s", "65536", "--recovery-count", "4"];
+        if !index {
+            args.push("--no-blake3");
+        }
+        args.extend(["set.par2", "data.bin"]);
+        assert_success(&in_dir(dir, &args, None), "create");
+    }
+    // The verdict lines of a text report, and whether it used the index.
+    let report = |dir: &Path, strict: bool| {
+        let mut args = vec!["par", "verify", "set.par2"];
+        if strict {
+            args.push("--strict");
+        }
+        let output = in_dir(dir, &args, None);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let lines: Vec<String> = stdout
+            .lines()
+            .filter(|line| {
+                [
+                    "  damaged",
+                    "  missing",
+                    "summary:",
+                    "missing blocks:",
+                    "repairability:",
+                ]
+                .iter()
+                .any(|start| line.starts_with(start))
+            })
+            .map(str::to_owned)
+            .collect();
+        (
+            output.status.success(),
+            lines,
+            stdout.contains("blake3 pin: "),
+        )
+    };
+    let stream = |dir: &Path, bytes: &[u8]| {
+        let args = [
+            "--json", "par", "verify", "set.par2", "--name", "data.bin", "--strict",
+        ];
+        let output = in_dir(dir, &args, Some(bytes));
+        let mut json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json.as_object_mut().unwrap().remove("message");
+        (output.status.success(), json)
+    };
+
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(&str, Damage); 5] = [
+        ("clean", |_| {}),
+        ("flipped byte in the first slice", |bytes| bytes[100] ^= 1),
+        ("flipped byte in the last slice", |bytes| {
+            bytes[299_000] ^= 1
+        }),
+        ("truncated", |bytes| bytes.truncate(250_000)),
+        ("over-long", |bytes| bytes.extend_from_slice(&[9; 64])),
+    ];
+    for (name, damage) in damages {
+        let mut bytes = original.clone();
+        damage(&mut bytes);
+        for dir in [&indexed, &plain] {
+            std::fs::write(dir.join("data.bin"), &bytes).unwrap();
+        }
+        let (ok, lines, pinned) = report(&indexed, true);
+        assert!(pinned, "{name}: strict uses a valid index");
+        assert_eq!(ok, name == "clean", "{name}: {lines:?}");
+        let (plain_ok, plain_lines, plain_pinned) = report(&plain, true);
+        assert!(!plain_pinned);
+        assert_eq!((ok, &lines), (plain_ok, &plain_lines), "{name}: strict");
+        let (default_ok, default_lines, _) = report(&indexed, false);
+        if name != "clean" {
+            assert_eq!(
+                (ok, &lines),
+                (default_ok, &default_lines),
+                "{name}: default"
+            );
+        }
+        assert_eq!(
+            stream(&indexed, &bytes),
+            stream(&plain, &bytes),
+            "{name}: stream"
+        );
+    }
+    for dir in [&indexed, &plain] {
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+    }
+
+    // A flipped byte in one recovery payload: that block is rejected, by its
+    // BLAKE3 digest with the index and by its packet MD5 without it.
+    for dir in [&indexed, &plain] {
+        let volume = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().contains(".vol"))
+            .unwrap();
+        let mut bytes = std::fs::read(&volume).unwrap();
+        let at = bytes
+            .windows(16)
+            .position(|kind| kind == b"PAR 2.0\0RecvSlic")
+            .unwrap()
+            - 48;
+        bytes[at + 64 + 4 + 1000] ^= 1;
+        std::fs::write(&volume, bytes).unwrap();
+    }
+    let (ok, lines, pinned) = report(&indexed, true);
+    assert!(ok && pinned);
+    assert!(
+        lines.contains(&"missing blocks: 0, recovery blocks available: 3".to_owned()),
+        "{lines:?}"
+    );
+    assert_eq!(report(&plain, true).1, lines);
+    let (_, default_lines, _) = report(&indexed, false);
+    assert!(
+        default_lines
+            .contains(&"missing blocks: 0, recovery blocks available: unchecked".to_owned()),
+        "{default_lines:?}"
+    );
+
+    // A damaged index: strict takes the standard MD5 checks.
+    for path in std::fs::read_dir(&indexed).unwrap() {
+        let path = path.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "par2") {
+            let mut packets = std::fs::read(&path).unwrap();
+            if let Some(offset) = packets
+                .windows(16)
+                .position(|kind| kind == b"b3sumIDXv01\0\0\0\0\0")
+            {
+                packets[offset + 16] ^= 1;
+                std::fs::write(&path, packets).unwrap();
+            }
+        }
+    }
+    let mut bytes = original.clone();
+    bytes[200_000] ^= 1;
+    for dir in [&indexed, &plain] {
+        std::fs::write(dir.join("data.bin"), &bytes).unwrap();
+    }
+    let output = in_dir(&indexed, &["par", "verify", "--strict", "set.par2"], None);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("using standard PAR2 checks"));
+    let (ok, lines, pinned) = report(&indexed, true);
+    assert!(!ok && !pinned);
+    assert_eq!(report(&plain, true), (ok, lines, false));
 }
 
 #[test]
@@ -1189,7 +2652,17 @@ fn par2cmdline_stdout_contract() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let source = root.join("data.bin");
-        let data = vec![0x61; slice_size + 128];
+        // Bytes that do not repeat: a damaged slice of uniform bytes would be
+        // found again one byte further on, and need no recovery data.
+        let mut state = 0x6a09_e667u32;
+        let data: Vec<u8> = (0..slice_size + 128)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
         std::fs::write(&source, &data).unwrap();
         let run = |args: &[&str]| {
             Command::new(bin())

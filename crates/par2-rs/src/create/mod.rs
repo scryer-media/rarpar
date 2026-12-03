@@ -10,23 +10,31 @@ mod encode;
 mod metal;
 mod output;
 mod plan;
+mod stream;
 mod transform;
 
-pub use encode::ForwardKernel;
 /// The process-stable worker width, under a name that says why the repairer
 /// wants it: sizing rayon's global pool on wasm (see
 /// [`reedsolomon_rs::threading::ensure_pool`]). Repair has no width knob of its
 /// own, and this value is already the crate's single embedder-supplied answer
 /// to "how wide is the host", so both sides agree by construction.
 pub(crate) use encode::configured_create_threads as configured_create_threads_for_pool;
+pub use encode::{ForwardKernel, StripePolicy};
 pub use options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryAmount, VolumeScheme};
 pub use output::Par2CreateOutcome;
+pub(crate) use plan::host_memory;
 pub use plan::{Par2CreatePlan, Par2MemoryPlan};
 pub use source::CreationSource;
+pub use stream::{
+    PacketKind, Par2PacketSink, Par2StreamCreator, StreamCreateOutcome, StreamCreatorOptions,
+    StreamFile,
+};
 pub use volume::RecoveryVolumePlan;
 
 use crate::error::{Par2Error, Result};
 
+#[cfg(all(test, feature = "blake3"))]
+pub(crate) use self::output::blake3_output_packets;
 use self::output::write_outputs;
 use self::plan::build_plan_with_cache;
 
@@ -42,6 +50,9 @@ pub(crate) trait CreateByteObserver: Sync {
 
     fn recovery_header(&self, exponent: u32, md5: [u8; 16]) -> Result<()>;
 
+    /// Build the extension packet that every output then carries. Only the
+    /// `blake3` feature writes it.
+    #[cfg_attr(not(feature = "blake3"), allow(dead_code))]
     fn finish_attempt(&self, metadata_packets: &mut dyn Iterator<Item = &[u8]>) -> Result<Vec<u8>>;
 }
 
@@ -77,11 +88,50 @@ impl Par2Creator {
     }
 
     /// Create the outputs described by a validated plan.
+    ///
+    /// Each volume is staged beside its target, checked against the layout
+    /// it was written from, and published only once every volume passes.
+    /// Nothing is read back and nothing is synced: callers that need the
+    /// outputs on stable storage sync them (and their directory) after this
+    /// returns.
     pub fn create(&self, plan: &Par2CreatePlan) -> Result<Par2CreateOutcome> {
         self.create_inner(plan, None)
     }
 
-    /// Create a CPU recovery set with an experimental BLAKE3 packet.
+    /// Whether [`create_blake3`](Self::create_blake3) can write the BLAKE3
+    /// index for `plan`: not a dry run, at least one recovery row, the CPU
+    /// backend, and a set within the index format's limits (flat file names,
+    /// source file count, slice size, packet size, one million packets
+    /// across the outputs).
+    ///
+    /// Callers that embed the index by default use this to fall back to
+    /// [`create`](Self::create) for a set the format does not cover. It
+    /// reads no source data and writes nothing.
+    #[cfg(feature = "blake3")]
+    pub fn blake3_index_supported(&self, plan: &Par2CreatePlan) -> bool {
+        if self.options.dry_run || plan.recovery_count == 0 {
+            return false;
+        }
+        let Ok(slice_size) = usize::try_from(plan.slice_size) else {
+            return false;
+        };
+        let cpu = metal::select_backend(
+            self.options.backend,
+            slice_size,
+            plan.source_slice_count as usize,
+            plan.recovery_count as usize,
+            self.options.memory_limit,
+        )
+        .is_ok_and(|selected| metal::selected_policy(&selected) == CreationBackend::Cpu);
+        cpu && Self::blake3_packets_fit(plan) && crate::blake3_extension::Capture::new(plan).is_ok()
+    }
+
+    #[cfg(feature = "blake3")]
+    fn blake3_packets_fit(plan: &Par2CreatePlan) -> bool {
+        self::output::blake3_output_packets(plan) <= crate::blake3_extension::MAX_PACKETS as u64
+    }
+
+    /// Create a CPU recovery set with the BLAKE3 index packet.
     ///
     /// Use the ordinary creation method for dry runs. The returned pin must
     /// be delivered to verifiers through a trusted channel.
@@ -93,9 +143,15 @@ impl Par2Creator {
         use crate::blake3_extension::Capture;
         if self.options.dry_run || plan.recovery_count == 0 {
             return Err(Par2Error::InvalidCreationOptions {
-                reason:
-                    "experimental BLAKE3 creation requires a non-dry-run plan with recovery rows"
-                        .into(),
+                reason: "BLAKE3 index creation requires a non-dry-run plan with recovery rows"
+                    .into(),
+            });
+        }
+        // Refused here, before any source is read, rather than once the
+        // recovery data is encoded.
+        if !Self::blake3_packets_fit(plan) {
+            return Err(Par2Error::ResourceLimitExceeded {
+                reason: "BLAKE3 index output exceeds one million packets".into(),
             });
         }
         let capture = Capture::new(plan)?;
@@ -113,8 +169,8 @@ impl Par2Creator {
         }
         // No-op on native (rayon's default sizing is already right). On
         // `wasm32-wasip1-threads` this is what actually gives the banded
-        // accumulation, parallel source hashing, and parallel volume
-        // validation a pool wider than one worker — the guest cannot read the
+        // accumulation and parallel source hashing a pool wider than one
+        // worker — the guest cannot read the
         // host core count, so the width comes from the same process-stable
         // value the band shape uses. Placed on the execution entry point, never
         // on `plan()`, so plan-only callers still never spawn a pool.
@@ -152,7 +208,7 @@ impl Par2Creator {
         let selected_backend = metal::selected_policy(&selected);
         if observer.is_some() && selected_backend != CreationBackend::Cpu {
             return Err(Par2Error::InvalidCreationOptions {
-                reason: "experimental BLAKE3 creation requires the CPU backend".into(),
+                reason: "BLAKE3 index creation requires the CPU backend".into(),
             });
         }
         if self.options.dry_run {

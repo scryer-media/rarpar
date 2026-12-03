@@ -50,7 +50,15 @@ POLICY = {
             "transforms_match_direct_polynomial_evaluation_and_round_trip",
         },
     },
+    "par2-rs": {
+        "prefixes": ("blake3_extension::wide::tests::",),
+        "required": {"kernel_is_sound_at_each_batch_width"},
+        # The BLAKE3 kernel is AArch64 NEON, and Apple targets add the
+        # four-state batch: interpret it natively on both.
+        "runners": {"linux-arm64": "ubuntu-26.04-arm", "macos-arm64": "macos-26"},
+    },
 }
+DEFAULT_RUNNERS = {"": "ubuntu-26.04"}
 
 tests = []
 for argument in sys.argv[2:]:
@@ -77,8 +85,18 @@ for argument in sys.argv[2:]:
             f"Miri discovery for {package} lost required unsafe tests "
             "or selected unrelated tests"
         )
-    tests.extend({"package": package, "test": name} for name in sorted(selected))
-    print(f"{package}: {len(selected)} Miri jobs")
+    runners = policy.get("runners", DEFAULT_RUNNERS)
+    tests.extend(
+        {
+            "package": package,
+            "test": name,
+            "runner": runner,
+            "label": f"{name}-{host}" if host else name,
+        }
+        for name in sorted(selected)
+        for host, runner in runners.items()
+    )
+    print(f"{package}: {len(selected) * len(runners)} Miri jobs")
 
 with Path(sys.argv[1]).open("a") as output:
     output.write("matrix=" + json.dumps({"include": tests}) + "\n")

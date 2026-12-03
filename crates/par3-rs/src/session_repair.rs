@@ -1706,6 +1706,22 @@ fn fft_codec_with_source_stripes(
     Ok((codec, stripe, scratch))
 }
 
+/// The worker limit for an FFT repair whose damaged cohorts, each given as
+/// `(losses, supplied recovery rows)`, all take the matrix decoder:
+/// `max(3, 2 + largest loss / 2)`. `None` when any cohort takes full FFT.
+fn matrix_worker_cap(
+    codec: &crate::fft::FftCodec,
+    block: u64,
+    damaged: &[(usize, usize)],
+    hold: Option<&dyn crate::fft::StripeHold>,
+) -> Option<usize> {
+    let worst = damaged.iter().map(|&(losses, _)| losses).max()?;
+    damaged
+        .iter()
+        .all(|&(losses, recovery)| codec.matrix_route(block, losses, recovery, hold))
+        .then(|| (2 + worst / 2).max(3))
+}
+
 fn reconstruct_fft(
     session: &Par3RepairSession,
     checks: &PayloadChecks<'_>,
@@ -1727,16 +1743,6 @@ fn reconstruct_fft(
         (coverage.end - coverage.start).div_ceil(cohorts),
         matrix.max_recovery_blocks_log2,
     )?;
-    let (codec, stripe, _scratch) = fft_codec_with_source_stripes(
-        geometry,
-        session.options.clone(),
-        layout.block_size,
-        assessment.recovery.len(),
-    )?;
-    let mut covered = vec![0; stripe];
-    let mut bytes = vec![0; stripe];
-    checks.before_walk(stripe, layout.block_size, Some(&mut bytes))?;
-    let writers = StageWriters::new(tree, session, outputs, proof);
     // The proof's frontiers are reserved by the first decode, once its
     // stripe is known and before it reads anything: the first stripe pass
     // opens one for every extent the stripes split and only the last closes
@@ -1761,6 +1767,44 @@ fn reconstruct_fft(
         gather: &gather,
         gathered: std::cell::Cell::new(false),
     };
+    let damaged: Vec<(usize, usize)> = assessment
+        .requirements
+        .iter()
+        .map(|need| {
+            let supplied = assessment
+                .recovery
+                .iter()
+                .filter(|payload| {
+                    matches!(payload.kind(), PayloadKind::Recovery { index, .. }
+                        if index % cohorts == need.cohort)
+                })
+                .count();
+            (need.lost as usize, supplied)
+        })
+        .collect();
+    let build = |options| {
+        fft_codec_with_source_stripes(
+            geometry,
+            options,
+            layout.block_size,
+            assessment.recovery.len(),
+        )
+    };
+    let (mut codec, mut stripe, mut _scratch) = build(session.options.clone())?;
+    // The matrix decoder alone runs on a narrower pool; full FFT keeps the
+    // caller's. Only one pool is alive at a time.
+    if let Some(cap) = matrix_worker_cap(&codec, layout.block_size, &damaged, Some(&frontiers))
+        && cap < codec.worker_count()
+    {
+        drop((codec, _scratch));
+        let mut options = session.options.clone();
+        options.workers = options.workers.min(cap);
+        (codec, stripe, _scratch) = build(options)?;
+    }
+    let mut covered = vec![0; stripe];
+    let mut bytes = vec![0; stripe];
+    checks.before_walk(stripe, layout.block_size, Some(&mut bytes))?;
+    let writers = StageWriters::new(tree, session, outputs, proof);
     // Copy only required output ranges outside damaged cohorts. Damaged cohorts
     // copy their intact ranges as their bytes are consumed by the decoder.
     for block in 0..layout.block_count {
@@ -1813,12 +1857,14 @@ fn reconstruct_fft(
             })
             .collect();
         let indices: Vec<usize> = recovery.keys().copied().collect();
-        // Every surviving block the decoder reads is also written to the
-        // staged outputs. With workers, and every output held open ahead,
-        // the decoder hands those writes and the proof's hashing of them to
-        // its workers, a batch of rows at a time, so the calling thread only
-        // reads; otherwise each block is written as it is read, as before.
-        let held = codec.worker_count() > 1 && writers.hold(outputs)?;
+        // A cloned or prefilled target may already hold every surviving
+        // extent. In that case only the reconstructed rows need scattering.
+        let scatter_survivors =
+            (0..coverage.end.saturating_sub(first).div_ceil(cohorts)).any(|local| {
+                lost.binary_search(&(local as usize)).is_err()
+                    && needs_write(layout, outputs, first + local * cohorts)
+            });
+        let held = scatter_survivors && codec.worker_count() > 1 && writers.hold(outputs)?;
         let decoded = {
             let consume = |row, offset, bytes: &[u8]| match row {
                 FftInput::Original(local) => {
@@ -1846,11 +1892,13 @@ fn reconstruct_fft(
                                     block,
                                     offset,
                                     out,
-                                    &mut covered[..out.len()],
+                                    &mut covered,
                                     Some(writers.owed()),
                                 )?;
-                                if !held {
-                                    consume(row, offset, out)?;
+                                if scatter_survivors && !held {
+                                    for (i, bytes) in out.chunks(stripe).enumerate() {
+                                        consume(row, offset + (i * stripe) as u64, bytes)?;
+                                    }
                                 }
                             }
                         }
@@ -2972,7 +3020,9 @@ impl<'a> StagedProof<'a> {
     /// Bytes [`Self::reserve_frontiers`] would take for `stripe`.
     fn frontier_bytes(&self, stripe: u64) -> Option<usize> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.reservation.as_ref()?;
+        if state.reservation.is_none() {
+            return Some(0);
+        }
         self.frontiers(&state.outputs, stripe)
             .map(|(_, bytes)| bytes)
     }
@@ -3382,6 +3432,34 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_matrix_route_caps_fft_repair_workers() {
+        // At 24 losses one extra supplied row spills the matrix maps past
+        // 8 MiB, and a 128 KiB stripe then takes full FFT.
+        let losses = 24;
+        let inputs = (8 << 20) / size_of::<reedsolomon_rs::gf_simd::LinearMap16>() / losses;
+        let geometry = crate::fft::FftGeometry::new(inputs as u64, 5).unwrap();
+        let options = ExecutionOptions {
+            memory: crate::runtime::MemoryBudget::new(256 << 20),
+            stripe_bytes: 128 << 10,
+            workers: 1,
+            ..ExecutionOptions::default()
+        };
+        let codec = crate::fft::FftCodec::new(geometry, options).unwrap();
+        let cap = |damaged: &[(usize, usize)]| matrix_worker_cap(&codec, 128 << 10, damaged, None);
+        assert_eq!(cap(&[(1, 1)]), Some(3));
+        assert_eq!(cap(&[(losses, losses)]), Some(14));
+        assert_eq!(cap(&[(1, 1), (losses, losses)]), Some(14));
+        assert_eq!(cap(&[(losses, losses + 1)]), None, "wide FFT");
+        assert_eq!(
+            cap(&[(1, 1), (losses, losses + 1)]),
+            None,
+            "one wide cohort"
+        );
+        assert_eq!(cap(&[(25, 25)]), None, "heavy FFT");
+        assert_eq!(cap(&[]), None);
+    }
 
     #[test]
     fn review_fft_source_stripes_leave_room_for_gf16_decode_state() {

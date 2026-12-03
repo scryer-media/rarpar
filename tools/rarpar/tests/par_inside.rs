@@ -87,6 +87,7 @@ fn insert(
     let creation = |count| CreationOptions {
         block_size,
         recovery_count: count,
+        codec: par3_rs::creation::CreationCodec::Cauchy,
         ..CreationOptions::default()
     };
     if placement == Placement::Independent {
@@ -786,6 +787,7 @@ fn insertion_refuses_a_recovery_base_and_a_changed_host() {
                 block_size: 64,
                 recovery_count: 2,
                 first_recovery,
+                codec: par3_rs::creation::CreationCodec::Cauchy,
                 ..CreationOptions::default()
             },
             tree.path(),

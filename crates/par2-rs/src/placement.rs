@@ -231,6 +231,16 @@ pub fn scan_placement(dir: &Path, par2_set: &Par2FileSet) -> io::Result<Placemen
         }
     }
 
+    Ok(classify_matches(par2_set, matches, &match_counts))
+}
+
+/// Classify settled matches (disk name to file ID and correct name, and how
+/// many disk files matched each ID) into a [`PlacementPlan`].
+pub(crate) fn classify_matches(
+    par2_set: &Par2FileSet,
+    mut matches: HashMap<String, (FileId, String)>,
+    match_counts: &HashMap<FileId, u32>,
+) -> PlacementPlan {
     // Identify conflicts: file_ids matched by more than one disk file.
     let conflict_ids: HashSet<FileId> = match_counts
         .iter()
@@ -329,13 +339,13 @@ pub fn scan_placement(dir: &Path, par2_set: &Par2FileSet) -> io::Result<Placemen
 
     let conflicts: Vec<FileId> = conflict_ids.into_iter().collect();
 
-    Ok(PlacementPlan {
+    PlacementPlan {
         exact,
         swaps,
         renames,
         unresolved,
         conflicts,
-    })
+    }
 }
 
 /// Execute a placement plan by renaming/swapping files on disk.

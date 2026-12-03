@@ -243,8 +243,11 @@ pub struct FftMatrixPacket {
     pub range: BlockRange,
     /// Base-2 logarithm of the maximum recovery block count per cohort.
     ///
-    /// A negative value selects the high-rate encoder, which the reference
-    /// implementation does not implement and this crate does not interpret.
+    /// A negative value names the "high-rate" encoder, a second formulation
+    /// of the same FFT code from the research literature. The reference
+    /// implementation does not implement it and never writes it, and this
+    /// crate does not interpret it. The non-negative form already holds
+    /// recovery below, equal to or above the input count.
     pub max_recovery_blocks_log2: i8,
     /// Number of interleaved blocks, stored in as few little-endian bytes as it
     /// needs. The number of cohorts is this plus one.
@@ -282,7 +285,8 @@ impl FftMatrixPacket {
         })
     }
 
-    /// Whether this packet selects the unimplemented high-rate encoder.
+    /// Whether this packet names the "high-rate" encoder formulation (a
+    /// negative capacity exponent), which the reference never writes.
     #[must_use]
     pub fn is_high_rate(&self) -> bool {
         self.max_recovery_blocks_log2 < 0

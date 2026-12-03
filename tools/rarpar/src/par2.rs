@@ -9,7 +9,7 @@ use crate::report;
 use crate::streams::{Input, input_or_stdin, is_stdio};
 use par2_rs::{
     BlockSizing, CreationBackend, Par2CreatePlan, Par2Creator, Par2CreatorOptions, RecoveryAmount,
-    VolumeScheme,
+    StripePolicy, VolumeScheme,
 };
 use rarpar::cli::{
     Cli, ParArgs, ParCommand, ParCreateArgs, ParCreationBackend, ParPlacement, ParVolumeScheme,
@@ -24,6 +24,9 @@ pub struct ParOutcome {
     pub message: String,
     pub repaired: bool,
     pub recovery_blocks_needed: Option<u32>,
+    /// Pin of the BLAKE3 index the flow verified with, as 64 lower-case hex
+    /// digits; `None` on the standard PAR2 path.
+    pub blake3_pin: Option<String>,
     /// The files a repair short of recovery data found damaged, missing or
     /// out of place, each under the directory the set resolves against;
     /// empty for any other outcome. `auto --dry-run` asks whether a PAR3
@@ -38,6 +41,7 @@ struct ParCommandReport<'a> {
     success: bool,
     repaired: bool,
     recovery_blocks_needed: Option<u32>,
+    blake3_pin: Option<&'a str>,
     message: &'a str,
 }
 
@@ -66,6 +70,10 @@ struct ResolvedPar2Input {
     scanned: Option<par2_rs::Par2FileSet>,
     /// Nonstandard sibling names, opened only if verification needs them.
     deferred_par2: Vec<PathBuf>,
+    /// Whether a scan of `par2_paths` met this set's BLAKE3
+    /// index: `Some(true)` for a valid copy, `Some(false)` for damaged copies
+    /// only, `None` when it met none or did not run.
+    blake3_index: Option<bool>,
 }
 
 pub fn run_command(cli: &Cli, command: ParCommand) -> Result<u8, RarparError> {
@@ -168,6 +176,9 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     };
     options.volume_count = args.volume_count;
     options.memory_limit = memory_limit;
+    if args.single_pass {
+        options.stripe = StripePolicy::SinglePass;
+    }
     options.backend = match args.backend {
         ParCreationBackend::Cpu => CreationBackend::Cpu,
         ParCreationBackend::Auto => CreationBackend::Auto,
@@ -186,10 +197,13 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
     let creator = Par2Creator::new(options);
     let plan: Par2CreatePlan = creator.plan()?;
     report::emit_par_create_plan(cli, &plan)?;
-    let outcome = if args.experimental_blake3 && !cli.dry_run {
-        creator.create_blake3(&plan)?.0
+    // The BLAKE3 index is written unless the caller turns it off. A set the
+    // index format does not cover gets a standard recovery set.
+    let (outcome, blake3_pin) = if !args.no_blake3 && creator.blake3_index_supported(&plan) {
+        let (outcome, pin) = creator.create_blake3(&plan)?;
+        (outcome, Some(pin))
     } else {
-        creator.create(&plan)?
+        (creator.create(&plan)?, None)
     };
     // The throttled callback never claims a phase is finished (no update is
     // identifiable as final); flush the latched truth once create returns.
@@ -199,7 +213,7 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .print();
     }
-    report::emit_par_create_outcome(cli, &plan, &outcome)?;
+    report::emit_par_create_outcome(cli, &plan, &outcome, blake3_pin)?;
     Ok(EXIT_SUCCESS)
 }
 
@@ -310,6 +324,7 @@ fn emit_command_outcome(
             success: outcome.success,
             repaired: outcome.repaired,
             recovery_blocks_needed: outcome.recovery_blocks_needed,
+            blake3_pin: outcome.blake3_pin.as_deref(),
             message: &outcome.message,
         };
         println!("{}", serde_json::to_string(&report)?);
@@ -484,9 +499,15 @@ fn resolve_compat_input(
         return Err(RarparError::MissingInput(input.to_path_buf()));
     }
 
-    let (par2_paths, mut seed) = discover_compat_par2_paths(input, wildcard.as_deref(), strict)?;
-    let deferred_par2 = take_deferred_paths(&mut seed);
-    let scanned = scan_discovered_set(&par2_paths, seed, strict);
+    // As in `resolve_input`: metadata only, the recovery packets are checked
+    // once the flow knows whether the index covers them.
+    let (mut par2_paths, mut seed) = discover_compat_par2_paths(input, wildcard.as_deref())?;
+    let mut deferred_par2 = take_deferred_paths(&mut seed);
+    let (scanned, blake3_index) = if strict {
+        scan_discovered_set_with_deferred(&mut par2_paths, seed, false, &mut deferred_par2)
+    } else {
+        scan_discovered_set_noting_index(&par2_paths, seed, false)
+    };
     let set_id = scanned.as_ref().map_or_else(
         || format!("par2:{}", input.display()),
         |set| set.recovery_set_id.to_string(),
@@ -500,7 +521,7 @@ fn resolve_compat_input(
     });
 
     Ok(ResolvedPar2Input {
-        recovery_checked: strict,
+        recovery_checked: false,
         set_id,
         par2_paths,
         primary_dir,
@@ -508,6 +529,7 @@ fn resolve_compat_input(
         placement: ParPlacement::Smart,
         scanned,
         deferred_par2,
+        blake3_index,
     })
 }
 
@@ -532,7 +554,7 @@ fn emit_par2cmdline_outcome(outcome: &ParOutcome) {
 /// reports what the repair would do, or that it cannot, and writes nothing.
 pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
     let mut resolved = ResolvedPar2Input {
-        recovery_checked: cli.strict || cli.delete_sources,
+        recovery_checked: false,
         set_id: set.id.clone(),
         par2_paths: set.paths.clone(),
         primary_dir: cli
@@ -543,7 +565,9 @@ pub fn repair_set(cli: &Cli, set: &Par2Set) -> Result<ParOutcome, RarparError> {
         placement: cli.par_placement,
         scanned: set.reusable_packets(),
         deferred_par2: Vec::new(),
+        blake3_index: None,
     };
+    resolved.blake3_index = resolved.scanned.as_ref().and(set.blake3_index_seen());
     run_flow(
         &mut resolved,
         ParFlow::Repair,
@@ -583,16 +607,21 @@ fn run_flow(
         validate_directory_path(dir, "search directory")?;
     }
     // A repair flow reads the same payload in its verify, accumulate, and
-    // re-verify passes; hold one cache-eviction deferral across all of them
-    // so intermediate passes are served from page cache. Verify-only flows
-    // keep the immediate-eviction discipline.
+    // re-verify passes; hold one cache-retention scope across all of them
+    // so each is served from page cache, and so is whatever reads the set
+    // next. Verify-only flows keep the immediate-eviction discipline.
     let _cache_retention = repair.then(par2_rs::CacheEvictionDeferral::acquire);
 
     let load_started = std::time::Instant::now();
     let mut par2_set = match resolved.scanned.take() {
         Some(set) => set,
-        None => scan_paths(&resolved.par2_paths, resolved.recovery_checked)
-            .or_else(|_| par2_rs::Par2FileSet::from_paths(&resolved.par2_paths))?,
+        None => match scan_paths_noting_index(&resolved.par2_paths, resolved.recovery_checked) {
+            Ok((set, index)) => {
+                resolved.blake3_index = index;
+                set
+            }
+            Err(_) => authenticated_set(&resolved.par2_paths)?,
+        },
     };
     // Metadata can itself be split across obfuscated volumes. Recover it
     // before interpreting absent descriptions/checksums as damaged data.
@@ -613,29 +642,167 @@ fn run_flow(
     let mut options = par2_rs::verify::VerifyOptions::default();
     options.fast_verify = !strict;
     let verify_started = std::time::Instant::now();
-    let accelerated = if experimental_blake3 && !strict {
-        match verify_embedded_blake3(resolved, &mut par2_set, &options) {
-            Ok(verified) if !verified.needs_repair() => Some(verified),
-            Ok(_) => None,
-            Err(error) if !quiet => {
-                safe_eprintln!(
-                    "rarpar: experimental BLAKE3 unavailable ({error}); using standard PAR2 checks"
-                );
-                None
-            }
-            Err(_) => None,
+    let mut accelerated = embedded_verifier(resolved, &mut par2_set, experimental_blake3, quiet)?;
+    // Strict checks every recovery packet of the set. One whose exponent the
+    // index has no digest for can be checked only by its MD5, so the whole
+    // run takes the standard checks.
+    if strict
+        && let Some(verifier) = &accelerated
+        && let Some(exponent) = verifier.uncovered_recovery_exponents().first()
+    {
+        if !quiet {
+            safe_eprintln!(
+                "rarpar: the BLAKE3 index has no digest for recovery block {exponent}; using standard PAR2 checks"
+            );
         }
-    } else {
-        None
+        accelerated = None;
+    }
+    // A reopen after deferred volumes are read accepts the same packet, so
+    // the pin holds for the whole flow.
+    let mut blake3_pin = accelerated.as_ref().map(|verifier| verifier.pin().to_hex());
+    let blake3_verdict = accelerated
+        .as_ref()
+        .map(|verifier| verify_blake3(verifier, resolved, &par2_set, &options));
+    let (mut verification, mut placement_plan) = match blake3_verdict {
+        // The embedded check holds every source open at once; the standard
+        // check does not, so it still runs under a descriptor limit the
+        // embedded one exceeds.
+        // An index that marks a slice damaged which the standard checksums
+        // accept does not describe these files; nothing it says is used.
+        // So does one whose full-file or 16 KiB digests contradict its slice
+        // digests under strict verification.
+        Some(Err(error)) if out_of_descriptors(&error) || index_disagrees(&error) => {
+            if !quiet {
+                if let RarparError::Par2(inner) = &error
+                    && index_disagrees(&error)
+                {
+                    safe_eprintln!("rarpar: {inner}; using standard PAR2 checks");
+                } else {
+                    safe_eprintln!(
+                        "rarpar: BLAKE3 verification ran out of file descriptors ({error}); using standard PAR2 checks"
+                    );
+                }
+            }
+            accelerated = None;
+            blake3_pin = None;
+            if strict {
+                authenticate_recovery(resolved, &mut par2_set)?;
+            }
+            verify_set(resolved, &par2_set, &options)?
+        }
+        Some(verdict) => verdict?,
+        None => {
+            if strict {
+                authenticate_recovery(resolved, &mut par2_set)?;
+            }
+            verify_set(resolved, &par2_set, &options)?
+        }
     };
-    let (mut verification, mut placement_plan) = match accelerated {
-        Some(verified) => (verified, None),
-        None => verify_set(resolved, &par2_set, &options)?,
-    };
-    if verification
-        .files
-        .iter()
-        .any(|file| !matches!(file.status, par2_rs::FileStatus::Complete))
+    if accelerated.is_some() && verification.needs_repair() {
+        // Deferred volumes can hold recovery rows; read them only now.
+        let complete: Vec<_> = verification
+            .files
+            .iter()
+            .filter(|file| matches!(file.status, par2_rs::FileStatus::Complete))
+            .map(|file| file.file_id)
+            .collect();
+        if expand_deferred_volumes(resolved, &mut par2_set, &complete)? {
+            match par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, &par2_set) {
+                Ok(verifier) => accelerated = Some(verifier),
+                Err(error @ par2_rs::Par2Error::Io(_)) => return Err(error.into()),
+                Err(error) => {
+                    // As at the first open: the set the deferred volumes
+                    // completed is checked again without the index.
+                    if !quiet {
+                        safe_eprintln!(
+                            "rarpar: BLAKE3 index unavailable ({error}); using standard PAR2 checks"
+                        );
+                    }
+                    accelerated = None;
+                    blake3_pin = None;
+                    if strict {
+                        authenticate_recovery(resolved, &mut par2_set)?;
+                    }
+                    (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
+                }
+            }
+        }
+    }
+    // Before recovery rows are chosen, so they are chosen for what is still
+    // missing once displaced slices count.
+    let mut displaced = None;
+    if accelerated.is_some() {
+        displaced = find_displaced_slices(repair, resolved, &par2_set, &mut verification)?;
+    }
+    // A repair reads the authenticated rows from the parity files in place;
+    // only as many rows as it needs are verified. Verify and dry-run report
+    // every usable row and read none of them again. Strict checks every row
+    // against its BLAKE3 digest even for clean sources, in place of the MD5
+    // of every recovery packet the standard path computes.
+    let mut verified_rows = None;
+    let mut unindexed_rows = 0;
+    if let Some(verifier) = &accelerated
+        && (strict || verification.needs_repair())
+    {
+        if repair && !dry_run && verification.needs_repair() {
+            if strict {
+                verifier.visit_verified_rows(usize::MAX, |_, _| Ok(()))?;
+            }
+            let (rows, _) = verifier.select_repair_rows(&mut par2_set, &mut verification)?;
+            verified_rows = Some(rows);
+        } else {
+            par2_set.recovery_slices.clear();
+            verifier.visit_verified_rows(usize::MAX, |exponent, bytes| {
+                let data = par2_rs::RecoverySliceData::provided(bytes.len());
+                par2_set
+                    .recovery_slices
+                    .insert(exponent, par2_rs::RecoverySlice { exponent, data });
+                Ok(())
+            })?;
+            verification.recovery_blocks_available = par2_set.recovery_block_count();
+            verification.refresh_repairability();
+        }
+        if matches!(
+            verification.repairable,
+            par2_rs::Repairability::Insufficient { .. }
+        ) {
+            unindexed_rows = add_rows_from_standard_scan(
+                verifier,
+                &resolved.par2_paths,
+                &mut par2_set,
+                &mut verification,
+                repair && !dry_run,
+            );
+        }
+        resolved.recovery_checked = true;
+    }
+    // Recovery volumes added to the set after its index was written hold
+    // rows the index has no digest for; only their packet MD5 checks them.
+    // When the indexed rows cannot cover the damage, the whole run takes the
+    // standard checks, which can use those rows, as strict does from the
+    // start.
+    if unindexed_rows > 0
+        && matches!(
+            verification.repairable,
+            par2_rs::Repairability::Insufficient { .. }
+        )
+    {
+        if !quiet {
+            safe_eprintln!(
+                "rarpar: the BLAKE3 index has no digest for {unindexed_rows} recovery block(s) the damage needs; using standard PAR2 checks"
+            );
+        }
+        accelerated = None;
+        blake3_pin = None;
+        verified_rows = None;
+        displaced = None;
+        par2_set = authenticated_set(&resolved.par2_paths)?;
+        (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
+    } else if accelerated.is_none()
+        && verification
+            .files
+            .iter()
+            .any(|file| !matches!(file.status, par2_rs::FileStatus::Complete))
     {
         let complete: Vec<_> = verification
             .files
@@ -648,7 +815,7 @@ fn run_flow(
         let expanded = expand_deferred_volumes(resolved, &mut par2_set, &complete)?;
         let mut verify_again = expanded;
         if !was_checked && !expanded {
-            let checked = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+            let checked = authenticated_set(&resolved.par2_paths)?;
             verify_again = !same_source_metadata(&par2_set, &checked);
             par2_set = checked;
             if !verify_again {
@@ -660,6 +827,9 @@ fn run_flow(
             (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
         }
     }
+    if accelerated.is_none() {
+        displaced = find_displaced_slices(repair, resolved, &par2_set, &mut verification)?;
+    }
     info!(
         elapsed_ms = verify_started.elapsed().as_secs_f64() * 1_000.0,
         "initial PAR2 verification complete"
@@ -670,6 +840,9 @@ fn run_flow(
             resolved,
             &par2_set,
         );
+        if let Some(pin) = &blake3_pin {
+            safe_println!("blake3 pin: {pin}");
+        }
         print_verification_report(
             &verification,
             placement_plan.as_ref(),
@@ -678,16 +851,21 @@ fn run_flow(
         );
     }
 
+    // On the BLAKE3 path a damaged file with no damaged slices is one longer
+    // than described: repair truncates it, so it is not refused.
     if (strict || flow == ParFlow::Repair)
+        && accelerated.is_none()
         && !matches!(
             &verification.repairable,
             par2_rs::Repairability::ResourceLimited { .. }
                 | par2_rs::Repairability::IncompleteMetadata { .. }
         )
-        && let Some(file) = verification
-            .files
-            .iter()
-            .find(|file| matches!(file.status, par2_rs::FileStatus::Damaged(0)))
+        && let Some(file) = verification.files.iter().find(|file| {
+            matches!(file.status, par2_rs::FileStatus::Damaged(0))
+                && displaced
+                    .as_ref()
+                    .is_none_or(|found| !found.contains_file(&file.file_id))
+        })
     {
         return Err(RarparError::Data(format!(
             "{} failed PAR2 file-description validation but has no damaged slices to repair",
@@ -717,11 +895,18 @@ fn run_flow(
             ),
             repaired: false,
             recovery_blocks_needed: None,
+            blake3_pin: blake3_pin.clone(),
             damaged_paths: Vec::new(),
         });
     }
 
+    // A file whose only damage was displacement needs its slices moved into
+    // place, and no recovery data.
+    let truncate_only = (accelerated.is_some() || displaced.is_some())
+        && matches!(verification.repairable, par2_rs::Repairability::NotNeeded)
+        && verification.needs_repair();
     match &verification.repairable {
+        par2_rs::Repairability::NotNeeded if truncate_only => {}
         par2_rs::Repairability::NotNeeded => {
             return Ok(ParOutcome {
                 set_id: resolved.set_id.clone(),
@@ -729,6 +914,7 @@ fn run_flow(
                 message: format!("no repair needed; completed in {:.2?}", started.elapsed()),
                 repaired: false,
                 recovery_blocks_needed: None,
+                blake3_pin: blake3_pin.clone(),
                 damaged_paths: Vec::new(),
             });
         }
@@ -745,6 +931,7 @@ fn run_flow(
                 ),
                 repaired: false,
                 recovery_blocks_needed: Some(*deficit),
+                blake3_pin: blake3_pin.clone(),
                 damaged_paths: verification
                     .files
                     .iter()
@@ -766,7 +953,17 @@ fn run_flow(
     }
 
     let plan_started = std::time::Instant::now();
-    let repair_plan = par2_rs::plan_repair(&par2_set, &verification)?;
+    let repair_plan = if truncate_only {
+        None
+    } else if let Some(rows) = &mut verified_rows {
+        // Authenticates a further row only if the selected ones are singular.
+        Some(rows.plan_repair(&mut par2_set, &mut verification)?.0)
+    } else {
+        Some(par2_rs::plan_repair(&par2_set, &verification)?)
+    };
+    let (slices, rows) = repair_plan.as_ref().map_or((0, 0), |plan| {
+        (plan.missing_slices.len(), plan.recovery_exponents.len())
+    });
     info!(
         elapsed_ms = plan_started.elapsed().as_secs_f64() * 1_000.0,
         "PAR2 repair plan complete"
@@ -781,24 +978,27 @@ fn run_flow(
                 plan.swaps.len() + plan.renames.len()
             );
         }
-        if !quiet {
+        if let Some(found) = &displaced
+            && !quiet
+        {
             safe_println!(
-                "dry-run: would repair {} slice(s) using {} recovery block(s)",
-                repair_plan.missing_slices.len(),
-                repair_plan.recovery_exponents.len()
+                "dry-run: would move {} displaced slice(s) into place",
+                found.slice_count()
             );
+        }
+        if !quiet {
+            safe_println!("dry-run: would repair {slices} slice(s) using {rows} recovery block(s)");
         }
         return Ok(ParOutcome {
             set_id: resolved.set_id.clone(),
             success: true,
             message: format!(
-                "dry-run: would repair {} slice(s) using {} recovery block(s) in {:.2?}",
-                repair_plan.missing_slices.len(),
-                repair_plan.recovery_exponents.len(),
+                "dry-run: would repair {slices} slice(s) using {rows} recovery block(s) in {:.2?}",
                 started.elapsed()
             ),
             repaired: false,
             recovery_blocks_needed: None,
+            blake3_pin: blake3_pin.clone(),
             damaged_paths: Vec::new(),
         });
     }
@@ -812,32 +1012,204 @@ fn run_flow(
         }
     }
 
+    let execute_started = std::time::Instant::now();
+    // A realigned file is written at its described length, so a source that
+    // grew is trimmed by the realignment; it counts with those trimmed below.
+    let mut trimmed = 0;
+    if let Some(found) = &displaced {
+        trimmed = found
+            .file_ids()
+            .filter(|file_id| {
+                par2_set.file_description(file_id).is_some_and(|desc| {
+                    std::fs::symlink_metadata(resolved.primary_dir.join(&desc.filename))
+                        .is_ok_and(|metadata| metadata.len() > desc.length)
+                })
+            })
+            .count();
+        found.realign()?;
+        if !quiet {
+            safe_println!(
+                "moved {} displaced slice(s) into place",
+                found.slice_count()
+            );
+        }
+    }
     if !quiet {
-        safe_println!(
-            "repairing {} slice(s) using {} recovery block(s)",
-            repair_plan.missing_slices.len(),
-            repair_plan.recovery_exponents.len()
-        );
+        safe_println!("repairing {slices} slice(s) using {rows} recovery block(s)");
     }
 
-    let repair_options = par2_rs::RepairOptions::default();
-    let mut repair_access: Box<dyn par2_rs::FileAccess> =
-        build_repair_access(resolved, &par2_set, placement_plan.as_ref());
-    let execute_started = std::time::Instant::now();
-    par2_rs::execute_repair_with_options(
-        &repair_plan,
-        &par2_set,
-        &mut *repair_access,
-        &repair_options,
-    )?;
+    // Every slice the repair rebuilds is checked in memory as it is written:
+    // its BLAKE3 slice digest alone when the set carries the index, otherwise
+    // CRC32 and MD5 against its IFSC entry. A slice that fails stops the
+    // repair. When a rebuilt slice fails its BLAKE3 digest, the same plan
+    // runs again with the standard check, and the result is verified without
+    // the index: the first attempt wrote only into missing slices.
+    let mut index_disagreed = false;
+    if let Some(repair_plan) = &repair_plan {
+        let standard_options = par2_rs::RepairOptions {
+            rebuilt_check: par2_rs::RebuiltCheckMode::Standard,
+            ..par2_rs::RepairOptions::default()
+        };
+        let indexed_options = accelerated.as_ref().map(|verifier| par2_rs::RepairOptions {
+            rebuilt_check: par2_rs::RebuiltCheckMode::Blake3(verifier.index().clone()),
+            ..par2_rs::RepairOptions::default()
+        });
+        let mut repair_access: Box<dyn par2_rs::FileAccess> =
+            build_repair_access(resolved, &par2_set, placement_plan.as_ref());
+        let mut run = |options: &par2_rs::RepairOptions| match &verified_rows {
+            Some(rows) => par2_rs::execute_repair_with_options(
+                repair_plan,
+                &par2_set,
+                &mut rows.access(&mut *repair_access),
+                options,
+            ),
+            None => par2_rs::execute_repair_with_options(
+                repair_plan,
+                &par2_set,
+                &mut *repair_access,
+                options,
+            ),
+        };
+        match run(indexed_options.as_ref().unwrap_or(&standard_options)) {
+            Ok(()) => {}
+            Err(par2_rs::Par2Error::RebuiltSliceCheckFailed {
+                filename,
+                slice,
+                check: par2_rs::RebuiltSliceCheck::Blake3,
+            }) => {
+                if !quiet {
+                    safe_eprintln!(
+                        "rarpar: BLAKE3 check of rebuilt slice {slice} of {filename} failed; repeating the repair with standard PAR2 checks"
+                    );
+                }
+                // The index rejected bytes the standard checks then accept:
+                // like the other rejections, it and its pin are dropped.
+                index_disagreed = true;
+                blake3_pin = None;
+                run(&standard_options)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // Files whose damage was all rebuilt, and so checked as it was written,
+    // need no read back: a displaced file was also moved, and with search
+    // directories a slice may have been verified outside the primary
+    // directory, so those are read as before.
+    let rebuilt_checked: std::collections::HashSet<par2_rs::FileId> = match &repair_plan {
+        Some(plan) if resolved.search_dirs.is_empty() => {
+            rebuilt_checked_files(plan, &par2_set, &verification, displaced.as_ref())
+        }
+        _ => std::collections::HashSet::new(),
+    };
+    // Slice repair writes inside the described length only, so a source that
+    // grew keeps its extra bytes until it is trimmed here. Without the trim
+    // the check below reads it as still damaged.
+    // With no slices to rebuild nothing has written the primary directory
+    // yet, so a source found only in a search directory is copied into place
+    // at its described length; the search copy is left as it is.
+    if repair_plan.is_none() && !resolved.search_dirs.is_empty() {
+        let copied = copy_described_prefix_into_place(resolved, &par2_set, &verification)?;
+        if copied > 0 && !quiet {
+            safe_println!("copied {copied} file(s) into place at their described length");
+        }
+    }
+    let truncated =
+        trimmed + truncate_to_described(&resolved.primary_dir, &par2_set, &verification)?;
+    if truncated > 0 && !quiet {
+        safe_println!("truncated {truncated} file(s) to their described length");
+    }
     info!(
         elapsed_ms = execute_started.elapsed().as_secs_f64() * 1_000.0,
         "PAR2 repair execution complete"
     );
 
     let post_verify_started = std::time::Instant::now();
-    let final_verification =
-        verify_after_repair(resolved, &par2_set, &verification, &repair_plan, &options)?;
+    // When the index rejects a repaired file, the verdict is taken again
+    // from the standard checksums: an index whose full-file digest disagrees
+    // with its own slice digests would otherwise fail a correct repair.
+    let mut index_rejected: Option<(String, par2_rs::VerificationResult)> = None;
+    let final_verification = match &accelerated {
+        Some(verifier) if !index_disagreed => {
+            if let Some(found) = &displaced {
+                found.mark_unchecked(&mut verification);
+            }
+            let before_checks = verification.clone();
+            for file in &mut verification.files {
+                if matches!(file.status, par2_rs::FileStatus::Complete) {
+                    continue;
+                }
+                // With search directories a file may have been verified
+                // outside the primary directory, so its valid slices there
+                // say nothing about the primary file: read all of it.
+                // Strict reads every repaired file in full against its
+                // full-file digest, as it reads it for its MD5 without the
+                // index.
+                let matches = if strict {
+                    verifier.verify_file(&file.file_id, &resolved.primary_dir, &options)?
+                } else if rebuilt_checked.contains(&file.file_id) {
+                    verifier
+                        .verify_rebuilt_file(file, &resolved.primary_dir)?
+                        .matches
+                } else if resolved.search_dirs.is_empty() {
+                    verifier
+                        .verify_repaired_file(file, &resolved.primary_dir, &options)?
+                        .matches
+                } else {
+                    verifier.verify_file(&file.file_id, &resolved.primary_dir, &options)?
+                };
+                if !matches {
+                    index_rejected = Some((file.filename.clone(), before_checks));
+                    break;
+                }
+                file.status = par2_rs::FileStatus::Complete;
+                file.valid_slices.fill(true);
+                file.missing_slice_count = 0;
+            }
+            verification.total_missing_blocks = 0;
+            verification.refresh_repairability();
+            verification
+        }
+        _ => {
+            let mut repaired: std::collections::HashSet<_> = repair_plan
+                .iter()
+                .flat_map(|plan| plan.missing_slices.iter().map(|(file_id, _)| *file_id))
+                .collect();
+            if let Some(found) = &displaced {
+                repaired.extend(found.file_ids());
+            }
+            // Strict verification also checks each file's whole-file MD5,
+            // which the per-slice MD5s cannot give, so it reads every
+            // repaired file back. After the index disagreed with a rebuilt
+            // slice, the slices it called valid are not trusted either, so
+            // every repaired file is read back and checked.
+            if !strict && !index_disagreed {
+                repaired.retain(|file_id| !rebuilt_checked.contains(file_id));
+                mark_rebuilt_complete(&mut verification, &rebuilt_checked, resolved, &par2_set)?;
+            }
+            verify_after_repair(resolved, &par2_set, &verification, &repaired, &options)?
+        }
+    };
+    let (final_verification, blake3_pin) = match index_rejected {
+        None => (final_verification, blake3_pin),
+        Some((filename, before_checks)) => {
+            if !quiet {
+                safe_eprintln!(
+                    "rarpar: BLAKE3 check of repaired file {filename} failed; verifying the repair with standard PAR2 checks"
+                );
+            }
+            // Every file that was not complete before the repair is read
+            // back in full; the index and its pin are dropped.
+            let repaired: std::collections::HashSet<_> = before_checks
+                .files
+                .iter()
+                .filter(|file| !matches!(file.status, par2_rs::FileStatus::Complete))
+                .map(|file| file.file_id)
+                .collect();
+            let checked =
+                verify_after_repair(resolved, &par2_set, &before_checks, &repaired, &options)?;
+            (checked, None)
+        }
+    };
     info!(
         elapsed_ms = post_verify_started.elapsed().as_secs_f64() * 1_000.0,
         "post-repair PAR2 verification complete"
@@ -856,6 +1228,7 @@ fn run_flow(
         ),
         repaired: success,
         recovery_blocks_needed: None,
+        blake3_pin,
         damaged_paths: Vec::new(),
     })
 }
@@ -865,14 +1238,23 @@ fn resolve_input(cli: &Cli, args: &ParArgs) -> Result<ResolvedPar2Input, RarparE
         return Err(RarparError::MissingInput(args.input.clone()));
     }
 
-    let (par2_paths, mut seed) = if args.input.is_dir() {
+    let (mut par2_paths, mut seed) = if args.input.is_dir() {
         (collect_par2_paths_from_dir(&args.input)?, None)
     } else {
-        let (paths, seed) = discover_matching_par2_paths(&args.input, cli.strict)?;
+        let (paths, seed) = discover_matching_par2_paths(&args.input, false)?;
         (paths, Some(seed))
     };
-    let deferred_par2 = take_deferred_paths(&mut seed);
-    let scanned = scan_discovered_set(&par2_paths, seed, cli.strict);
+    let mut deferred_par2 = take_deferred_paths(&mut seed);
+    // Strict flows load the deferred siblings before verifying; load them in
+    // the discovery scan rather than scanning the whole set again. The scan
+    // reads metadata only: strict checks the recovery packets later, by
+    // their BLAKE3 digests when the set has a valid index and by their MD5
+    // otherwise.
+    let (scanned, blake3_index) = if cli.strict {
+        scan_discovered_set_with_deferred(&mut par2_paths, seed, false, &mut deferred_par2)
+    } else {
+        scan_discovered_set_noting_index(&par2_paths, seed, false)
+    };
     let set_id = scanned.as_ref().map_or_else(
         || format!("par2:{}", args.input.display()),
         |set| set.recovery_set_id.to_string(),
@@ -895,7 +1277,7 @@ fn resolve_input(cli: &Cli, args: &ParArgs) -> Result<ResolvedPar2Input, RarparE
     search_dirs.dedup();
 
     Ok(ResolvedPar2Input {
-        recovery_checked: cli.strict,
+        recovery_checked: false,
         set_id,
         par2_paths,
         primary_dir,
@@ -903,6 +1285,7 @@ fn resolve_input(cli: &Cli, args: &ParArgs) -> Result<ResolvedPar2Input, RarparE
         placement: cli.par_placement,
         scanned,
         deferred_par2,
+        blake3_index,
     })
 }
 
@@ -1009,7 +1392,7 @@ fn recover_missing_descriptions(
             .iter()
             .any(|id| set.file_description(id).is_none())
     {
-        *set = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+        *set = authenticated_set(&resolved.par2_paths)?;
         resolved.recovery_checked = true;
     }
     Ok(())
@@ -1028,7 +1411,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     let mut set = match resolved.scanned.take() {
         Some(set) => set,
         None => scan_paths(&resolved.par2_paths, resolved.recovery_checked)
-            .or_else(|_| par2_rs::Par2FileSet::from_paths(&resolved.par2_paths))?,
+            .or_else(|_| authenticated_set(&resolved.par2_paths))?,
     };
     // The stream cannot be reread if deferred metadata changes its checksums.
     // Load all volumes before choosing its file and counting recovery blocks.
@@ -1080,6 +1463,55 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     let slice_size = set.slice_size;
     let slice = stream_slice_bytes(slice_size, expected, cli.par3_memory_mib)?;
 
+    let mut verifier = embedded_verifier(
+        &mut resolved,
+        &mut set,
+        args.experimental_blake3,
+        cli.quiet || cli.json,
+    )?;
+    // As on disk: strict checks every recovery packet, so an index without a
+    // digest for one leaves the stream to the standard checks.
+    if cli.strict
+        && let Some(exponent) = verifier
+            .as_ref()
+            .and_then(|verifier| verifier.uncovered_recovery_exponents().first())
+    {
+        if !cli.quiet && !cli.json {
+            safe_eprintln!(
+                "rarpar: the BLAKE3 index has no digest for recovery block {exponent}; using standard PAR2 checks"
+            );
+        }
+        verifier = None;
+    }
+    // Strict checks the file against every digest the index holds for it:
+    // each slice, the full-file digest and the 16 KiB digest. As on disk, an
+    // index whose full-file digest contradicts its slice digests is dropped
+    // before any byte is read, and the stream takes the standard checks.
+    if cli.strict
+        && verifier.as_ref().is_some_and(|verifier| {
+            verifier
+                .index()
+                .file_check(&file_id)
+                .is_some_and(|check| !check.full_digest_consistent())
+        })
+    {
+        if !cli.quiet && !cli.json {
+            safe_eprintln!(
+                "rarpar: the BLAKE3 index's full-file digest of {name} contradicts its slice digests; using standard PAR2 checks"
+            );
+        }
+        verifier = None;
+    }
+    let mut file_check = if cli.strict {
+        verifier
+            .as_ref()
+            .and_then(|verifier| verifier.index().file_check(&file_id))
+    } else {
+        None
+    };
+    let digests = verifier.as_ref().and_then(|v| v.file_digests(&file_id));
+    let indexed = digests.is_some();
+    let mut blake3_damaged = Vec::new();
     // The session verifies against the set already loaded above rather than
     // a second scan of every volume.
     let mut session = par2_rs::VerificationSession::with_par2_set(
@@ -1099,8 +1531,33 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     let by_md5 = set
         .file_checksums(&file_id)
         .is_none_or(|sums| sums.len() as u64 != expected.div_ceil(slice_size.max(1)));
-    let mut whole_file = (by_md5 || cli.strict).then(par2_rs::FileHashState::new);
+    // Strict with the index computes no MD5: the index's full-file and 16 KiB
+    // digests take the place of the description's.
+    let mut whole_file = if file_check.is_some() {
+        None
+    } else {
+        (by_md5 || cli.strict).then(par2_rs::FileHashState::new)
+    };
+    // Strict also hashes the first 16 KiB with MD5 when it has the index: an
+    // index whose 16 KiB digest contradicts slices that match shows only once
+    // the bytes are read, and the description's digest then decides, as the
+    // disk verifier's fallback does.
     let mut prefix_hash = cli.strict.then(par2_rs::FileHashState::new);
+
+    // A slice the index rejects is checked against its standard MD5 and
+    // CRC32 while it is still in the buffer: when those accept it, the index
+    // is what is wrong, as the disk verifier concludes.
+    let standard_accepts = |index: usize, bytes: &[u8]| {
+        !by_md5
+            && set
+                .file_checksums(&file_id)
+                .and_then(|sums| sums.get(index))
+                .is_some_and(|sum| {
+                    par2_rs::verify::check_slices(&[bytes], std::slice::from_ref(sum), slice_size)
+                        [0]
+                })
+    };
+    let mut index_overruled = Vec::new();
 
     let mut source = Input::open(&input)?.into_reader();
     let mut buffer = Vec::new();
@@ -1135,7 +1592,25 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
             if let Some(hash) = &mut whole_file {
                 hash.update(&buffer[..within]);
             }
-            if !by_md5 {
+            let index = (received / slice_size.max(1)) as usize;
+            let whole = within as u64 == (expected - received).min(slice_size);
+            if let Some(check) = &mut file_check {
+                // Each feed is one slice, so a completed slice is this one.
+                if check.update(&buffer[..within]) > 0
+                    && check.slice_verdicts().last() == Some(&false)
+                    && standard_accepts(index, &buffer[..within])
+                {
+                    index_overruled.push(index);
+                }
+            } else if let (Some(verifier), Some(_)) = (&verifier, digests) {
+                if whole && !verifier.slice_matches(&file_id, index, &buffer[..within]) {
+                    if standard_accepts(index, &buffer[..within]) {
+                        index_overruled.push(index);
+                    } else {
+                        blake3_damaged.push(index);
+                    }
+                }
+            } else if !by_md5 {
                 feed_slice(
                     &mut session,
                     &file_id,
@@ -1157,9 +1632,61 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     let desc = set
         .file_description(&file_id)
         .expect("selected description");
-    let full_matches = whole_file.is_none_or(|hash| hash.finalize() == desc.hash_full);
-    let prefix_matches = prefix_hash.is_none_or(|hash| hash.finalize() == desc.hash_16k);
-    let (slices, damaged, missing, verified, needed) = if by_md5 {
+    let mut full_matches = whole_file.is_none_or(|hash| hash.finalize() == desc.hash_full);
+    let mut prefix_matches = prefix_hash.is_none_or(|hash| hash.finalize() == desc.hash_16k);
+    if let Some(check) = file_check {
+        let verdict = check.finish();
+        // Slices the stream delivered whole; one it ended inside counts as
+        // missing, as below.
+        let fed = if received == expected {
+            verdict.valid_slices.len()
+        } else {
+            (received / slice_size) as usize
+        };
+        blake3_damaged.extend(
+            verdict.valid_slices[..fed]
+                .iter()
+                .enumerate()
+                .filter(|(index, valid)| !**valid && !index_overruled.contains(index))
+                .map(|(index, _)| index),
+        );
+        full_matches = verdict.full_matches;
+        // Slices that hold the first 16 KiB all match, yet the index's
+        // 16 KiB digest does not: the index contradicts itself there, and
+        // the description's MD5 decides.
+        let prefix_slices = (16384u64.min(expected)).div_ceil(slice_size.max(1)) as usize;
+        let prefix_intact = verdict.valid_slices[..prefix_slices.min(verdict.valid_slices.len())]
+            .iter()
+            .enumerate()
+            .all(|(index, valid)| *valid || index_overruled.contains(&index));
+        if !verdict.prefix_matches && prefix_intact && prefix_matches {
+            if !cli.quiet && !cli.json {
+                safe_eprintln!(
+                    "rarpar: the BLAKE3 index's first-16-KiB digest of {name} contradicts its slice digests; using the standard PAR2 digest"
+                );
+            }
+        } else {
+            prefix_matches = verdict.prefix_matches;
+        }
+    }
+    if let Some(first) = index_overruled.first()
+        && !cli.quiet
+        && !cli.json
+    {
+        safe_eprintln!(
+            "rarpar: the BLAKE3 index rejects slice {first} of {name}, which matches its standard MD5 and CRC32 ({} such slice(s)); they count as intact",
+            index_overruled.len()
+        );
+    }
+    let (slices, damaged, missing, verified, needed) = if let Some(digests) = digests {
+        let missing = if received == expected {
+            0
+        } else {
+            digests.len() - (received / slice_size) as usize
+        };
+        let needed = blake3_damaged.len() + missing;
+        (digests.len(), blake3_damaged, missing, needed == 0, needed)
+    } else if by_md5 {
         let matched = received == expected && full_matches;
         let slices = set.slice_count_for_file(expected) as usize;
         let needed = if matched { 0 } else { slices };
@@ -1194,10 +1721,42 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     };
     let strict_match = full_matches && prefix_matches;
     let success = verified && trailing == 0 && strict_match;
-    let available = if cli.strict {
-        Some(set.recovery_block_count() as usize)
-    } else if !success {
-        let checked = par2_rs::Par2FileSet::from_paths(&resolved.par2_paths)?;
+    // Strict counts every recovery block: by its BLAKE3 digest with the
+    // index, by its packet MD5 without it.
+    let available = if let Some(verifier) = &verifier {
+        if success && !cli.strict {
+            None
+        } else {
+            let mut found = std::collections::HashSet::new();
+            verifier.visit_verified_rows(usize::MAX, |exponent, _| {
+                found.insert(exponent);
+                Ok(())
+            })?;
+            // As on disk: when the index open recovered too few rows, the
+            // rows the standard scan finds count too, each checked against
+            // its BLAKE3 digest.
+            // Without strict, rows the index has no digest for count by
+            // their packet MD5, as the standard checks count them.
+            let mut added = 0;
+            if found.len() < needed {
+                let unindexed = rows_from_standard_scan(
+                    verifier,
+                    &resolved.par2_paths,
+                    &set,
+                    |exponent| found.contains(&exponent),
+                    |_, _| {
+                        added += 1;
+                        true
+                    },
+                );
+                if !cli.strict {
+                    added += unindexed;
+                }
+            }
+            Some(found.len() + added)
+        }
+    } else if !success || cli.strict {
+        let checked = authenticated_set(&resolved.par2_paths)?;
         if !same_source_metadata(&set, &checked) {
             return Err(RarparError::Data(
                 "PAR2 source metadata changed during stream verification".into(),
@@ -1208,7 +1767,9 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
         None
     };
     let available_text = available.map_or_else(|| "unchecked".into(), |n| n.to_string());
-    let message = if verified && !strict_match {
+    let message = if verified && !strict_match && indexed {
+        format!("{name}: BLAKE3 index full-file or 16 KiB digest mismatch")
+    } else if verified && !strict_match {
         format!("{name}: file description MD5 mismatch")
     } else if success && by_md5 {
         format!(
@@ -1313,10 +1874,9 @@ type DiscoveredPar2Paths = (Vec<PathBuf>, Option<SeedParse>);
 fn discover_compat_par2_paths(
     input: &Path,
     wildcard: Option<&Path>,
-    strict: bool,
 ) -> Result<DiscoveredPar2Paths, RarparError> {
     let Some(wildcard) = wildcard else {
-        let (paths, seed) = discover_matching_par2_paths(input, strict)?;
+        let (paths, seed) = discover_matching_par2_paths(input, false)?;
         return Ok((paths, Some(seed)));
     };
     let parent = wildcard
@@ -1339,7 +1899,7 @@ fn discover_compat_par2_paths(
         .collect::<Vec<_>>();
     par2_paths.sort();
     if par2_paths.is_empty() {
-        let (paths, seed) = discover_matching_par2_paths(input, strict)?;
+        let (paths, seed) = discover_matching_par2_paths(input, false)?;
         return Ok((paths, Some(seed)));
     }
     Ok((par2_paths, None))
@@ -1347,23 +1907,147 @@ fn discover_compat_par2_paths(
 
 /// Finish discovery's unfinished seed scan with the other volumes. One
 /// builder and budget see every packet; the named input is never rescanned.
+#[cfg(test)]
 fn scan_discovered_set(
     paths: &[PathBuf],
     seed: Option<SeedParse>,
     authenticate: bool,
 ) -> Option<par2_rs::Par2FileSet> {
+    scan_discovered_set_noting_index(paths, seed, authenticate).0
+}
+
+/// The discovered set, and what its scan met of the BLAKE3
+/// index packet of the set.
+fn scan_discovered_set_noting_index(
+    paths: &[PathBuf],
+    seed: Option<SeedParse>,
+    authenticate: bool,
+) -> (Option<par2_rs::Par2FileSet>, Option<bool>) {
     if let Some((Some(seed_path), mut scan, _)) = seed {
         for path in paths.iter().filter(|path| **path != seed_path) {
-            scan.scan_path(path).ok()?;
+            if scan.scan_path(path).is_err() {
+                return (None, None);
+            }
         }
-        return scan.finish().ok();
+        let index = saw_blake3_index(&scan);
+        return match scan.finish() {
+            Ok(set) => (Some(set), index),
+            Err(_) => (None, None),
+        };
     }
-    scan_paths(paths, authenticate).ok()
+    match scan_paths_noting_index(paths, authenticate) {
+        Ok((set, index)) => (Some(set), index),
+        Err(_) => (None, None),
+    }
+}
+
+/// [`scan_discovered_set_noting_index`] for a flow that loads every deferred
+/// sibling before verifying (`--strict`): the siblings that carry this set's
+/// header join the same scan and `paths`, and leave `deferred`, so
+/// [`expand_deferred_volumes`] finds nothing left to add and no volume is
+/// hashed twice. A sibling is judged exactly as that function judges it
+/// against the volumes scanned so far. When a sibling cannot be checked,
+/// `deferred` is left whole for that function to report.
+fn scan_discovered_set_with_deferred(
+    paths: &mut Vec<PathBuf>,
+    seed: Option<SeedParse>,
+    authenticate: bool,
+    deferred: &mut Vec<PathBuf>,
+) -> (Option<par2_rs::Par2FileSet>, Option<bool>) {
+    let (seed_path, mut scan) = match seed {
+        Some((Some(seed_path), scan, _)) => (seed_path, scan),
+        seed => return scan_discovered_set_noting_index(paths, seed, authenticate),
+    };
+    for path in paths.iter().filter(|path| **path != seed_path) {
+        if scan.scan_path(path).is_err() {
+            return (None, None);
+        }
+    }
+    if let Some(set_id) = scan.recovery_set_id() {
+        let described: Vec<(String, u64)> = scan
+            .file_descriptions()
+            .map(|desc| (desc.filename.clone(), desc.length))
+            .collect();
+        let protected = described
+            .iter()
+            .map(|(name, length)| (name.as_str(), *length))
+            .collect();
+        let found: Result<Vec<PathBuf>, RarparError> = deferred
+            .iter()
+            .filter_map(|path| {
+                match is_protected_non_volume(path, &protected)
+                    .and_then(|skip| Ok(!skip && has_recovery_set_header(path, set_id)?))
+                {
+                    Ok(true) => Some(Ok(path.clone())),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .collect();
+        if let Ok(found) = found {
+            deferred.clear();
+            for path in &found {
+                if scan.scan_path(path).is_err() {
+                    return (None, None);
+                }
+            }
+            paths.extend(found);
+            paths.sort();
+            paths.dedup();
+        }
+    }
+    let index = saw_blake3_index(&scan);
+    match scan.finish() {
+        Ok(set) => (Some(set), index),
+        Err(_) => (None, None),
+    }
+}
+
+/// The standard scan already validates unknown packets' MD5; this only asks
+/// whether it met this set's BLAKE3 index: `Some(true)` for a
+/// valid copy, `Some(false)` for damaged copies only.
+fn saw_blake3_index(scan: &par2_rs::par2_set::Par2FileSetScanner) -> Option<bool> {
+    scan.recovery_set_id()
+        .and_then(|id| scan.saw_packet_type(id, par2_rs::Blake3Verifier::PACKET_TYPE))
+}
+
+/// [`scan_paths`], also reporting what the scanned volumes held of the
+/// BLAKE3 index packet of the set.
+pub(crate) fn scan_paths_noting_index(
+    paths: &[PathBuf],
+    authenticate: bool,
+) -> par2_rs::Result<(par2_rs::Par2FileSet, Option<bool>)> {
+    let mut scan = scanner(authenticate);
+    for path in paths {
+        scan.scan_path(path)?;
+    }
+    let index = saw_blake3_index(&scan);
+    Ok((scan.finish()?, index))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Scans on this thread that check recovery packets by their MD5.
+    static AUTHENTICATED_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a scan that checks recovery packets by their MD5; tests use it to
+/// see which flows read the recovery payloads that way.
+fn note_authenticated_scan() {
+    #[cfg(test)]
+    AUTHENTICATED_SCANS.with(|scans| scans.set(scans.get() + 1));
+}
+
+/// The full set, every packet checked by its MD5.
+fn authenticated_set(paths: &[PathBuf]) -> par2_rs::Result<par2_rs::Par2FileSet> {
+    note_authenticated_scan();
+    par2_rs::Par2FileSet::from_paths(paths)
 }
 
 fn scanner(authenticate: bool) -> par2_rs::par2_set::Par2FileSetScanner {
     use par2_rs::par2_set::Par2FileSetScanner;
     if authenticate {
+        note_authenticated_scan();
         Par2FileSetScanner::new(Default::default())
     } else {
         Par2FileSetScanner::metadata_only(Default::default())
@@ -1374,11 +2058,7 @@ pub(crate) fn scan_paths(
     paths: &[PathBuf],
     authenticate: bool,
 ) -> par2_rs::Result<par2_rs::Par2FileSet> {
-    let mut scan = scanner(authenticate);
-    for path in paths {
-        scan.scan_path(path)?;
-    }
-    scan.finish()
+    scan_paths_noting_index(paths, authenticate).map(|(set, _)| set)
 }
 
 fn discover_matching_par2_paths(
@@ -1615,7 +2295,10 @@ fn expand_deferred_volumes(
     if added {
         resolved.par2_paths.sort();
         resolved.par2_paths.dedup();
-        *set = scan_paths(&resolved.par2_paths, resolved.recovery_checked)?;
+        let (scanned, index) =
+            scan_paths_noting_index(&resolved.par2_paths, resolved.recovery_checked)?;
+        *set = scanned;
+        resolved.blake3_index = resolved.blake3_index.max(index);
     }
     Ok(added)
 }
@@ -1651,25 +2334,286 @@ fn same_source_metadata(a: &par2_rs::Par2FileSet, b: &par2_rs::Par2FileSet) -> b
         && a.slice_checksums == b.slice_checksums
 }
 
-fn verify_embedded_blake3(
+fn embedded_verifier(
     resolved: &mut ResolvedPar2Input,
     set: &mut par2_rs::Par2FileSet,
-    options: &par2_rs::verify::VerifyOptions,
-) -> Result<par2_rs::VerificationResult, RarparError> {
-    if !resolved.search_dirs.is_empty() {
-        return Err(RarparError::Data(
-            "extra search directories require standard placement".into(),
-        ));
-    }
-    let verifier = match par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set) {
-        Ok(verifier) => verifier,
-        // The entry point can be a recovery volume with a deferred index.
-        Err(_) if expand_deferred_volumes(resolved, set, &[])? => {
-            par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set)?
+    requested: bool,
+    quiet: bool,
+) -> Result<Option<par2_rs::Blake3Verifier>, RarparError> {
+    // Strict flows use the index too: it then checks every source byte,
+    // every file's full-file and 16 KiB digests, and every recovery block.
+    // Create writes the index into the index file and every recovery volume,
+    // and the standard scan of the discovered volumes already notes each
+    // copy it meets, so a set without one costs nothing more here. When only
+    // damaged copies were met, or the flag asks for BLAKE3 without a copy in
+    // sight, the deferred volumes are read too: a set written with the index
+    // in its index file alone may hold it there. Recovery rows in deferred
+    // volumes are otherwise added only when verification finds damage.
+    match resolved.blake3_index {
+        Some(true) => {}
+        None if !requested => return Ok(None),
+        _ => {
+            expand_deferred_volumes(resolved, set, &[])?;
         }
-        Err(error) => return Err(error.into()),
+    }
+    match par2_rs::Blake3Verifier::open_unpinned(&resolved.par2_paths, set) {
+        Ok(verifier) => Ok(Some(verifier)),
+        Err(error @ par2_rs::Par2Error::Io(_)) => Err(error.into()),
+        Err(error) => {
+            if !quiet {
+                safe_eprintln!(
+                    "rarpar: BLAKE3 index unavailable ({error}); using standard PAR2 checks"
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// Whether `error` is the BLAKE3 index marking a slice damaged that the
+/// standard checksums accept, or, under strict verification, a file's
+/// full-file or 16 KiB digest contradicting the index's slice digests.
+fn index_disagrees(error: &RarparError) -> bool {
+    matches!(
+        error,
+        RarparError::Par2(
+            par2_rs::Par2Error::Blake3IndexDisagreement { .. }
+                | par2_rs::Par2Error::Blake3IndexInconsistent { .. }
+        )
+    )
+}
+
+/// Make the set's recovery packets the ones their MD5 accepts, scanning the
+/// volumes again when the scans so far read metadata only. Strict
+/// verification on the standard path checks every recovery packet this way.
+fn authenticate_recovery(
+    resolved: &mut ResolvedPar2Input,
+    set: &mut par2_rs::Par2FileSet,
+) -> Result<(), RarparError> {
+    if !resolved.recovery_checked {
+        let (checked, index) = scan_paths_noting_index(&resolved.par2_paths, true)?;
+        resolved.blake3_index = resolved.blake3_index.max(index);
+        *set = checked;
+        resolved.recovery_checked = true;
+    }
+    Ok(())
+}
+
+/// Whether `error` is the process or the system running out of file
+/// descriptors.
+fn out_of_descriptors(error: &RarparError) -> bool {
+    let io = match error {
+        RarparError::Io(io) | RarparError::Par2(par2_rs::Par2Error::Io(io)) => io,
+        _ => return false,
     };
-    Ok(verifier.verify_directory(set, &resolved.primary_dir, options)?)
+    // ENFILE and EMFILE carry these numbers on Linux, macOS and the BSDs;
+    // Windows reports ERROR_TOO_MANY_OPEN_FILES.
+    #[cfg(unix)]
+    let codes = [23, 24];
+    #[cfg(windows)]
+    let codes = [4];
+    #[cfg(not(any(unix, windows)))]
+    let codes: [i32; 0] = [];
+    io.raw_os_error().is_some_and(|code| codes.contains(&code))
+}
+
+/// When the BLAKE3 path ends with too few recovery rows, add the rows the
+/// standard scan finds and the index authenticates.
+///
+/// The BLAKE3 open steps over packets it does not use by their stated
+/// length, so a damaged length there can hide an intact recovery packet
+/// that the standard scan, which checks each packet's MD5 and searches for
+/// the next packet when one fails, still finds. Each added row is read once
+/// and checked against its index digest; the repair reads it again from its
+/// parity file. With `enough_for_repair` the search stops once the set has
+/// a row for every missing slice; otherwise every usable row is counted, as
+/// verification reports them. Nothing is added when the scan fails.
+///
+/// Returns the number of rows the scan authenticated by their packet MD5
+/// that the index has no digest for, as [`rows_from_standard_scan`] does.
+fn add_rows_from_standard_scan(
+    verifier: &par2_rs::Blake3Verifier,
+    paths: &[PathBuf],
+    set: &mut par2_rs::Par2FileSet,
+    verification: &mut par2_rs::VerificationResult,
+    enough_for_repair: bool,
+) -> usize {
+    let needed = verification.total_missing_blocks as usize;
+    let mut rows = Vec::new();
+    let mut have = set.recovery_slices.len();
+    let mut unindexed = 0;
+    if !(enough_for_repair && have >= needed) {
+        unindexed = rows_from_standard_scan(
+            verifier,
+            paths,
+            set,
+            |exponent| set.recovery_slices.contains_key(&exponent),
+            |exponent, slice| {
+                rows.push((exponent, slice));
+                have += 1;
+                !(enough_for_repair && have >= needed)
+            },
+        );
+    }
+    set.recovery_slices.extend(rows);
+    verification.recovery_blocks_available = set.recovery_block_count();
+    verification.refresh_repairability();
+    unindexed
+}
+
+/// Scan the parity files with the standard packet scanner and hand `each`
+/// every recovery row that `known` does not already hold and that matches
+/// its BLAKE3 digest in the index. `each` returns whether to go on.
+///
+/// Returns the number of rows, not in `known`, that the scan authenticated
+/// by their packet MD5 and that the index has no digest for, such as rows
+/// of recovery volumes added to the set after its index was written. They
+/// are not handed to `each`; only the standard checks can use them.
+fn rows_from_standard_scan(
+    verifier: &par2_rs::Blake3Verifier,
+    paths: &[PathBuf],
+    set: &par2_rs::Par2FileSet,
+    known: impl Fn(u32) -> bool,
+    mut each: impl FnMut(u32, par2_rs::RecoverySlice) -> bool,
+) -> usize {
+    let Ok(scanned) = authenticated_set(paths) else {
+        return 0;
+    };
+    if scanned.recovery_set_id != set.recovery_set_id || scanned.slice_size != set.slice_size {
+        return 0;
+    }
+    let mut payload = Vec::new();
+    let mut unindexed = 0;
+    for (exponent, slice) in scanned.recovery_slices {
+        if known(exponent) {
+            continue;
+        }
+        let Some(mut check) = verifier.index().recovery_check(exponent) else {
+            unindexed += 1;
+            continue;
+        };
+        payload.resize(slice.data.len(), 0);
+        if slice.data.read_range_padded(0, &mut payload).is_err() {
+            continue;
+        }
+        check.update(&payload);
+        if check.matches() && !each(exponent, slice) {
+            break;
+        }
+    }
+    unindexed
+}
+
+/// [`verify_set`] on the BLAKE3 path: the same placement policy, with files
+/// matched and verified by the embedded digests.
+fn verify_blake3(
+    verifier: &par2_rs::Blake3Verifier,
+    resolved: &ResolvedPar2Input,
+    set: &par2_rs::Par2FileSet,
+    options: &par2_rs::VerifyOptions,
+) -> Result<(par2_rs::VerificationResult, Option<par2_rs::PlacementPlan>), RarparError> {
+    if resolved.placement == ParPlacement::Smart && resolved.search_dirs.is_empty() {
+        let placement_plan = verifier.scan_placement(set, &resolved.primary_dir, options)?;
+        if !placement_plan.conflicts.is_empty() {
+            return Err(RarparError::Data(format!(
+                "placement scan found ambiguous matches: {}",
+                format_conflict_filenames(&placement_plan, set)
+            )));
+        }
+        let verification =
+            verifier.verify_placement(set, &resolved.primary_dir, &placement_plan, options)?;
+        Ok((verification, Some(placement_plan)))
+    } else if resolved.search_dirs.is_empty() {
+        let verification = verifier.verify_directory(set, &resolved.primary_dir, options)?;
+        Ok((verification, None))
+    } else {
+        let access = par2_rs::MultiDirectoryFileAccess::new(
+            resolved.primary_dir.clone(),
+            resolved.search_dirs.clone(),
+            set,
+        );
+        Ok((verifier.verify(set, &access, options)?, None))
+    }
+}
+
+/// Truncate each damaged regular file in `dir` that is longer than its
+/// description. Repair rewrites slices inside the described length, and the
+/// post-repair check requires the described length.
+fn truncate_to_described(
+    dir: &Path,
+    set: &par2_rs::Par2FileSet,
+    verification: &par2_rs::VerificationResult,
+) -> Result<usize, RarparError> {
+    let mut truncated = 0;
+    for file in &verification.files {
+        if matches!(file.status, par2_rs::FileStatus::Complete) {
+            continue;
+        }
+        let Some(desc) = set.file_description(&file.file_id) else {
+            continue;
+        };
+        // Checked and truncated through one handle opened inside `dir`
+        // without following a link, as repair output is written.
+        if par2_rs::truncate_within_base(dir, &dir.join(&desc.filename), desc.length)? {
+            truncated += 1;
+        }
+    }
+    Ok(truncated)
+}
+
+/// Copy each source that needs no slices rebuilt and is absent from the
+/// primary directory out of the first search directory that holds it,
+/// stopping at its described length. Returns how many files were copied.
+fn copy_described_prefix_into_place(
+    resolved: &ResolvedPar2Input,
+    set: &par2_rs::Par2FileSet,
+    verification: &par2_rs::VerificationResult,
+) -> Result<usize, RarparError> {
+    use par2_rs::FileAccess;
+    use std::io::Read;
+
+    let mut primary = par2_rs::DiskFileAccess::new(resolved.primary_dir.clone(), set);
+    let mut copied = 0;
+    for file in &verification.files {
+        if matches!(file.status, par2_rs::FileStatus::Complete)
+            || file.missing_slice_count != 0
+            || primary.file_exists(&file.file_id)
+        {
+            continue;
+        }
+        let Some(desc) = set.file_description(&file.file_id) else {
+            continue;
+        };
+        let Some(mut reader) = resolved
+            .search_dirs
+            .iter()
+            .map(|dir| par2_rs::DiskFileAccess::new(dir.clone(), set))
+            .find(|access| access.file_exists(&file.file_id))
+            .map(|access| access.open_sequential_reader(&file.file_id))
+            .transpose()?
+            .flatten()
+        else {
+            continue;
+        };
+        let mut buffer = vec![0u8; (desc.length.min(4 << 20) as usize).max(1)];
+        let mut offset = 0u64;
+        while offset < desc.length {
+            let want = (desc.length - offset).min(buffer.len() as u64) as usize;
+            let read = match reader.read(&mut buffer[..want]) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            };
+            primary.write_file_range(&file.file_id, offset, &buffer[..read])?;
+            offset += read as u64;
+        }
+        if desc.length == 0 {
+            primary.write_file_range(&file.file_id, 0, &[])?;
+        }
+        copied += 1;
+    }
+    Ok(copied)
 }
 
 fn verify_set(
@@ -1716,18 +2660,108 @@ fn verify_set(
     }
 }
 
+/// For a repair, find slices that damaged files hold intact at another offset,
+/// as bytes inserted or deleted earlier in a file leave them, and count them
+/// as present. Only files with damaged slices are read, and only where their
+/// intact slices leave bytes unexplained, so a clean set costs nothing.
+/// Search directories leave a file's location open, so the search is skipped
+/// there.
+fn find_displaced_slices(
+    repair: bool,
+    resolved: &ResolvedPar2Input,
+    par2_set: &par2_rs::Par2FileSet,
+    verification: &mut par2_rs::VerificationResult,
+) -> Result<Option<par2_rs::DisplacedSlices>, RarparError> {
+    if !repair
+        || !resolved.search_dirs.is_empty()
+        || !verification
+            .files
+            .iter()
+            .any(|file| matches!(file.status, par2_rs::FileStatus::Damaged(bad) if bad > 0))
+    {
+        return Ok(None);
+    }
+    let found =
+        par2_rs::locate_displaced_slices(par2_set, &resolved.primary_dir, verification, None)?;
+    if found.is_empty() {
+        return Ok(None);
+    }
+    found.mark_available(verification);
+    Ok(Some(found))
+}
+
+/// Files whose every invalid slice the repair plan rebuilt, so that each was
+/// checked against its IFSC entry as it was written: the file has a complete
+/// IFSC table and was not displaced (realignment moves bytes outside the
+/// repair's writes).
+fn rebuilt_checked_files(
+    plan: &par2_rs::RepairPlan,
+    par2_set: &par2_rs::Par2FileSet,
+    verification: &par2_rs::VerificationResult,
+    displaced: Option<&par2_rs::DisplacedSlices>,
+) -> std::collections::HashSet<par2_rs::FileId> {
+    let rebuilt: std::collections::HashSet<(par2_rs::FileId, u32)> =
+        plan.missing_slices.iter().copied().collect();
+    let displaced: std::collections::HashSet<par2_rs::FileId> = displaced
+        .map(|found| found.file_ids().collect())
+        .unwrap_or_default();
+    verification
+        .files
+        .iter()
+        .filter(|file| {
+            !displaced.contains(&file.file_id)
+                && file.missing_slice_count > 0
+                && par2_set
+                    .file_checksums(&file.file_id)
+                    .is_some_and(|checksums| checksums.len() == file.valid_slices.len())
+                && file
+                    .valid_slices
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &valid)| valid || rebuilt.contains(&(file.file_id, index as u32)))
+        })
+        .map(|file| file.file_id)
+        .collect()
+}
+
+/// Mark the files in `rebuilt` complete without reading them back: each
+/// rebuilt slice was checked in memory as it was written, and the file must
+/// now be a regular file of its described length. The check saw the bytes
+/// handed to the writer, not the bytes on disk.
+fn mark_rebuilt_complete(
+    verification: &mut par2_rs::VerificationResult,
+    rebuilt: &std::collections::HashSet<par2_rs::FileId>,
+    resolved: &ResolvedPar2Input,
+    par2_set: &par2_rs::Par2FileSet,
+) -> Result<(), RarparError> {
+    for file in &mut verification.files {
+        if !rebuilt.contains(&file.file_id) {
+            continue;
+        }
+        let Some(desc) = par2_set.file_description(&file.file_id) else {
+            continue;
+        };
+        let metadata = std::fs::symlink_metadata(resolved.primary_dir.join(&desc.filename))?;
+        if !metadata.is_file() || metadata.len() != desc.length {
+            return Err(RarparError::Data(format!(
+                "repaired file {} does not have its described length",
+                file.filename
+            )));
+        }
+        file.status = par2_rs::FileStatus::Complete;
+        file.valid_slices.fill(true);
+        file.missing_slice_count = 0;
+    }
+    Ok(())
+}
+
 fn verify_after_repair(
     resolved: &ResolvedPar2Input,
     par2_set: &par2_rs::Par2FileSet,
     initial: &par2_rs::VerificationResult,
-    repair_plan: &par2_rs::RepairPlan,
+    repaired: &std::collections::HashSet<par2_rs::FileId>,
     options: &par2_rs::verify::VerifyOptions,
 ) -> Result<par2_rs::VerificationResult, RarparError> {
-    let repaired: std::collections::HashSet<_> = repair_plan
-        .missing_slices
-        .iter()
-        .map(|(file_id, _)| *file_id)
-        .collect();
     let repaired_file_ids: Vec<_> = par2_set
         .recovery_file_ids
         .iter()
@@ -1994,6 +3028,15 @@ mod tests {
         dir: &Path,
         length: usize,
     ) -> (Vec<PathBuf>, par2_rs::Par2CreateOutcome) {
+        create_small_set_with(dir, length, false)
+    }
+
+    /// As [`create_small_set_of`], with the BLAKE3 index when `index` is set.
+    fn create_small_set_with(
+        dir: &Path,
+        length: usize,
+        index: bool,
+    ) -> (Vec<PathBuf>, par2_rs::Par2CreateOutcome) {
         let mut sources = Vec::new();
         for (index, name) in [
             "orchard-notes.part1.bin",
@@ -2016,7 +3059,11 @@ mod tests {
         options.recovery_amount = RecoveryAmount::Count(6);
         let creator = Par2Creator::new(options);
         let plan = creator.plan().unwrap();
-        let outcome = creator.create(&plan).unwrap();
+        let outcome = if index {
+            creator.create_blake3(&plan).unwrap().0
+        } else {
+            creator.create(&plan).unwrap()
+        };
         assert!(
             outcome.volume_paths.len() >= 2,
             "{:?}",
@@ -2256,9 +3303,108 @@ mod tests {
             placement: ParPlacement::Canonical,
             scanned,
             deferred_par2,
+            blake3_index: None,
         };
         let _ = run_flow(&mut resolved, ParFlow::Verify, false, true, false, false).unwrap();
         assert!(resolved.par2_paths.contains(renamed));
+    }
+
+    #[test]
+    fn strict_discovery_scans_a_renamed_volume_once_with_the_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, outcome) = create_small_set(temp.path());
+        // Discovery spells every sibling under the main volume's directory,
+        // which the create resolved (`/private/var` for `/var` on macOS).
+        let renamed = &outcome.main_path.parent().unwrap().join("renamed.par2");
+        std::fs::rename(&outcome.volume_paths[0], renamed).unwrap();
+        let discover = || {
+            let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
+            let mut seed = Some(seed);
+            let deferred = take_deferred_paths(&mut seed);
+            assert!(deferred.contains(renamed), "deferred={deferred:?}");
+            (paths, seed, deferred)
+        };
+
+        // The two-pass shape: discovery's scan, then the strict expansion.
+        let (paths, seed, deferred_par2) = discover();
+        let scanned = scan_discovered_set(&paths, seed, true);
+        let mut resolved = ResolvedPar2Input {
+            recovery_checked: true,
+            set_id: "test".into(),
+            par2_paths: paths,
+            primary_dir: temp.path().into(),
+            search_dirs: Vec::new(),
+            placement: ParPlacement::Canonical,
+            scanned: None,
+            deferred_par2,
+            blake3_index: None,
+        };
+        let mut expanded = scanned.unwrap();
+        assert!(expand_deferred_volumes(&mut resolved, &mut expanded, &[]).unwrap());
+
+        let (mut paths, seed, mut deferred) = discover();
+        let once = scan_discovered_set_with_deferred(&mut paths, seed, true, &mut deferred)
+            .0
+            .unwrap();
+        assert!(deferred.is_empty());
+        assert_eq!(paths, resolved.par2_paths);
+        assert_eq!(once.recovery_block_count(), expanded.recovery_block_count());
+        assert_eq!(once.recovery_slices.len(), expanded.recovery_slices.len());
+        assert_eq!(once.files.len(), expanded.files.len());
+    }
+
+    /// The strict flow over a set as `par verify --strict` resolves it, with
+    /// the number of scans that checked recovery packets by their MD5.
+    fn strict_verify(main: &Path, dir: &Path) -> (ParOutcome, usize) {
+        AUTHENTICATED_SCANS.with(|scans| scans.set(0));
+        let (mut paths, seed) = discover_matching_par2_paths(main, false).unwrap();
+        let mut seed = Some(seed);
+        let mut deferred_par2 = take_deferred_paths(&mut seed);
+        let (scanned, blake3_index) =
+            scan_discovered_set_with_deferred(&mut paths, seed, false, &mut deferred_par2);
+        let mut resolved = ResolvedPar2Input {
+            recovery_checked: false,
+            set_id: "test".into(),
+            par2_paths: paths,
+            primary_dir: dir.into(),
+            search_dirs: Vec::new(),
+            placement: ParPlacement::Canonical,
+            scanned,
+            deferred_par2,
+            blake3_index,
+        };
+        let outcome = run_flow(&mut resolved, ParFlow::Verify, false, true, true, false).unwrap();
+        (outcome, AUTHENTICATED_SCANS.with(|scans| scans.get()))
+    }
+
+    /// With a valid BLAKE3 index, strict verification checks every recovery
+    /// block against the index's digest and no scan checks a recovery packet
+    /// by its MD5, whether the payloads are clean or one has a flipped byte.
+    /// Without the index the same flow checks them by MD5.
+    #[test]
+    fn strict_with_the_index_checks_no_recovery_packet_by_md5() {
+        for index in [true, false] {
+            for flip in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let (_, made) = create_small_set_with(temp.path(), 3000, index);
+                if flip {
+                    let volume = &made.volume_paths[0];
+                    let mut bytes = std::fs::read(volume).unwrap();
+                    let header = par2_rs::PacketHeader::parse(&bytes[..64], 0).unwrap();
+                    assert_eq!(header.packet_type, par2_rs::PacketType::RecoverySlice);
+                    bytes[header.length as usize - 1] ^= 0x10;
+                    std::fs::write(volume, bytes).unwrap();
+                }
+                let (outcome, scans) = strict_verify(&made.main_path, temp.path());
+                assert!(outcome.success, "index={index} flip={flip}");
+                assert_eq!(outcome.blake3_pin.is_some(), index, "flip={flip}");
+                if index {
+                    assert_eq!(scans, 0, "flip={flip}");
+                } else {
+                    assert!(scans > 0, "flip={flip}");
+                }
+            }
+        }
     }
 
     #[test]

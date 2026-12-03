@@ -25,7 +25,7 @@ impl std::fmt::Display for TransformError {
 }
 impl std::error::Error for TransformError {}
 
-/// Arithmetic in the Cantor representation used by low-rate PAR3 FFT matrices.
+/// Arithmetic in the Cantor representation used by PAR3 FFT matrices.
 /// These tables differ from the polynomial representation used by Cauchy codes.
 pub struct TransformField {
     bits: u32,

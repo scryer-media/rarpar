@@ -55,7 +55,7 @@ The proposed production preference change was rolled back: the A72 results
 below did not establish the proposed cache cause or close the CPU gap.
 Diagnostic-only tile/batch controls remain behind `PAR2_BENCH_DIAGNOSTICS=1`.
 
-Strict verification uses ParPar's interleaved scalar MD5 instruction streams
+Strict verification without a BLAKE3 index uses ParPar's interleaved scalar MD5 instruction streams
 on x86-64 and AArch64. Runtime BMI1 detection selects that x86 variant;
 the baseline x86 variant is also tested directly. AArch64 needs baseline
 integer instructions. SIMD x2 variants and CPU-name heuristics were not ported.

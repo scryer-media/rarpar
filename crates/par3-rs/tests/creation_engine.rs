@@ -1238,6 +1238,8 @@ fn the_streaming_engine_writes_what_create_writes_for_mixed_trees() {
             block_size: BLOCK,
             recovery_count: 6,
             creator: creator.to_owned(),
+            // `create` writes Cauchy sets; the comparison is codec for codec.
+            codec: CreationCodec::Cauchy,
             ..CreationOptions::default()
         },
     )
@@ -1712,6 +1714,8 @@ fn packing_set(deduplication: Deduplication, creator: &str) -> Vec<(String, Vec<
             recovery_count: 1,
             deduplication,
             creator: creator.to_owned(),
+            // The reference's default codec, which its packing sets use.
+            codec: CreationCodec::Cauchy,
             ..CreationOptions::default()
         },
     )

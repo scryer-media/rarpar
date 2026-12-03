@@ -22,7 +22,7 @@ RAR5 archive is adding or removing the PAR3 service record of `par3 inside`.
 - Finds RAR, REV, PAR2 and PAR3 sets in a file or folder.
 - Verifies and repairs PAR2 and PAR3 sets before extracting. Default PAR2 verification checks complete slice tables at every slice size. Auto cleanup requires strict verification of associated PAR2 sources.
 - Creates PAR2 sets (`par create`) and PAR3 sets (`par3 create`).
-- Embeds an optional `BLAKE3v1Manifest` packet for [experimental BLAKE3 checks](docs/cli.md#experimental-blake3-checks).
+- Embeds a `b3sumIDXv01` packet in the PAR2 sets it creates for [BLAKE3 checks](docs/cli.md#blake3-checks); `--no-blake3` leaves it out. `--strict` runs a full verify, with the index when it is valid and with MD5 otherwise.
 - Rebuilds missing RAR volumes from `.rev` files.
 - Embeds PAR3 recovery inside RAR5 archives and repairs them from it
   (`par3 inside`, experimental).
@@ -144,7 +144,7 @@ cover them. Where the restore would fail, for too few usable `.rev` files or
 a file already in its way, the dry run fails the same way. It writes nothing.
 
 Pipes work without temporary files: `par verify --name` checks a file as it
-streams in, `par3 create -` and `xz compress --sidecar` make a recovery set
+streams in, `par3 create - --codec cauchy` and `xz compress --sidecar` make a recovery set
 from a stream, and `xz` reads and writes standard input and output.
 
 The [command reference](docs/cli.md) covers every command, including PAR3

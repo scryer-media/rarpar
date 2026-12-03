@@ -70,6 +70,18 @@
 //! either, [`Par2RepairSessionOptions::from_set`] takes the parsed set
 //! directly. Repair *output* is always real files either way.
 //!
+//! # Repairing known damage ranges
+//!
+//! When the caller knows which bytes are damaged, not only which slices,
+//! [`column_repair`] rebuilds just those bytes. Each 16-bit column of a slice
+//! needs only as many recovery blocks as there are slices damaged at that
+//! column, so scattered damage can be repaired with fewer recovery blocks than
+//! damaged slices. [`column_repair_need`] says how many from the set's layout
+//! alone; [`plan_column_repair`] and [`execute_column_repair`] take the same
+//! [`FileAccess`] and [`RepairOptions`] as ordinary repair. Damage ranges may
+//! over-report but must not under-report; every rebuilt slice is checked
+//! against the set before anything is written.
+//!
 //! # Damaged PAR2 files
 //!
 //! A malformed or truncated packet does not fail the set. The scanner skips
@@ -79,14 +91,15 @@
 //! # Feature flags
 //!
 //! - `crypto-native` *(default)*: AWS-LC single-stream MD5 and ParPar paired
-//!   MD5 assembly on x86-64 and little-endian AArch64, carried into `asm!`;
-//!   see `md5_asm.rs` and `md5_pair_asm.rs` for origin and licences. Paired
-//!   x86 BMI1 rounds require runtime detection; baseline x86 and ARM rounds
-//!   use no optional instructions. No C toolchain or crypto library is
+//!   and AVX-512VL single-stream MD5 assembly on x86-64 and little-endian
+//!   AArch64, carried into `asm!`; see `md5_asm.rs`, `md5_pair_asm.rs` and
+//!   `md5_avx512_asm.rs` for origin and licences. Paired x86 BMI1 rounds and
+//!   the AVX-512VL two-chain and single-stream routines require runtime
+//!   detection; baseline x86 and ARM rounds use no optional instructions. No C toolchain or crypto library is
 //!   needed. Every other target uses RustCrypto `md-5`.
 //! - `crypto-rust`: the portable RustCrypto (`md-5`) MD5 backend on every
 //!   target. Select it with `default-features = false, features =
-//!   ["crypto-rust"]`. This excludes both handwritten MD5 assembly modules
+//!   ["crypto-rust"]`. This excludes every handwritten MD5 assembly module
 //!   at compile time; other SIMD, I/O and repair code still uses unsafe Rust.
 //!   It does not make this crate or its dependencies unsafe-free. Expect
 //!   slower hashing on x86-64; digests are unchanged.
@@ -144,15 +157,20 @@ compile_error!(
 #[cfg(feature = "blake3")]
 mod blake3_extension;
 pub mod checksum;
+pub mod column_repair;
 mod cpu_repair_controller;
 pub mod create;
 pub mod disk;
+mod displaced;
 pub mod error;
 pub mod evidence;
 mod file_cache;
+mod host_cache;
 pub mod matrix;
 #[cfg(par2_md5_asm)]
 mod md5_asm;
+#[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+mod md5_avx512_asm;
 #[cfg(par2_md5_asm)]
 mod md5_pair_asm;
 pub mod md5_simd;
@@ -160,6 +178,7 @@ pub mod packet;
 pub mod par2_set;
 pub mod path;
 pub mod placement;
+mod rebuilt_check;
 pub mod rename;
 pub mod repair;
 pub mod repair_session;
@@ -171,15 +190,28 @@ pub mod verify;
 
 // Re-export key types for convenience.
 #[cfg(feature = "blake3")]
-pub use blake3_extension::{Blake3Pin, Blake3Verifier};
-pub use checksum::{FileHashState, SliceChecksumState};
-pub use create::{
-    BlockSizing, CreationBackend, CreationSource, ForwardKernel, Par2CreateOutcome, Par2CreatePlan,
-    Par2Creator, Par2CreatorOptions, Par2MemoryPlan, RecoveryAmount, RecoveryVolumePlan,
-    VolumeScheme,
+pub use blake3_extension::{
+    Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3IndexStream,
+    Blake3Pin, Blake3RecoveryCheck, Blake3Verifier, PacketOffer, RepairedFileCheck,
+    VerifiedRecovery, VerifiedRecoveryAccess,
 };
-pub use disk::{DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess};
-pub use error::{Par2Error, Result};
+pub use checksum::{FileHashState, SliceChecksumState};
+pub use column_repair::{
+    ColumnRepairNeed, ColumnRepairOutcome, ColumnRepairPlan, ColumnRepairRegion,
+    ColumnRepairStrategy, DamageMap, RepairCostEstimate, SyndromeMethod, column_repair_need,
+    execute_column_repair, plan_column_repair,
+};
+pub use create::{
+    BlockSizing, CreationBackend, CreationSource, ForwardKernel, PacketKind, Par2CreateOutcome,
+    Par2CreatePlan, Par2Creator, Par2CreatorOptions, Par2MemoryPlan, Par2PacketSink,
+    Par2StreamCreator, RecoveryAmount, RecoveryVolumePlan, StreamCreateOutcome,
+    StreamCreatorOptions, StreamFile, StripePolicy, VolumeScheme,
+};
+pub use disk::{
+    DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess, truncate_within_base,
+};
+pub use displaced::{DisplacedSlices, locate_displaced_slices};
+pub use error::{Par2Error, RebuiltSliceCheck, Result};
 pub use evidence::{CommittedFileEvidence, ContiguousAssemblyProof, FileStatFingerprint};
 pub use file_cache::CacheEvictionDeferral;
 pub use gf::{add as gf_add, input_slice_constants, inv as gf_inv, mul as gf_mul, pow as gf_pow};
@@ -207,9 +239,10 @@ pub use rename::{
     identify_par2_files_for_set, scan_for_renames,
 };
 pub use repair::{
-    NativeRepairSolver, RepairOptions, RepairPlan, RepairProblem, RepairSolver, SolverError,
-    execute_repair, execute_repair_with_options, execute_repair_with_solver, plan_repair,
-    plan_repair_with_memory_limit, prepare_recovery_buffers, reconstruct_and_write, xor_out_slice,
+    NativeRepairSolver, RebuiltCheckMode, RepairOptions, RepairPlan, RepairProblem, RepairSolver,
+    SolverError, execute_repair, execute_repair_with_options, execute_repair_with_solver,
+    plan_repair, plan_repair_with_memory_limit, prepare_recovery_buffers, reconstruct_and_write,
+    xor_out_slice,
 };
 pub use repair_session::{
     DEFAULT_RETAINED_STATE_LIMIT, Par2RepairSession, Par2RepairSessionDiagnostics,
@@ -234,8 +267,9 @@ pub use types::{
 };
 pub use types::{FileId, RecoveryExponent, RecoverySetId, SliceChecksum, SliceIndex};
 pub use verify::{
-    FileAccess, FileStatus, FileVerification, MemoryFileAccess, Repairability, VerificationResult,
-    VerifyOptions, quick_check_16k, verify_all, verify_all_with_options, verify_full_hash,
+    FileAccess, FileChecksumStream, FileChecksumVerdict, FileStatus, FileVerification,
+    MemoryFileAccess, Repairability, VerificationResult, VerifyOptions, check_slices,
+    check_slices_into, quick_check_16k, verify_all, verify_all_with_options, verify_full_hash,
     verify_selected_file_ids, verify_selected_file_ids_with_options, verify_slices,
     verify_slices_from_crcs,
 };

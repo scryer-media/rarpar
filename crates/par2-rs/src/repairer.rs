@@ -29,10 +29,14 @@ use crate::packet::{
 };
 use crate::par2_set::{FileDescription, PacketAdmission, Par2FileSet, Par2FileSetBuilder};
 use crate::path::is_generated_par2_artifact_name;
+use crate::rebuilt_check::{RebuiltSliceMismatch, RebuiltSlices};
 use crate::repair::{
-    DEFAULT_REPAIR_MEMORY_LIMIT, RepairOptions, execute_repair_with_options,
+    RepairOptions, default_repair_memory_limit, execute_repair_checked,
     plan_repair_with_memory_limit, repair_matrix_resource_limit_reason,
 };
+
+/// What the in-memory check of a repair's rebuilt slices found.
+type RebuiltCheck = std::result::Result<RebuiltSlices, RebuiltSliceMismatch>;
 use crate::types::{
     CancellationToken, FileId, MAX_SLICES_PER_FILE, ProgressCallback, RecoverySetId, SliceChecksum,
 };
@@ -42,6 +46,9 @@ use crate::verify::{
 use rayon::prelude::*;
 use thiserror::Error;
 use tracing::{debug, warn};
+
+mod gap_oracle;
+use gap_oracle::{GapOracleConfig, GapStop};
 
 const ZERO_PAD_CHUNK: [u8; 8192] = [0u8; 8192];
 const SCANNER_MD5_BATCH_MEMORY_BYTES: usize = 4 * 1024 * 1024;
@@ -887,7 +894,9 @@ struct FileScanStats {
     jumps_taken: u64,
     max_consecutive_steps: u64,
     /// Bytes this file's scan seeked past instead of reading, because seeded
-    /// evidence already accounted for them. Always zero without the opt-in.
+    /// evidence already accounted for them: the file less every byte the walk
+    /// or its gap pre-pass read, each counted once. Always zero without the
+    /// opt-in.
     bytes_skipped_by_evidence: u64,
     slices_settled_by_evidence: u32,
 }
@@ -1183,7 +1192,7 @@ impl Par2RepairerOptions {
             exclude_paths: Vec::new(),
             discover_extras: true,
             repair: true,
-            memory_limit: Some(DEFAULT_REPAIR_MEMORY_LIMIT),
+            memory_limit: Some(default_repair_memory_limit()),
             packet_scan_limits: PacketScanLimits::default(),
             rename_only: false,
             purge: false,
@@ -1419,7 +1428,7 @@ enum RepairPassResult {
     // Boxed: the outcome is several times the size of the failure variant.
     Success(Box<RepairPassSuccess>),
     PostRepairVerificationFailed {
-        reason: String,
+        error: Par2Error,
         carry: CarryDiagnostics,
     },
 }
@@ -1465,7 +1474,7 @@ impl Par2Repairer {
         let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
         match self.verify_or_repair_pass(want_carry)? {
             RepairPassResult::Success(success) => self.finish_or_retry(*success, want_carry),
-            RepairPassResult::PostRepairVerificationFailed { reason, carry } => {
+            RepairPassResult::PostRepairVerificationFailed { error, carry } => {
                 if carry.carry_applied {
                     debug!(
                         retry_reason = ?CarryRetryReason::PostRepairVerificationFailed,
@@ -1474,7 +1483,7 @@ impl Par2Repairer {
                     return self
                         .retry_fresh(want_carry, CarryRetryReason::PostRepairVerificationFailed);
                 }
-                Err(Par2Error::ReedSolomonError { reason })
+                Err(error)
             }
         }
     }
@@ -1538,9 +1547,7 @@ impl Par2Repairer {
                 };
                 Ok((success.outcome, success.carry))
             }
-            RepairPassResult::PostRepairVerificationFailed { reason, .. } => {
-                Err(Par2Error::ReedSolomonError { reason })
-            }
+            RepairPassResult::PostRepairVerificationFailed { error, .. } => Err(error),
         }
     }
 
@@ -1767,39 +1774,24 @@ impl Par2Repairer {
         } else {
             state.repair(&self.options, &verification)?
         };
-        let repaired_access = RepairVerificationAccess::new(
+        // Staged files are verified slice-by-slice against IFSC before
+        // installation: rebuilt slices were checked as they were written, the
+        // copied ones are read back.
+        let post = match repair.verify_staged(
+            &state.set,
             &state.files,
-            &repair.install_dir,
-            &repair.staged_file_ids,
             state.source_access.clone(),
-        );
-        // Fresh repair passes read staged files back and verify them
-        // slice-by-slice against IFSC before installation.
-        let staged_ids: Vec<FileId> = state
-            .set
-            .recovery_file_ids
-            .iter()
-            .filter(|file_id| repair.staged_file_ids.contains(file_id))
-            .copied()
-            .collect();
-        let post_staged =
-            verify::verify_repaired_file_ids_parallel(&state.set, &repaired_access, &staged_ids);
-        let post = verify::merge_verification_results(&state.set, &verification, post_staged);
-        if post.total_missing_blocks > 0
-            || !post
-                .files
-                .iter()
-                .all(|file| matches!(file.status, FileStatus::Complete))
-        {
-            let _ = fs::remove_dir_all(&repair.install_dir);
-            return Ok(RepairPassResult::PostRepairVerificationFailed {
-                reason: format!(
-                    "post-repair verification failed: {} blocks remain damaged",
-                    post.total_missing_blocks
-                ),
-                carry: carry_diagnostics,
-            });
-        }
+            &verification,
+        ) {
+            Ok(post) => post,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&repair.install_dir);
+                return Ok(RepairPassResult::PostRepairVerificationFailed {
+                    error,
+                    carry: carry_diagnostics,
+                });
+            }
+        };
 
         if let Err(error) = state.install_repaired_files(&repair, &self.options) {
             let _ = fs::remove_dir_all(&repair.install_dir);
@@ -2217,6 +2209,65 @@ pub(crate) struct RepairInstall {
     pub(crate) bytes_copied: u64,
     pub(crate) bytes_reconstructed: u64,
     pub(crate) validation_bytes: u64,
+    /// Per staged file, the slices the repair rebuilt and checked in memory
+    /// against their IFSC entries as it wrote them. Post-repair verification
+    /// reads back only the other slices.
+    pub(crate) rebuilt_checked: HashMap<FileId, Vec<bool>>,
+    /// Set when a rebuilt slice failed that check: the staged output is not
+    /// to be installed.
+    pub(crate) rebuilt_failure: Option<RebuiltSliceMismatch>,
+}
+
+impl RepairInstall {
+    /// Post-repair verification of the staged files: the slices the repair
+    /// rebuilt were checked as they were written, so only the slices staging
+    /// copied are read back. A rebuilt slice that failed its check returns
+    /// [`Par2Error::RebuiltSliceCheckFailed`]; anything left damaged,
+    /// [`Par2Error::ReedSolomonError`].
+    pub(crate) fn verify_staged(
+        &self,
+        set: &Par2FileSet,
+        files: &[SourceFileEntry],
+        source_access: Option<Arc<dyn FileAccess + Send + Sync>>,
+        verification: &VerificationResult,
+    ) -> Result<VerificationResult> {
+        if let Some(failure) = &self.rebuilt_failure {
+            return Err(failure.clone().into_error());
+        }
+        let repaired_access = RepairVerificationAccess::new(
+            files,
+            &self.install_dir,
+            &self.staged_file_ids,
+            source_access,
+        );
+        let staged_ids: Vec<FileId> = set
+            .recovery_file_ids
+            .iter()
+            .filter(|file_id| self.staged_file_ids.contains(file_id))
+            .copied()
+            .collect();
+        let post_staged = verify::verify_repaired_file_ids_parallel_with_proven(
+            set,
+            &repaired_access,
+            &staged_ids,
+            &self.rebuilt_checked,
+        );
+        let post = verify::merge_verification_results(set, verification, post_staged);
+        if post.total_missing_blocks > 0
+            || !post
+                .files
+                .iter()
+                .all(|file| matches!(file.status, FileStatus::Complete))
+        {
+            return Err(Par2Error::ReedSolomonError {
+                reason: format!(
+                    "post-repair verification failed: {} blocks remain damaged",
+                    post.total_missing_blocks
+                ),
+            });
+        }
+        Ok(post)
+    }
 }
 
 struct RepairStagingGuard {
@@ -3666,6 +3717,28 @@ impl RepairState {
         Ok(diagnostics)
     }
 
+    /// Scan exactly `paths` as canonical candidates, and nothing else: no
+    /// extra-candidate walk and no file-state refresh. Used by
+    /// [`crate::locate_displaced_slices`], whose caller has already verified
+    /// every other file.
+    pub(crate) fn scan_canonical_paths(
+        &mut self,
+        options: &Par2RepairerOptions,
+        paths: &[PathBuf],
+        trust: &EvidenceScanTrust,
+    ) -> Result<ScanDiagnostics> {
+        let mut diagnostics = ScanDiagnostics::default();
+        let candidates: Vec<_> = paths
+            .iter()
+            .map(|path| ScanCandidate {
+                path: path.clone(),
+                kind: BlockLocationKind::Canonical,
+            })
+            .collect();
+        self.scan_candidates(options, &candidates, &mut diagnostics, trust)?;
+        Ok(diagnostics)
+    }
+
     fn scan(&mut self, options: &Par2RepairerOptions) -> Result<ScanDiagnostics> {
         let mut diagnostics = ScanDiagnostics::default();
         let mut canonical_candidates = self
@@ -4082,7 +4155,9 @@ impl RepairState {
                     skip_leeway: options.scan_skip_leeway,
                 },
                 inner_parallel,
-                options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT),
+                options
+                    .memory_limit
+                    .unwrap_or_else(default_repair_memory_limit),
                 options.cancel.as_ref(),
                 &settled,
             )?
@@ -4737,9 +4812,10 @@ impl RepairState {
             Ok(())
         };
 
-        let reconstruct = || -> Result<(u64, u64)> {
+        let reconstruct = || -> Result<(u64, u64, RebuiltCheck)> {
             let mut bytes_reconstructed = 0u64;
             let mut validation_bytes = 0u64;
+            let mut rebuilt: RebuiltCheck = Ok(Default::default());
             if verification.total_missing_blocks > 0 {
                 let mut access = RepairExecutionAccess::new(
                     install_dir.clone(),
@@ -4772,11 +4848,15 @@ impl RepairState {
                     cancel: options.cancel.clone(),
                     progress: options.progress.clone(),
                     memory_limit: options.memory_limit,
+                    // The repairer reads back only the slices the repair did not
+                    // rebuild, so the rebuilt ones are always checked.
+                    rebuilt_check: crate::repair::RebuiltCheckMode::Standard,
                 };
-                execute_repair_with_options(&plan, &self.set, &mut access, &repair_options)?;
+                rebuilt =
+                    execute_repair_checked(&plan, &self.set, &mut access, &repair_options, None)?;
                 validation_bytes = access.validation_bytes();
             }
-            Ok((bytes_reconstructed, validation_bytes))
+            Ok((bytes_reconstructed, validation_bytes, rebuilt))
         };
 
         // Copy-only repairs retain the direct copy path. When reconstruction
@@ -4786,9 +4866,16 @@ impl RepairState {
         // contention without improving throughput, so keep the work ordered.
         copy_block_ranges(&block_copy_ranges)?;
         copy_validated_blocks()?;
-        let (bytes_reconstructed, reconstruction_validation_bytes) = reconstruct()?;
+        let (bytes_reconstructed, reconstruction_validation_bytes, rebuilt) = reconstruct()?;
         let validation_bytes = if validate_sources { bytes_copied } else { 0 }
             .saturating_add(reconstruction_validation_bytes);
+        // A rebuilt slice that failed its check is reported through
+        // post-repair verification, which removes the staging directory and
+        // installs nothing.
+        let (rebuilt_checked, rebuilt_failure) = match rebuilt {
+            Ok(rebuilt) => (rebuilt.checked, None),
+            Err(failure) => (HashMap::new(), Some(failure)),
+        };
 
         let repair = RepairInstall {
             install_dir,
@@ -4796,6 +4883,8 @@ impl RepairState {
             bytes_copied,
             bytes_reconstructed,
             validation_bytes,
+            rebuilt_checked,
+            rebuilt_failure,
         };
         staging_guard.disarm();
         Ok(repair)
@@ -4974,8 +5063,92 @@ impl RepairState {
     }
 }
 
+/// [`std::hash::Hasher`] for maps keyed by a CRC32.
+///
+/// A CRC is already a uniformly distributed 32-bit value, so the only work
+/// left is spreading it over the 64-bit hash the map takes its bucket and tag
+/// bits from: one multiply, where the default SipHash costs a few dozen
+/// cycles on a lookup the rolling scan makes once per byte. Deterministic,
+/// which is fine here: the keys come from the PAR2 set, and a set crafted to
+/// collide only lengthens its own buckets.
+#[derive(Default, Clone, Copy)]
+struct CrcKeyHasher(u64);
+
+const CRC_KEY_HASH_MULTIPLIER: u64 = 0x9E37_79B9_7F4A_7C15;
+
+impl std::hash::Hasher for CrcKeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 =
+                (self.0.rotate_left(8) ^ u64::from(byte)).wrapping_mul(CRC_KEY_HASH_MULTIPLIER);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = (self.0 ^ u64::from(value)).wrapping_mul(CRC_KEY_HASH_MULTIPLIER);
+    }
+}
+
+type CrcBuildHasher = std::hash::BuildHasherDefault<CrcKeyHasher>;
+
+/// Filter bits per distinct CRC. At 32 the filter answers "absent" for all
+/// but about 3% of the CRCs it was not built from, so a rolling scan reaches
+/// the map on roughly one window in thirty.
+const CRC_FILTER_BITS_PER_ENTRY: usize = 32;
+/// Ceiling on a filter's size, in bits (8 MiB). A PAR2 set holds at most
+/// 32,768 source slices, which needs a sixteenth of this.
+const CRC_FILTER_MAX_BITS: usize = 1 << 26;
+
+/// One-load membership pre-check for a set of CRCs: a bit table indexed by
+/// the CRC's low bits. `may_contain` is `true` for every inserted CRC and for
+/// a small fraction of others, so it can only ever widen what an exact lookup
+/// behind it is asked, never narrow it.
+struct CrcBitFilter {
+    words: Vec<u64>,
+    mask: u32,
+}
+
+impl CrcBitFilter {
+    fn with_entries(entries: usize) -> Self {
+        let bits = entries
+            .saturating_mul(CRC_FILTER_BITS_PER_ENTRY)
+            .clamp(64, CRC_FILTER_MAX_BITS)
+            .next_power_of_two();
+        Self {
+            words: vec![0u64; bits / 64],
+            mask: (bits - 1) as u32,
+        }
+    }
+
+    fn insert(&mut self, crc: u32) {
+        let bit = (crc & self.mask) as usize;
+        self.words[bit >> 6] |= 1u64 << (bit & 63);
+    }
+
+    #[inline]
+    fn may_contain(&self, crc: u32) -> bool {
+        let bit = (crc & self.mask) as usize;
+        self.words[bit >> 6] & (1u64 << (bit & 63)) != 0
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.words
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>())
+    }
+}
+
 struct VerificationHashTable {
-    by_crc: HashMap<u32, Vec<usize>>,
+    /// Read through [`Self::candidates`], which puts [`Self::crc_filter`] in
+    /// front of the map.
+    by_crc: HashMap<u32, Vec<usize>, CrcBuildHasher>,
+    /// Every key of `by_crc`. Most rolling windows match no block, and this
+    /// turns their lookup into one load.
+    crc_filter: CrcBitFilter,
     short_blocks: Vec<usize>,
     slice_size: u64,
     /// Longest `by_crc` bucket: the most CRC candidates a single window can
@@ -4986,7 +5159,7 @@ struct VerificationHashTable {
 
 impl VerificationHashTable {
     fn new(blocks: &[SourceBlock], slice_size: u64) -> Self {
-        let mut by_crc: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut by_crc: HashMap<u32, Vec<usize>, CrcBuildHasher> = HashMap::default();
         let mut short_blocks = Vec::new();
         for block in blocks {
             by_crc
@@ -4997,13 +5170,27 @@ impl VerificationHashTable {
                 short_blocks.push(block.global_index);
             }
         }
+        let mut crc_filter = CrcBitFilter::with_entries(by_crc.len());
+        for crc in by_crc.keys() {
+            crc_filter.insert(*crc);
+        }
         let max_crc_bucket = by_crc.values().map(Vec::len).max().unwrap_or(0);
         Self {
             by_crc,
+            crc_filter,
             short_blocks,
             slice_size,
             max_crc_bucket,
         }
+    }
+
+    /// Global block indices whose CRC32 is `crc`, if any.
+    #[inline]
+    fn candidates(&self, crc: u32) -> Option<&Vec<usize>> {
+        if !self.crc_filter.may_contain(crc) {
+            return None;
+        }
+        self.by_crc.get(&crc)
     }
 
     fn estimated_retained_bytes(&self) -> usize {
@@ -5013,6 +5200,7 @@ impl VerificationHashTable {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u32, Vec<usize>)>()),
             )
+            .saturating_add(self.crc_filter.retained_bytes())
             .saturating_add(
                 self.short_blocks
                     .capacity()
@@ -5167,9 +5355,11 @@ impl OrderedScanMatchBudget {
         }
     }
 
+    // `try_update`, its newer name, is not in the minimum supported Rust.
+    #[allow(deprecated)]
     fn charge(&self, bytes: usize) -> bool {
         self.remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
                 remaining.checked_sub(bytes)
             })
             .is_ok()
@@ -5291,10 +5481,100 @@ struct OrderedWindowCursor<'a> {
     /// walk with no skips reads the file exactly once, so the shortfall
     /// against the file length is what the skips saved.
     bytes_read: u64,
+    /// Contiguous byte ranges this cursor read, ascending: one per seek. The
+    /// gap pre-pass reads beside this cursor, and the walk's "bytes not read"
+    /// figure is the file less the union of the two.
+    read_ranges: Vec<(u64, u64)>,
+    /// The window at `current_offset` has not been read: the walk moved here
+    /// over bytes the gap pre-pass already accounted for. [`Self::materialize`]
+    /// reads it; a seek or another park replaces it.
+    parked: bool,
+    /// Byte range the gap pre-pass read through this file, evicted alongside
+    /// the cursor's own range when it drops.
+    pre_pass_extent: Option<(usize, usize)>,
     window_table: &'a [u32; 256],
 }
 
 impl<'a> OrderedWindowCursor<'a> {
+    /// Cursor parked at `start` over an already-open `file` of length `len`:
+    /// nothing is read until the walk materializes a window, seeks, or parks
+    /// elsewhere. The gap-assisted walk starts here so that bytes the
+    /// pre-pass already read are never streamed a second time.
+    fn new_parked(
+        mut file: File,
+        path: &Path,
+        len: usize,
+        block_size: usize,
+        window_table: &'a [u32; 256],
+        start: usize,
+    ) -> io::Result<Self> {
+        // `read_offset` mirrors the handle's position, which positioned reads
+        // through it never moved.
+        file.seek(SeekFrom::Start(start as u64))?;
+        let buffer_len = block_size.checked_mul(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "scanner buffer overflow")
+        })?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            len,
+            block_size,
+            buffer: vec![0u8; buffer_len],
+            first_offset: start,
+            read_offset: start,
+            current_offset: start,
+            out_index: 0,
+            in_index: block_size,
+            tail_index: 0,
+            crc: 0,
+            bytes_read: 0,
+            read_ranges: Vec::new(),
+            parked: true,
+            pre_pass_extent: None,
+            window_table,
+        })
+    }
+
+    /// Move to `start` without reading anything. Callers guarantee a full
+    /// window fits there.
+    fn park(&mut self, start: usize) {
+        debug_assert!(start <= self.last_full_offset());
+        self.current_offset = start;
+        self.parked = true;
+    }
+
+    /// Read the window a park left unread: exactly one window, from its
+    /// first byte. A no-op on a cursor that is not parked.
+    fn materialize(&mut self) -> io::Result<()> {
+        if !self.parked {
+            return Ok(());
+        }
+        self.parked = false;
+        let start = self.current_offset;
+        if self.read_offset != start {
+            self.file.seek(SeekFrom::Start(start as u64))?;
+            self.read_offset = start;
+        }
+        self.out_index = 0;
+        self.in_index = self.block_size;
+        self.tail_index = 0;
+        self.fill_to(self.block_size)?;
+        self.crc = checksum::crc32(&self.buffer[..self.block_size]);
+        Ok(())
+    }
+
+    fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    fn read_ranges(&self) -> &[(u64, u64)] {
+        &self.read_ranges
+    }
+
+    fn set_pre_pass_extent(&mut self, extent: (usize, usize)) {
+        self.pre_pass_extent = Some(extent);
+    }
+
     /// Cursor whose first window starts at `start` (callers guarantee a full
     /// window fits there). The parallel scan's gap resync uses this to read
     /// only the gap region through the bounded two-window buffer.
@@ -5332,6 +5612,9 @@ impl<'a> OrderedWindowCursor<'a> {
             tail_index: 0,
             crc: 0,
             bytes_read: 0,
+            read_ranges: Vec::new(),
+            parked: false,
+            pre_pass_extent: None,
             window_table,
         };
         cursor.fill(true)?;
@@ -5360,6 +5643,7 @@ impl<'a> OrderedWindowCursor<'a> {
     }
 
     fn step(&mut self) -> io::Result<bool> {
+        debug_assert!(!self.parked, "a parked window has no bytes to slide");
         if self.current_offset >= self.last_full_offset() {
             self.current_offset = self.last_full_offset().saturating_add(1);
             return Ok(false);
@@ -5393,6 +5677,7 @@ impl<'a> OrderedWindowCursor<'a> {
         if distance == 1 {
             return self.step();
         }
+        debug_assert!(!self.parked, "a parked window has no buffered bytes");
         distance = distance.min(self.block_size);
 
         let next_offset = self.current_offset.saturating_add(distance);
@@ -5430,11 +5715,14 @@ impl<'a> OrderedWindowCursor<'a> {
             self.current_offset = self.last_full_offset().saturating_add(1);
             return Ok(false);
         }
-        if start == self.current_offset {
+        if start == self.current_offset && !self.parked {
             return Ok(true);
         }
-        self.file.seek(SeekFrom::Start(start as u64))?;
-        self.read_offset = start;
+        self.parked = false;
+        if self.read_offset != start {
+            self.file.seek(SeekFrom::Start(start as u64))?;
+            self.read_offset = start;
+        }
         self.current_offset = start;
         self.out_index = 0;
         self.in_index = self.block_size;
@@ -5445,16 +5733,22 @@ impl<'a> OrderedWindowCursor<'a> {
     }
 
     fn fill(&mut self, long_fill: bool) -> io::Result<()> {
-        if self.read_offset >= self.len {
-            return Ok(());
-        }
-
         let target = if !long_fill && self.tail_index >= self.block_size {
             self.block_size
         } else {
             self.buffer.len()
         };
+        self.fill_to(target)
+    }
 
+    /// Read until `target` bytes are buffered or the file ends, then zero the
+    /// rest of the buffer.
+    fn fill_to(&mut self, target: usize) -> io::Result<()> {
+        if self.read_offset >= self.len {
+            return Ok(());
+        }
+
+        let first = self.read_offset;
         while self.tail_index < target && self.read_offset < self.len {
             let want = (target - self.tail_index).min(self.len - self.read_offset);
             let read = self
@@ -5467,6 +5761,13 @@ impl<'a> OrderedWindowCursor<'a> {
             self.read_offset += read;
             self.bytes_read = self.bytes_read.saturating_add(read as u64);
         }
+        if self.read_offset > first {
+            let (start, end) = (first as u64, self.read_offset as u64);
+            match self.read_ranges.last_mut() {
+                Some(last) if last.1 == start => last.1 = end,
+                _ => self.read_ranges.push((start, end)),
+            }
+        }
 
         if self.tail_index < self.buffer.len() {
             self.buffer[self.tail_index..].fill(0);
@@ -5477,12 +5778,23 @@ impl<'a> OrderedWindowCursor<'a> {
 
 impl Drop for OrderedWindowCursor<'_> {
     fn drop(&mut self) {
+        // A materialized window can sit behind an earlier read, so the span
+        // runs to the furthest byte any read reached, not to `read_offset`.
+        let mut start = self.first_offset;
+        let mut end = self
+            .read_ranges
+            .iter()
+            .fold(self.read_offset, |end, range| end.max(range.1 as usize));
+        if let Some((extent_start, extent_end)) = self.pre_pass_extent {
+            start = start.min(extent_start);
+            end = end.max(extent_end);
+        }
         crate::file_cache::drop_touched_file_cache(
             &self.file,
             &self.path,
             self.len as u64,
-            self.first_offset as u64,
-            (self.read_offset - self.first_offset) as u64,
+            start as u64,
+            end.saturating_sub(start) as u64,
         );
     }
 }
@@ -5617,6 +5929,30 @@ impl<'a> OrderedWalkCursor<'a> {
             Self::Mapped(cursor) => cursor.seek_to(start),
         }
     }
+
+    /// Move to `start` without reading its window; see
+    /// [`OrderedWindowCursor::park`].
+    fn park(&mut self, start: usize) {
+        match self {
+            Self::Ring(cursor) => cursor.park(start),
+            Self::Mapped(cursor) => cursor.park(start),
+        }
+    }
+
+    /// Read the window a park left unread.
+    fn materialize(&mut self) -> Result<()> {
+        match self {
+            Self::Ring(cursor) => Ok(cursor.materialize()?),
+            Self::Mapped(cursor) => cursor.materialize(),
+        }
+    }
+
+    fn is_parked(&self) -> bool {
+        match self {
+            Self::Ring(cursor) => cursor.is_parked(),
+            Self::Mapped(cursor) => cursor.parked,
+        }
+    }
 }
 
 /// [`OrderedWindowCursor`]'s contract over a mapped file.
@@ -5641,6 +5977,9 @@ struct MappedWindowCursor<'a> {
     touched_end: usize,
     crc: u32,
     bytes_read: u64,
+    /// As [`OrderedWindowCursor`]'s: the window at `current_offset` has not
+    /// been hashed yet.
+    parked: bool,
     window_table: &'a [u32; 256],
     cancel: Option<&'a CancellationToken>,
 }
@@ -5673,6 +6012,7 @@ impl<'a> MappedWindowCursor<'a> {
             touched_end: start,
             crc: 0,
             bytes_read: 0,
+            parked: false,
             window_table,
             cancel,
         };
@@ -5759,12 +6099,27 @@ impl<'a> MappedWindowCursor<'a> {
             self.current_offset = self.last_full_offset().saturating_add(1);
             return Ok(false);
         }
-        if start == self.current_offset {
+        if start == self.current_offset && !self.parked {
             return Ok(true);
         }
+        self.parked = false;
         self.current_offset = start;
         self.crc = self.window_crc()?;
         Ok(true)
+    }
+
+    fn park(&mut self, start: usize) {
+        debug_assert!(start <= self.last_full_offset());
+        self.current_offset = start;
+        self.parked = true;
+    }
+
+    fn materialize(&mut self) -> Result<()> {
+        if self.parked {
+            self.parked = false;
+            self.crc = self.window_crc()?;
+        }
+        Ok(())
     }
 }
 
@@ -5914,7 +6269,7 @@ impl<'a> RollingBlockScanner<'a> {
             &mut state,
             scan_options,
             true,
-            DEFAULT_REPAIR_MEMORY_LIMIT,
+            default_repair_memory_limit(),
             None,
             settled,
         )?;
@@ -5969,17 +6324,22 @@ impl<'a> RollingBlockScanner<'a> {
         // computes facts for every aligned window up front, which is precisely
         // the reading the skip exists to avoid. Taking the serial path costs
         // this file its per-file fan-out and saves it most of its I/O; only a
-        // file with at least one honoured skip pays that trade.
+        // file with at least one honoured skip pays that trade. Its gaps are
+        // still spread over the pool: when settled skips are the only reason
+        // the file is serial, a parallel pre-pass reads the unsettled ranges
+        // and tells the walk which offsets it can step over (see
+        // `gap_oracle`), and the walk keeps every selection.
         let has_settled_skips = settled.contains(&true);
-        if !reedsolomon_rs::threading::parallel_enabled()
-            || scan_options.skip_data
-            || has_settled_skips
-            || cursor_kind == WalkCursorKind::Mapped
-            || ordered_scan_force_serial()
-            || !ordered_scan_parallel_enabled()
-            || !inner_parallel
-            || rayon::current_num_threads() <= 1
-        {
+        let parallel_allowed = reedsolomon_rs::threading::parallel_enabled()
+            && !scan_options.skip_data
+            && cursor_kind == WalkCursorKind::Ring
+            && !ordered_scan_force_serial()
+            && ordered_scan_parallel_enabled()
+            && inner_parallel
+            && rayon::current_num_threads() > 1;
+        if !parallel_allowed || has_settled_skips {
+            let gap_oracle =
+                (parallel_allowed && has_settled_skips).then(|| GapOracleConfig::new(memory_limit));
             return self.scan_file_ordered_canonical_serial(
                 path,
                 kind,
@@ -5990,6 +6350,7 @@ impl<'a> RollingBlockScanner<'a> {
                 settled,
                 cursor_kind,
                 cancel,
+                gap_oracle,
             );
         }
         let segment_windows = ordered_scan_segment_windows(self.table.slice_size as usize);
@@ -6021,6 +6382,7 @@ impl<'a> RollingBlockScanner<'a> {
                 settled,
                 cursor_kind,
                 cancel,
+                None,
             ),
         }
     }
@@ -6037,6 +6399,10 @@ impl<'a> RollingBlockScanner<'a> {
         settled: &[bool],
         cursor_kind: WalkCursorKind,
         cancel: Option<&CancellationToken>,
+        // Run the parallel gap pre-pass beside the walk (see `gap_oracle`).
+        // Honoured only on the ring cursor without skip-data sampling; `None`
+        // is the plain walk.
+        gap_oracle: Option<GapOracleConfig>,
     ) -> Result<FileScanStats> {
         let len = fs::metadata(path)?.len() as usize;
         let mode = match cursor_kind {
@@ -6096,26 +6462,64 @@ impl<'a> RollingBlockScanner<'a> {
             )?;
             return Ok(stats);
         }
-        let mut cursor = OrderedWalkCursor::open(
-            cursor_kind,
-            path,
-            slice_size,
-            &self.window_table,
-            entry_offset,
-            cancel,
-        )?;
-        let entry_local = entry_offset / slice_size;
-        let mut preferred_next = ordered_full_blocks
-            .iter()
-            .position(|block_index| *block_index >= target_file.first_block + entry_local);
-        let mut current_step_run = 0u64;
-        let mut steps_since_poll = 0usize;
         let scan_distance = scan_options.scan_distance(slice_size);
         let scan_skip = if scan_distance > 0 {
             slice_size.saturating_sub(scan_distance)
         } else {
             0
         };
+        let last_full_offset = len - slice_size;
+        // The pre-pass reads the gaps through the same handle the cursor then
+        // takes over, so the assisted walk opens the file once.
+        let mut oracle = None;
+        let mut cursor = match gap_oracle {
+            Some(config) if cursor_kind == WalkCursorKind::Ring && scan_distance == 0 => {
+                let file = File::open(path)?;
+                oracle =
+                    self.build_gap_oracle(&file, path, len, &settled_runs, blocks, config, cancel)?;
+                if let Some(oracle) = oracle.as_ref() {
+                    let mut ring = OrderedWindowCursor::new_parked(
+                        file,
+                        path,
+                        len,
+                        slice_size,
+                        &self.window_table,
+                        entry_offset,
+                    )?;
+                    if let Some(extent) = oracle.read_extent() {
+                        ring.set_pre_pass_extent(extent);
+                    }
+                    OrderedWalkCursor::Ring(ring)
+                } else {
+                    // Close the handle before the plain walk reopens `path`.
+                    #[allow(clippy::drop_non_drop)]
+                    drop(file);
+                    OrderedWalkCursor::open(
+                        cursor_kind,
+                        path,
+                        slice_size,
+                        &self.window_table,
+                        entry_offset,
+                        cancel,
+                    )?
+                }
+            }
+            _ => OrderedWalkCursor::open(
+                cursor_kind,
+                path,
+                slice_size,
+                &self.window_table,
+                entry_offset,
+                cancel,
+            )?,
+        };
+        let mut oracle_walk = oracle.as_ref().map(gap_oracle::GapOracle::walk);
+        let entry_local = entry_offset / slice_size;
+        let mut preferred_next = ordered_full_blocks
+            .iter()
+            .position(|block_index| *block_index >= target_file.first_block + entry_local);
+        let mut current_step_run = 0u64;
+        let mut steps_since_poll = 0usize;
         let mut scan_offset = scan_distance / 2;
 
         while cursor.offset() <= cursor.last_full_offset() {
@@ -6144,12 +6548,55 @@ impl<'a> RollingBlockScanner<'a> {
                 preferred_next = ordered_full_blocks
                     .iter()
                     .position(|block_index| *block_index >= target_file.first_block + next_local);
+                if oracle_walk.is_some() {
+                    // Whatever follows the run is read only if the pre-pass
+                    // does not vouch for it.
+                    if end > last_full_offset {
+                        break;
+                    }
+                    cursor.park(end);
+                    continue;
+                }
                 if !cursor.seek_to(end)? {
                     break;
                 }
                 continue;
             }
 
+            // With the gap pre-pass, an offset it vouches for is either a
+            // recorded hit, whose CRC and MD5 matches it already holds, or the
+            // first of a stretch of offsets where the body below would only
+            // step. The stretch is counted as those steps and passed over
+            // without reading it; only offsets it does not vouch for are read.
+            let mut hit = None;
+            if let Some(walk) = oracle_walk.as_mut() {
+                match walk.locate(cursor.offset()) {
+                    GapStop::Skip(stop) => {
+                        let offset = cursor.offset();
+                        // Past the last window the walk's final step fails
+                        // there, uncounted, exactly as a byte-stepped walk's
+                        // does.
+                        let stepped = (stop.min(last_full_offset) - offset) as u64;
+                        preferred_next = None;
+                        stats.windows_stepped += stepped;
+                        current_step_run += stepped;
+                        steps_since_poll = steps_since_poll.saturating_add(stepped as usize);
+                        if steps_since_poll >= SCANNER_CANCEL_CHECK_BYTES {
+                            steps_since_poll = 0;
+                            check_cancel_token(cancel)?;
+                        }
+                        if stop > last_full_offset {
+                            break;
+                        }
+                        cursor.park(stop);
+                        continue;
+                    }
+                    GapStop::Hit(recorded) => hit = Some(recorded),
+                    GapStop::Uncovered => cursor.materialize()?,
+                }
+            }
+
+            let crc = hit.map_or_else(|| cursor.crc(), |recorded| recorded.crc);
             let expected_block = preferred_next
                 .and_then(|position| ordered_full_blocks.get(position))
                 .copied();
@@ -6158,24 +6605,39 @@ impl<'a> RollingBlockScanner<'a> {
             // and hashing it anyway costs a whole slice per byte stepped: a
             // run of identical bytes longer than a slice would be hashed
             // once for every byte in it.
-            let hashed = self.ordered_window_selectable(cursor.crc(), expected_block, path, blocks);
+            let hashed = self.ordered_window_selectable(crc, expected_block, path, blocks);
             let selected = if hashed {
                 stats.windows_hashed += 1;
                 // A hash is a slice of work the step count does not see, so
                 // it counts towards the cancellation poll at its own size.
                 steps_since_poll = steps_since_poll.saturating_add(slice_size);
-                self.scan_ordered_window(
-                    OrderedWindowMatch {
-                        path,
-                        kind,
-                        target_file_id: &target_file.file_id,
-                        expected_block,
-                        data: cursor.data(),
-                        crc: cursor.crc(),
-                        offset: cursor.offset() as u64,
-                    },
-                    blocks,
-                )
+                match hit {
+                    // The pre-pass hashed this window already; its match set
+                    // is the one `scan_ordered_window` would compute.
+                    Some(recorded) => self.select_ordered_match(
+                        OrderedSelection {
+                            path,
+                            kind,
+                            target_file_id: &target_file.file_id,
+                            expected_block,
+                            offset: cursor.offset() as u64,
+                        },
+                        &recorded.matches,
+                        blocks,
+                    ),
+                    None => self.scan_ordered_window(
+                        OrderedWindowMatch {
+                            path,
+                            kind,
+                            target_file_id: &target_file.file_id,
+                            expected_block,
+                            data: cursor.data(),
+                            crc,
+                            offset: cursor.offset() as u64,
+                        },
+                        blocks,
+                    ),
+                }
             } else {
                 None
             };
@@ -6197,14 +6659,32 @@ impl<'a> RollingBlockScanner<'a> {
                 current_step_run = 0;
                 scan_offset = scan_distance / 2;
 
-                if !cursor.jump(blocks.block(selected).expected_len as usize)? {
+                let distance = blocks.block(selected).expected_len as usize;
+                if oracle_walk.is_some() {
+                    // Land without reading; the next pass of the loop reads
+                    // the window only if the pre-pass does not vouch for it.
+                    let next = cursor.offset().saturating_add(distance.min(slice_size));
+                    if next > last_full_offset {
+                        break;
+                    }
+                    cursor.park(next);
+                    continue;
+                }
+                if !cursor.jump(distance)? {
                     break;
                 }
                 continue;
             }
 
             preferred_next = None;
-            if !cursor.step()? {
+            if cursor.is_parked() {
+                // A recorded hit: its window was never read, so the step is a
+                // move, and the next offset is the pre-pass's to vouch for.
+                if cursor.offset() >= last_full_offset {
+                    break;
+                }
+                cursor.park(cursor.offset() + 1);
+            } else if !cursor.step()? {
                 break;
             }
 
@@ -6239,8 +6719,15 @@ impl<'a> RollingBlockScanner<'a> {
             // is narrower than the settled ranges themselves — a window
             // byte-stepping out of a damaged region still reads into the
             // settled slice that follows it — and this counter reports the
-            // narrower, true number.
-            stats.bytes_skipped_by_evidence = (len as u64).saturating_sub(cursor.bytes_read());
+            // narrower, true number. With the gap pre-pass the bytes read are
+            // the union of what it and the cursor read, each byte once.
+            let bytes_read = match (oracle.as_ref(), &cursor) {
+                (Some(oracle), OrderedWalkCursor::Ring(ring)) => {
+                    gap_oracle::union_len(oracle.read_ranges(), ring.read_ranges())
+                }
+                _ => cursor.bytes_read(),
+            };
+            stats.bytes_skipped_by_evidence = (len as u64).saturating_sub(bytes_read);
         }
 
         scan_short_blocks_from_file(
@@ -6286,7 +6773,7 @@ impl<'a> RollingBlockScanner<'a> {
         path: &Path,
         blocks: &ScanBlockState<'_>,
     ) -> bool {
-        self.table.by_crc.get(&crc).is_some_and(|candidates| {
+        self.table.candidates(crc).is_some_and(|candidates| {
             candidates.iter().any(|block_index| {
                 blocks.block(*block_index).expected_len == self.table.slice_size
                     && can_select_ordered_match(*block_index, expected_block, path, blocks)
@@ -6321,7 +6808,7 @@ impl<'a> RollingBlockScanner<'a> {
         matches: &mut Vec<u32>,
     ) {
         matches.clear();
-        let Some(candidates) = self.table.by_crc.get(&crc) else {
+        let Some(candidates) = self.table.candidates(crc) else {
             return;
         };
         let mut md5 = None;
@@ -6443,6 +6930,7 @@ impl<'a> RollingBlockScanner<'a> {
                 &[],
                 WalkCursorKind::Ring,
                 cancel,
+                None,
             );
         }
         let last_full_offset = len - slice_size;
@@ -6473,6 +6961,7 @@ impl<'a> RollingBlockScanner<'a> {
                 &[],
                 WalkCursorKind::Ring,
                 cancel,
+                None,
             );
         };
 
@@ -6527,6 +7016,7 @@ impl<'a> RollingBlockScanner<'a> {
                     &[],
                     WalkCursorKind::Ring,
                     cancel,
+                    None,
                 );
             }
         }
@@ -7028,7 +7518,7 @@ impl<'a> RollingBlockScanner<'a> {
             let mut next_cancel_offset = SCANNER_CANCEL_CHECK_BYTES;
             while offset <= last {
                 let mut saw_crc_candidate = false;
-                if let Some(candidates) = self.table.by_crc.get(&crc) {
+                if let Some(candidates) = self.table.candidates(crc) {
                     for block_index in candidates {
                         let block = blocks.block(*block_index);
                         if block.expected_len != self.table.slice_size {
@@ -7444,7 +7934,7 @@ fn scan_buffered_windows(
 
     loop {
         let mut saw_crc_candidate = false;
-        if let Some(candidates) = scanner.table.by_crc.get(&crc) {
+        if let Some(candidates) = scanner.table.candidates(crc) {
             for block_index in candidates {
                 let expected_len = scan.blocks.block(*block_index).expected_len;
                 if expected_len != scanner.table.slice_size {
@@ -8060,9 +8550,10 @@ fn can_record_block_location(
 
 /// Candidate blocks batched per multi-buffer MD5 call while scanning.
 ///
-/// The kernel width comes from the ISA ([`md5_simd::max_lanes`]: 8 on AVX2, 4
-/// on NEON/SSE2/simd128, 1 scalar); the memory budget caps how many
-/// slice-sized candidates may be held at once on top of that.
+/// The kernel width comes from the ISA ([`md5_simd::max_lanes`]: 32 on
+/// AVX-512, 8 on AVX2 and AArch64, 4 on SSE2/simd128, 1 scalar); the memory
+/// budget caps how many slice-sized candidates may be held at once on top of
+/// that.
 fn scanner_md5_batch_lanes(slice_size: usize) -> usize {
     if slice_size == 0 {
         return 1;
@@ -8860,7 +9351,7 @@ where
     }
 }
 
-fn padded_crc(data: &[u8], pad_to: u64) -> u32 {
+pub(crate) fn padded_crc(data: &[u8], pad_to: u64) -> u32 {
     let mut hasher = Crc32Hasher::new();
     hasher.update(data);
     update_crc_zeros(&mut hasher, pad_to.saturating_sub(data.len() as u64));
@@ -10786,6 +11277,7 @@ mod tests {
                 &[],
                 WalkCursorKind::Ring,
                 None,
+                None,
             )
             .unwrap();
         scan_state.apply_to_blocks(&mut blocks);
@@ -10801,7 +11293,7 @@ mod tests {
             state,
             path,
             segment_windows,
-            DEFAULT_REPAIR_MEMORY_LIMIT,
+            default_repair_memory_limit(),
         )
     }
 
@@ -11415,7 +11907,7 @@ mod tests {
                 2,
                 &mut Vec::new(),
                 &mut Vec::new(),
-                &OrderedScanMatchBudget::new(DEFAULT_REPAIR_MEMORY_LIMIT),
+                &OrderedScanMatchBudget::new(default_repair_memory_limit()),
                 None,
             )
             .unwrap_or_else(|_| panic!("precompute the original file's windows"));
@@ -11501,7 +11993,7 @@ mod tests {
                         &mut scan_state,
                         ScanSkipOptions::disabled(),
                         true,
-                        DEFAULT_REPAIR_MEMORY_LIMIT,
+                        default_repair_memory_limit(),
                         None,
                         &[],
                     )
@@ -11858,7 +12350,7 @@ mod tests {
         assert!(!ordered_scan_ring_fits(slice, (2 * slice - 1) as usize));
         assert!(!ordered_scan_ring_fits(
             1 << 30,
-            DEFAULT_REPAIR_MEMORY_LIMIT
+            default_repair_memory_limit()
         ));
         assert!(ordered_scan_ring_fits(1 << 30, 1 << 31));
         // A ring that overflows never fits, however large the limit.
@@ -11930,8 +12422,30 @@ mod tests {
         settled_locals: &[usize],
         cursor_kind: WalkCursorKind,
     ) -> (BlockLocationSummary, FileScanStats) {
+        walk_with_evidence(state, path, settled_locals, cursor_kind, None, &[])
+    }
+
+    /// [`serial_walk_with_evidence`] with the gap pre-pass on or off, and
+    /// with `foreign` global blocks already located in another file, so they
+    /// are selectable here only as the expected block.
+    fn walk_with_evidence(
+        state: &RepairState,
+        path: &Path,
+        settled_locals: &[usize],
+        cursor_kind: WalkCursorKind,
+        gap_oracle: Option<GapOracleConfig>,
+        foreign: &[usize],
+    ) -> (BlockLocationSummary, FileScanStats) {
         let scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
         let mut blocks = state.blocks.clone();
+        for &block_index in foreign {
+            blocks[block_index].location = Some(BlockLocation {
+                source: SourceLocation::Path(path.with_extension("elsewhere")),
+                offset: 0,
+                len: blocks[block_index].expected_len,
+                kind: BlockLocationKind::Extra,
+            });
+        }
         let target = state
             .files
             .iter()
@@ -11965,10 +12479,377 @@ mod tests {
                 &settled,
                 cursor_kind,
                 None,
+                gap_oracle,
             )
             .unwrap();
         scan_blocks.apply_to_blocks(&mut blocks);
         (block_location_summary(&blocks), stats)
+    }
+
+    /// Every walk counter that must come out of the gap-assisted walk exactly
+    /// as the plain walk reports it.
+    fn walk_counters(stats: &FileScanStats) -> (FileScanMode, u64, u64, u64, u64, u32) {
+        (
+            stats.mode,
+            stats.windows_stepped,
+            stats.windows_hashed,
+            stats.jumps_taken,
+            stats.max_consecutive_steps,
+            stats.slices_settled_by_evidence,
+        )
+    }
+
+    /// Run the plain ring walk and the gap-assisted walk at each segment
+    /// size over the same inputs, and require identical placements and walk
+    /// counters. Returns the plain walk's result.
+    fn assert_gap_oracle_matches_plain_walk(
+        state: &RepairState,
+        path: &Path,
+        settled_locals: &[usize],
+        foreign: &[usize],
+        segment_sizes: &[usize],
+    ) -> (BlockLocationSummary, FileScanStats) {
+        let (plain_blocks, plain) = walk_with_evidence(
+            state,
+            path,
+            settled_locals,
+            WalkCursorKind::Ring,
+            None,
+            foreign,
+        );
+        for &segment_bytes in segment_sizes {
+            let built = gap_oracle::ORACLES_BUILT.with(std::cell::Cell::get);
+            let (blocks, stats) = walk_with_evidence(
+                state,
+                path,
+                settled_locals,
+                WalkCursorKind::Ring,
+                Some(GapOracleConfig {
+                    memory_limit: default_repair_memory_limit(),
+                    segment_bytes,
+                }),
+                foreign,
+            );
+            assert_eq!(
+                gap_oracle::ORACLES_BUILT.with(std::cell::Cell::get),
+                built + 1,
+                "segment {segment_bytes}: the pre-pass must actually run"
+            );
+            assert_eq!(
+                blocks, plain_blocks,
+                "segment {segment_bytes}: the pre-pass must not move a block"
+            );
+            assert_eq!(
+                walk_counters(&stats),
+                walk_counters(&plain),
+                "segment {segment_bytes}: walk counters must match the plain walk"
+            );
+            if plain.slices_settled_by_evidence > 0 {
+                assert!(stats.bytes_skipped_by_evidence > 0);
+            }
+        }
+        (plain_blocks, plain)
+    }
+
+    /// `count` pseudo-random slices of `slice_size` bytes, no two alike.
+    fn distinct_slices(count: usize, slice_size: usize) -> Vec<u8> {
+        let mut state = 0x2545_f491_u32;
+        (0..count * slice_size)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    const GAP_SEGMENT_SIZES: &[usize] = &[1, 7, 20, 64, 100, 8 * 1024 * 1024];
+
+    #[test]
+    fn gap_oracle_matches_the_plain_walk_over_clean_gaps() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let target = distinct_slices(16, slice);
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        let mut damaged = target.clone();
+        damaged[3 * slice..4 * slice].fill(0xEE);
+        damaged[7 * slice..8 * slice].fill(0x00);
+        damaged[11 * slice + 5..11 * slice + 9].fill(0x11);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        let settled: Vec<usize> = (0..16)
+            .filter(|local| ![3, 7, 11].contains(local))
+            .collect();
+        let (_, plain) = assert_gap_oracle_matches_plain_walk(
+            &state,
+            &candidate,
+            &settled,
+            &[],
+            GAP_SEGMENT_SIZES,
+        );
+        assert_eq!(plain.slices_settled_by_evidence, 13);
+        assert!(plain.windows_stepped > 0);
+    }
+
+    #[test]
+    fn gap_oracle_matches_the_plain_walk_over_a_displaced_slice() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let target = distinct_slices(16, slice);
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        // Thirteen bytes inserted ahead of slice 4: slices 4 and 5 sit at
+        // unaligned offsets inside the damaged region, slice 6 loses its
+        // tail, and slices 7 onward are back in place.
+        let mut damaged = target[..4 * slice].to_vec();
+        damaged.extend_from_slice(&[0xAB; 13]);
+        damaged.extend_from_slice(&target[4 * slice..6 * slice]);
+        damaged.extend_from_slice(&target[6 * slice + 13..]);
+        assert_eq!(damaged.len(), target.len());
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        let settled: Vec<usize> = (0..16).filter(|local| !(4..7).contains(local)).collect();
+        let (blocks, plain) = assert_gap_oracle_matches_plain_walk(
+            &state,
+            &candidate,
+            &settled,
+            &[],
+            GAP_SEGMENT_SIZES,
+        );
+        let file = &state.files[0];
+        let located = |local: usize| {
+            blocks[file.first_block + local]
+                .as_ref()
+                .map(|entry| entry.1)
+        };
+        assert_eq!(located(4), Some((4 * slice + 13) as u64));
+        assert_eq!(located(5), Some((5 * slice + 13) as u64));
+        assert_eq!(located(6), None);
+        assert!(plain.windows_hashed >= 2);
+
+        // The same, with slice 5 already held by another file: it is then
+        // selectable here only as the expected block, which it is once
+        // slice 4 has been placed.
+        let foreign = [file.first_block + 5];
+        assert_gap_oracle_matches_plain_walk(
+            &state,
+            &candidate,
+            &settled,
+            &foreign,
+            GAP_SEGMENT_SIZES,
+        );
+    }
+
+    #[test]
+    fn gap_oracle_matches_the_plain_walk_with_duplicate_slices() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let mut target = distinct_slices(16, slice);
+        // Slices 2, 9 and 13 are identical: one CRC, one MD5, three blocks.
+        let repeated = target[2 * slice..3 * slice].to_vec();
+        target[9 * slice..10 * slice].copy_from_slice(&repeated);
+        target[13 * slice..14 * slice].copy_from_slice(&repeated);
+        let other = distinct_slices(4, slice)
+            .into_iter()
+            .map(|byte| byte ^ 0x5A)
+            .collect::<Vec<_>>();
+        let set = synthetic_set(
+            &[("target.bin", &target), ("other.bin", &other)],
+            slice as u64,
+        );
+        let candidate = dir.path().join("target.bin");
+        // Slices 8-10 are a damaged region holding the repeated content twice
+        // at unaligned offsets, plus a displaced copy of the other file's
+        // slice 1.
+        let mut damaged = target.clone();
+        damaged[8 * slice..11 * slice].fill(0xC3);
+        damaged[8 * slice + 3..9 * slice + 3].copy_from_slice(&repeated);
+        damaged[9 * slice + 9..10 * slice + 9].copy_from_slice(&repeated);
+        damaged[10 * slice + 10..10 * slice + 10 + 40].copy_from_slice(&other[slice..slice + 40]);
+        damaged[13 * slice..14 * slice].fill(0x00);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        let settled: Vec<usize> = (0..16)
+            .filter(|local| ![8, 9, 10, 13].contains(local))
+            .collect();
+        let (_, plain) = assert_gap_oracle_matches_plain_walk(
+            &state,
+            &candidate,
+            &settled,
+            &[],
+            GAP_SEGMENT_SIZES,
+        );
+        assert!(plain.windows_hashed >= 2);
+    }
+
+    #[test]
+    fn gap_oracle_matches_the_plain_walk_over_a_region_wider_than_a_segment() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let target = distinct_slices(24, slice);
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        // Slices 4 to 15 are damaged; slices 7 and 12 survive inside the
+        // region at unaligned offsets.
+        let mut damaged = target.clone();
+        damaged[4 * slice..16 * slice].fill(0x77);
+        damaged[6 * slice + 30..7 * slice + 30].copy_from_slice(&target[7 * slice..8 * slice]);
+        damaged[12 * slice + 1..13 * slice + 1].copy_from_slice(&target[12 * slice..13 * slice]);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        let settled: Vec<usize> = (0..24).filter(|local| !(4..16).contains(local)).collect();
+        let (blocks, _) = assert_gap_oracle_matches_plain_walk(
+            &state,
+            &candidate,
+            &settled,
+            &[],
+            GAP_SEGMENT_SIZES,
+        );
+        let file = &state.files[0];
+        assert_eq!(
+            blocks[file.first_block + 7].as_ref().map(|entry| entry.1),
+            Some((6 * slice + 30) as u64)
+        );
+        assert_eq!(
+            blocks[file.first_block + 12].as_ref().map(|entry| entry.1),
+            Some((12 * slice + 1) as u64)
+        );
+    }
+
+    #[test]
+    fn gap_oracle_matches_the_plain_walk_when_the_last_gap_runs_to_eof() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        // Ten full slices and a 23-byte tail.
+        let target = distinct_slices(11, slice)[..10 * slice + 23].to_vec();
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        let mut damaged = target.clone();
+        damaged[7 * slice..].fill(0x42);
+        // A displaced copy of slice 8 near the very end of the file.
+        damaged[8 * slice + 20..9 * slice + 20].copy_from_slice(&target[8 * slice..9 * slice]);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        let settled: Vec<usize> = (0..7).collect();
+        let (blocks, _) = assert_gap_oracle_matches_plain_walk(
+            &state,
+            &candidate,
+            &settled,
+            &[],
+            GAP_SEGMENT_SIZES,
+        );
+        let file = &state.files[0];
+        assert_eq!(
+            blocks[file.first_block + 8].as_ref().map(|entry| entry.1),
+            Some((8 * slice + 20) as u64)
+        );
+    }
+
+    #[test]
+    fn gap_oracle_that_does_not_fit_leaves_the_plain_walk() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let target = distinct_slices(16, slice);
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        let mut damaged = target.clone();
+        damaged[5 * slice..9 * slice].fill(0xEE);
+        damaged[6 * slice + 2..7 * slice + 2].copy_from_slice(&target[6 * slice..7 * slice]);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let settled: Vec<usize> = (0..16).filter(|local| !(5..9).contains(local)).collect();
+
+        let (plain_blocks, plain) = walk_with_evidence(
+            &state,
+            &candidate,
+            &settled,
+            WalkCursorKind::Ring,
+            None,
+            &[],
+        );
+        let built = gap_oracle::ORACLES_BUILT.with(std::cell::Cell::get);
+        let (blocks, stats) = walk_with_evidence(
+            &state,
+            &candidate,
+            &settled,
+            WalkCursorKind::Ring,
+            Some(GapOracleConfig {
+                memory_limit: 4096,
+                segment_bytes: 8 * 1024 * 1024,
+            }),
+            &[],
+        );
+        assert_eq!(
+            gap_oracle::ORACLES_BUILT.with(std::cell::Cell::get),
+            built,
+            "a pre-pass that does not fit the limit must not run"
+        );
+        assert_eq!(blocks, plain_blocks);
+        assert_eq!(walk_counters(&stats), walk_counters(&plain));
+        // The fallback is the plain walk itself, read for read.
+        assert_eq!(
+            stats.bytes_skipped_by_evidence,
+            plain.bytes_skipped_by_evidence
+        );
+    }
+
+    #[test]
+    fn gap_oracle_stops_on_cancel() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let target = distinct_slices(8, slice);
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        let mut damaged = target.clone();
+        damaged[3 * slice..5 * slice].fill(0xEE);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
+        let blocks = ScanBlockState::new(&state.blocks);
+        let file = File::open(&candidate).unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let result = scanner.build_gap_oracle(
+            &file,
+            &candidate,
+            damaged.len(),
+            &[(0, 3 * slice), (5 * slice, 8 * slice)],
+            &blocks,
+            GapOracleConfig {
+                memory_limit: default_repair_memory_limit(),
+                segment_bytes: 7,
+            },
+            Some(&cancel),
+        );
+        assert!(matches!(result, Err(Par2Error::Cancelled)));
+    }
+
+    // A slice-sized run of the bytes a block holds, repeated past the
+    // pre-pass's per-segment cap: the segment is left to the walk, which
+    // reads it itself, and the result is still the plain walk's.
+    #[test]
+    fn gap_oracle_leaves_a_dense_segment_to_the_walk() {
+        let dir = tempdir().unwrap();
+        let slice = 64usize;
+        let mut target = distinct_slices(16, slice);
+        target[2 * slice..3 * slice].fill(0x00);
+        let set = synthetic_set(&[("target.bin", &target)], slice as u64);
+        let candidate = dir.path().join("target.bin");
+        let mut damaged = target.clone();
+        // Slices 2 to 9 all zero: slice 2 is in place and the rest is a long
+        // run of windows whose CRC is slice 2's.
+        damaged[2 * slice..10 * slice].fill(0x00);
+        fs::write(&candidate, &damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let settled: Vec<usize> = (0..16).filter(|local| !(2..10).contains(local)).collect();
+        assert_gap_oracle_matches_plain_walk(&state, &candidate, &settled, &[], GAP_SEGMENT_SIZES);
     }
 
     #[test]
@@ -12092,6 +12973,7 @@ mod tests {
                     &[],
                     cursor_kind,
                     Some(&cancel),
+                    None,
                 )
                 .expect_err("cancellation stops a walk already under way");
             handle.join().unwrap();
@@ -13318,7 +14200,7 @@ mod tests {
                 &mut ordered,
                 ScanSkipOptions::disabled(),
                 true,
-                DEFAULT_REPAIR_MEMORY_LIMIT,
+                default_repair_memory_limit(),
                 None,
                 &[],
             )

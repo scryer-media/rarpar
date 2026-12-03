@@ -73,7 +73,7 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub working_dir: Option<PathBuf>,
 
-    /// Check PAR2 prefix, whole-file and recovery packet MD5 hashes even for clean sources.
+    /// Full PAR2 verify, even for clean sources: every slice, whole-file and 16 KiB digest and every recovery block. Uses the BLAKE3 index when valid, otherwise MD5.
     #[arg(long, global = true)]
     pub strict: bool,
 
@@ -347,6 +347,10 @@ pub enum Par3Command {
     /// Verify protected files and report per-cohort recovery requirements.
     Verify(Par3Args),
     /// Rebuild damaged files in the working directory; --backup keeps the damaged ones.
+    ///
+    /// FFT repair uses full FFT above 24 losses per cohort. For lighter GF16 damage,
+    /// it also uses full FFT when stripes exceed 64 KiB, matrix maps would spill,
+    /// and the transform fits at that width.
     Repair(Par3RepairArgs),
     /// Write a 7z archive and protect it with PAR3 in the same pass.
     #[cfg(feature = "sevenz")]
@@ -533,12 +537,15 @@ pub struct Par3CreateArgs {
     /// Recovery percentage of logical blocks after deduplication, rounded up to whole rows when interleaved.
     #[arg(short = 'r', long, conflicts_with = "recovery_count")]
     pub recovery_percent: Option<u32>,
-    #[arg(long, value_enum, default_value_t = Par3Codec::Cauchy)]
+    /// Recovery codec. FFT, the default, takes the smallest geometry that holds the requested
+    /// recovery unless --capacity-log2 fixes it; Cauchy is par3cmdline's default.
+    #[arg(long, value_enum, default_value_t = Par3Codec::Fft)]
     pub codec: Par3Codec,
-    /// Log2 recovery capacity per FFT cohort; required with --codec fft.
+    /// Log2 recovery capacity per FFT cohort (0 to 15); omitted, the smallest that holds the
+    /// requested recovery. Fix it to add recovery to the set later.
     #[arg(long, value_parser = clap::value_parser!(i8).range(0..=15))]
     pub capacity_log2: Option<i8>,
-    /// Extra FFT cohorts; zero means one cohort.
+    /// Extra FFT cohorts, with --capacity-log2; zero means one cohort.
     #[arg(long, default_value_t = 0)]
     pub interleave: u64,
     /// First global recovery index; an interleaved set requires a multiple of the cohort count.
@@ -714,14 +721,17 @@ comparison with conventional PAR2 verification tools.")]
     /// Repair files using a PAR2 set.
     #[command(long_about = "\
 Repair files using a PAR2 set, apply unambiguous placement fixes, and verify
-the result after repair. Use --dry-run to report planned repair work only.")]
+the result after repair. Slices shifted by bytes inserted into or deleted from
+a damaged file are found and moved back into place instead of being rebuilt;
+the corrected file is written beside the original and then renamed over it.
+Use --dry-run to report planned repair work only.")]
     Repair(ParArgs),
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct ParArgs {
-    /// Try embedded BLAKE3 digests first, falling back to standard PAR2 checks.
-    #[arg(long)]
+    /// Report a missing BLAKE3 index. A valid index is used automatically, with --strict too.
+    #[arg(long, hide = true)]
     pub experimental_blake3: bool,
     /// PAR2 file or directory containing a PAR2 set.
     #[arg(value_name = "PAR2_OR_DIR")]
@@ -736,8 +746,11 @@ pub struct ParArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ParCreateArgs {
-    /// Embed experimental BLAKE3 digests alongside standard PAR2 checksums.
+    /// Write a standard PAR2 set without the BLAKE3 index packet, which is embedded by default.
     #[arg(long)]
+    pub no_blake3: bool,
+    /// Accepted for compatibility: the BLAKE3 index is embedded by default.
+    #[arg(long, hide = true, conflicts_with = "no_blake3")]
     pub experimental_blake3: bool,
     /// Output PAR2 path or stem; recovery volumes use this stem as well.
     #[arg(id = "destination", value_name = "OUTPUT")]
@@ -813,13 +826,25 @@ pub struct ParCreateArgs {
     )]
     pub volume_count: Option<u32>,
 
-    /// Processing-buffer budget for forward encoding, in MiB; metadata and packet storage are reported separately.
+    /// Processing-buffer budget for forward encoding, in MiB, including the
+    /// hashing read beside a multi-stripe encode; metadata and packet storage
+    /// are reported separately.
     #[arg(
         long,
         value_name = "MIB",
         value_parser = clap::value_parser!(usize)
     )]
     pub memory_mib: Option<usize>,
+
+    /// Read the sources once, in order, in slice-sized reads. By default
+    /// creation encodes a cache-sized part of every slice at a time, which
+    /// uses less processor time and memory but reads the sources a second
+    /// time in many short positioned reads; choose this when the sources are
+    /// on storage where that is slow. On x86-64 processors without AVX2 the
+    /// default already reads them once when the recovery fits the memory
+    /// budget (--memory-mib), and otherwise uses cache-sized stripes.
+    #[arg(long)]
+    pub single_pass: bool,
 
     /// Recovery creation backend: cpu or auto. GPU backends are disabled in
     /// this build, so both resolve to the CPU/SIMD creation path.
@@ -903,8 +928,11 @@ mod tests {
             "3",
             "--memory-mib",
             "128",
+            "--single-pass",
         ]);
 
+        assert!(args.single_pass);
+        assert!(!create_args(&["set", "a.bin"]).single_pass);
         assert_eq!(args.block_size, Some(4096));
         assert_eq!(args.recovery_percent, Some(5));
         assert_eq!(args.first_exponent, 7);

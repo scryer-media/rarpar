@@ -107,29 +107,127 @@ code of the first step that fails.
 
 ## PAR2
 
-### Experimental BLAKE3 checks
+### BLAKE3 checks
 
-Ordinary PAR2 commands use MD5 and CRC32. Pass `--experimental-blake3` to
-embed a `BLAKE3v1Manifest` packet at creation or to try them during verification and
-the initial check before repair.
+`par create` embeds a BLAKE3 index, the `b3sumIDXv01` packet, by default. The `01` in the packet name is the format version. Verify and repair
+detect it automatically and use it in place of the MD5 checks. Pass
+`--no-blake3` at creation to write a set without it. `--strict` on verify or
+repair runs a full verify with the index's BLAKE3 digests in place of MD5; see
+[Strict verification](#strict-verification).
 
 ```sh
-rarpar par create --experimental-blake3 release.par2 part01.rar part02.rar
-rarpar par verify --experimental-blake3 release.par2
-rarpar par repair --experimental-blake3 release.par2
+rarpar par create release.par2 part01.rar part02.rar
+rarpar par verify release.par2
+rarpar par repair release.par2
+
+rarpar par create --no-blake3 plain.par2 part01.rar part02.rar
+rarpar par verify --strict release.par2
 ```
 
-Creation computes BLAKE3 from the same source buffers used for MD5 and the
-recovery buffers about to be written. Legacy readers can use the standard
-PAR2 packets. A clean BLAKE3 result replaces the standard MD5 check. The
-embedded digests are as trustworthy as the PAR2 files that carry them.
-Library callers with an independently obtained pin can use `Blake3Verifier::open`.
-A missing, invalid or mismatching digest sends verification and repair through
-their usual MD5 path. The fallback notice is suppressed under `--quiet` and
-`--json`. Source hashing uses the Rayon pool with a 32 MiB read-buffer budget.
-The experimental
-format supports CPU creation with recovery rows, flat filenames, up to
-1,024 source files, slices up to 16 MiB, and an extension up to 8 MiB.
+Creation writes standard PAR2 checksums for legacy readers and computes BLAKE3
+from the same source and recovery buffers, hashing each source byte once. A
+valid index supplies the digests for source verification, recovery block
+selection and post-repair verification. Each file has a full-file digest and a
+digest of its first 16 KiB (or its entire contents for shorter files).
+
+When the slice size is a power of two of at least 1 KiB, each slice digest is
+that slice's chaining value in the file's BLAKE3 tree (the BLAKE3 hash of the
+file when the file is a single slice), and the full-file digest is the standard
+BLAKE3 hash of the file, as `b3sum` prints it. For other slice sizes each slice
+digest is the BLAKE3 hash of the slice alone, and the full-file digest is a
+BLAKE3 hash, keyed by the context string `PAR2 BLAKE3 v1 slice list`, of the
+file's slice digests in order. Mismatching source slices need reconstruction.
+Repair checks each slice it rebuilds against its BLAKE3 digest in memory as it
+is written, computing no MD5 or CRC32 for it. If a rebuilt slice does not
+match, repair prints a warning, repeats the repair with the standard CRC32 and
+MD5 check and verifies the repaired files with standard PAR2 checks instead of
+the index; it fails only if that repair fails too. After repair,
+each repaired file must have its described length; nothing else is read back.
+With `--search-dir`,
+and for a file whose displaced slices were moved into place, the whole repaired
+file is read and checked against its full-file digest.
+Recovery copies with mismatching BLAKE3 digests are skipped, and repair
+verifies only the rows it needs and reads them from the parity files in place.
+When the rows it selected cannot rebuild the damaged slices together, repair
+verifies further rows one at a time. When the index open recovers too few rows,
+the rows the standard scan found are added after each is checked against its
+BLAKE3 digest.
+Smart placement matches renamed files by their BLAKE3 digests. A source longer
+than described is reported damaged and truncated to its described length on
+repair. A symlinked source is reported missing; repair does not write through
+the link. The embedded digests are as trustworthy as the PAR2 files that carry
+them. Library callers with an independently obtained pin can use
+`Blake3Verifier::open`.
+
+The pin is the BLAKE3 hash of the complete index packet, written as 64
+lower-case hexadecimal digits. `par create` prints it as `blake3 pin: <hex>`
+and reports it as `outcome.blake3_pin` under `--json`. `par verify` and
+`par repair` print the pin of the index they used after the set summary and
+report it as `blake3_pin` under `--json`. The field is `null` for a set created
+with `--no-blake3` and for any run on the standard PAR2 path. The pin adds
+authenticity only when it reaches the verifier by a channel independent of the
+PAR2 files, such as the listing that names the set's files.
+
+The same packet is written to the index file and to every recovery volume, so
+any one of them carries the BLAKE3 index. Verify and repair use any intact copy and
+skip damaged ones; the index file may be damaged or absent. Damaged, truncated
+or unreadable parity files and damaged source files keep the BLAKE3 path. A set
+without the extension follows the standard PAR2 path. A slice that fails its
+BLAKE3 digest is checked against the standard MD5 and CRC32 too, until four
+such slices fail both. When the standard checksums accept one, the index does
+not describe the files: verify and repair drop it and use the standard checks
+for the whole run. When no usable copy remains, the standard packets cannot be
+authenticated against it, the index disagrees with the standard checksums, or
+BLAKE3 verification runs out of file descriptors, a fallback notice is printed,
+suppressed under `--quiet` and `--json`. The same holds when the volumes read
+after damage is found carry a copy of the index that cannot be used.
+Source hashing uses every worker of the Rayon pool within a 32 MiB read-buffer
+budget.
+
+The index covers CPU creation with recovery rows, flat filenames, up to 1,024
+source files, slices up to 16 MiB, and an extension up to 8 MiB. A set outside
+those limits, and a `--dry-run`, is created as a standard PAR2 set without it.
+`--experimental-blake3`, the flag that requested the index before it became
+the default, is still accepted on `par create`, `par verify` and `par repair`.
+
+### Strict verification
+
+`--strict` is a full verify, not a promise to compute what other PAR2 tools
+compute. It checks every byte of every source file against a per-slice digest,
+each file's length, each file's whole-file and first-16-KiB digests, and every
+recovery block in the set, even when the sources are clean. All deferred
+sibling volumes are read first.
+
+With a valid BLAKE3 index every one of those checks uses the index: source
+slices against their BLAKE3 digests, the full-file digest against the slice
+digests, the first 16 KiB against their digest, and each recovery block's
+payload against its BLAKE3 digest, hashed in parallel batches. On a clean set
+no MD5 is computed over source or recovery data. The PAR2 metadata packets
+(Main, File Description, IFSC and the index packet itself) are still checked by
+their packet MD5 as they are read, and the index authenticates the metadata
+packets by a BLAKE3 digest over their bytes. As in the default mode, a source
+slice that fails its BLAKE3 digest is checked against its MD5 and CRC32 until
+four slices fail both, and when the index's recovery blocks cannot cover a
+repair, the blocks a standard scan finds are added after each is checked
+against its BLAKE3 digest. After repair, strict reads every repaired file in
+full and checks it against its full-file digest.
+
+Strict uses the standard MD5 checks of the next section instead, for the whole
+run, when the set has no valid index (absent, damaged, unreadable or not
+matching the standard packets), when the index disagrees with the standard
+slice checksums, when a file's full-file or 16 KiB digest contradicts the
+index's slice digests, when BLAKE3 verification runs out of file descriptors,
+and when the parity files hold a recovery block the index has no digest for.
+`par verify --name` checks standard input the same way, with the index when it
+is valid and with MD5 otherwise. A full-file digest that contradicts the index's
+slice digests is found before the stream is read, and the stream then takes the
+MD5 checks. A 16 KiB digest that contradicts slice digests the stream matches
+is found only after reading, so strict also hashes the stream's first 16 KiB
+with MD5 and the description's digest decides, with one notice. A slice the
+index rejects whose standard MD5
+and CRC32 match counts as intact there, with one notice naming the file and
+slice. The recovery blocks it reports include those the standard scan finds
+when the index open reaches fewer than the damage needs.
 
 ### Standard PAR2 commands
 
@@ -137,7 +235,9 @@ For a named PAR2 input, volume discovery reuses the seed scan and first reads
 siblings matching `name.*.par2`. Other sibling names, including protected
 files at their recorded length, are deferred. If metadata is missing or
 verification finds an incomplete file, discovery checks the deferred siblings
-for matching recovery headers before reporting repairability. Obfuscated
+for matching recovery headers before reporting repairability. `--strict`
+checks them up front and scans the matching ones in the same pass as the
+named volumes, so each volume is read once. Obfuscated
 volumes remain usable, including a volume at a missing protected file's name
 and length. Directory and explicit wildcard inputs retain their requested
 scope.
@@ -154,19 +254,45 @@ PAR2 verify and repair check matching-length files against their complete slice
 checksum tables by default at every slice size. Slices larger than 4 MiB
 are checked in chunks of up to 4 MiB per worker. Each slice must match both CRC32 and MD5. If the
 table is unavailable, verification falls back to the file description hashes.
-Pass `--strict` to also require the 16 KiB prefix and whole-file MD5 during
-verification and after repair. The flag applies to automatic PAR2 repair and
+Without a valid BLAKE3 index, pass `--strict` to also require the 16 KiB
+prefix and whole-file MD5 during verification and after repair. The flag applies to automatic PAR2 repair and
 verification from standard input as well. Clean default verification skips
 recovery payload hashes and reports their availability as unchecked. Strict
 verification authenticates recovery packets even for clean sources. When damage
 is found, both modes authenticate recovery packets before reporting usable
 blocks or starting repair. A clean non-strict stdin verify reports
 `stream.recovery_blocks_available: null` in JSON. Verify fails if any file
-is incomplete. Repair fails without rewriting a file when its description
+is incomplete.
+
+On the standard path (no valid BLAKE3 index), repair checks every
+slice it rebuilds against its CRC32 and MD5 in memory as
+it is written, and fails if one does not match. By default a repaired file
+whose every damaged slice was rebuilt is then checked only for its described
+length; a file with moved slices, or one repaired with `--search-dir`, is read
+back as before. `--strict` reads the whole repaired file again, because
+the whole-file MD5 cannot be derived from slice checksums. The in-memory check
+covers the bytes repair wrote, not what the storage kept: a write that landed
+wrong on disk is caught only by `--strict` or a later verify.
+
+Bytes inserted into or deleted from a source shift every later slice off its
+offset, so verification reports those slices damaged. Repair then searches that
+file, at its recorded name, for the slices verification could not match, and
+reads only the byte ranges its matching slices do not cover. A slice found
+intact elsewhere in the file, by both CRC32 and MD5, counts as present, so the
+repair needs recovery data only for the slices that are really gone. Repair
+writes a corrected copy beside the original, with every intact slice at its own
+offset and at the described length. Then it renames that copy over the
+original, and rebuilds the remaining slices in place. The original is only
+read, so an interrupted repair leaves it as it was. The copy needs free space
+for one more file of that size, and the moved file is read back in full
+afterwards. `--dry-run` reports how many slices would be moved. Verify does not
+search. A repair with search directories does not search either, and neither
+does a renamed file. Repair fails without rewriting a file when its description
 fails validation and it has zero damaged slices. The par2cmdline-style `r` command reports “All files are correct”
 for this case by default. Before source deletion,
-auto strictly verifies associated PAR2 sources, including their prefix and
-whole-file MD5. Explicit `rar extract --delete-sources` checks the archive
+auto strictly verifies associated PAR2 sets as `--strict` does, including each
+file's whole-file and 16 KiB digests and every recovery block: by BLAKE3 with
+a valid index, by MD5 otherwise. Explicit `rar extract --delete-sources` checks the archive
 during extraction and deletes its consumed volumes after successful extraction.
 
 PAR3 verification opens each supplied search directory before assessment.
@@ -184,7 +310,25 @@ sizing, then select recovery with `--recovery-percent` or the exact, long-only
 `--recovery-count`. Recovery blocks begin at `--first-exponent`; volumes use the
 variable scheme by default and can be selected as `uniform` with
 `--volume-scheme`, then split with `--volume-count`. `--memory-mib` sets the
-creator's bounded planning/working budget.
+encoder's memory budget, which also covers the read windows of the hashing
+read that runs beside a multi-stripe encode; a budget too small for both is
+refused before anything is written.
+
+Creation encodes each slice in stripes sized to the processor's cache and
+reads the sources twice: once in file order to hash them, on a thread beside
+the encode, and once in short positioned reads, one per slice per stripe. On
+x86-64 processors without AVX2, creation instead holds whole slices when the
+recovery fits the memory budget and reads the sources once; when it does not,
+it uses the cache-sized stripes with the SSSE3 shuffle, or, without SSSE3,
+encodes the longest piece of every slice that `--memory-mib` allows.
+`--single-pass` reads them once, in order, in slice-sized reads, and uses more
+memory and processor time; use it when the sources are on storage where extra
+or scattered reads are slow. Both write the same bytes.
+
+Each volume is staged beside its target and checked against the layout it was
+written from before the set is installed; volumes are not read back. `par
+create` issues no storage barrier: sync the outputs afterwards if they must
+survive a crash.
 
 With the global `-o DIR`, a relative OUTPUT is written under DIR (an absolute
 OUTPUT wins), but `--base-path` still defaults to the parent of OUTPUT as typed,
@@ -239,6 +383,7 @@ and exits 2 when given `-` or `--name`.
 
 ```bash
 rarpar par3 create release.par3 part01.rar part02.rar -s 1048576 -r 5
+rarpar par3 create cauchy.par3 part01.rar -r 5 --codec cauchy
 rarpar par3 verify release.par3
 rarpar par3 repair release.par3
 rarpar auto release.par3
@@ -246,12 +391,30 @@ rarpar par3 create fft.par3 part01.rar --codec fft --capacity-log2 8 \
   --interleave 1 --recovery-count 32 --volume-blocks 8
 ```
 
+On FFT sets, repair selects a decoder for each damaged cohort. It uses full FFT
+above 24 losses. For lighter repairs it switches from the direct matrix to full
+FFT when the matrix maps would spill and enough memory remains for the
+transform at that stripe width: from 16 losses when the maps exceed 8 MiB, and
+at any loss count for GF16 stripes wider than 64 KiB.
+
 PAR3 creation takes an output stem (or `.par3` path) and explicit files. Names
 are recorded relative to `--base-path`, which defaults to the current directory.
-The defaults are Cauchy, one recovery packet, 1 MiB blocks, no deduplication,
-and power-of-two recovery volumes. Opt into `--dedup aligned|sliding`,
-`--data-packets`, `--volume-blocks`, or `--volume-bytes` as needed. FFT requires
-`--capacity-log2`; `--interleave` counts extra cohorts and `--first-recovery`
+The defaults are the FFT codec, one recovery packet, 1 MiB blocks, no
+deduplication, and power-of-two recovery volumes. Opt into `--dedup
+aligned|sliding`, `--data-packets`, `--volume-blocks`, or `--volume-bytes` as
+needed. Without `--capacity-log2`, FFT takes the smallest geometry that holds
+the requested recovery: one matrix whenever the input blocks plus the recovery
+count rounded up to a power of two fit in 65,536, otherwise the fewest
+interleaved cohorts that do, with the count completed to whole rows. It holds
+any recovery below, equal to or above the input count, up to 32,768 recovery
+blocks per input block; a request beyond that, or a set with no input blocks,
+is a usage error that names `--codec cauchy`. Creation reports the `codec`,
+`capacity_log2`, `interleave` and `recovery_blocks` it used. The capacity is
+part of the set's identity, so a set that will get more recovery later (with
+`--first-recovery`) needs the same explicit `--capacity-log2` each time.
+`--codec cauchy` writes par3cmdline's default Cauchy set, up to 65,536 input
+and recovery blocks in all. `--capacity-log2` (0 to 15) fixes the FFT capacity
+per cohort; `--interleave`, with it, counts extra cohorts, and `--first-recovery`
 selects the first recovery index. An interleaved set is cut and named by row —
 one recovery index in each cohort — so `--first-recovery` takes a multiple of
 the cohort count and a recovery count or percentage is completed to the whole
@@ -263,11 +426,12 @@ makes a set for one file read from standard input:
 
 ```bash
 tar -c ./release | rarpar par3 create release.tar.par3 - \
-  --name release.tar -s 1048576 -c 16
+  --name release.tar -s 1048576 -c 16 --codec cauchy
 ```
 
 The stream's length is unknown until it ends, so `--name` (the file name the set
-records), `-s/--block-size` and `-c/--recovery-count` are required, and options
+records), `-s/--block-size`, `-c/--recovery-count` and `--codec cauchy` are
+required (the FFT geometry depends on the length), and options
 that depend on the length or on seeing the data twice (`-r`, FFT, interleave,
 `--first-recovery`, deduplication, data packets, volume sizing, `--base-path`,
 `--scratch-dir`) are refused. The data is read once as it arrives and never
@@ -419,7 +583,7 @@ front: `--sidecar-block-size` and `--sidecar-recovery-count` (both required for
 `xz compress`; on `par3 archive` they are aliases of `-s` and `-c`, and `-c`
 defaults to 1). A PAR2 sidecar records the same packets in the same layout as
 `par create` over the finished archive with the same block size and recovery
-count, byte for byte. Verify and repair with `par verify|repair` or
+count, byte for byte, including the BLAKE3 index. Verify and repair with `par verify|repair` or
 `par3 verify|repair` against the archive.
 
 An xz file names its set after itself (`data.tar.xz.par2`); `par3 archive`

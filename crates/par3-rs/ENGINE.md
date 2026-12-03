@@ -81,10 +81,13 @@ and copies only blocks referenced by the staged files.
 
 ## Creation and embedded protection
 
-`CreationPlan::build` accepts virtual sources, Cauchy or low-rate FFT options,
+`CreationPlan::build` accepts virtual sources, Cauchy or FFT options,
 interleaving, aligned/sliding deduplication, Data packets, and volume layout.
-Read `requirements()` before executing into an explicit output and scratch
-directory. Existing convenience creation defaults remain unchanged.
+Its default codec, `CreationCodec::FftAuto`, is FFT with the smallest geometry
+that holds the requested recovery; `requirements().codec` reports the geometry
+chosen. Read `requirements()` before executing into an explicit output and
+scratch directory. Convenience creation (`create::create`) still writes Cauchy
+sets.
 
 `CarrierPlan::capture` requires an ordered, complete authenticated carrier.
 It can restore the original packet bytes after source blocks are verified.
@@ -468,14 +471,47 @@ at about 1.06x the CPU of the serial run. A 64 MiB set spread over 64 files is
 are the serial ones (1.00x). These are measurements on one host, not a promise
 about any other.
 
-An FFT decode works a capacity-sized window of the domain at a time instead of
-transforming the whole domain at once. It keeps two banks of `capacity` rows: one
+FFT repair handles a single-input cohort by copying and a capacity-one cohort
+by XOR. For other geometries it chooses a decoder independently for each
+damaged cohort. Above 24 losses it uses full FFT. At lighter damage it estimates
+the matrix maps as weighted inputs (inputs plus supplied recovery rows minus
+losses) times losses times one map. It also uses full FFT, provided the
+remaining memory covers the full-width FFT plan, both mandatory banks and the
+caller's proof frontiers, in two cases:
+
+* the maps exceed 8 MiB and the cohort has lost 16 or more rows, at any
+  stripe width, because the matrix would rebuild every map for every stripe;
+* the effective GF16 stripe exceeds 64 KiB and the maps exceed their
+  retention budget, at any loss count.
+
+A GF8 cohort holds at most 256 rows, so its maps never reach 8 MiB. When the budget
+refuses the matrix decoder's plan or banks before it reads anything, the cohort
+falls back to full FFT, whose plan is half the size.
+
+The matrix decoder reserves 64 bytes per domain point
+plus one bank alignment for its plan. It admits two input banks of up to 16
+rows each and one output row per loss. In single-stripe units the charge is
+`(2 × batch + losses) × stripes_per_group` rows, plus bank overhead.
+When the repair adapter holds a stripe and the budget permits, native lanes
+read several adjacent stripes together at stripe settings up to 64 KiB.
+Consumers and writers still receive at most one admitted stripe per callback.
+The decoder retains multiplication maps when they fit in both 8 MiB and a
+quarter of the remaining budget. Otherwise it builds maps as it accumulates.
+Supplied recovery rows beyond the loss count are still read and handed to the
+consumer, after the surviving inputs, but carry no weight and get no map.
+When every damaged cohort takes the matrix decoder, the session caps its worker
+limit at `max(3, 2 + largest_cohort_loss / 2)`, using integer division. When any
+cohort takes full FFT, the caller's worker limit applies unchanged. The caller's
+worker limit and memory admission can reduce the pool further.
+
+The full FFT decoder works a capacity-sized
+window of the domain at a time. It keeps two banks of `capacity` rows: one
 receives the next window of survivors, scaled by their erasure factors, and the
 other accumulates the transformed sum. After the last window, it reads only the
 lost rows out of the sum and scales them by their locator inverses. Each bank is
 charged to `CodecScratch`, and the stripe is sized so two banks fit. The decode
-never holds a work area the width of the domain, so its charged peak follows the
-capacity, not the input count.
+reserves 32 bytes per domain point for its plan. Its row storage scales with
+capacity and the admitted stripe width.
 
 With workers, on a lane that reads rows directly, over a domain wider than twice
 the capacity, the decoder also tries to reserve a third bank. With it, the next

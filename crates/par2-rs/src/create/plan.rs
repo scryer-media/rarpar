@@ -12,7 +12,6 @@ use super::options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryA
 use super::output::{
     TargetSnapshot, capture_target_snapshot, estimate_critical_packet_bytes,
     estimate_packet_build_workspace_bytes, estimate_transaction_workspace_bytes,
-    estimate_validation_workspace_bytes,
 };
 use super::source::{CreationSource, InputLength, collect_input_lengths, collect_sources};
 use super::volume::{RecoveryVolumePlan, allocate_volumes};
@@ -22,10 +21,12 @@ const MAX_RECOVERY_EXPONENT: u32 = 65_535;
 const MEMORY_FLOOR_BYTES: usize = 256 * 1024 * 1024;
 const MEMORY_32_BIT_CAP_BYTES: usize = 1024 * 1024 * 1024;
 pub(crate) fn default_memory_limit() -> usize {
-    memory_limit_for(
-        host_memory_bytes(physical_memory_bytes(), cgroup_memory_limit_bytes()),
-        usize::BITS,
-    )
+    memory_limit_for(host_memory(), usize::BITS)
+}
+
+/// The memory this host gives the process, or `None` when it cannot be read.
+pub(crate) fn host_memory() -> Option<u64> {
+    host_memory_bytes(physical_memory_bytes(), cgroup_memory_limit_bytes())
 }
 
 /// The memory this process may use: physical memory, narrowed by the
@@ -316,12 +317,14 @@ pub struct Par2MemoryPlan {
     pub packet_build_workspace_bytes: usize,
     /// Transaction and provider bookkeeping retained beside critical packets.
     pub transaction_workspace_bytes: usize,
-    /// Scanner, parsed-packet, and file-backed recovery-hash workspace used
-    /// while one staged volume is validated.
+    /// Workspace used while the staged volumes are validated. Always zero:
+    /// each staged volume is checked against the layout it was written from,
+    /// and nothing is read back.
     pub validation_workspace_bytes: usize,
     /// Processing-buffer budget passed to the forward encoder.
     pub processing_buffer_limit_bytes: usize,
-    /// Conservative peak working-set bound for the forward processing buffers.
+    /// Conservative peak working-set bound for the forward processing buffers,
+    /// including the read windows of a hashing read beside the encode.
     pub processing_peak_bytes: usize,
     /// Conservative peak bound for the complete creation operation.
     pub total_creation_peak_bytes: usize,
@@ -378,6 +381,7 @@ pub struct Par2CreatePlan {
     /// Memory accounting for this plan.
     pub memory: Par2MemoryPlan,
     pub(crate) explicit_memory_limit: bool,
+    pub(crate) stripe: super::StripePolicy,
     /// Whether the caller requested a write-free operation.
     pub dry_run: bool,
     /// Inputs excluded from the set because they are zero-length, in input
@@ -458,9 +462,11 @@ impl Par2CreatePlan {
             self.slice_size,
             self.source_slice_count as usize,
             &self.recovery_exponents,
+            self.sources.len(),
             self.memory.processing_buffer_limit_bytes,
             self.explicit_memory_limit,
             self.forward_kernel,
+            self.stripe,
         )?;
         let forward_memory = estimate_processing_memory(
             self.backend,
@@ -606,12 +612,9 @@ fn memory_plan_for(
                 reason: "recovery volume count estimate overflows".to_string(),
             })?,
     )?;
-    let validation_workspace_bytes = estimate_validation_workspace_bytes(
-        sources,
-        paths.output_paths,
-        volumes,
-        critical_packet_bytes,
-    )?;
+    // Staged volumes are checked against their in-memory layout, never read
+    // back, so validation needs no workspace of its own.
+    let validation_workspace_bytes = 0;
     let plan_phase = checked_memory_add(
         source_metadata_bytes,
         source_hash_workspace_bytes,
@@ -870,9 +873,11 @@ pub(crate) fn build_plan_with_identities(
         block_size,
         source_slice_count as usize,
         &recovery_exponents,
+        sources.len(),
         forward_memory_limit,
         options.memory_limit.is_some(),
         options.forward_kernel,
+        options.stripe,
     )?;
     let forward_memory = estimate_processing_memory(
         options.backend,
@@ -949,6 +954,7 @@ pub(crate) fn build_plan_with_identities(
         backend: options.backend,
         memory,
         explicit_memory_limit: options.memory_limit.is_some(),
+        stripe: options.stripe,
         dry_run: options.dry_run,
         skipped_empty,
     };

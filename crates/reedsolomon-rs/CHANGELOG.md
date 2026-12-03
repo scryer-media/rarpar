@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- `LinearMap16::accumulate_four` accumulates four source rows into one destination with grouped GFNI and NEON kernels where available.
+- The minimum supported Rust version is 1.94.
+- `gf_simd::mul_acc_input_batch`, `mul_acc_input_batch_prepared` and `mul_acc_multi_region` keep their per-call working lists on the stack for up to 32 sources or destinations, on every kernel family, instead of allocating them on the heap. Many threads multiplying short regions no longer queue on the allocator lock.
+- Added `xor_jit::JitWidth::Sse2`, an SSE2 width of the XOR-JIT kernel for x86-64 processors without AVX2, with its block prepare and finish steps, ported from ParPar.
+
 ## 0.5.0
 
 - The minimum supported Rust version is 1.100.1.

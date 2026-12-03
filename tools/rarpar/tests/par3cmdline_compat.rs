@@ -404,7 +404,7 @@ fn list_verify_repair_round_trip() {
         .says("Repair is required.")
         .says("1 files are missing.")
         .says("1 files exist but are damaged.")
-        .says("You have 6 recovery blocks available for Cauchy Reed-Solomon Codes.")
+        .says("You have 6 recovery blocks available for FFT based Reed-Solomon Codes.")
         .says("Repair is possible.");
     // Verifying changes nothing.
     assert!(!root.join("nested/quill.bin").exists());

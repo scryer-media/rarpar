@@ -6,6 +6,12 @@ use md5::{Digest as Md5Digest, Md5 as RustCryptoMd5};
 
 const ZERO_PAD_CHUNK: [u8; 8192] = [0u8; 8192];
 
+/// Bytes one digest takes before the next digest takes the same bytes. The
+/// digests of a slice that share a thread (CRC-32, the MD5 chains and
+/// whatever the caller's `each` computes) advance in chunks this size, so the
+/// bytes pass through the first-level cache once instead of once per digest.
+const FOLD_CHUNK: usize = 16 * 1024;
+
 /// Streaming CRC-32/ISO-HDLC.
 ///
 /// Wraps [`crc_turbo::Digest`], whose runtime dispatch picks the widest fold the
@@ -69,6 +75,9 @@ enum Md5StateInner {
     Native(NativeMd5),
 }
 
+#[cfg(test)]
+static PAIRED_UPDATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[derive(Clone)]
 pub(crate) struct Md5State {
     inner: Md5StateInner,
@@ -98,12 +107,35 @@ impl Md5State {
         }
     }
 
+    /// Advance two independent digests over two inputs, on the paired kernel
+    /// when both are at the same block offset and the inputs are equally long.
+    #[allow(irrefutable_let_patterns)]
+    pub(crate) fn update_two(&mut self, other: &mut Self, x: &[u8], y: &[u8]) {
+        #[cfg(par2_md5_asm)]
+        if let (Md5StateInner::Native(left), Md5StateInner::Native(right)) =
+            (&mut self.inner, &mut other.inner)
+        {
+            left.update_two(right, x, y);
+            return;
+        }
+        self.update(x);
+        other.update(y);
+    }
+
+    /// Chunks the paired MD5 kernel has taken since the process started.
+    #[cfg(test)]
+    pub(crate) fn paired_updates() -> usize {
+        PAIRED_UPDATES.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[allow(irrefutable_let_patterns)]
     fn update_pair(&mut self, other: &mut Self, data: &[u8]) {
         #[cfg(par2_md5_asm)]
         if let (Md5StateInner::Native(left), Md5StateInner::Native(right)) =
             (&mut self.inner, &mut other.inner)
         {
+            #[cfg(test)]
+            PAIRED_UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             left.update_pair(right, data);
             return;
         }
@@ -155,18 +187,32 @@ impl SliceChecksumState {
 
     /// Feed data into the checksum accumulators.
     pub fn update(&mut self, data: &[u8]) {
-        self.crc32.update(data);
-        self.md5.update(data);
+        for chunk in data.chunks(FOLD_CHUNK) {
+            self.crc32.update(chunk);
+            self.md5.update(chunk);
+        }
         self.bytes_fed += data.len() as u64;
     }
 
     /// Feed the same bytes to the independent file and slice MD5 chains,
     /// interleaving their rounds where the native backend permits it.
-    pub(crate) fn update_with_file_hash(&mut self, file: &mut FileHashState, data: &[u8]) {
-        self.crc32.update(data);
-        self.md5.update_pair(&mut file.md5, data);
-        self.bytes_fed += data.len() as u64;
-        file.bytes_fed += data.len() as u64;
+    ///
+    /// `each` sees every chunk, with its offset in `data`, between the CRC
+    /// and the MD5 pass over it.
+    pub(crate) fn update_with_file_hash<E>(
+        &mut self,
+        file: &mut FileHashState,
+        data: &[u8],
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (index, chunk) in data.chunks(FOLD_CHUNK).enumerate() {
+            self.crc32.update(chunk);
+            each(index * FOLD_CHUNK, chunk)?;
+            self.md5.update_pair(&mut file.md5, chunk);
+            self.bytes_fed += chunk.len() as u64;
+            file.bytes_fed += chunk.len() as u64;
+        }
+        Ok(())
     }
 
     /// How many bytes have been fed so far.
@@ -229,6 +275,68 @@ impl FileHashState {
     pub fn finalize(self) -> [u8; 16] {
         self.md5.finalize()
     }
+
+    /// Feed one whole slice to this file chain and return the slice's CRC-32
+    /// and MD5, both zero-padded to `pad_to` when the slice is shorter. The
+    /// two MD5 chains share one pass through the paired kernel where the
+    /// native backend permits it, and the CRC advances with them. `each` sees
+    /// every chunk, with its offset in the slice, between the two.
+    pub(crate) fn update_with_slice_checksum<E>(
+        &mut self,
+        data: &[u8],
+        pad_to: u64,
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(u32, [u8; 16]), E> {
+        let mut crc = Crc32Hasher::new();
+        let mut slice = Md5State::new();
+        for (index, chunk) in data.chunks(FOLD_CHUNK).enumerate() {
+            crc.update(chunk);
+            each(index * FOLD_CHUNK, chunk)?;
+            slice.update_pair(&mut self.md5, chunk);
+            self.bytes_fed += chunk.len() as u64;
+        }
+        let mut remaining = pad_to.saturating_sub(data.len() as u64);
+        while remaining > 0 {
+            let take = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
+            crc.update(&ZERO_PAD_CHUNK[..take]);
+            slice.update(&ZERO_PAD_CHUNK[..take]);
+            remaining -= take as u64;
+        }
+        Ok((crc.finalize(), slice.finalize()))
+    }
+
+    /// Feed one whole slice to this file chain and return the slice's CRC-32,
+    /// zero-padded to `pad_to` when the slice is shorter. `each` is as in
+    /// [`Self::update_with_slice_checksum`].
+    pub(crate) fn update_with_slice_crc<E>(
+        &mut self,
+        data: &[u8],
+        pad_to: u64,
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<u32, E> {
+        let mut crc = Crc32Hasher::new();
+        for (index, chunk) in data.chunks(FOLD_CHUNK).enumerate() {
+            crc.update(chunk);
+            each(index * FOLD_CHUNK, chunk)?;
+            self.md5.update(chunk);
+            self.bytes_fed += chunk.len() as u64;
+        }
+        let mut remaining = pad_to.saturating_sub(data.len() as u64);
+        while remaining > 0 {
+            let take = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
+            crc.update(&ZERO_PAD_CHUNK[..take]);
+            remaining -= take as u64;
+        }
+        Ok(crc.finalize())
+    }
+}
+
+/// Whether [`FileHashState::update_with_slice_checksum`] runs both chains through
+/// the paired kernel for slices of `block_size` bytes. It needs the native
+/// backend and slices that keep the file chain on a 64-byte block boundary;
+/// otherwise the multi-buffer slice kernel is the cheaper arrangement.
+pub(crate) const fn paired_slice_md5(block_size: u64) -> bool {
+    cfg!(par2_md5_asm) && block_size > 0 && block_size.is_multiple_of(64)
 }
 
 impl Default for FileHashState {
@@ -432,6 +540,37 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    #[test]
+    fn update_two_matches_separate_digests() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i * 31 + 7) as u8).collect();
+        // Prefixes put the chains mid-block, as a packet header does; chunk
+        // lengths cover a partial block, whole blocks and a ragged tail.
+        for prefix in [0usize, 36, 63, 64] {
+            for chunks in [&[1usize, 27, 64, 500][..], &[1024, 1000, 3]] {
+                let (mut left, mut right) = (Md5State::new(), Md5State::new());
+                left.update(&bytes[..prefix]);
+                right.update(&bytes[..prefix]);
+                let (mut x, mut y) = (bytes[..prefix].to_vec(), bytes[..prefix].to_vec());
+                let mut at = 0;
+                for &len in chunks {
+                    let (a, b) = (&bytes[at..at + len], &bytes[2000 + at..2000 + at + len]);
+                    left.update_two(&mut right, a, b);
+                    x.extend_from_slice(a);
+                    y.extend_from_slice(b);
+                    at += len;
+                }
+                assert_eq!(left.finalize(), md5(&x));
+                assert_eq!(right.finalize(), md5(&y));
+            }
+        }
+        // Chains at different offsets, or unequal inputs, still hash correctly.
+        let (mut left, mut right) = (Md5State::new(), Md5State::new());
+        left.update(&bytes[..5]);
+        left.update_two(&mut right, &bytes[5..300], &bytes[..100]);
+        assert_eq!(left.finalize(), md5(&bytes[..300]));
+        assert_eq!(right.finalize(), md5(&bytes[..100]));
+    }
+
     #[cfg(all(par2_md5_rustcrypto, not(par2_md5_asm)))]
     #[test]
     fn rust_only_md5_keeps_safe_streaming_pair_fallback() {
@@ -516,8 +655,12 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         let backend = 0;
         #[cfg(target_arch = "x86_64")]
-        let backend = if std::is_x86_feature_detected!("bmi1") {
+        let backend = if crate::md5_pair_asm::avx512vl_selected() {
+            3
+        } else if std::is_x86_feature_detected!("bmi1") {
             2
+        } else if !std::is_x86_feature_detected!("avx") {
+            4
         } else {
             1
         };
@@ -543,10 +686,11 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         let selected = "aarch64-baseline";
         #[cfg(target_arch = "x86_64")]
-        let selected = if backend == 2 {
-            "x86-bmi1"
-        } else {
-            "x86-baseline"
+        let selected = match backend {
+            3 => "x86-avx512vl",
+            2 => "x86-bmi1",
+            4 => "x86-sse2",
+            _ => "x86-baseline",
         };
         eprintln!(
             "MD5 assembly execution: arch={}, selected={selected}, counts={after:?}, memcheck={memcheck}",
@@ -607,6 +751,7 @@ mod tests {
     #[test]
     fn paired_assembly_respects_exact_allocations() {
         let before = crate::md5_pair_asm::executions();
+        let before_single = single_executions();
         for offset in 0..64 {
             for len in [64, 128, 4096] {
                 let other_offset = 63 - offset;
@@ -625,13 +770,153 @@ mod tests {
                     crate::md5_pair_asm::compress_baseline(&mut left, &mut right, x, y);
                     assert_eq!((left, right), (expected_left, expected_right));
                 }
+                assert_single_matches([0x12345678; 4], x, expected_left);
+                assert_single_matches([0xfedcba98; 4], y, expected_right);
             }
         }
         assert_assembly_executions(before, true);
+        assert_single_executions(before_single);
+    }
+
+    /// Single-stream MD5 through the scalar assembly, through dispatch and,
+    /// where the CPU supports it, through the AVX-512VL routine directly.
+    #[cfg(par2_md5_asm)]
+    fn assert_single_matches(initial: [u32; 4], data: &[u8], expected: [u32; 4]) {
+        let mut scalar = initial;
+        crate::md5_asm::blocks_scalar(&mut scalar, data);
+        assert_eq!(scalar, expected, "scalar assembly, len {}", data.len());
+        let mut dispatched = initial;
+        crate::md5_asm::blocks(&mut dispatched, data);
+        assert_eq!(
+            dispatched,
+            expected,
+            "dispatched assembly, len {}",
+            data.len()
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut vector = initial;
+            if crate::md5_avx512_asm::blocks_if_supported(&mut vector, data) {
+                assert_eq!(vector, expected, "AVX-512VL assembly, len {}", data.len());
+            }
+        }
     }
 
     #[cfg(par2_md5_asm)]
-    fn assert_assembly_executions(before: [usize; 3], baseline: bool) {
+    fn single_executions() -> usize {
+        #[cfg(target_arch = "x86_64")]
+        {
+            crate::md5_avx512_asm::executions()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
+    #[cfg(par2_md5_asm)]
+    fn assert_single_executions(before: usize) {
+        let after = single_executions();
+        #[cfg(target_arch = "x86_64")]
+        if crate::md5_pair_asm::avx512vl_supported() {
+            assert!(
+                after > before,
+                "advertised AVX-512VL single-stream assembly must execute"
+            );
+        } else {
+            assert_eq!(
+                after, before,
+                "AVX-512VL single-stream assembly must not execute without detection"
+            );
+        }
+        eprintln!("MD5 single-stream AVX-512VL executions: before={before}, after={after}");
+    }
+
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn single_assembly_matches_scalar_states() {
+        let before = single_executions();
+        let mut seed = 0x3c5e_81a7_d204_9b6f;
+        let mut data = vec![0; 4096 + 64];
+        fill_pseudorandom(&mut data, &mut seed);
+        for offset in 0..64 {
+            for len in [0, 64, 128, 192, 1024, 4096] {
+                let initial = std::array::from_fn(|_| (next_pseudorandom(&mut seed) >> 16) as u32);
+                let input = &data[offset..offset + len];
+                let mut expected = initial;
+                crate::md5_simd::compress_scalar_state(&mut expected, input);
+                assert_single_matches(initial, input, expected);
+            }
+        }
+        assert_single_executions(before);
+    }
+
+    /// Dispatch runs the AVX-512VL single-stream routine exactly where it
+    /// selects the AVX-512VL pair routine, and never elsewhere.
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn single_native_streaming_uses_selected_assembly() {
+        use md5::Digest as _;
+        let before = single_executions();
+        let data = [0x5a; 1000];
+        let mut state = Md5State::new_with_backend(Par2Md5Backend::Native);
+        state.update(&data);
+        assert_eq!(state.finalize(), <[u8; 16]>::from(md5::Md5::digest(data)));
+        let after = single_executions();
+        #[cfg(target_arch = "x86_64")]
+        if crate::md5_pair_asm::avx512vl_selected() {
+            assert!(after > before, "selected AVX-512VL assembly must execute");
+        } else {
+            assert_eq!(
+                after, before,
+                "unselected AVX-512VL assembly must not execute"
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(after, before);
+    }
+
+    /// The public streaming states and the one-shot digest, fed irregular
+    /// chunks, reach the selected single-stream routine.
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn public_streaming_states_use_selected_single_stream_assembly() {
+        use md5::Digest as _;
+        let chunks = [1, 63, 64, 65, 4096, 700_000, 1, 64, 127];
+        let mut data = vec![0; chunks.iter().sum()];
+        fill_pseudorandom(&mut data, &mut 0x5e_ed0f_c4a2_17b3);
+        let expected = <[u8; 16]>::from(md5::Md5::digest(&data));
+        let before = single_executions();
+        let (mut file, mut slice) = (FileHashState::new(), SliceChecksumState::new());
+        let mut at = 0;
+        for len in chunks {
+            file.update(&data[at..at + len]);
+            slice.update(&data[at..at + len]);
+            at += len;
+        }
+        assert_eq!(file.bytes_fed(), data.len() as u64);
+        assert_eq!(file.finalize(), expected);
+        assert_eq!(slice.finalize(None), (crc32(&data), expected));
+        assert_eq!(md5(&data), expected);
+        let after = single_executions();
+        #[cfg(target_arch = "x86_64")]
+        if crate::md5_pair_asm::avx512vl_selected() {
+            assert!(after > before, "selected AVX-512VL assembly must execute");
+        } else {
+            assert_eq!(
+                after, before,
+                "unselected AVX-512VL assembly must not execute"
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(after, before);
+        eprintln!(
+            "MD5 public streaming states: single-stream AVX-512VL executions {before} -> {after}"
+        );
+    }
+
+    #[cfg(par2_md5_asm)]
+    fn assert_assembly_executions(before: [usize; 5], baseline: bool) {
         let after = crate::md5_pair_asm::executions();
         #[cfg(target_arch = "aarch64")]
         assert!(after[0] > before[0], "AArch64 assembly must execute");
@@ -639,6 +924,7 @@ mod tests {
         {
             if baseline {
                 assert!(after[1] > before[1], "baseline x86 assembly must execute");
+                assert!(after[4] > before[4], "SSE2 x86 assembly must execute");
             }
             if std::is_x86_feature_detected!("bmi1") {
                 assert!(
@@ -649,6 +935,17 @@ mod tests {
                 assert_eq!(
                     after[2], before[2],
                     "BMI1 must not execute without detection"
+                );
+            }
+            if crate::md5_pair_asm::avx512vl_supported() {
+                assert!(
+                    after[3] > before[3],
+                    "advertised AVX-512VL assembly must execute"
+                );
+            } else {
+                assert_eq!(
+                    after[3], before[3],
+                    "AVX-512VL must not execute without detection"
                 );
             }
         }
@@ -716,6 +1013,7 @@ mod tests {
             }
         }
         let before = crate::md5_pair_asm::executions();
+        let before_single = single_executions();
         let (x, y) = (Guard::new(0x39), Guard::new(0xa7));
         for at_end in [false, true] {
             for offset in 0..64 {
@@ -736,10 +1034,13 @@ mod tests {
                         crate::md5_pair_asm::compress_baseline(&mut left, &mut right, x, y);
                         assert_eq!((left, right), (expected_left, expected_right));
                     }
+                    assert_single_matches([0x12345678; 4], x, expected_left);
+                    assert_single_matches([0xfedcba98; 4], y, expected_right);
                 }
             }
         }
         assert_assembly_executions(before, true);
+        assert_single_executions(before_single);
     }
 
     #[cfg(par2_md5_asm)]

@@ -111,6 +111,10 @@ Verify repository metadata before the first publish.
 
 - `rust-toolchain.toml` pins the repo to Rust `1.100.1`; workflows specify the
   same toolchain explicitly for action compatibility.
+- The library crates declare their own minimum Rust version, lower than the
+  pinned toolchain: `1.94` for `reedsolomon-rs`, `par2-rs` and `par3-rs`, and `1.97.1`
+  for `unrar-rs`, which its `ppmd-turbo` dependency sets. The `msrv` CI job
+  checks each crate's library build on its declared version.
 - `.github/workflows/ci.yml` runs formatting, clippy, workspace tests, and
   package-content checks on pull requests, pushes to `main`, and manual runs.
   It also validates generated manpages, shell completions, and the future Linux

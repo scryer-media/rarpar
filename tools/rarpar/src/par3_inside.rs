@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use par3_rs::creation::CreationOptions;
+use par3_rs::creation::{CreationCodec, CreationOptions};
 use par3_rs::session::RepairStatus;
 use rarpar::cli::{
     Cli, Par3InsideArgs, Par3InsideCommand, Par3InsideInsertArgs, Par3InsideLayout,
@@ -309,6 +309,7 @@ fn insert(cli: &Cli, args: &Par3InsideInsertArgs) -> Result<(bool, Value), Rarpa
         }
     };
     let creation = |count: u64| CreationOptions {
+        codec: CreationCodec::Cauchy,
         execution: execution.clone(),
         block_size,
         recovery_count: count,

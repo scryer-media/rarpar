@@ -49,14 +49,97 @@ pub(crate) fn create_hash_window_bytes(block_size: usize) -> usize {
 ///
 /// Consecutive slices are independent messages, so they lane directly. The
 /// width is the narrower of what the kernel offers ([`md5_simd::max_lanes`]:
-/// 8 on AVX2, 4 on NEON/SSE2/simd128, 1 scalar) and what the staging budget
-/// affords. A block size large enough to leave only one lane falls back to the
-/// streaming scan, which needs just one [`create_hash_window_bytes`] chunk.
+/// 32 on AVX-512, 8 on AVX2 and AArch64, 4 on SSE2/simd128, 1 scalar) and what
+/// the staging budget affords. A block size large enough to leave only one
+/// lane falls back to the streaming scan, which needs just one
+/// [`create_hash_window_bytes`] chunk.
 pub(crate) fn create_md5_batch_lanes(block_size: usize) -> usize {
     if block_size == 0 {
         return 1;
     }
     (CREATE_MD5_BATCH_MEMORY_BYTES / block_size).clamp(1, md5_simd::max_lanes())
+}
+
+/// The read window one sequential source-hashing task stages: whole slices
+/// for the multi-buffer slice-hash kernel (`batched`), or a chunk of one slice
+/// at a time for the streaming scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashWindow {
+    pub(crate) bytes: usize,
+    pub(crate) batched: bool,
+}
+
+impl HashWindow {
+    /// The window every hashing pass stages by default; see
+    /// [`create_hash_window_bytes`].
+    pub(crate) fn for_block(block_size: usize) -> Self {
+        Self {
+            bytes: create_hash_window_bytes(block_size),
+            batched: create_md5_batch_lanes(block_size) >= 2,
+        }
+    }
+
+    /// A streaming window of at most `bytes`, never longer than a slice.
+    fn streaming(block_size: usize, bytes: usize) -> Self {
+        Self {
+            bytes: block_size.min(bytes).max(1),
+            batched: false,
+        }
+    }
+}
+
+/// How a file-order hashing read is staged: `tasks` files at once, each with
+/// one `window`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HashReads {
+    pub(crate) tasks: usize,
+    pub(crate) window: HashWindow,
+}
+
+impl HashReads {
+    /// Bytes the read windows hold while the read runs.
+    pub(crate) fn window_bytes(self) -> usize {
+        self.tasks.saturating_mul(self.window.bytes)
+    }
+}
+
+/// Smallest streaming window a hashing read beside the encode is cut to.
+const BESIDE_HASH_MIN_WINDOW_BYTES: usize = 64 * 1024;
+
+/// The shapes a file-order hashing read beside a multi-pass encode may take,
+/// largest first: the default width and window, one file at a time, then one
+/// streaming window of a read window and of 64 KiB. Creation takes the first
+/// one that leaves the encoder a plan within the memory limit, so the windows
+/// shrink before the encoder is refused.
+pub(crate) fn beside_hash_ladder(input_count: usize, block_size: usize) -> Vec<HashReads> {
+    let default = HashWindow::for_block(block_size);
+    let mut ladder: Vec<HashReads> = Vec::with_capacity(4);
+    for reads in [
+        HashReads {
+            tasks: concurrent_hash_reads(input_count),
+            window: default,
+        },
+        HashReads {
+            tasks: 1,
+            window: default,
+        },
+        HashReads {
+            tasks: 1,
+            window: HashWindow::streaming(block_size, CREATE_READ_WINDOW_BYTES),
+        },
+        HashReads {
+            tasks: 1,
+            window: HashWindow::streaming(block_size, BESIDE_HASH_MIN_WINDOW_BYTES),
+        },
+    ] {
+        if ladder
+            .last()
+            .is_none_or(|last| reads.window_bytes() < last.window_bytes())
+        {
+            ladder.push(reads);
+        }
+    }
+    ladder
 }
 
 /// A validated explicit source file and the metadata needed by critical PAR2
@@ -111,6 +194,43 @@ impl CreationSource {
     /// Number of source slices represented by this source.
     pub fn slice_count(&self) -> u32 {
         self.slice_checksums.len() as u32
+    }
+
+    /// A source whose bytes a caller streams rather than a file on disk. The
+    /// name doubles as the path in error messages. `hash_16k` may be zero
+    /// until the bytes are seen; [`Self::refresh_file_id`] then derives the
+    /// identifier.
+    pub(crate) fn streamed(
+        par2_name: String,
+        file_length: u64,
+        hash_16k: [u8; 16],
+        block_size: u64,
+    ) -> Result<Self> {
+        let slices = usize::try_from(file_length.div_ceil(block_size)).map_err(|_| {
+            Par2Error::ResourceLimitExceeded {
+                reason: "source slice count exceeds addressable memory".to_string(),
+            }
+        })?;
+        let mut source = Self {
+            path: PathBuf::from(&par2_name),
+            par2_name,
+            file_id: FileId::from_bytes([0; 16]),
+            file_length,
+            hash_full: [0; 16],
+            hash_16k,
+            slice_checksums: vec![DEFERRED_SLICE_CHECKSUM; slices],
+        };
+        source.refresh_file_id();
+        Ok(source)
+    }
+
+    /// Derive the PAR2 file identifier from the 16 KiB digest, length and name.
+    pub(crate) fn refresh_file_id(&mut self) {
+        let mut file_id_hash = Md5State::new();
+        file_id_hash.update(&self.hash_16k);
+        file_id_hash.update(&self.file_length.to_le_bytes());
+        file_id_hash.update(self.par2_name.as_bytes());
+        self.file_id = FileId::from_bytes(file_id_hash.finalize());
     }
 }
 
@@ -631,6 +751,9 @@ impl<'a> DiskSourceProvider<'a> {
         let cancellation = self.cancellation;
         let block_size = self.slice_size;
         let tasks = self.file_bands(arena, band_lens, band)?;
+        // Same split, and the same first-error-by-input-order rule, as
+        // `hydrate_source_hashes`.
+        let width = concurrent_hash_reads(sources.len());
         let sweep_one = |(file_index, slots, lens): (usize, &mut [u8], &mut [usize])| {
             let source = &sources[file_index];
             let mut remaining = source.file_length;
@@ -645,11 +768,11 @@ impl<'a> DiskSourceProvider<'a> {
                 source.file_length,
                 block_size as u64,
                 lens.len(),
+                None,
                 cancellation,
+                observer
+                    .map(|observer| ScanObserver::new(observer, slice_starts[file_index], width)),
                 |slice, at, bytes| {
-                    if let Some(observer) = observer {
-                        observer.source_bytes(slice_starts[file_index] + slice, at, bytes)?;
-                    }
                     if at < band_len {
                         let take = bytes.len().min(band_len - at);
                         let start = slice * band + at;
@@ -668,9 +791,6 @@ impl<'a> DiskSourceProvider<'a> {
             }
             Ok(hashes)
         };
-        // Same split, and the same first-error-by-input-order rule, as
-        // `hydrate_source_hashes`.
-        let width = concurrent_hash_reads(sources.len());
         let results: Vec<Result<SourceContentHashes>> =
             if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
                 map_bounded(tasks, width, sweep_one)
@@ -1061,26 +1181,179 @@ pub(crate) struct SourceContentHashes {
     pub(crate) slice_checksums: Vec<SliceChecksum>,
 }
 
+/// The byte observer (the BLAKE3 index digests) of one source scan: `first`
+/// is the file's first slice in encoder source order. With `beside` set, the
+/// scan hands each read window to it on a helper thread while the ordered
+/// MD5 and CRC chain runs over the same window, so its digests add no time
+/// to that chain.
+#[derive(Clone, Copy)]
+pub(super) struct ScanObserver<'a> {
+    observer: &'a dyn super::CreateByteObserver,
+    first: usize,
+    beside: bool,
+}
+
+impl<'a> ScanObserver<'a> {
+    /// `beside` when the scan is one of `tasks` running at once and the
+    /// create width leaves a thread for each one's helper.
+    pub(super) fn new(
+        observer: &'a dyn super::CreateByteObserver,
+        first: usize,
+        tasks: usize,
+    ) -> Self {
+        Self {
+            observer,
+            first,
+            beside: reedsolomon_rs::threading::parallel_enabled()
+                && tasks.saturating_mul(2) <= hashing_threads(),
+        }
+    }
+
+    fn observe(&self, slice: usize, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.observer
+            .source_bytes(self.first + slice, offset, bytes)
+    }
+}
+
+/// One read window lent to the observer helper: `(slice, offset in slice,
+/// window range)` for each piece of it the observer takes.
+struct LentWindow {
+    window: std::sync::Arc<Vec<u8>>,
+    pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+}
+
+/// The helper thread of a [`ScanObserver`] with `beside` set. Windows are
+/// lent one at a time and in file order, so the observer sees exactly the
+/// calls an inline scan would make, in the same order; the window comes back
+/// before the next read, so the scan stages no extra memory.
+struct ObserverHelper {
+    lend: std::sync::mpsc::Sender<LentWindow>,
+    done: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+impl ObserverHelper {
+    fn spawn<'scope>(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        observer: ScanObserver<'scope>,
+    ) -> Self {
+        let (lend, lent) = std::sync::mpsc::channel::<LentWindow>();
+        let (finished, done) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            for job in lent {
+                let result = job.pieces.iter().try_for_each(|(slice, offset, range)| {
+                    observer.observe(*slice, *offset, &job.window[range.clone()])
+                });
+                // The window goes back to the scan only once this thread no
+                // longer holds it.
+                drop(job);
+                if finished.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { lend, done }
+    }
+
+    /// Lend `window` for `pieces`; the scan reads it through the returned
+    /// handle until [`Self::reclaim`].
+    fn lend(
+        &self,
+        window: &mut Vec<u8>,
+        pieces: Vec<(usize, usize, std::ops::Range<usize>)>,
+    ) -> Result<std::sync::Arc<Vec<u8>>> {
+        let window = std::sync::Arc::new(std::mem::take(window));
+        self.lend
+            .send(LentWindow {
+                window: window.clone(),
+                pieces,
+            })
+            .map_err(|_| helper_stopped())?;
+        Ok(window)
+    }
+
+    /// Wait for the observer to finish the lent window and take it back.
+    fn reclaim(&self, lent: std::sync::Arc<Vec<u8>>, window: &mut Vec<u8>) -> Result<()> {
+        let result = self.done.recv().map_err(|_| helper_stopped())?;
+        *window = std::sync::Arc::try_unwrap(lent).map_err(|_| helper_stopped())?;
+        result
+    }
+}
+
+fn helper_stopped() -> Par2Error {
+    Par2Error::InvalidCreationOptions {
+        reason: "source digest helper stopped".to_string(),
+    }
+}
+
 /// Read one source file end to end, in file order, and produce its content
 /// hashes, handing every byte range read to `on_bytes(slice, offset_in_slice,
-/// bytes)` as it goes.
+/// bytes)` and to `observer` as it goes.
 ///
 /// A separate source scan uses this when the encoder cannot supply hashes in
 /// file order. The transform also uses it to fill its first band from the
 /// same read through `on_bytes`.
+#[allow(clippy::too_many_arguments)]
 fn hash_source_contents(
     file: &File,
     input: &Path,
     file_length: u64,
     block_size: u64,
     slice_count: usize,
+    window: Option<HashWindow>,
     cancellation: &CancellationToken,
+    observer: Option<ScanObserver<'_>>,
+    on_bytes: impl FnMut(usize, usize, &[u8]) -> Result<()>,
+) -> Result<SourceContentHashes> {
+    // A scope that spawns nothing costs nothing; the helper, when there is
+    // one, is joined when its queue closes at the end of the scan.
+    std::thread::scope(|scope| {
+        let helper;
+        let observing = match observer {
+            Some(scan) if scan.beside => {
+                helper = ObserverHelper::spawn(scope, scan);
+                Observing::Beside(&helper)
+            }
+            Some(scan) => Observing::Inline(scan),
+            None => Observing::None,
+        };
+        scan_source_contents(
+            file,
+            input,
+            file_length,
+            block_size,
+            slice_count,
+            window,
+            cancellation,
+            observing,
+            on_bytes,
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Observing<'a, 'o> {
+    None,
+    Inline(ScanObserver<'o>),
+    Beside(&'a ObserverHelper),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_source_contents(
+    file: &File,
+    input: &Path,
+    file_length: u64,
+    block_size: u64,
+    slice_count: usize,
+    window: Option<HashWindow>,
+    cancellation: &CancellationToken,
+    observing: Observing<'_, '_>,
     mut on_bytes: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<SourceContentHashes> {
     let block_size_usize =
         usize::try_from(block_size).map_err(|_| Par2Error::ResourceLimitExceeded {
             reason: format!("source block size {block_size} exceeds addressable memory"),
         })?;
+    let window = window.unwrap_or_else(|| HashWindow::for_block(block_size_usize));
     // One read window is staged for the whole scan, whichever arm runs.
     #[cfg(test)]
     let _window = test_probe::window_staged(input);
@@ -1105,8 +1378,8 @@ fn hash_source_contents(
     };
 
     let lanes = create_md5_batch_lanes(block_size_usize);
-    let window_bytes = create_hash_window_bytes(block_size_usize);
-    if lanes >= 2 {
+    let window_bytes = window.bytes;
+    if window.batched && lanes >= 2 {
         // Batched scan. One positional read fills a window of whole slices
         // (at least `CREATE_READ_WINDOW_BYTES`, at least one lane batch), and
         // the window is hashed one lane batch at a time: consecutive slices are
@@ -1114,10 +1387,15 @@ fn hash_source_contents(
         // multi-buffer kernel in one pass. The whole-file MD5 stays a single
         // serial stream over the same bytes: it is a different message and
         // cannot be laned within one file (see the module note on why it is
-        // also not laned *across* files).
+        // also not laned *across* files). When the block keeps that stream on
+        // 64-byte boundaries, each slice digest instead rides the file chain
+        // through the paired kernel, and the multi-buffer pass is skipped.
         let window_slices = window_bytes / block_size_usize;
         let mut window = vec![0u8; window_slices * block_size_usize];
+        #[cfg(test)]
+        let _phase = super::encode::phase_probe::Held::new(window.len());
         let mut digests = vec![[0u8; 16]; lanes];
+        let md5_paired = checksum::paired_slice_md5(block_size);
         let mut lens = vec![0usize; lanes];
         let mut crcs = vec![0u32; lanes];
         let mut slice_index = 0usize;
@@ -1138,39 +1416,86 @@ fn hash_source_contents(
             })?;
             read_exact_at_or_changed(file, &mut window[..window_len], file_offset, input)?;
 
-            let mut batch_first = 0usize;
-            while batch_first < window_count {
-                let batch_slices = lanes.min(window_count - batch_first);
-                for lane in 0..batch_slices {
-                    let at = batch_first + lane;
-                    let actual_len = slice_len(slice_index + at)?;
-                    let start = at * block_size_usize;
-                    // Both single-stream digests run here, while this slice
-                    // is still in the cache, instead of after a second walk.
-                    // Only the file's final slice can be short, so slice order
-                    // within a window is file order.
-                    let slice = &window[start..start + actual_len];
-                    absorb_file_stream(&mut full_hash, &mut first_hash, &mut first_bytes, slice);
-                    crcs[lane] = checksum::crc32_padded(slice, block_size);
-                    lens[lane] = actual_len;
-                    on_bytes(slice_index + at, 0, slice)?;
+            // The observer takes each slice whole, so a digest of its own can
+            // spread a large slice across the pool; beside, it does so on the
+            // helper while this thread runs the chain over the same window.
+            let lent = match observing {
+                Observing::Beside(helper) => {
+                    let pieces = (0..window_count)
+                        .map(|at| {
+                            let start = at * block_size_usize;
+                            Ok((
+                                slice_index + at,
+                                0,
+                                start..start + slice_len(slice_index + at)?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Some(helper.lend(&mut window, pieces)?)
                 }
+                _ => None,
+            };
+            let view: &[u8] = lent.as_ref().map_or(&window[..], |lent| &lent[..]);
+            let chained = (|| -> Result<()> {
+                let mut batch_first = 0usize;
+                while batch_first < window_count {
+                    let batch_slices = lanes.min(window_count - batch_first);
+                    for lane in 0..batch_slices {
+                        let at = batch_first + lane;
+                        let actual_len = slice_len(slice_index + at)?;
+                        let start = at * block_size_usize;
+                        // Both single-stream digests run here, while this
+                        // slice is still in the cache, instead of after a
+                        // second walk. Only the file's final slice can be
+                        // short, so slice order within a window is file order.
+                        let slice = &view[start..start + actual_len];
+                        // The CRC advances with the file chain, chunk by chunk.
+                        let each = |_: usize, _: &[u8]| Ok::<(), Par2Error>(());
+                        if md5_paired {
+                            (crcs[lane], digests[lane]) =
+                                full_hash.update_with_slice_checksum(slice, block_size, each)?;
+                        } else {
+                            crcs[lane] =
+                                full_hash.update_with_slice_crc(slice, block_size, each)?;
+                        }
+                        if let Observing::Inline(scan) = observing {
+                            scan.observe(slice_index + at, 0, slice)?;
+                        }
+                        on_bytes(slice_index + at, 0, slice)?;
+                        absorb_prefix(&mut first_hash, &mut first_bytes, slice);
+                        lens[lane] = actual_len;
+                    }
 
-                let inputs = (0..batch_slices)
-                    .map(|lane| {
-                        let start = (batch_first + lane) * block_size_usize;
-                        &window[start..start + lens[lane]]
-                    })
-                    .collect::<Vec<_>>();
-                md5_simd::md5_multi_into(&inputs, Some(block_size), &mut digests[..batch_slices]);
+                    if !md5_paired {
+                        let inputs = (0..batch_slices)
+                            .map(|lane| {
+                                let start = (batch_first + lane) * block_size_usize;
+                                &view[start..start + lens[lane]]
+                            })
+                            .collect::<Vec<_>>();
+                        md5_simd::md5_multi_into(
+                            &inputs,
+                            Some(block_size),
+                            &mut digests[..batch_slices],
+                        );
+                    }
 
-                for lane in 0..batch_slices {
-                    checksums.push(SliceChecksum {
-                        crc32: crcs[lane],
-                        md5: digests[lane],
-                    });
+                    for lane in 0..batch_slices {
+                        checksums.push(SliceChecksum {
+                            crc32: crcs[lane],
+                            md5: digests[lane],
+                        });
+                    }
+                    batch_first += batch_slices;
                 }
-                batch_first += batch_slices;
+                Ok(())
+            })();
+            if let (Some(lent), Observing::Beside(helper)) = (lent, observing) {
+                let observed = helper.reclaim(lent, &mut window);
+                chained?;
+                observed?;
+            } else {
+                chained?;
             }
 
             slice_index += window_count;
@@ -1181,6 +1506,8 @@ fn hash_source_contents(
         // Selected when one block already fills the staging budget, so there
         // is no second lane to fill anyway.
         let mut buffer = vec![0u8; window_bytes.max(1)];
+        #[cfg(test)]
+        let _phase = super::encode::phase_probe::Held::new(buffer.len());
         let mut file_offset = 0u64;
         for slice_index in 0..slice_count {
             let actual_len = slice_len(slice_index)?;
@@ -1192,10 +1519,28 @@ fn hash_source_contents(
                 }
                 let take = (actual_len - done).min(buffer.len());
                 read_exact_at_or_changed(file, &mut buffer[..take], file_offset, input)?;
-                let chunk = &buffer[..take];
-                slice_hash.update_with_file_hash(&mut full_hash, chunk);
+                let lent = match observing {
+                    Observing::Beside(helper) => {
+                        Some(helper.lend(&mut buffer, vec![(slice_index, done, 0..take)])?)
+                    }
+                    _ => None,
+                };
+                let chunk: &[u8] = &lent.as_ref().map_or(&buffer[..], |lent| &lent[..])[..take];
+                let chained =
+                    slice_hash.update_with_file_hash(&mut full_hash, chunk, |offset, part| {
+                        if let Observing::Inline(scan) = observing {
+                            scan.observe(slice_index, done + offset, part)?;
+                        }
+                        on_bytes(slice_index, done + offset, part)
+                    });
                 absorb_prefix(&mut first_hash, &mut first_bytes, chunk);
-                on_bytes(slice_index, done, chunk)?;
+                if let (Some(lent), Observing::Beside(helper)) = (lent, observing) {
+                    let observed = helper.reclaim(lent, &mut buffer);
+                    chained?;
+                    observed?;
+                } else {
+                    chained?;
+                }
                 done += take;
                 file_offset += take as u64;
             }
@@ -1304,8 +1649,9 @@ pub(super) fn hash_identified_source(
     source: &CreationSource,
     identities: &SourceIdentities,
     block_size: u64,
+    window: Option<HashWindow>,
     cancellation: &CancellationToken,
-    observer: Option<(&dyn super::CreateByteObserver, usize)>,
+    observer: Option<ScanObserver<'_>>,
 ) -> Result<SourceContentHashes> {
     if cancellation.is_cancelled() {
         return Err(Par2Error::Cancelled);
@@ -1319,13 +1665,10 @@ pub(super) fn hash_identified_source(
         source.file_length,
         block_size,
         source.slice_checksums.len(),
+        window,
         cancellation,
-        |slice, offset, bytes| {
-            if let Some((observer, first)) = observer {
-                observer.source_bytes(first + slice, offset, bytes)?;
-            }
-            Ok(())
-        },
+        observer,
+        |_, _, _| Ok(()),
     )?;
     if hashes.hash_16k != source.hash_16k {
         return Err(Par2Error::CreationSourceChanged {
@@ -1346,21 +1689,22 @@ pub(crate) fn hydrate_source_hashes(
 ) -> Result<()> {
     #[cfg(test)]
     test_probe::record_hydrate();
+    // Same split, and the same first-error-by-input-order rule, as the
+    // identity scan above.
+    let width = concurrent_hash_reads(sources.len());
     let hash_one = |(source, first): (&mut CreationSource, usize)| -> Result<()> {
         let hashes = hash_identified_source(
             source,
             identities,
             block_size,
+            None,
             cancellation,
-            observer.map(|observer| (observer, first)),
+            observer.map(|observer| ScanObserver::new(observer, first, width)),
         )?;
         source.hash_full = hashes.hash_full;
         source.slice_checksums = hashes.slice_checksums;
         Ok(())
     };
-    // Same split, and the same first-error-by-input-order rule, as the
-    // identity scan above.
-    let width = concurrent_hash_reads(sources.len());
     let tasks = sources.iter_mut().scan(0, |first, source| {
         let start = *first;
         *first += source.slice_checksums.len();
@@ -1376,6 +1720,50 @@ pub(crate) fn hydrate_source_hashes(
         }
     }
     Ok(())
+}
+
+/// Reads every source for its content hashes, as [`hydrate_source_hashes`]
+/// does, but hands them back instead of storing them, so the read can run
+/// beside an encode that still borrows the sources, staged as `reads` says.
+pub(crate) fn hash_identified_sources(
+    sources: &[CreationSource],
+    identities: &SourceIdentities,
+    block_size: u64,
+    reads: HashReads,
+    cancellation: &CancellationToken,
+    observer: Option<&dyn super::CreateByteObserver>,
+) -> Result<FusedSourceHashes> {
+    let width = reads.tasks.min(sources.len()).max(1);
+    let hash_one = |(source, first): (&CreationSource, usize)| {
+        hash_identified_source(
+            source,
+            identities,
+            block_size,
+            Some(reads.window),
+            cancellation,
+            observer.map(|observer| ScanObserver::new(observer, first, width)),
+        )
+    };
+    let tasks = sources.iter().scan(0, |first, source| {
+        let start = *first;
+        *first += source.slice_checksums.len();
+        Some((source, start))
+    });
+    let hashes = if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
+        map_bounded(tasks.collect(), width, hash_one)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        tasks.map(hash_one).collect::<Result<Vec<_>>>()?
+    };
+    let (hash_full, slice_checksums) = hashes
+        .into_iter()
+        .map(|hashes| (hashes.hash_full, hashes.slice_checksums))
+        .unzip();
+    Ok(FusedSourceHashes {
+        hash_full,
+        slice_checksums,
+    })
 }
 
 /// Counts of the two source-reading hashing paths creation can take, so tests
@@ -1536,11 +1924,24 @@ struct FileStreamHasher<'a> {
     first_hash: Md5State,
     first_bytes: u64,
     hash_full: Vec<[u8; 16]>,
+    /// Every finished file's 16 KiB digest, in source order.
+    hash_16k: Vec<[u8; 16]>,
+    /// Whether each 16 KiB digest must equal the source's planned one; off
+    /// for a streamed file whose prefix was not declared.
+    check_prefix: bool,
+    /// Set when the slice MD5s ride the file chain through the paired kernel
+    /// ([`checksum::paired_slice_md5`]); the slice digests in source order.
+    paired_slice_md5: Option<Vec<[u8; 16]>>,
+    /// Every slice's CRC-32 in source order: it advances with the file chain.
+    slice_crc32: Vec<u32>,
+    block_size: u64,
 }
 
 struct InputSliceHasher<'a> {
     sources: &'a [CreationSource],
     block_size: u64,
+    /// The file half computes the slice MD5s; this half then only keeps count.
+    md5_paired: bool,
     file_index: usize,
     next_source_index: usize,
     slice_checksums: Vec<Vec<SliceChecksum>>,
@@ -1565,6 +1966,7 @@ impl<'a> FusedSourceHasher<'a> {
                 })?;
             slice_ends.push(end);
         }
+        let md5_paired = checksum::paired_slice_md5(block_size);
         Ok(Self {
             files: FileStreamHasher {
                 sources,
@@ -1575,10 +1977,16 @@ impl<'a> FusedSourceHasher<'a> {
                 first_hash: Md5State::new(),
                 first_bytes: 0,
                 hash_full: Vec::with_capacity(sources.len()),
+                hash_16k: Vec::with_capacity(sources.len()),
+                check_prefix: true,
+                paired_slice_md5: md5_paired.then(|| Vec::with_capacity(end)),
+                slice_crc32: Vec::with_capacity(end),
+                block_size,
             },
             slices: InputSliceHasher {
                 sources,
                 block_size,
+                md5_paired,
                 file_index: 0,
                 next_source_index: 0,
                 slice_checksums: sources
@@ -1605,7 +2013,19 @@ impl<'a> FusedSourceHasher<'a> {
         (&mut self.files, &mut self.slices)
     }
 
+    /// Record each file's 16 KiB digest instead of checking it against the
+    /// source's: a streamed file has no planned digest.
+    pub(crate) fn learn_prefixes(&mut self) {
+        self.files.check_prefix = false;
+    }
+
     pub(crate) fn finish(mut self) -> Result<FusedSourceHashes> {
+        self.take_hashes().map(|(hashes, _)| hashes)
+    }
+
+    /// [`Self::finish`] in place, also returning every file's 16 KiB digest.
+    /// The hasher is spent afterwards.
+    pub(crate) fn take_hashes(&mut self) -> Result<(FusedSourceHashes, Vec<[u8; 16]>)> {
         while self.files.file_index < self.files.sources.len() {
             self.files.finish_file()?;
         }
@@ -1614,10 +2034,26 @@ impl<'a> FusedSourceHasher<'a> {
                 reason: "fused source hashing did not see every source slice".to_string(),
             });
         }
-        Ok(FusedSourceHashes {
-            hash_full: self.files.hash_full,
-            slice_checksums: self.slices.slice_checksums,
-        })
+        let missing = || Par2Error::InvalidCreationOptions {
+            reason: "fused source hashing did not see every source slice".to_string(),
+        };
+        let mut crcs = std::mem::take(&mut self.files.slice_crc32).into_iter();
+        for checksum in self.slices.slice_checksums.iter_mut().flatten() {
+            checksum.crc32 = crcs.next().ok_or_else(missing)?;
+        }
+        if let Some(digests) = self.files.paired_slice_md5.take() {
+            let mut digests = digests.into_iter();
+            for checksum in self.slices.slice_checksums.iter_mut().flatten() {
+                checksum.md5 = digests.next().ok_or_else(missing)?;
+            }
+        }
+        Ok((
+            FusedSourceHashes {
+                hash_full: std::mem::take(&mut self.files.hash_full),
+                slice_checksums: std::mem::take(&mut self.slices.slice_checksums),
+            },
+            std::mem::take(&mut self.files.hash_16k),
+        ))
     }
 }
 
@@ -1635,11 +2071,12 @@ impl FileStreamHasher<'_> {
             });
         }
         let hash_16k = std::mem::replace(&mut self.first_hash, Md5State::new()).finalize();
-        if hash_16k != source.hash_16k {
+        if self.check_prefix && hash_16k != source.hash_16k {
             return Err(Par2Error::CreationSourceChanged {
                 path: source.path.display().to_string(),
             });
         }
+        self.hash_16k.push(hash_16k);
         self.hash_full
             .push(std::mem::take(&mut self.full_hash).finalize());
         self.first_bytes = 0;
@@ -1676,12 +2113,23 @@ impl ForwardSourceObserver for FileStreamHasher<'_> {
                     reason: "fused source hashing ran past the recovery set".to_string(),
                 });
             }
-            absorb_file_stream(
-                &mut self.full_hash,
-                &mut self.first_hash,
-                &mut self.first_bytes,
-                bytes,
-            );
+            // The observer's digests stay with the producer half: they need
+            // no file order, so they run beside this ordered chain, not on it.
+            let each = |_: usize, _: &[u8]| Ok::<(), Par2Error>(());
+            let crc = match self.paired_slice_md5.as_mut() {
+                Some(digests) => {
+                    let (crc, md5) =
+                        self.full_hash
+                            .update_with_slice_checksum(bytes, self.block_size, each)?;
+                    digests.push(md5);
+                    crc
+                }
+                None => self
+                    .full_hash
+                    .update_with_slice_crc(bytes, self.block_size, each)?,
+            };
+            self.slice_crc32.push(crc);
+            absorb_prefix(&mut self.first_hash, &mut self.first_bytes, bytes);
         }
         self.next_source_index = first_source_index + slices.len();
         Ok(())
@@ -1695,14 +2143,17 @@ impl ForwardSourceObserver for InputSliceHasher<'_> {
                 reason: "slice hashing needs the feed in source order".to_string(),
             });
         }
+        self.digests.clear();
         self.digests.resize(slices.len(), [0; 16]);
-        md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        if !self.md5_paired {
+            md5_simd::md5_multi_into(slices, Some(self.block_size), &mut self.digests);
+        }
         if let Some(observer) = self.observer {
             for (index, bytes) in slices.iter().enumerate() {
                 observer.source_bytes(first + index, 0, bytes)?;
             }
         }
-        for (bytes, &md5) in slices.iter().zip(&self.digests) {
+        for &md5 in &self.digests {
             while let Some(source) = self.sources.get(self.file_index) {
                 if self.slice_checksums[self.file_index].len() < source.slice_checksums.len() {
                     break;
@@ -1715,27 +2166,15 @@ impl ForwardSourceObserver for InputSliceHasher<'_> {
                 .ok_or_else(|| Par2Error::InvalidCreationOptions {
                     reason: "slice hashing ran past the recovery set".to_string(),
                 })?;
-            output.push(SliceChecksum {
-                md5,
-                crc32: checksum::crc32_padded(bytes, self.block_size),
-            });
+            // The file half fills in the CRC.
+            output.push(SliceChecksum { md5, crc32: 0 });
         }
         self.next_source_index += slices.len();
         Ok(())
     }
 }
 
-/// Advance the serial whole-file MD5 and the MD5 of the first 16 KiB.
-fn absorb_file_stream(
-    full_hash: &mut FileHashState,
-    first_hash: &mut Md5State,
-    first_bytes: &mut u64,
-    chunk: &[u8],
-) {
-    full_hash.update(chunk);
-    absorb_prefix(first_hash, first_bytes, chunk);
-}
-
+/// Advance the MD5 of the first 16 KiB.
 fn absorb_prefix(first_hash: &mut Md5State, first_bytes: &mut u64, chunk: &[u8]) {
     if *first_bytes < FIRST_HASH_BYTES {
         let take = (FIRST_HASH_BYTES - *first_bytes).min(chunk.len() as u64) as usize;
@@ -1866,6 +2305,48 @@ mod tests {
         );
     }
 
+    /// With a 64-byte-multiple block the slice digests ride the file chain
+    /// through the paired kernel; split feeds across files must still produce
+    /// the multi-buffer kernel's digests and the plain whole-file digest.
+    #[test]
+    fn the_paired_fused_hasher_matches_independent_digests() {
+        const BLOCK: usize = 192;
+        assert!(checksum::paired_slice_md5(BLOCK as u64) == cfg!(par2_md5_asm));
+        let a: Vec<u8> = (0..BLOCK * 3 + 70).map(|i| (i * 7 + 3) as u8).collect();
+        let b: Vec<u8> = (0..BLOCK * 2).map(|i| (i * 13 + 1) as u8).collect();
+        let sources = [
+            planned_source("a.bin", a.len() as u64, BLOCK as u64, &a),
+            planned_source("b.bin", b.len() as u64, BLOCK as u64, &b),
+        ];
+        let slices: Vec<&[u8]> = a.chunks(BLOCK).chain(b.chunks(BLOCK)).collect();
+        let mut hasher = FusedSourceHasher::new(&sources, BLOCK as u64).unwrap();
+        {
+            let (files, slice_half) = hasher.split();
+            slice_half.observe_slices(0, &slices).unwrap();
+            files.observe_slices(0, &slices[..3]).unwrap();
+            files.observe_slices(3, &slices[3..]).unwrap();
+        }
+        let mut hydrated = sources.to_vec();
+        hasher.finish().unwrap().apply(&mut hydrated).unwrap();
+        assert_eq!(hydrated[0].hash_full, checksum::md5(&a));
+        assert_eq!(hydrated[1].hash_full, checksum::md5(&b));
+        let expected = md5_simd::md5_multi(&slices, Some(BLOCK as u64));
+        let got: Vec<[u8; 16]> = hydrated
+            .iter()
+            .flat_map(|source| source.slice_checksums.iter().map(|c| c.md5))
+            .collect();
+        assert_eq!(got, expected);
+        let crcs: Vec<u32> = hydrated
+            .iter()
+            .flat_map(|source| source.slice_checksums.iter().map(|c| c.crc32))
+            .collect();
+        let expected_crcs: Vec<u32> = slices
+            .iter()
+            .map(|slice| checksum::crc32_padded(slice, BLOCK as u64))
+            .collect();
+        assert_eq!(crcs, expected_crcs);
+    }
+
     #[test]
     fn independent_hash_feeds_keep_partial_slices_with_their_files() {
         let a = b"123456789";
@@ -1931,6 +2412,202 @@ mod tests {
             hydrate_source_hashes(&mut sources, &identities, 16, &cancellation, None),
             Err(Par2Error::CreationSourceChanged { .. })
         ));
+    }
+
+    /// One observed call: source, offset, the bytes and the thread it ran on.
+    type ObservedCall = (usize, usize, Vec<u8>, std::thread::ThreadId);
+
+    /// Records every observed byte range and the thread it ran on; fails or
+    /// cancels at a chosen call.
+    #[derive(Default)]
+    struct ProbeObserver {
+        calls: std::sync::Mutex<Vec<ObservedCall>>,
+        fail_at: Option<usize>,
+        cancel_at: Option<(usize, CancellationToken)>,
+    }
+
+    impl super::super::CreateByteObserver for ProbeObserver {
+        fn begin_attempt(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn source_bytes(&self, source: usize, offset: usize, bytes: &[u8]) -> Result<()> {
+            let mut calls = self.calls.lock().unwrap();
+            let call = calls.len();
+            calls.push((source, offset, bytes.to_vec(), std::thread::current().id()));
+            if let Some((at, token)) = &self.cancel_at
+                && *at == call
+            {
+                token.cancel();
+            }
+            if self.fail_at == Some(call) {
+                return Err(Par2Error::InvalidCreationOptions {
+                    reason: "probe observer failed".to_string(),
+                });
+            }
+            Ok(())
+        }
+
+        fn recovery_bytes(&self, _: u32, _: u64, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+
+        fn recovery_header(&self, _: u32, _: [u8; 16]) -> Result<()> {
+            Ok(())
+        }
+
+        fn finish_attempt(&self, _: &mut dyn Iterator<Item = &[u8]>) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Scan `path`, declared as `length` bytes, with `observer` first at
+    /// slice 3, beside the chain or inline.
+    fn scan_with(
+        path: &Path,
+        length: u64,
+        block: u64,
+        window: Option<HashWindow>,
+        cancellation: &CancellationToken,
+        observer: &ProbeObserver,
+        beside: bool,
+    ) -> Result<SourceContentHashes> {
+        let file = File::open(path).unwrap();
+        let mut band = Vec::new();
+        hash_source_contents(
+            &file,
+            path,
+            length,
+            block,
+            usize::try_from(length.div_ceil(block)).unwrap(),
+            window,
+            cancellation,
+            Some(ScanObserver {
+                observer,
+                first: 3,
+                beside,
+            }),
+            |slice, offset, bytes| {
+                band.push((slice, offset, bytes.len()));
+                Ok(())
+            },
+        )
+    }
+
+    /// Beside the chain, the observer sees the same bytes in the same order
+    /// as inline, on another thread, and the content hashes do not change;
+    /// both the batched and the streaming scan.
+    #[test]
+    fn the_observer_beside_the_chain_sees_what_an_inline_one_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let payload: Vec<u8> = (0..192 * 40 + 70).map(|i| (i * 31 + 7) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        let cancellation = CancellationToken::new();
+        let length = payload.len() as u64;
+        for window in [
+            Some(HashWindow {
+                bytes: 192 * 8,
+                batched: true,
+            }),
+            Some(HashWindow::streaming(192, 100)),
+        ] {
+            let inline = ProbeObserver::default();
+            let beside = ProbeObserver::default();
+            let a = scan_with(&path, length, 192, window, &cancellation, &inline, false).unwrap();
+            let b = scan_with(&path, length, 192, window, &cancellation, &beside, true).unwrap();
+            assert_eq!(a.hash_full, b.hash_full);
+            assert_eq!(a.hash_16k, b.hash_16k);
+            assert_eq!(a.slice_checksums, b.slice_checksums);
+            assert_eq!(a.hash_full, checksum::md5(&payload));
+            let flatten = |probe: &ProbeObserver| {
+                let calls = probe.calls.lock().unwrap();
+                let mut bytes = Vec::new();
+                let mut next = (3usize, 0usize);
+                for (slice, offset, chunk, _) in calls.iter() {
+                    if (*slice, *offset) != next {
+                        assert_eq!((*slice, *offset), (next.0 + 1, 0));
+                    }
+                    next = (*slice, offset + chunk.len());
+                    bytes.extend_from_slice(chunk);
+                }
+                bytes
+            };
+            assert_eq!(flatten(&inline), payload);
+            assert_eq!(flatten(&beside), payload);
+            let here = std::thread::current().id();
+            assert!(
+                inline
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| call.3 == here)
+            );
+            assert!(
+                beside
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|call| call.3 != here)
+            );
+        }
+    }
+
+    /// An observer error on the helper thread fails the scan with that
+    /// error, and cancellation and a short source stop it, without leaving
+    /// the helper behind.
+    #[test]
+    fn a_failing_or_cancelled_scan_beside_the_observer_stops_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        let payload: Vec<u8> = (0..192 * 40).map(|i| (i * 17 + 1) as u8).collect();
+        fs::write(&path, &payload).unwrap();
+        let length = payload.len() as u64;
+        for window in [
+            Some(HashWindow {
+                bytes: 192 * 8,
+                batched: true,
+            }),
+            Some(HashWindow::streaming(192, 100)),
+        ] {
+            let failing = ProbeObserver {
+                fail_at: Some(9),
+                ..ProbeObserver::default()
+            };
+            let cancellation = CancellationToken::new();
+            assert!(matches!(
+                scan_with(&path, length, 192, window, &cancellation, &failing, true),
+                Err(Par2Error::InvalidCreationOptions { reason }) if reason == "probe observer failed"
+            ));
+
+            let cancellation = CancellationToken::new();
+            let cancelling = ProbeObserver {
+                cancel_at: Some((2, cancellation.clone())),
+                ..ProbeObserver::default()
+            };
+            assert!(matches!(
+                scan_with(&path, length, 192, window, &cancellation, &cancelling, true),
+                Err(Par2Error::Cancelled)
+            ));
+
+            // Declared longer than the file: the read past its end fails.
+            let cancellation = CancellationToken::new();
+            let short = ProbeObserver::default();
+            assert!(matches!(
+                scan_with(
+                    &path,
+                    length + 192 * 3,
+                    192,
+                    window,
+                    &cancellation,
+                    &short,
+                    true
+                ),
+                Err(Par2Error::CreationSourceChanged { .. })
+            ));
+        }
     }
 
     #[test]

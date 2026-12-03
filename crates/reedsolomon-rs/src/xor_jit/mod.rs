@@ -1,9 +1,10 @@
 //! XOR-JIT GF(2^16) multiply tier for pre-GFNI x86.
 //!
-//! Runtime-dispatched when AVX2 is present but GFNI is not. Reconstruction
-//! multiply is JIT-generated as bit-plane XOR sequences, which run on the four
-//! vector-ALU ports instead of the two shuffle ports that bound the shuffle2x
-//! tier.
+//! Runtime-dispatched when AVX2 is present but GFNI is not, and in its SSE2
+//! width ([`sse2`](crate::xor_jit::sse2)) on x86-64 CPUs without AVX2 or GFNI.
+//! Reconstruction multiply is JIT-generated as bit-plane XOR sequences, which
+//! run on the vector-ALU ports instead of the shuffle ports that bound the
+//! shuffle2x tier.
 //!
 //! Start with [`JitWidth`](crate::xor_jit::JitWidth) for runtime selection and
 //! body construction. The lower-level building blocks are:
@@ -11,6 +12,8 @@
 //! - [`emit`](crate::xor_jit::emit): x86-64 machine-code emission.
 //! - [`memory`](crate::xor_jit::memory): W^X executable buffers.
 //! - [`transpose`](crate::xor_jit::transpose): prepare/finish bit transposition.
+//! - [`sse2`](crate::xor_jit::sse2): the SSE2 width's body generator and
+//!   256-byte-block transposition.
 //! - [`deps`](crate::xor_jit::deps) and [`codegen`](crate::xor_jit::codegen):
 //!   coefficient-to-XOR scheduling.
 
@@ -20,20 +23,48 @@ pub mod deps;
 pub mod emit;
 pub mod memory;
 pub mod packed;
+pub mod sse2;
 pub mod transpose;
 
-/// JIT tier width. Only the AVX2 512-byte-block tier exists: the AVX-512
-/// JIT was removed after c5 hardware measurement — the oracle never
-/// default-selects an XOR-JIT above the AVX2 line, and 512-bit shuffle beats
-/// it on the only silicon that could run it (git history preserves the
-/// implementation). The enum stays so width-generic consumers keep their
-/// shape.
+/// JIT tier width: the AVX2 512-byte-block tier and the SSE2 256-byte-block
+/// tier for CPUs without AVX2. The AVX-512 JIT was removed after c5 hardware
+/// measurement — the oracle never default-selects an XOR-JIT above the AVX2
+/// line, and 512-bit shuffle beats it on the only silicon that could run it
+/// (git history preserves the implementation).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JitWidth {
     Avx2,
+    Sse2,
+}
+
+#[cfg(test)]
+static SSE2_EXECUTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn record_sse2_execution() {
+    SSE2_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// SSE2 body executions so far in this test process.
+#[cfg(test)]
+fn sse2_executions() -> usize {
+    SSE2_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl JitWidth {
+    /// Select the SSE2 XOR-JIT tier: x86-64 without AVX2 or GFNI, strict W^X
+    /// available, and not running under binary translation. This is the
+    /// oracle's choice for every such CPU once regions are long (its
+    /// `default_method` picks the SSE2 XOR-JIT over SSSE3 shuffle there, with
+    /// no CPU-family test); GFNI hosts take the affine kernel instead.
+    pub fn detect_sse2() -> Option<JitWidth> {
+        let eligible = !std::is_x86_feature_detected!("avx2")
+            && !std::is_x86_feature_detected!("gfni")
+            && !running_translated()
+            && strict_wx_available();
+        eligible.then_some(JitWidth::Sse2)
+    }
+
     /// Select the default XOR-JIT method.
     ///
     /// The AVX2 tier is selected only on CPUs marked as fast for JIT, after
@@ -51,6 +82,7 @@ impl JitWidth {
     pub const fn block_bytes(self) -> usize {
         match self {
             JitWidth::Avx2 => transpose::BLOCK_BYTES,
+            JitWidth::Sse2 => sse2::BLOCK_BYTES,
         }
     }
 
@@ -58,6 +90,10 @@ impl JitWidth {
     pub fn build_muladd(self, factor: u16) -> std::io::Result<Option<memory::JitCode>> {
         match self {
             JitWidth::Avx2 => build_muladd(factor),
+            JitWidth::Sse2 => match generate_sse2_body(factor)? {
+                Some(code) => Ok(Some(memory::JitCode::new(&code)?)),
+                None => Ok(None),
+            },
         }
     }
 
@@ -74,6 +110,7 @@ impl JitWidth {
             .filter(|&factor| factor != 0)
             .map(|factor| match self {
                 JitWidth::Avx2 => generate_avx2_body(factor, false),
+                JitWidth::Sse2 => generate_sse2_body(factor).map(|code| code.unwrap_or_default()),
             })
             .collect::<std::io::Result<Vec<_>>>()?;
         let mut built = memory::JitCode::new_batch(&generated)?.into_iter();
@@ -127,11 +164,16 @@ impl JitWidth {
     /// Transpose one block (`block_bytes` long) into planar layout.
     ///
     /// # Safety
-    /// AVX2 required; slice lengths must equal [`Self::block_bytes`].
+    /// The width's CPU features are required; slice lengths must equal
+    /// [`Self::block_bytes`].
     pub unsafe fn prepare_block(self, src: &[u8], dst: &mut [u8]) {
         unsafe {
             match self {
                 JitWidth::Avx2 => transpose::prepare_block(
+                    src.first_chunk().expect("src block size"),
+                    dst.first_chunk_mut().expect("dst block size"),
+                ),
+                JitWidth::Sse2 => sse2::prepare_block(
                     src.first_chunk().expect("src block size"),
                     dst.first_chunk_mut().expect("dst block size"),
                 ),
@@ -142,13 +184,15 @@ impl JitWidth {
     /// Invert [`Self::prepare_block`] in place.
     ///
     /// # Safety
-    /// AVX2 required; `buf` length must equal [`Self::block_bytes`].
+    /// The width's CPU features are required; `buf` length must equal
+    /// [`Self::block_bytes`].
     pub unsafe fn finish_block(self, buf: &mut [u8]) {
         unsafe {
             match self {
                 JitWidth::Avx2 => {
                     transpose::finish_block(buf.first_chunk_mut().expect("block size"))
                 }
+                JitWidth::Sse2 => sse2::finish_block(buf.first_chunk_mut().expect("block size")),
             }
         }
     }
@@ -160,7 +204,8 @@ impl JitWidth {
     /// `code` must have been built by [`Self::build_muladd`] for this exact
     /// width, and that width's CPU features must be available. `src` must be
     /// readable and `dst` writable for `len` non-overlapping bytes. `len` must
-    /// be a multiple of [`Self::block_bytes`].
+    /// be a multiple of [`Self::block_bytes`]. The SSE2 width also requires
+    /// both regions to be 16-byte aligned (checked; misalignment panics).
     pub unsafe fn run_muladd(
         self,
         code: &memory::JitCode,
@@ -171,6 +216,7 @@ impl JitWidth {
         unsafe {
             match self {
                 JitWidth::Avx2 => code.run_muladd(src, dst, len),
+                JitWidth::Sse2 => code.run_muladd_sse2(src, dst, len, None),
             }
         }
     }
@@ -182,6 +228,8 @@ impl JitWidth {
         }
         let code = match self {
             JitWidth::Avx2 => generate_avx2_body(factor, true)?,
+            // The SSE2 body skips its prefetch stream when none is passed.
+            JitWidth::Sse2 => generate_sse2_body(factor)?.unwrap_or_default(),
         };
         Ok(Some(memory::JitCode::new(&code)?))
     }
@@ -195,6 +243,8 @@ impl JitWidth {
     /// must be readable and `dst` writable for `len` non-overlapping bytes;
     /// `len` must be a multiple of [`Self::block_bytes`]. `prefetch` must
     /// support every address hinted by the selected width's prefetch stream.
+    /// The SSE2 width also requires both regions to be 16-byte aligned
+    /// (checked; misalignment panics).
     pub unsafe fn run_muladd_prefetch(
         self,
         code: &memory::JitCode,
@@ -206,6 +256,7 @@ impl JitWidth {
         unsafe {
             match self {
                 JitWidth::Avx2 => code.run_muladd_prefetch(src, dst, len, prefetch),
+                JitWidth::Sse2 => code.run_muladd_sse2(src, dst, len, Some(prefetch)),
             }
         }
     }
@@ -382,6 +433,16 @@ pub fn build_muladd(factor: u16) -> std::io::Result<Option<memory::JitCode>> {
     }
     let code = generate_avx2_body(factor, false)?;
     Ok(Some(memory::JitCode::new(&code)?))
+}
+
+/// Generate the SSE2 body for `factor` (None for factor 0).
+fn generate_sse2_body(factor: u16) -> std::io::Result<Option<Vec<u8>>> {
+    if factor == 0 {
+        return Ok(None);
+    }
+    let mut code = Vec::with_capacity(sse2::MAX_BODY_BYTES);
+    sse2::append_muladd_body(&mut code, factor).map_err(std::io::Error::other)?;
+    Ok(Some(code))
 }
 
 fn generate_avx2_body(factor: u16, prefetch: bool) -> std::io::Result<Vec<u8>> {

@@ -55,9 +55,12 @@ and PAR2 workflows.
   second AWS-LC in their graph. The one exception is `par2-rs` MD5, which
   `aws-lc-rs` does not offer: on x86-64 and AArch64 it uses AWS-LC's
   single-stream assembly (`md5_asm.rs`) and the explicitly approved ParPar
-  public-domain/CC0 paired assembly (`md5_pair_asm.rs`), carried into `asm!`.
-  Preserve their pinned origins and license notices. Other targets use
-  RustCrypto `md-5`; `crypto-rust` excludes both handwritten MD5 modules.
+  public-domain/CC0 assembly, carried into `asm!`: the paired routines
+  (`md5_pair_asm.rs`) and, on x86-64, the single-stream AVX-512VL routine
+  (`md5_avx512_asm.rs`), which replaces the AWS-LC one where the paired
+  AVX-512VL routine is selected. Preserve their pinned origins and license
+  notices. Other targets use RustCrypto `md-5`; `crypto-rust` excludes every
+  handwritten MD5 module.
   The `crypto-rust` feature is the supported opt-out for library consumers
   that cannot carry a C or assembly dependency; it must never be the default,
   never be selected by the release matrix, and never change the AWS-LC code
@@ -69,16 +72,25 @@ and PAR2 workflows.
 
 ## PAR3 Rules
 
-- `par3-rs` 0.x parses, inspects, verifies, creates and repairs PAR3 sets built
-  with the reference implementation's default settings: a Cauchy matrix over
-  GF(2^8) or GF(2^16), chunk tails packed into shared blocks, and power-of-two
-  recovery volumes. Everything beyond that — repairing the recovery volumes
-  themselves, the FFT, sparse and explicit matrices, deduplication and Data
-  packets, permission and link packets, incremental parent sets, the sliding
-  search for moved or renamed files, a command-line interface — is out of scope
-  until a deliberate, separately planned step widens it: update the README and
-  crate docs in the same change, and keep the "what does not work yet"
-  statements accurate.
+- `par3-rs` 0.x parses, inspects, verifies, creates and repairs PAR3 sets with
+  a Cauchy matrix or an FFT matrix over GF(2^8) or GF(2^16). FFT is the
+  creation default (`CreationPlan`, `rarpar par3 create`): it holds any
+  recovery amount up to 32,768 recovery blocks per input block and splits a
+  set into interleaved cohorts when one matrix cannot hold it. `create::create`
+  and PAR-inside write Cauchy, as the reference does by default. Also in scope:
+  packed chunk tails, aligned and sliding deduplication, Data and External Data
+  packets, variable, uniform and size-limited recovery volumes, rebuilding a
+  lost recovery volume from a captured manifest, placing moved data among
+  caller-named source candidates, PAR-inside for ZIP, ZIP64 and 7z, and the
+  experimental container-blind `embedded` carriers. The command-line interface
+  lives in `rarpar`, not in the crate.
+- Out of scope until a deliberate, separately planned step widens it: sparse
+  and explicit matrices, the FFT Matrix packet's negative capacity exponent
+  (the "high-rate" encoder formulation, which the reference does not
+  implement), permission and link packets, incremental parent sets, recursive
+  PAR-inside, and finding the source directory automatically. Widening it
+  updates the README and crate docs in the same change and keeps their "not
+  supported" statements accurate.
 - Where the PAR3 specification draft and the `par3cmdline` reference
   implementation disagree, follow the reference: it produced the files that
   exist. Record any newly found difference in the deviation table in the crate's

@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+
+- FFT repair selects its decoder per cohort. The direct matrix handles up to
+  24 losses. Where the matrix cannot retain its multiplication maps and
+  full-width FFT scratch fits, a cohort switches to full FFT earlier: from 16
+  losses at any stripe width when the maps exceed 8 MiB, and at any loss
+  count for GF16 stripes wider than 64 KiB.
+  The light-loss worker cap, `max(3, 2 + largest_cohort_loss / 2)`, applies
+  only when every damaged cohort takes the matrix decoder; a repair that
+  takes full FFT keeps the caller's worker limit. A light cohort whose budget
+  refuses the matrix decoder's plan or banks decodes through full FFT instead
+  of stopping with `EngineError::ResourceLimit`. The matrix decoder builds and
+  charges no multiplication maps for supplied recovery rows beyond the loss
+  count; it reads them after the surviving inputs.
+
+### Fixed
+
+- `FftCodec::decode_with` on a single-input geometry hands every supplied
+  recovery row to the consumer, as its documentation and the other decoders
+  do; it consumed only the first. The extra rows are read after the
+  surviving inputs and only when a consumer is given.
+- `CreationOptions::default()` now creates FFT sets: its codec is the new
+  `CreationCodec::FftAuto`, which is also `CreationCodec::default()`. The
+  plan picks the smallest FFT geometry that holds the requested recovery:
+  one cohort whenever the inputs plus a power-of-two capacity fit in 65,536,
+  otherwise the fewest interleaved cohorts that do, with the recovery count
+  completed to whole rows. A request no FFT geometry holds (no input blocks,
+  or more than 32,768 recovery blocks per input block) is refused with
+  `EngineError::Unsupported`. Set `codec: CreationCodec::Cauchy` for a Cauchy
+  set; `create::create` still writes Cauchy sets.
+- `InsertionPlan::build` and `embedded::insert_set` still require Cauchy, so
+  their callers now set `codec: CreationCodec::Cauchy` instead of relying on
+  the default.
+- The error for an FFT capacity exponent outside 0 to 15 now says so
+  (`FFT capacity exponent outside 0..=15`).
+
+### Added
+
+- `ExecutionOptions::fft_decoder` and `fft::FftDecoder`: `Auto`, the
+  default, keeps the per-cohort selection; `Matrix` or `Full` forces one FFT
+  repair decoder at every loss count. A forced matrix decoder whose budget is
+  refused returns `EngineError::ResourceLimit` instead of falling back. The
+  `engine_perf` example reads `PAR3_BENCH_FFT_DECODER`.
+- `creation::fft_geometry_for`, the geometry `FftAuto` resolves to, and
+  `FFT_MAX_COHORT_CAPACITY`.
+- `CreationRequirements::codec` (the codec the set is written with, never
+  `FftAuto`) and `CreationRequirements::recovery_count`.
+
+## 0.8.6
+
+- The minimum supported Rust version is 1.94, down from 1.100.1.
+
+- Use reedsolomon-rs 0.5.1.
+
 ## 0.8.5
 
 - The minimum supported Rust version is 1.100.1.

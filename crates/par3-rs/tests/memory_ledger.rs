@@ -981,10 +981,17 @@ fn packets_from(
     packets(std::fs::read(path).expect("a carrier"), options)
 }
 
-/// Cancelling an FFT decode refunds the transform plan as exactly as everything
-/// else, whether the cancellation lands before the plan is built or after it.
 #[test]
-fn cancelling_an_fft_decode_refunds_the_transform_plan() {
+fn cancelling_a_light_fft_repair_refunds_the_matrix_plan() {
+    cancelling_decode_refunds(1);
+}
+
+#[test]
+fn cancelling_a_heavy_fft_repair_refunds_the_transform_plan() {
+    cancelling_decode_refunds(25);
+}
+
+fn cancelling_decode_refunds(losses: usize) {
     use par3_rs::fft::{FftCodec, FftGeometry, FftInput};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1000,12 +1007,14 @@ fn cancelling_an_fft_decode_refunds_the_transform_plan() {
     let mut options = ExecutionOptions::default();
     options.memory = MemoryBudget::new(256 << 20);
     let codec = FftCodec::new(geometry, options.clone()).unwrap();
-    let mut parity = vec![vec![0u8; block as usize]; 4];
+    let lost: Vec<_> = (5..5 + losses).collect();
+    let recovery: Vec<_> = (0..losses).collect();
+    let mut parity = vec![vec![0u8; block as usize]; losses];
     codec
         .encode(
             block,
             0,
-            4,
+            losses,
             |index, offset, out| {
                 out.copy_from_slice(&data[index][offset as usize..offset as usize + out.len()]);
                 Ok(())
@@ -1019,12 +1028,8 @@ fn cancelling_an_fft_decode_refunds_the_transform_plan() {
     drop(codec);
     assert_eq!(options.memory.used(), 0);
 
-    // `None` cancels as the decode stage opens, before the plan is built;
-    // `Some(1)` and `Some(inputs)` cancel at the first and the last row the
-    // workspace takes, with the plan built and its charge held. Cancellation
-    // inside the pruned transform itself is covered by the unit test
-    // `fft::plan_tests::a_cancelled_pruned_transform_gives_back_everything_the_plan_held`,
-    // which is the only place the token can be set between the two.
+    // Cancel at stage entry, or on the first or last input read while
+    // the selected decoder holds its plan and stripe reservations.
     for after in [None, Some(1), Some(inputs)] {
         let mut options = ExecutionOptions::default();
         options.memory = MemoryBudget::new(256 << 20);
@@ -1040,12 +1045,20 @@ fn cancelling_an_fft_decode_refunds_the_transform_plan() {
         let codec = FftCodec::new(geometry, options.clone()).unwrap();
         let reads = AtomicUsize::new(0);
         let cancel = options.cancel.clone();
+        let mut first_read_scratch = None;
         let error = codec
             .decode(
                 block,
-                &[5],
-                &[0],
+                &lost,
+                &recovery,
                 |row, offset, out| {
+                    first_read_scratch.get_or_insert_with(|| {
+                        options
+                            .memory
+                            .ledger()
+                            .category(MemoryCategory::CodecScratch)
+                            .current
+                    });
                     if let Some(limit) = after
                         && reads.fetch_add(1, Ordering::Relaxed) + 1 >= limit
                     {
@@ -1065,6 +1078,19 @@ fn cancelling_an_fft_decode_refunds_the_transform_plan() {
             matches!(error, EngineError::Cancelled),
             "{after:?}: {error:?}"
         );
+        // Full FFT admits two capacity-wide banks before its first read; the
+        // matrix decoder admits less than one.
+        if let Some(scratch) = first_read_scratch {
+            let bank = (geometry.capacity() as u64) * block;
+            if losses <= 24 {
+                assert!(scratch < bank, "{after:?}: the light decode took full FFT");
+            } else {
+                assert!(
+                    scratch >= 2 * bank,
+                    "{after:?}: the heavy decode took the matrix"
+                );
+            }
+        }
         drop(codec);
         assert_eq!(options.memory.used(), 0, "{after:?} leaked bytes");
         assert_eq!(options.memory.available(), before);
@@ -1273,6 +1299,7 @@ fn create_gf16_under(budget: usize) -> Result<(), EngineError> {
     let mut options = CreationOptions {
         block_size: 64,
         recovery_count: 4,
+        codec: par3_rs::creation::CreationCodec::Cauchy,
         ..CreationOptions::default()
     };
     options.execution.workers = 1;

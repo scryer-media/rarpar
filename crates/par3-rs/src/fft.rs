@@ -1,9 +1,13 @@
-//! Low-rate FFT geometry and bounded stripe execution.
+//! FFT Reed-Solomon geometry and bounded stripe execution.
 
 use reedsolomon_rs::fft::{TransformError, TransformField};
 use reedsolomon_rs::gf_simd::LinearBackend;
 
 use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory, Reservation};
+
+#[cfg(test)]
+mod differential_tests;
+mod matrix;
 
 /// Validated codec geometry for one cohort. Dummy input slots are supplied as
 /// zero by the layout adapter; they are not unavailable source bytes.
@@ -16,12 +20,17 @@ pub struct FftGeometry {
 }
 
 impl FftGeometry {
-    /// Validate the actual low-rate field limits. The capacity exponent is part
-    /// of matrix identity and cannot be changed when more recovery arrives.
+    /// Validate a cohort against the field: its inputs plus its capacity
+    /// `2^capacity_log2` must fit in 65,536, so the capacity is at most
+    /// 32,768. The capacity may exceed the inputs. The capacity exponent is
+    /// part of matrix identity and cannot be changed when more recovery
+    /// arrives. A negative exponent names a second FFT encoder formulation
+    /// that the format reserves and the reference implementation never
+    /// writes; it is refused.
     pub fn new(inputs: u64, capacity_log2: i8) -> EngineResult<Self> {
         if !(0..=15).contains(&capacity_log2) {
             return Err(EngineError::Unsupported(
-                "high-rate or oversized FFT matrix",
+                "FFT capacity exponent outside 0..=15",
             ));
         }
         let inputs =
@@ -101,6 +110,31 @@ pub enum FftInput {
     Original(usize),
     /// Recovery index relative to this cohort.
     Recovery(usize),
+}
+
+/// Which decoder FFT repair runs for a damaged cohort; see
+/// [`crate::runtime::ExecutionOptions::fft_decoder`]. Every choice restores
+/// the same bytes. Single-input and single-recovery geometries take neither:
+/// they copy or XOR their rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FftDecoder {
+    /// The direct matrix for up to 24 losses, full FFT above that. When the
+    /// matrix could not retain its multiplication maps (over 8 MiB, or for a
+    /// GF(2^16) stripe wider than 64 KiB, over the memory beside its banks),
+    /// full FFT is taken earlier if its full-width scratch fits: from 16
+    /// losses at any stripe width, and at any loss count for a GF(2^16)
+    /// stripe wider than 64 KiB. A budget
+    /// that refuses the matrix's plan or banks before its first read falls
+    /// back to full FFT.
+    #[default]
+    Auto,
+    /// The direct matrix at every loss count. Its work grows with the
+    /// product of surviving inputs and losses; a budget that refuses it ends
+    /// the decode with [`EngineError::ResourceLimit`].
+    Matrix,
+    /// Full FFT at every loss count.
+    Full,
 }
 
 /// A consumer of decoded input stripes, as [`FftCodec::decode_with`] hands
@@ -301,6 +335,30 @@ pub struct FftCodec {
 }
 
 impl FftCodec {
+    /// Each interleaved cohort has an independent set of missing rows.
+    pub(crate) fn light_losses(losses: u64) -> bool {
+        (1..=24).contains(&losses)
+    }
+
+    /// Whether a decode of `losses` rows from `recovery` supplied rows takes
+    /// the matrix decoder rather than full FFT.
+    pub(crate) fn matrix_route(
+        &self,
+        block: u64,
+        losses: usize,
+        recovery: usize,
+        hold: Option<&dyn StripeHold>,
+    ) -> bool {
+        match self.options.fft_decoder {
+            FftDecoder::Auto => {
+                Self::light_losses(losses as u64)
+                    && !self.prefer_full_fft(block, losses, recovery, hold)
+            }
+            FftDecoder::Matrix => true,
+            FftDecoder::Full => false,
+        }
+    }
+
     /// Allocate the field only after its memory requirement is admitted.
     pub fn new(geometry: FftGeometry, options: ExecutionOptions) -> EngineResult<Self> {
         options.validate()?;
@@ -628,7 +686,7 @@ impl FftCodec {
         hold: Option<&dyn StripeHold>,
     ) -> EngineResult<()> {
         let mut progress = self.options.stage(crate::runtime::Stage::Decode)?;
-        let write = |index, offset, bytes: &[u8]| {
+        let mut write = |index, offset, bytes: &[u8]| {
             write(index, offset, bytes)?;
             self.options.diagnostics.note_reconstructed(bytes.len());
             progress.advance(bytes.len() as u64);
@@ -642,18 +700,30 @@ impl FftCodec {
             return Err(EngineError::InvalidState("insufficient FFT recovery"));
         }
         if g.is_trivial() {
-            let none = |_: FftInput, _: u64, _: &[u8]| Ok(());
-            let consume: &FftConsumer<'_> = consume.unwrap_or(&none);
-            return self.decode_trivial(
-                block_size,
-                lost,
-                recovery,
-                |row, offset, out| {
-                    read(row, offset, out)?;
-                    consume(row, offset, out)
-                },
-                write,
-            );
+            return self.decode_trivial(block_size, lost, recovery, read, consume, write);
+        }
+        if self.matrix_route(block_size, lost.len(), recovery.len(), hold) {
+            // A budget that refuses the matrix decoder's plan or banks before
+            // its first read can still hold full FFT's narrower ones.
+            let started = std::cell::Cell::new(false);
+            let read = |row, offset, out: &mut [u8]| {
+                started.set(true);
+                read(row, offset, out)
+            };
+            let matrix = if g.bits == 8 {
+                self.decode_matrix::<u8>(
+                    block_size, lost, recovery, read, consume, &mut write, hold,
+                )
+            } else {
+                self.decode_matrix::<u16>(
+                    block_size, lost, recovery, read, consume, &mut write, hold,
+                )
+            };
+            match matrix {
+                Err(EngineError::ResourceLimit(_))
+                    if !started.get() && self.options.fft_decoder == FftDecoder::Auto => {}
+                done => return done,
+            }
         }
         if g.bits == 8 {
             self.decode_rows::<u8>(block_size, lost, recovery, read, consume, write, hold)
@@ -984,8 +1054,13 @@ impl FftCodec {
         lost: &[usize],
         recovery: &[usize],
         mut read: impl FnMut(FftInput, u64, &mut [u8]) -> EngineResult<()>,
+        consume: Option<&FftConsumer<'_>>,
         mut write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
     ) -> EngineResult<()> {
+        let mut read = |row, offset, out: &mut [u8]| {
+            read(row, offset, out)?;
+            consume.map_or(Ok(()), |consume| consume(row, offset, out))
+        };
         if lost.len() != 1 || lost[0] >= self.geometry.inputs {
             return Err(EngineError::InvalidState("invalid or duplicate FFT loss"));
         }
@@ -1024,6 +1099,15 @@ impl FftCodec {
                 read(FftInput::Original(index), offset, &mut bytes[..take])?;
                 for (to, from) in sum[..take].iter_mut().zip(&bytes[..take]) {
                     *to ^= from;
+                }
+            }
+            // The other supplied rows add nothing to the sum; they are read
+            // only so a consumer sees every supplied row, as on the other
+            // decoders, and after the surviving inputs, as the matrix does.
+            if consume.is_some() {
+                for &row in &recovery[1..] {
+                    self.options.cancel.check()?;
+                    read(FftInput::Recovery(row), offset, &mut bytes[..take])?;
                 }
             }
             self.options.cancel.check()?;
@@ -1568,6 +1652,213 @@ mod lane_tests {
                 .unwrap();
         }
         out
+    }
+
+    #[test]
+    fn wide_fft_requires_a_map_spill_and_full_width_memory() {
+        let width = 128 << 10;
+        let losses = 24;
+        let last_fit = (8 << 20) / size_of::<reedsolomon_rs::gf_simd::LinearMap16>() / losses;
+        let geometry = FftGeometry::new(last_fit as u64, 5).unwrap();
+        let codec = codec(geometry, width, 1, false);
+        let route = |bytes, recovery| codec.matrix_route(bytes, losses, recovery, None);
+
+        assert!(route(width as u64, losses));
+        // One extra supplied recovery row puts the same cohort over 8 MiB,
+        // which takes full FFT at 24 losses at any stripe width.
+        assert!(!route(width as u64, losses + 1));
+        assert!(!route(65536, losses + 1));
+        assert!(!route(65537, losses + 1));
+
+        let fft_bytes = codec.encode_stripe_bytes(width as u64) + geometry.domain * 32;
+        let budget = &codec.options.memory;
+        let peer = budget.reserve(budget.available() - fft_bytes).unwrap();
+        // The maps are also refused when they fit in 8 MiB but exceed
+        // one quarter of the remaining budget. The two FFT banks just fit.
+        assert!(!route(width as u64, losses));
+        struct ProofByte;
+        impl StripeHold for ProofByte {
+            fn bytes(&self, _: usize) -> Option<usize> {
+                Some(1)
+            }
+            fn reserve(&self, _: usize) -> bool {
+                panic!("selection must not reserve")
+            }
+        }
+        assert!(codec.matrix_route(width as u64, losses, losses + 1, Some(&ProofByte)));
+        let last_byte = budget.reserve(1).unwrap();
+        assert!(route(width as u64, losses + 1));
+        drop((last_byte, peer));
+        assert!(!route(width as u64, losses + 1));
+    }
+
+    /// Spilled maps send 16 or more losses to full FFT at any stripe width;
+    /// 15 losses keep the matrix unless the GF16 stripe is wider than 64 KiB.
+    /// No GF8 cohort can spill.
+    #[test]
+    fn a_map_spill_takes_full_fft_from_16_losses_at_any_stripe() {
+        use super::matrix::SPILL_LOSSES;
+        use reedsolomon_rs::gf_simd::{LinearMap8, LinearMap16};
+        let (narrow, wide) = (64u64 << 10, 128u64 << 10);
+        let limit = 8usize << 20;
+        let fit = |losses: usize| limit / size_of::<LinearMap16>() / losses;
+        assert_eq!(SPILL_LOSSES, 16);
+        for losses in [15, 16] {
+            // inputs + recovery - losses weighted inputs; the last that fits.
+            let geometry = FftGeometry::new(fit(losses) as u64, 5).unwrap();
+            assert_eq!(geometry.bits, 16);
+            let codec = codec(geometry, wide as usize, 1, false);
+            let route = |block, recovery| codec.matrix_route(block, losses, recovery, None);
+            let spill = losses >= 16;
+            // Maps just under the limit keep the matrix at both widths.
+            assert!(route(narrow, losses), "{losses} losses, narrow, under");
+            assert!(route(wide, losses), "{losses} losses, wide, under");
+            // One more supplied row puts the maps just over it.
+            assert_eq!(
+                route(narrow, losses + 1),
+                !spill,
+                "{losses} losses, narrow, over"
+            );
+            assert!(!route(wide, losses + 1), "{losses} losses, wide, over");
+            // A forced matrix is unaffected.
+            let mut forced = codec.options.clone();
+            forced.fft_decoder = FftDecoder::Matrix;
+            let forced = FftCodec::new(geometry, forced).unwrap();
+            assert!(forced.matrix_route(narrow, losses, losses + 1, None));
+        }
+        // The widest GF8 cohort at 24 losses with every recovery row stays
+        // far below the limit.
+        let geometry = FftGeometry::new(224, 5).unwrap();
+        assert_eq!(geometry.bits, 8);
+        assert!((224 + 32 - 24) * 24 * size_of::<LinearMap8>() < limit);
+        let gf8 = codec(geometry, wide as usize, 1, false);
+        for block in [narrow, wide] {
+            assert!(gf8.matrix_route(block, 24, 32, None));
+        }
+        // Full FFT must fit beside the maps it replaces; a budget that
+        // refuses its banks keeps the matrix.
+        let geometry = FftGeometry::new(fit(16) as u64, 5).unwrap();
+        let codec = codec(geometry, narrow as usize, 1, false);
+        assert!(!codec.matrix_route(narrow, 16, 17, None));
+        let budget = &codec.options.memory;
+        let fft_bytes = codec.encode_stripe_bytes(narrow) + geometry.domain * 32;
+        let peer = budget.reserve(budget.available() - fft_bytes + 1).unwrap();
+        assert!(codec.matrix_route(narrow, 16, 17, None));
+        drop(peer);
+    }
+
+    /// A narrow-stripe cohort whose maps spill decodes through full FFT and
+    /// restores the lost rows exactly.
+    #[test]
+    fn a_spilled_narrow_decode_takes_full_fft_and_recovers_the_lost_rows() {
+        let losses = 16;
+        let inputs = (8 << 20) / size_of::<reedsolomon_rs::gf_simd::LinearMap16>() / losses + 1;
+        let block = 1024;
+        let geometry = FftGeometry::new(inputs as u64, 5).unwrap();
+        let data: Vec<_> = (0..inputs).map(|i| bytes(block, i as u64 + 5)).collect();
+        let lost: Vec<_> = (0..losses).map(|i| i * 181 % inputs).collect();
+        let recovery: Vec<_> = (0..losses).map(|i| 31 - 2 * i).collect();
+        for workers in [1, 4] {
+            let codec = codec(geometry, 64 << 10, workers, false);
+            assert!(!codec.matrix_route(block as u64, losses, losses, None));
+            assert!(codec.matrix_route(block as u64, losses - 1, losses - 1, None));
+            let (encoded, _) = encode_both(&codec, block, &data);
+            let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+            for &i in &lost {
+                assert_eq!(decoded[i], data[i], "{workers} workers: row {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn hybrid_switches_after_24_losses_and_recovers_both_fields() {
+        for inputs in [64, 257] {
+            let geometry = FftGeometry::new(inputs, 5).unwrap();
+            let block = 190;
+            let codec = codec(geometry, 64, 4, false);
+            let data: Vec<_> = (0..inputs).map(|i| bytes(block, i + 1)).collect();
+            let (encoded, _) = encode_both(&codec, block, &data);
+            for count in [24, 25] {
+                assert_eq!(
+                    codec.matrix_route(block as u64, count, count, None),
+                    count == 24
+                );
+                let lost: Vec<_> = (0..count).map(|i| i * 2).collect();
+                let recovery: Vec<_> = (0..count).map(|i| 31 - i).collect();
+                let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+                for i in lost {
+                    assert_eq!(decoded[i], data[i]);
+                }
+            }
+        }
+    }
+
+    /// Light damage over a GF16 stripe wider than 64 KiB takes full FFT when
+    /// the budget holds its two banks but not the matrix maps beside the
+    /// matrix banks, and recovers the lost rows exactly.
+    #[test]
+    fn a_light_wide_fft_decode_recovers_the_lost_rows() {
+        let inputs = 260;
+        let block = 66 << 10;
+        let geometry = FftGeometry::new(inputs, 2).unwrap();
+        assert_eq!(geometry.bits, 16);
+        for workers in [1, 4] {
+            let codec = codec(geometry, block, workers, false);
+            let data: Vec<_> = (0..inputs).map(|i| bytes(block, i + 7)).collect();
+            let (encoded, _) = encode_both(&codec, block, &data);
+            let lost = [3, 100, 259];
+            let recovery = [0, 1, 3];
+            let budget = &codec.options.memory;
+            assert!(codec.matrix_route(block as u64, lost.len(), recovery.len(), None));
+            let fft_bytes = codec.encode_stripe_bytes(block as u64) + geometry.domain * 32;
+            let peer = budget.reserve(budget.available() - fft_bytes).unwrap();
+            assert!(
+                !codec.matrix_route(block as u64, lost.len(), recovery.len(), None),
+                "{workers} workers: the decode must take full FFT"
+            );
+            let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+            for i in lost {
+                assert_eq!(decoded[i], data[i], "{workers} workers: row {i}");
+            }
+            drop(peer);
+        }
+    }
+
+    /// A light decode whose budget refuses the matrix decoder's plan, which
+    /// is twice full FFT's, completes through full FFT.
+    #[test]
+    fn a_light_decode_the_matrix_cannot_admit_takes_full_fft() {
+        let block = 4096;
+        let geometry = FftGeometry::new(600, 2).unwrap();
+        for workers in [1, 4] {
+            let codec = codec(geometry, block, workers, false);
+            let data: Vec<_> = (0..600).map(|i| bytes(block, i + 3)).collect();
+            let (encoded, _) = encode_both(&codec, block, &data);
+            let (lost, recovery) = ([7, 300], [0, 2]);
+            assert!(codec.matrix_route(block as u64, lost.len(), recovery.len(), None));
+            let budget = &codec.options.memory;
+            let peer = budget
+                .reserve(budget.available() - geometry.domain * 64)
+                .unwrap();
+            let refused = codec.decode_matrix::<u16>(
+                block as u64,
+                &lost,
+                &recovery,
+                |_, _, _| panic!("the refused matrix read"),
+                None,
+                |_, _, _| panic!("the refused matrix wrote"),
+                None,
+            );
+            assert!(
+                matches!(refused, Err(EngineError::ResourceLimit(_))),
+                "{workers} workers: {refused:?}"
+            );
+            let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+            for i in lost {
+                assert_eq!(decoded[i], data[i], "{workers} workers: row {i}");
+            }
+            drop(peer);
+        }
     }
 
     /// A codec takes four-step exactly where the CPU gate admits it: never

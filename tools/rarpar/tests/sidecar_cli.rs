@@ -285,6 +285,76 @@ fn a_streamed_par2_sidecar_is_the_set_par_create_makes_from_the_finished_file() 
     }
 }
 
+/// The streamed set carries the BLAKE3 index `par create` writes, at every
+/// slice layout: tree slices, slices that are no power of two, slices wider
+/// than one hashing span, and a file that is a single slice.
+#[test]
+fn a_streamed_par2_sidecar_carries_the_blake3_index_par_create_writes() {
+    for (bytes, block) in [
+        (300_000, "4096"),
+        (300_000, "1000"),
+        (5_000_000, "2097152"),
+        (5_000_000, "3000000"),
+        (5_000_000, "8388608"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("blob"), noise(bytes, 41)).unwrap();
+        report(
+            root,
+            &[
+                "xz",
+                "compress",
+                "--sidecar",
+                "par2",
+                "--sidecar-block-size",
+                block,
+                "--sidecar-recovery-count",
+                "3",
+                "blob",
+                "streamed/blob.xz",
+            ],
+        );
+        std::fs::create_dir(root.join("finished")).unwrap();
+        report(
+            root,
+            &[
+                "par",
+                "create",
+                "-s",
+                block,
+                "--recovery-count",
+                "3",
+                "--base-path",
+                "streamed",
+                "finished/blob.xz.par2",
+                "blob.xz",
+            ],
+        );
+        let index = std::fs::read(root.join("streamed/blob.xz.par2")).unwrap();
+        assert!(
+            index
+                .windows(16)
+                .any(|kind| kind == b"b3sumIDXv01\0\0\0\0\0"),
+            "block {block}"
+        );
+        for entry in std::fs::read_dir(root.join("finished")).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert_eq!(
+                std::fs::read(root.join("streamed").join(&name)).unwrap(),
+                std::fs::read(root.join("finished").join(&name)).unwrap(),
+                "{name:?}, block {block}"
+            );
+        }
+        let verify = rarpar(
+            root.join("streamed").as_path(),
+            &["par", "verify", "blob.xz.par2"],
+        );
+        ok(&verify);
+        assert!(verify.stderr.is_empty(), "block {block}");
+    }
+}
+
 #[test]
 fn xz_sidecar_options_are_checked_before_any_byte_is_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -586,6 +656,8 @@ fn a_sidecar_block_size_that_cannot_be_rounded_is_a_usage_error() {
             "--dry-run",
             "par3",
             "create",
+            "--codec",
+            "cauchy",
             "set.par3",
             "-",
             "--name",
@@ -651,7 +723,9 @@ fn a_sidecar_for_a_name_that_is_not_utf8_is_refused() {
         .current_dir(root)
         .args(["par3", "create"])
         .arg(OsStr::from_bytes(b"set\xff.par3"))
-        .args(["-", "--name", "piece", "-s", "4096", "-c", "2"])
+        .args([
+            "-", "--name", "piece", "--codec", "cauchy", "-s", "4096", "-c", "2",
+        ])
         .stdin(std::fs::File::open(root.join("data")).unwrap())
         .output()
         .unwrap();

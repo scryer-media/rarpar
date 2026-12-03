@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use crate::types::{CancellationToken, ProgressCallback};
 
-use super::encode::ForwardKernel;
+use super::encode::{ForwardKernel, StripePolicy};
 
 /// Policy for the recovery-data creation backend.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,10 +79,16 @@ pub struct Par2CreatorOptions {
     pub volume_scheme: VolumeScheme,
     /// Explicit recovery-volume count, or automatic when absent.
     pub volume_count: Option<u32>,
-    /// Optional bounded forward-processing buffer budget in bytes.
+    /// Optional bounded forward-processing buffer budget in bytes. It covers
+    /// the hashing read that runs beside a multi-stripe encode as well as the
+    /// stripe buffers.
     pub memory_limit: Option<usize>,
     /// Arithmetic path requested for forward recovery encoding.
     pub forward_kernel: ForwardKernel,
+    /// How dense creation divides each slice into stripes: cache-sized by
+    /// default, or [`StripePolicy::SinglePass`] to read the sources once, in
+    /// order.
+    pub stripe: StripePolicy,
     /// Backend policy requested for recovery-data creation.
     pub backend: CreationBackend,
     /// Permit replacing existing output files after a successful staged write.
@@ -109,6 +115,7 @@ impl fmt::Debug for Par2CreatorOptions {
             .field("volume_count", &self.volume_count)
             .field("memory_limit", &self.memory_limit)
             .field("forward_kernel", &self.forward_kernel)
+            .field("stripe", &self.stripe)
             .field("backend", &self.backend)
             .field("overwrite", &self.overwrite)
             .field("dry_run", &self.dry_run)
@@ -132,6 +139,7 @@ impl Par2CreatorOptions {
             volume_count: None,
             memory_limit: None,
             forward_kernel: ForwardKernel::Auto,
+            stripe: StripePolicy::default(),
             backend: CreationBackend::default(),
             overwrite: false,
             dry_run: false,

@@ -1,44 +1,37 @@
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 const LARGE_FILE_CACHE_ADVICE_MIN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Multi-pass operations (repair: verify then accumulate then re-verify) read
-/// the same payload more than once. Evicting after each pass forces the next
-/// pass back to physical storage — on network block storage that re-read
-/// dominates the whole operation. While at least one deferral scope is
-/// active, evictions are recorded instead of issued; the last scope to drop
-/// evicts each recorded file once. The drain is advisory and approximate:
-/// it re-opens by path and evicts the whole file, so a range-limited drop
-/// becomes whole-file, and a file renamed, unlinked, or shrunk below the
-/// size gate before the drain is simply not evicted.
+/// the same payload more than once, and whatever runs after them (a second
+/// verify, extraction) reads it again. Evicting after a pass, or when the
+/// operation ends, sends that next read back to physical storage; on network
+/// block storage the re-read dominates the whole operation. While at least
+/// one retention scope is active, eviction requests are dropped: the files
+/// stay in the page cache, and the kernel reclaims those clean pages when it
+/// needs the memory.
 static EVICTION_DEFERRAL_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
-fn deferred_evictions() -> &'static Mutex<HashSet<PathBuf>> {
-    static DEFERRED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    DEFERRED.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// RAII guard deferring page-cache eviction until the outermost scope drops.
+/// RAII guard that suppresses the crate's page-cache eviction while held.
 ///
-/// Evictions requested after the last scope has dropped are issued
-/// immediately, exactly as if no scope had existed — keep the scope alive
-/// for the whole multi-pass operation. The depth is process-global: scopes
-/// held by concurrent operations combine, and the last one out drains.
+/// Files read or written under a scope stay cached after it drops; nothing
+/// is evicted on the way out. Evictions requested when no scope is held are
+/// issued immediately, so keep the scope alive for the whole multi-pass
+/// operation. The depth is process-global: scopes held by concurrent
+/// operations combine.
 pub struct CacheEvictionDeferral(());
 
 impl CacheEvictionDeferral {
-    /// Open a deferral scope. Callers running a multi-pass operation (an
+    /// Open a retention scope. Callers running a multi-pass operation (an
     /// external verify-then-repair flow, for example) hold this across every
-    /// pass so intermediate reads stay cached until the operation completes.
+    /// pass so the payload is read from storage once.
     ///
     /// The guard must be dropped: leaking it (`mem::forget`, a leaked task
-    /// still holding it) leaves the depth raised and disables the eviction
-    /// discipline for the rest of the process.
+    /// still holding it) leaves the depth raised and disables eviction for
+    /// the rest of the process.
     pub fn acquire() -> Self {
         EVICTION_DEFERRAL_DEPTH.fetch_add(1, Ordering::SeqCst);
         Self(())
@@ -47,30 +40,12 @@ impl CacheEvictionDeferral {
 
 impl Drop for CacheEvictionDeferral {
     fn drop(&mut self) {
-        if EVICTION_DEFERRAL_DEPTH.fetch_sub(1, Ordering::SeqCst) != 1 {
-            return;
-        }
-        let drained: Vec<PathBuf> = {
-            let mut deferred = deferred_evictions()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            deferred.drain().collect()
-        };
-        for path in drained {
-            evict_path_now(&path);
-        }
+        EVICTION_DEFERRAL_DEPTH.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
-fn eviction_deferred(path: &Path) -> bool {
-    if EVICTION_DEFERRAL_DEPTH.load(Ordering::SeqCst) == 0 {
-        return false;
-    }
-    deferred_evictions()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(path.to_path_buf());
-    true
+fn eviction_suppressed() -> bool {
+    EVICTION_DEFERRAL_DEPTH.load(Ordering::SeqCst) != 0
 }
 
 /// Opens `path` only to advise the kernel about it, with its length, or
@@ -96,20 +71,6 @@ fn open_for_advice(path: &Path) -> Option<(File, u64)> {
     let file = opened.ok()?;
     let metadata = file.metadata().ok()?;
     metadata.is_file().then_some((file, metadata.len()))
-}
-
-fn evict_path_now(path: &Path) {
-    let Some((file, len)) = open_for_advice(path) else {
-        return;
-    };
-    if len < LARGE_FILE_CACHE_ADVICE_MIN_BYTES {
-        return;
-    }
-    log_cache_advice(
-        "dontneed",
-        path,
-        raw_cache_advice(&file, 0, len, CacheAdvice::DontNeed),
-    );
 }
 
 pub(crate) struct CacheAdvisedReader {
@@ -173,7 +134,7 @@ pub(crate) fn drop_file_cache(file: &File, path: &Path, offset: u64, len: u64) {
     if len < LARGE_FILE_CACHE_ADVICE_MIN_BYTES {
         return;
     }
-    if eviction_deferred(path) {
+    if eviction_suppressed() {
         return;
     }
     log_cache_advice(
@@ -193,7 +154,7 @@ pub(crate) fn drop_touched_file_cache(
     if file_len < LARGE_FILE_CACHE_ADVICE_MIN_BYTES || touched == 0 {
         return;
     }
-    if eviction_deferred(path) {
+    if eviction_suppressed() {
         return;
     }
     log_cache_advice(
@@ -304,59 +265,31 @@ mod tests {
         drop_path_cache(&link);
     }
 
-    // The deferral depth and deferred set are process-global; these tests
-    // must not overlap with each other.
-    static DEFERRAL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
+    // The scope depth is process-global and other tests in this binary hold
+    // scopes of their own, so only the state inside a scope is assertable
+    // unconditionally.
     #[test]
-    fn eviction_deferral_records_and_drains() {
-        let _serial = DEFERRAL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn eviction_is_suppressed_while_a_scope_is_held() {
         let temp = tempfile::NamedTempFile::new().unwrap();
         let file = File::open(temp.path()).unwrap();
+        let before = EVICTION_DEFERRAL_DEPTH.load(Ordering::SeqCst);
         {
             let _outer = CacheEvictionDeferral::acquire();
             let _inner = CacheEvictionDeferral::acquire();
-            assert!(EVICTION_DEFERRAL_DEPTH.load(Ordering::SeqCst) >= 2);
-            // Above the size gate so the deferral path records the file.
+            assert!(eviction_suppressed());
+            // Above the size gate, so only the scope keeps this cached.
             drop_file_cache(&file, temp.path(), 0, LARGE_FILE_CACHE_ADVICE_MIN_BYTES + 1);
-            assert!(
-                deferred_evictions()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(temp.path())
+            drop_touched_file_cache(
+                &file,
+                temp.path(),
+                LARGE_FILE_CACHE_ADVICE_MIN_BYTES + 1,
+                0,
+                1024,
             );
         }
-        // The drain only runs when the depth reaches zero; another test in
-        // this binary may hold its own scope right now, so the post-scope
-        // state is only assertable when no scope remains.
-        if EVICTION_DEFERRAL_DEPTH.load(Ordering::SeqCst) == 0 {
-            assert!(
-                !deferred_evictions()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(temp.path())
-            );
+        if before == 0 && EVICTION_DEFERRAL_DEPTH.load(Ordering::SeqCst) == 0 {
+            assert!(!eviction_suppressed());
         }
-    }
-
-    #[test]
-    fn below_threshold_drops_are_never_deferred() {
-        let _serial = DEFERRAL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temp = tempfile::NamedTempFile::new().unwrap();
-        let file = File::open(temp.path()).unwrap();
-        let _scope = CacheEvictionDeferral::acquire();
-        drop_file_cache(&file, temp.path(), 0, 1024);
-        drop_touched_file_cache(&file, temp.path(), 1024, 0, 1024);
-        assert!(
-            !deferred_evictions()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(temp.path())
-        );
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]

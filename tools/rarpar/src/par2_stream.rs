@@ -39,8 +39,9 @@ pub(crate) const MAX_ROWS: u64 = 65_536;
 /// The prefix of the file the file ID hashes.
 const HASH_16K: usize = 16 * 1024;
 /// The creator `rarpar par create` records through par2-rs. With the same
-/// packet layout, a sidecar is byte for byte the set `par create` makes from
-/// the finished file with the same slice size and recovery count.
+/// packet layout and BLAKE3 index, a sidecar is byte for byte the set
+/// `par create` makes from the finished file with the same slice size and
+/// recovery count.
 const CREATOR: &str = "par2-rs";
 
 /// The slice size a requested block size becomes: PAR2 slices are a multiple
@@ -61,8 +62,9 @@ pub(crate) fn lane_bytes(slice_size: u64, rows: u64) -> u64 {
 }
 
 /// Bytes per input slice a lane keeps: its MD5 and CRC-32, their copy in the
-/// checksum packet the set is built with, and the slice's constant.
-pub(crate) const BYTES_PER_SLICE: u64 = 2 * 20 + 2;
+/// checksum packet the set is built with, the slice's constant, and its
+/// BLAKE3 digest with the copy in the index packet.
+pub(crate) const BYTES_PER_SLICE: u64 = 2 * 20 + 2 + 2 * 32;
 
 /// The recovery blocks of one file's set, accumulated as its bytes arrive.
 pub(crate) struct Par2Lane {
@@ -72,6 +74,9 @@ pub(crate) struct Par2Lane {
     constants: Vec<u16>,
     checksums: Vec<([u8; 16], u32)>,
     file: FileHashState,
+    /// The BLAKE3 index of the file, where the index covers this set: one
+    /// with recovery blocks and a slice size the index supports.
+    blake3: Option<Box<par2_rs::Blake3IndexStream>>,
     head: Vec<u8>,
     len: u64,
 }
@@ -96,6 +101,13 @@ impl Par2Lane {
             constants: Vec::new(),
             checksums: Vec::new(),
             file: FileHashState::new(),
+            blake3: (rows > 0)
+                .then(|| {
+                    par2_rs::Blake3IndexStream::new(slice_size)
+                        .ok()
+                        .map(Box::new)
+                })
+                .flatten(),
             head: Vec::with_capacity(HASH_16K),
             len: 0,
         })
@@ -103,6 +115,9 @@ impl Par2Lane {
 
     pub(crate) fn feed(&mut self, mut data: &[u8]) -> Result<(), String> {
         self.file.update(data);
+        if let Some(blake3) = &mut self.blake3 {
+            blake3.update(data);
+        }
         self.len += data.len() as u64;
         if self.head.len() < HASH_16K {
             let take = (HASH_16K - self.head.len()).min(data.len());
@@ -205,13 +220,37 @@ impl Par2Lane {
         let mut creator_body = CREATOR.as_bytes().to_vec();
         pad(&mut creator_body);
 
+        let critical = vec![
+            packet(&set_id, TYPE_MAIN, &main),
+            packet(&set_id, TYPE_FILE_DESC, &description),
+            packet(&set_id, TYPE_IFSC, &ifsc),
+        ];
+        let row_hashes: Vec<[u8; 16]> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(exponent, data)| recovery_hash(&set_id, exponent as u32, data))
+            .collect();
+        // A set the index does not cover is a standard set, as `par create`
+        // makes it.
+        let index =
+            self.blake3.and_then(|blake3| {
+                blake3
+                    .finish(
+                        par2_rs::RecoverySetId::from_bytes(set_id),
+                        critical.iter().map(Vec::as_slice),
+                        self.rows.iter().zip(&row_hashes).enumerate().map(
+                            |(exponent, (data, hash))| (exponent as u32, *hash, data.as_slice()),
+                        ),
+                    )
+                    .ok()
+                    .map(|(packet, _pin)| packet)
+            });
         Ok(Par2Set {
-            critical: vec![
-                packet(&set_id, TYPE_MAIN, &main),
-                packet(&set_id, TYPE_FILE_DESC, &description),
-                packet(&set_id, TYPE_IFSC, &ifsc),
-            ],
+            critical,
             creator: packet(&set_id, TYPE_CREATOR, &creator_body),
+            index,
+            row_hashes,
             set_id,
             rows: self.rows,
             slice_size: self.slice_size as u64,
@@ -226,6 +265,10 @@ pub(crate) struct Par2Set {
     pub(crate) set_id: [u8; 16],
     critical: Vec<Vec<u8>>,
     creator: Vec<u8>,
+    /// The BLAKE3 index packet, which ends the index file and every volume.
+    index: Option<Vec<u8>>,
+    /// The MD5 in each recovery packet's header.
+    row_hashes: Vec<[u8; 16]>,
     rows: Vec<Vec<u8>>,
     pub(crate) slice_size: u64,
     pub(crate) blocks: u64,
@@ -240,19 +283,25 @@ impl Par2Set {
     fn recovery_packet(&self, out: &mut impl Write, exponent: u32) -> io::Result<()> {
         let data = &self.rows[exponent as usize];
         let length = (HEADER_SIZE + 4 + data.len()) as u64;
-        let mut hash = FileHashState::new();
-        hash.update(&self.set_id);
-        hash.update(TYPE_RECOVERY);
-        hash.update(&exponent.to_le_bytes());
-        hash.update(data);
         out.write_all(MAGIC)?;
         out.write_all(&length.to_le_bytes())?;
-        out.write_all(&hash.finalize())?;
+        out.write_all(&self.row_hashes[exponent as usize])?;
         out.write_all(&self.set_id)?;
         out.write_all(TYPE_RECOVERY)?;
         out.write_all(&exponent.to_le_bytes())?;
         out.write_all(data)
     }
+}
+
+/// The MD5 a recovery packet's header records: of its set ID, type, exponent
+/// and data.
+fn recovery_hash(set_id: &[u8; 16], exponent: u32, data: &[u8]) -> [u8; 16] {
+    let mut hash = FileHashState::new();
+    hash.update(set_id);
+    hash.update(TYPE_RECOVERY);
+    hash.update(&exponent.to_le_bytes());
+    hash.update(data);
+    hash.finalize()
 }
 
 fn pad(body: &mut Vec<u8>) {
@@ -419,7 +468,8 @@ pub(crate) fn sidecar_paths(stem: &Path, rows: u64) -> (PathBuf, Vec<(u64, u64, 
 
 /// Write the set beside its destinations: the index (the critical packets
 /// and the creator) and the recovery volumes, each with its own copy of the
-/// critical packets. Nothing is installed until [`StagedSibling::install`].
+/// critical packets. Every file ends with the BLAKE3 index packet when the
+/// set has one. Nothing is installed until [`StagedSibling::install`].
 pub(crate) fn write_sidecar(
     stem: &Path,
     set: &Par2Set,
@@ -435,7 +485,8 @@ pub(crate) fn write_sidecar(
         for packet in &set.critical {
             out.write_all(packet)?;
         }
-        out.write_all(&set.creator)
+        out.write_all(&set.creator)?;
+        out.write_all(set.index.as_deref().unwrap_or_default())
     })?;
     let mut files = vec![(index_file, index)];
     for (first, count, path) in volumes {
@@ -456,7 +507,8 @@ pub(crate) fn write_sidecar(
                     due -= count;
                 }
             }
-            out.write_all(&set.creator)
+            out.write_all(&set.creator)?;
+            out.write_all(set.index.as_deref().unwrap_or_default())
         })?;
         files.push((staged, path));
     }

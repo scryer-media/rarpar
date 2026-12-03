@@ -47,7 +47,6 @@ fn check_options(args: &Par3CreateArgs) -> Result<(String, SidecarPlan), RarparE
     }
     let unsupported = [
         (args.recovery_percent.is_some(), "-r/--recovery-percent"),
-        (args.codec != Par3Codec::Cauchy, "--codec fft"),
         (args.capacity_log2.is_some(), "--capacity-log2"),
         (args.interleave != 0, "--interleave"),
         (args.first_recovery != 0, "-f/--first-recovery"),
@@ -68,6 +67,15 @@ fn check_options(args: &Par3CreateArgs) -> Result<(String, SidecarPlan), RarparE
             "{} cannot be used with standard input",
             refused.join(", ")
         )));
+    }
+    // The FFT geometry is fixed by the block count, which a stream only
+    // knows once it ends; the set is encoded as the bytes arrive.
+    if args.codec != Par3Codec::Cauchy {
+        return Err(RarparError::Usage(
+            "a set over standard input is Cauchy only, since the FFT geometry needs the block \
+             count before the first byte; pass --codec cauchy"
+                .into(),
+        ));
     }
     let name = args.name.clone().unwrap_or_default();
     if name.is_empty()
@@ -123,7 +131,7 @@ pub fn create(
     let memory_estimate = plan.memory_estimate().saturating_add(IO_BUFFER as u64);
     let mut report = json!({"operation":"par3_create","success":true,"dry_run":cli.dry_run,
         "input":"-","name":name,"block_size":block_size,"recovery_blocks":rows,
-        "memory_estimate_bytes":memory_estimate,"cohorts":1,"scratch_bytes":0,
+        "memory_estimate_bytes":memory_estimate,"cohorts":1,"codec":"cauchy","scratch_bytes":0,
         "fsync":args.fsync});
     let durability = Durability::from_fsync(args.fsync);
     if cli.dry_run {

@@ -100,7 +100,11 @@ fn run(cli: Cli) -> Result<u8, RarparError> {
 
 fn run_auto(cli: &Cli, mut paths: Vec<std::path::PathBuf>) -> Result<u8, RarparError> {
     let mut options = DiscoveryOptions::from_cli(cli);
-    options.defer_recovery = !cli.strict && !cli.delete_sources;
+    // Discovery reads PAR2 metadata only. The PAR2 flow checks recovery
+    // packets when it needs them; a strict flow, `--strict` or
+    // `--delete-sources`, checks every one, by its BLAKE3 digest when the set
+    // carries a valid index and by its MD5 otherwise.
+    options.defer_recovery = true;
     let mut report = discovery::discover(paths.clone(), &options)?;
 
     if !cli.dry_run {

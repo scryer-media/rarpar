@@ -42,8 +42,32 @@ use crate::verify::{FileAccess, FileRangeReader, Repairability, VerificationResu
 /// at 64 MiB a 32768-slice set missing thousands of slices was down to a chunk
 /// of a few kilobytes, and the XOR-JIT tier's compile-once codebook — the
 /// shape that tier was tuned for — could not fit beside the data buffers at
-/// all.
-pub(crate) const DEFAULT_REPAIR_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+/// all. At 128 MiB the transform arm could keep only half the workers of a
+/// 16-thread pool busy on a 20 GiB set missing 9% of its slices; 512 MiB runs
+/// every worker and nearly halves that repair, and is where the gain per
+/// doubling flattens.
+///
+/// The default is an eighth of the host's memory (its cgroup limit when that
+/// is smaller), held between [`REPAIR_MEMORY_LIMIT_MIN`] and
+/// [`REPAIR_MEMORY_LIMIT_MAX`]: 512 MiB on a host with 4 GiB or more, 128 MiB
+/// on one with 1 GiB or less or whose memory cannot be read.
+pub(crate) fn default_repair_memory_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| repair_memory_limit_for(crate::create::host_memory()))
+}
+
+/// The smallest default repair budget, and the one a host of unknown size
+/// gets.
+pub(crate) const REPAIR_MEMORY_LIMIT_MIN: usize = 128 * 1024 * 1024;
+/// The largest default repair budget.
+pub(crate) const REPAIR_MEMORY_LIMIT_MAX: usize = 512 * 1024 * 1024;
+
+fn repair_memory_limit_for(host_memory: Option<u64>) -> usize {
+    host_memory
+        .map(|bytes| usize::try_from(bytes / 8).unwrap_or(usize::MAX))
+        .unwrap_or(REPAIR_MEMORY_LIMIT_MIN)
+        .clamp(REPAIR_MEMORY_LIMIT_MIN, REPAIR_MEMORY_LIMIT_MAX)
+}
 /// The decode matrix is a transient planning workspace whose size is set by
 /// the damage (missing^2 + missing*total words), not by streaming buffer
 /// tuning. Give it its own budget floor so tight slice-buffer limits do not
@@ -71,9 +95,9 @@ pub struct RepairPlan {
     pub recovery_exponents: Vec<u32>,
     /// The inverted decode matrix rows (each row has `missing_slices.len()` entries).
     pub decode_matrix: matrix::Matrix,
-    /// Full repair coefficients with columns ordered as
-    /// `available_input_global_indices` followed by `recovery_exponents`.
-    pub input_factors: matrix::Matrix,
+    /// Full repair coefficients, built on first use: see
+    /// [`RepairPlan::input_factors`].
+    input_factors: std::sync::OnceLock<matrix::Matrix>,
     /// The PAR2 slice size in bytes.
     pub slice_size: u64,
     /// Constants for all input slices (needed for XOR-out step).
@@ -84,6 +108,28 @@ pub struct RepairPlan {
     pub global_to_file: Vec<(FileId, u32)>,
 }
 
+impl RepairPlan {
+    /// Full repair coefficients, one row per missing slice, with columns
+    /// ordered as `available_input_global_indices` followed by
+    /// `recovery_exponents`.
+    ///
+    /// Only the dense executors read this matrix, and it is the plan's
+    /// largest allocation (missing slices times every input slice, two bytes
+    /// each), so it is built from `decode_matrix` on the first call rather
+    /// than by [`plan_repair`]. A repair the transform arm completes never
+    /// builds it.
+    pub fn input_factors(&self) -> &matrix::Matrix {
+        self.input_factors.get_or_init(|| {
+            matrix::expand_repair_factors(
+                &self.decode_matrix,
+                &self.available_input_global_indices,
+                &self.recovery_exponents,
+                &self.constants,
+            )
+        })
+    }
+}
+
 /// Plan a repair operation based on verification results.
 ///
 /// Examines the verification result to find missing/damaged slices, selects
@@ -92,7 +138,25 @@ pub fn plan_repair(
     par2_set: &Par2FileSet,
     verification: &VerificationResult,
 ) -> Result<RepairPlan> {
-    plan_repair_with_memory_limit(par2_set, verification, Some(DEFAULT_REPAIR_MEMORY_LIMIT))
+    plan_repair_with_memory_limit(par2_set, verification, Some(default_repair_memory_limit()))
+}
+
+/// Hands freed heap pages back to the system.
+///
+/// Verification's staging buffers are freed by the time a repair is planned,
+/// but glibc keeps the pages of large freed blocks in its arenas, so they
+/// would still count against the process while the repair workspace is
+/// allocated beside them. Apple's allocator keeps them resident as well and
+/// has no call that gives them up: `malloc_zone_pressure_relief` was measured
+/// to leave the peak unchanged, so a repair there peaks at the workspace plus
+/// what verification staged.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: `malloc_trim` takes no pointers; it only returns free heap
+    // pages to the system and is safe to call from any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Plan a repair operation using an explicit repair workspace memory limit.
@@ -131,6 +195,9 @@ pub fn plan_repair_with_memory_limit(
         }
         Repairability::Repairable { .. } => {}
     }
+
+    // Verification is over and the repair workspace is not allocated yet.
+    release_freed_memory();
 
     // A file without a description has an unknown slice count, so every file
     // after it would land at the wrong global slice index. Refuse whatever
@@ -261,7 +328,7 @@ pub fn plan_repair_with_memory_limit(
     // each at most once, so undamaged repairs never pay for unused volumes.
     let mut skip_set: HashSet<usize> = HashSet::new();
     let mut validated_exponents: HashMap<u32, bool> = HashMap::new();
-    let (recovery_exponents, input_factors, decode) = loop {
+    let (recovery_exponents, decode) = loop {
         let selected_indices: Vec<usize> = all_exponents
             .iter()
             .enumerate()
@@ -314,13 +381,14 @@ pub fn plan_repair_with_memory_limit(
             continue;
         }
 
-        match matrix::build_repair_matrix_with_bad_row(
-            &available_input_global_indices,
+        // Only the inverse is built here. The wide coefficient matrix is
+        // expanded from it on demand: see `RepairPlan::input_factors`.
+        match matrix::build_decode_matrix_with_bad_row(
             &missing_global_indices,
             &selected,
             &constants,
         ) {
-            Ok((input_factors, decode)) => break (selected, input_factors, decode),
+            Ok(decode) => break (selected, decode),
             Err(matrix_error) => {
                 let mut skip_idx = matrix_error
                     .bad_row
@@ -337,8 +405,7 @@ pub fn plan_repair_with_memory_limit(
                         if trial.len() < missing_count {
                             continue;
                         }
-                        if matrix::build_repair_matrix_with_bad_row(
-                            &available_input_global_indices,
+                        if matrix::build_decode_matrix_with_bad_row(
                             &missing_global_indices,
                             &trial,
                             &constants,
@@ -376,7 +443,7 @@ pub fn plan_repair_with_memory_limit(
         available_input_global_indices,
         recovery_exponents,
         decode_matrix: decode,
-        input_factors,
+        input_factors: std::sync::OnceLock::new(),
         slice_size: par2_set.slice_size,
         constants,
         total_input_slices,
@@ -414,8 +481,13 @@ pub struct RepairOptions {
     /// Caller-provided solvers supplied through [`execute_repair_with_solver`]
     /// retain their explicit in-memory contract.
     ///
-    /// If `None`, the crate default bounded repair budget is used.
+    /// If `None`, the crate default is used: an eighth of the host's memory,
+    /// no less than 128 MiB and no more than 512 MiB.
     pub memory_limit: Option<usize>,
+    /// Whether, and against what, [`execute_repair_with_options`] checks each
+    /// slice it rebuilds as it writes it. The default,
+    /// [`RebuiltCheckMode::Off`], checks nothing and costs nothing.
+    pub rebuilt_check: RebuiltCheckMode,
 }
 
 impl Default for RepairOptions {
@@ -423,9 +495,43 @@ impl Default for RepairOptions {
         Self {
             cancel: None,
             progress: None,
-            memory_limit: Some(DEFAULT_REPAIR_MEMORY_LIMIT),
+            memory_limit: Some(default_repair_memory_limit()),
+            rebuilt_check: RebuiltCheckMode::Off,
         }
     }
+}
+
+/// The in-memory check [`execute_repair_with_options`] makes on each slice it
+/// rebuilds, as the bytes are handed to [`FileAccess::write_file_range`].
+///
+/// A slice that fails stops the repair with
+/// [`Par2Error::RebuiltSliceCheckFailed`], naming the file, the slice and the
+/// [`RebuiltSliceCheck`](crate::RebuiltSliceCheck) that failed. The check
+/// covers the bytes the repair wrote, not what the storage kept: it does not
+/// read the file back. Durability and any read-back are the caller's concern.
+#[derive(Clone, Default)]
+pub enum RebuiltCheckMode {
+    /// No check: the repair writes the rebuilt slices and returns, with no
+    /// hashing, buffering or allocation for a check. For callers that verify
+    /// the output themselves.
+    #[default]
+    Off,
+    /// Each rebuilt slice's CRC32 and MD5, zero-padded to the slice size,
+    /// must match the set's IFSC entry.
+    Standard,
+    /// Each rebuilt slice the index covers must match its BLAKE3 slice
+    /// digest, in place of its CRC32 and MD5, neither of which is computed;
+    /// a slice the index does not cover gets the standard check. Get the
+    /// index from [`Blake3Verifier::index`](crate::Blake3Verifier::index).
+    ///
+    /// The repair writes only into the plan's missing slices and reads only
+    /// the slices the plan treats as present, so after a
+    /// [`RebuiltSliceCheck::Blake3`](crate::RebuiltSliceCheck::Blake3) failure
+    /// the caller can run the same plan again with
+    /// [`RebuiltCheckMode::Standard`]; if that passes, the index was wrong for
+    /// that slice, not the rebuilt data.
+    #[cfg(feature = "blake3")]
+    Blake3(std::sync::Arc<crate::Blake3Index>),
 }
 
 #[derive(Clone, Copy)]
@@ -481,7 +587,7 @@ fn estimated_repair_matrix_bytes(total_inputs: usize, missing_rows: usize) -> us
 }
 
 fn repair_memory_limit_bytes(memory_limit: Option<usize>) -> usize {
-    memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT)
+    memory_limit.unwrap_or_else(default_repair_memory_limit)
 }
 
 fn repair_matrix_limit_reason(
@@ -609,7 +715,9 @@ fn controller_execution_parameters(
     workers: usize,
 ) -> Result<(usize, usize, CpuControllerPlan)> {
     let word_count = (plan.slice_size as usize / 2).max(1);
-    let limit = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let limit = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
     let output_count = plan.missing_slices.len();
     let controller_budget = limit.checked_sub(persistent_bytes).ok_or_else(|| {
         Par2Error::ResourceLimitExceeded {
@@ -696,6 +804,26 @@ fn grouped_input_factors(coefficients: &matrix::Matrix) -> Vec<Vec<FactorIndex>>
 const PLAIN_IDEAL_CHUNK_BYTES: usize = 32 * 1024;
 const FOLDED_IDEAL_CHUNK_BYTES: usize = 8 * 1024;
 
+/// The folded kernels' wide batch: six six-source groups over a 16 KiB tile.
+/// The kernels read and write the destination tile once per call (one call
+/// covers two groups on the 512-bit tiers, one group otherwise). When many
+/// slices are rebuilt, the tiles of all of them together are far larger than
+/// the core's own caches, so a call that starts a batch pays to bring its tile
+/// in, and more groups per batch let the later calls find it still in L1.
+/// Measured on a 512-bit GFNI core, 1536 sources to 512 missing 1 MiB slices
+/// on one thread: 62.1 Gcycles at twelve sources over 8 KiB, 53.5 at
+/// twenty-four, 51.4 at twenty-four over 16 KiB, and 49.0 at thirty-six over
+/// 16 KiB; forty-eight gave no further gain.
+const FOLDED_WIDE_INPUT_GROUPING: usize = 6 * crate::gf_simd::FOLDED_GROUP;
+const FOLDED_WIDE_CHUNK_BYTES: usize = 16 * 1024;
+/// The wide batch is taken only when the outputs' tiles together exceed this,
+/// at the wide tile. Below it every output's tile stays cache-resident across
+/// a batch, so the wide batch only stages more sources for no gain.
+const FOLDED_WIDE_MIN_TILE_SET_BYTES: usize = 1024 * 1024;
+
+/// Folded groups in one batch, bounding the compute worker's staging views.
+const MAX_FOLDED_GROUPS: usize = FOLDED_WIDE_INPUT_GROUPING / crate::gf_simd::FOLDED_GROUP;
+
 /// ParPar's aarch64 staging block: `sizeof(uint8x16x2_t)`, the `blockLen`
 /// argument every aarch64 `GF_PREPARE_PACKED_FUNCS` invocation passes
 /// (`parpar/gf16/gf16_clmul_neon.c:27`, `gf16_shuffle_neon.c`'s matching call).
@@ -721,6 +849,11 @@ fn neon_packed_enabled() -> bool {
 /// the cache rule below may choose.
 #[cfg(target_arch = "x86_64")]
 const XORJIT_AVX2_IDEAL_CHUNK_BYTES: usize = 128 * 1024;
+
+/// ParPar's XOR-JIT SSE2 compute tile (`gf16mul.cpp`: "JIT is a little slow,
+/// so larger blocks make things faster").
+#[cfg(target_arch = "x86_64")]
+const XORJIT_SSE2_IDEAL_CHUNK_BYTES: usize = 64 * 1024;
 
 /// The tile used when the L3 cache cannot be read from CPUID.
 #[cfg(target_arch = "x86_64")]
@@ -777,6 +910,22 @@ fn amd_l3_topology() -> Option<(usize, usize)> {
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
     static XORJIT_TILE_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static XORJIT_WIDTH_OVERRIDE: std::cell::Cell<Option<reedsolomon_rs::xor_jit::JitWidth>> =
+        const { std::cell::Cell::new(None) };
+    static XORJIT_SELECTED_KERNEL: std::cell::Cell<Option<CpuKernelKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The XOR-JIT width repair runs with on this host: the AVX2 tier where it
+/// is selected, otherwise the SSE2 width on processors without AVX2 or GFNI.
+#[cfg(target_arch = "x86_64")]
+fn repair_jit_width() -> Option<reedsolomon_rs::xor_jit::JitWidth> {
+    #[cfg(test)]
+    if let Some(width) = XORJIT_WIDTH_OVERRIDE.with(std::cell::Cell::get) {
+        return Some(width);
+    }
+    reedsolomon_rs::xor_jit::JitWidth::detect()
+        .or_else(reedsolomon_rs::xor_jit::JitWidth::detect_sse2)
 }
 
 /// The XOR-JIT compute tile for this host, read once.
@@ -1295,6 +1444,7 @@ impl CpuKernelKind {
                 stride: 2,
                 alignment: 64,
                 ideal_input_multiple: 1,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
                 ideal_chunk_size: PLAIN_IDEAL_CHUNK_BYTES,
                 checksum_width: 2,
@@ -1309,6 +1459,7 @@ impl CpuKernelKind {
                 stride: crate::gf_simd::SPLIT_BLOCK_BYTES,
                 alignment: 64,
                 ideal_input_multiple: crate::gf_simd::FOLDED_GROUP,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: crate::gf_simd::FOLDED_GROUP,
                 ideal_chunk_size: FOLDED_IDEAL_CHUNK_BYTES,
                 checksum_width: crate::gf_simd::SPLIT_BLOCK_BYTES,
@@ -1329,6 +1480,7 @@ impl CpuKernelKind {
                 stride: NEON_PACKED_BLOCK_BYTES,
                 alignment: 64,
                 ideal_input_multiple: 1,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
                 ideal_chunk_size: PLAIN_IDEAL_CHUNK_BYTES,
                 checksum_width: NEON_PACKED_CHECKSUM_BYTES,
@@ -1340,12 +1492,18 @@ impl CpuKernelKind {
                 strict_wx_available: false,
             },
             #[cfg(target_arch = "x86_64")]
+            // The reference's XOR methods: alignment is the vector width
+            // (32 for AVX2, 16 for SSE2) and the stride sixteen of them.
             Self::XorJit(width) => CpuMethodContract {
                 stride: width.block_bytes(),
-                alignment: 32,
+                alignment: width.block_bytes() / 16,
                 ideal_input_multiple: 1,
+                preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
-                ideal_chunk_size: xorjit_ideal_chunk_bytes(),
+                ideal_chunk_size: match width {
+                    reedsolomon_rs::xor_jit::JitWidth::Avx2 => xorjit_ideal_chunk_bytes(),
+                    reedsolomon_rs::xor_jit::JitWidth::Sse2 => XORJIT_SSE2_IDEAL_CHUNK_BYTES,
+                },
                 checksum_width: width.block_bytes() / 16,
                 prefetch: CpuPrefetch {
                     inputs_per_invoke: 1,
@@ -1354,6 +1512,27 @@ impl CpuKernelKind {
                 },
                 strict_wx_available: reedsolomon_rs::xor_jit::strict_wx_available(),
             },
+        }
+    }
+
+    /// The contract a repair rebuilding `output_count` slices runs with. The
+    /// folded kernels take their wide batch and tile once the outputs' tiles
+    /// together exceed `FOLDED_WIDE_MIN_TILE_SET_BYTES`; every other kernel,
+    /// and a folded repair of fewer slices, runs `method()` unchanged.
+    fn method_for_outputs(self, output_count: usize) -> CpuMethodContract {
+        let method = self.method();
+        match self {
+            Self::Folded
+                if output_count.saturating_mul(FOLDED_WIDE_CHUNK_BYTES)
+                    > FOLDED_WIDE_MIN_TILE_SET_BYTES =>
+            {
+                CpuMethodContract {
+                    preferred_input_grouping: FOLDED_WIDE_INPUT_GROUPING,
+                    ideal_chunk_size: FOLDED_WIDE_CHUNK_BYTES,
+                    ..method
+                }
+            }
+            _ => method,
         }
     }
 }
@@ -3053,8 +3232,8 @@ fn fill_gpu_stream_batch(
             &mut buffer.bytes[..byte_len],
         )?;
         buffer.bytes[byte_len..aligned_len].fill(0);
-        let coefficients = (0..plan.input_factors.rows)
-            .map(|output| plan.input_factors.get(output, batch_start + lane))
+        let coefficients = (0..plan.input_factors().rows)
+            .map(|output| plan.input_factors().get(output, batch_start + lane))
             .collect();
         preparer
             .send_command(PreparationMessage::Input {
@@ -3196,8 +3375,8 @@ fn queue_live_stream_input(
             ),
         });
     }
-    let coefficients = (0..plan.input_factors.rows)
-        .map(|output| plan.input_factors.get(output, source_index))
+    let coefficients = (0..plan.input_factors().rows)
+        .map(|output| plan.input_factors().get(output, source_index))
         .collect();
     preparer
         .send_command(PreparationMessage::Input {
@@ -3495,8 +3674,8 @@ fn run_cpu_worker(
                         len: staging.len(),
                     });
                 }
-                debug_assert!(groups <= 2);
-                let mut staging_views: [&[u8]; 2] = [&[]; 2];
+                debug_assert!(groups <= MAX_FOLDED_GROUPS);
+                let mut staging_views: [&[u8]; MAX_FOLDED_GROUPS] = [&[]; MAX_FOLDED_GROUPS];
                 for (group, source) in scratch.folded_stagings.iter().enumerate() {
                     staging_views[group] =
                         unsafe { std::slice::from_raw_parts(source.src, source.len) };
@@ -4095,7 +4274,7 @@ fn read_exact_at_cached(
 /// `file_access`. This is the one place repair reads recovery bytes.
 ///
 /// [`RecoverySliceData::Provided`]: crate::packet::RecoverySliceData::Provided
-fn fill_recovery_chunk(
+pub(crate) fn fill_recovery_chunk(
     data: &crate::packet::RecoverySliceData,
     exponent: u32,
     start: usize,
@@ -4760,7 +4939,7 @@ impl GpuComputeArm {
                 .iter()
                 .map(|buf| &buf[.._byte_len])
                 .collect();
-            let matrix = &_plan.input_factors;
+            let matrix = _plan.input_factors();
             let start = _set.start;
             if let Err(reason) = session.accumulate(&srcs, |j, s| matrix.get(j, start + s)) {
                 warn!(reason, "gpu gf16 accumulate failed; redoing chunk on CPU");
@@ -4907,18 +5086,29 @@ fn execute_repair_streaming_with_trace(
     // persistent reservation leaves the controller a data chunk at least as
     // large as the non-JIT method would get; other machines, and every shape
     // where the reservation would cost a pass over the sources, retain the
-    // non-JIT controller. `RARPAR_PAR2_XORJIT=0` pins the non-JIT kernel.
+    // non-JIT controller. x86-64 processors without AVX2 or GFNI take the
+    // SSE2 width under the same rule, as creation does and as the reference
+    // repairs with the method it creates with. `RARPAR_PAR2_XORJIT=0` pins the
+    // non-JIT kernel.
     #[cfg(target_arch = "x86_64")]
-    let jit_width = reedsolomon_rs::xor_jit::JitWidth::detect()
+    let jit_width = repair_jit_width()
         .filter(|_| std::env::var_os("RARPAR_PAR2_XORJIT").is_none_or(|v| v != "0"));
     let pool_workers = rayon::current_num_threads().max(1);
+    // The SSE2 width computes on every pool thread, as the reference does;
+    // the processors kept back for the controller are the AVX2 tier's rule.
     #[cfg(target_arch = "x86_64")]
-    let jit_workers = xorjit_compute_workers(
-        pool_workers,
-        std::thread::available_parallelism().map_or(pool_workers, usize::from),
-    );
+    let jit_workers = match jit_width {
+        Some(reedsolomon_rs::xor_jit::JitWidth::Sse2) => pool_workers,
+        _ => xorjit_compute_workers(
+            pool_workers,
+            std::thread::available_parallelism().map_or(pool_workers, usize::from),
+        ),
+    };
     // The non-JIT kernel this host would otherwise run, and the chunk the
-    // XOR-JIT tier has to match to be selected.
+    // XOR-JIT tier has to match to be selected. The comparison uses the
+    // folded family's twelve-source, 8 KiB contract the XOR-JIT selection was
+    // tuned against, never its wide batch, so that batch does not move where
+    // that tier engages.
     #[cfg(target_arch = "x86_64")]
     let baseline_method = if crate::gf_simd::altmap_supported() {
         CpuKernelKind::Folded.method()
@@ -4941,7 +5131,7 @@ fn execute_repair_streaming_with_trace(
             workers: jit_workers,
             budget,
         }
-        .select_memo(&plan.input_factors.data)?,
+        .select_memo(&plan.input_factors().data)?,
         None => None,
     };
     #[cfg(target_arch = "x86_64")]
@@ -4981,7 +5171,9 @@ fn execute_repair_streaming_with_trace(
     let cpu_kernel = jit_memo
         .as_ref()
         .map_or(cpu_kernel, |memo| CpuKernelKind::XorJit(memo.width));
-    let method = cpu_kernel.method();
+    #[cfg(all(test, target_arch = "x86_64"))]
+    XORJIT_SELECTED_KERNEL.with(|cell| cell.set(Some(cpu_kernel)));
+    let method = cpu_kernel.method_for_outputs(n);
     // Only a deliberately instrumented build accepts the experiment override.
     // Shipped builds retain their established preferences pending broader
     // validation. This changes compute tiles, not the I/O chunk or budget.
@@ -5084,7 +5276,7 @@ fn execute_repair_streaming_with_trace(
     let max_aligned_len = max_controller.layout().aligned_len;
     let physical_row_len = max_controller.buffer_accounting().physical_row_len;
     let factor_setup_started = Instant::now();
-    let memo = PreparedFactorMemo::from_matrix(&plan.input_factors, use_folded);
+    let memo = PreparedFactorMemo::from_matrix(plan.input_factors(), use_folded);
     let factor_setup = factor_setup_started.elapsed();
     let buffer_setup_started = Instant::now();
     let mut batch_sets = [
@@ -6054,14 +6246,55 @@ pub fn execute_repair_with_solver<S: RepairSolver + ?Sized>(
 }
 
 /// Execute a repair plan with cancellation, progress, and memory budget support.
+///
+/// [`RepairOptions::rebuilt_check`] selects the in-memory check made on each
+/// rebuilt slice as it is written. With the default,
+/// [`RebuiltCheckMode::Off`], nothing is checked: the caller verifies the
+/// output. With [`RebuiltCheckMode::Standard`] each slice's CRC32 and MD5
+/// must match the set's IFSC entry; with [`RebuiltCheckMode::Blake3`] each
+/// slice the index covers must match its BLAKE3 digest instead.
+///
+/// A slice that fails stops the repair with
+/// [`Par2Error::RebuiltSliceCheckFailed`] naming the file, the slice and the
+/// check. Bytes already written stay where they are, so the caller discards
+/// the output as it does for any failed repair. The check covers the bytes
+/// handed to [`FileAccess::write_file_range`]; it does not read the file
+/// back, so a write the storage stack loses or changes is not seen.
+/// Durability and any read-back are the caller's concern.
 pub fn execute_repair_with_options(
     plan: &RepairPlan,
     par2_set: &Par2FileSet,
     file_access: &mut dyn FileAccess,
     options: &RepairOptions,
 ) -> Result<()> {
-    let n = plan.missing_slices.len();
-    if n == 0 {
+    let expected = match &options.rebuilt_check {
+        RebuiltCheckMode::Off => {
+            return execute_repair_unchecked(plan, par2_set, file_access, options);
+        }
+        RebuiltCheckMode::Standard => None,
+        #[cfg(feature = "blake3")]
+        RebuiltCheckMode::Blake3(index) => {
+            Some(crate::blake3_extension::rebuilt_slice_expectations(
+                index,
+                par2_set,
+                &build_write_targets(plan, par2_set)?,
+            ))
+        }
+    };
+    execute_repair_checked(plan, par2_set, file_access, options, expected.as_ref())?
+        .map(drop)
+        .map_err(crate::rebuilt_check::RebuiltSliceMismatch::into_error)
+}
+
+/// The repair with no check of the rebuilt slices: no checker, no wrapper
+/// around `file_access`, no hashing.
+fn execute_repair_unchecked(
+    plan: &RepairPlan,
+    par2_set: &Par2FileSet,
+    file_access: &mut dyn FileAccess,
+    options: &RepairOptions,
+) -> Result<()> {
+    if plan.missing_slices.is_empty() {
         return Ok(());
     }
 
@@ -6069,20 +6302,16 @@ pub fn execute_repair_with_options(
     // passes forces physical re-reads (dominant on network block storage).
     let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
 
-    let slice_size = plan.slice_size as usize;
     assert!(
-        slice_size.is_multiple_of(2),
+        plan.slice_size.is_multiple_of(2),
         "PAR2 slice_size must be a multiple of 2"
     );
 
-    let budget = options.memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_LIMIT);
+    let budget = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
 
-    // The transform arm is an alternative to the same CPU arithmetic the
-    // streamed controller runs, under the same memory limit and the same write
-    // path. It declines - writing nothing - whenever it is not admissible or
-    // does not beat the dense fold count by a margin. `Diverged` means its own
-    // per-band probe caught a disagreement: the dense executor then reruns the
-    // whole plan, rewriting every band from sources the arm never wrote to.
+    // See `execute_repair_checked` for the transform arm's outcomes.
     match crate::repair_transform::try_execute(plan, par2_set, file_access, options, budget)? {
         crate::repair_transform::TransformOutcome::Executed => return Ok(()),
         crate::repair_transform::TransformOutcome::Declined(reason) => {
@@ -6094,6 +6323,98 @@ pub fn execute_repair_with_options(
     }
 
     execute_repair_streaming(plan, par2_set, file_access, options, budget)
+}
+
+/// Run the repair with every rebuilt slice checked as it is written: against
+/// `blake3` where it covers the slice, otherwise CRC32 and MD5, regardless
+/// of `options.rebuilt_check`. The inner result is the slices
+/// checked, or the first slice that failed; the outer error is any other
+/// failure of the repair.
+pub(crate) fn execute_repair_checked(
+    plan: &RepairPlan,
+    par2_set: &Par2FileSet,
+    file_access: &mut dyn FileAccess,
+    options: &RepairOptions,
+    blake3: Option<&crate::rebuilt_check::Blake3Expected>,
+) -> Result<
+    std::result::Result<
+        crate::rebuilt_check::RebuiltSlices,
+        crate::rebuilt_check::RebuiltSliceMismatch,
+    >,
+> {
+    use crate::rebuilt_check::{CheckingAccess, RebuiltSliceChecker};
+    use crate::repair_transform::TransformOutcome;
+
+    if plan.missing_slices.is_empty() {
+        return Ok(Ok(Default::default()));
+    }
+
+    // Repair re-reads payload it already verified; evicting between those
+    // passes forces physical re-reads (dominant on network block storage).
+    let _cache_retention = crate::file_cache::CacheEvictionDeferral::acquire();
+
+    assert!(
+        plan.slice_size.is_multiple_of(2),
+        "PAR2 slice_size must be a multiple of 2"
+    );
+
+    let budget = options
+        .memory_limit
+        .unwrap_or_else(default_repair_memory_limit);
+    let targets = build_write_targets(plan, par2_set)?;
+
+    // The transform arm is an alternative to the same CPU arithmetic the
+    // streamed controller runs, under the same memory limit and the same write
+    // path. It declines - writing nothing - whenever it is not admissible or
+    // does not beat the dense fold count by a margin. `Diverged` means its own
+    // per-band probe caught a disagreement: the dense executor then reruns the
+    // whole plan, rewriting every band from sources the arm never wrote to, so
+    // its slices are checked afresh.
+    let mut checker = RebuiltSliceChecker::new(&targets, par2_set, blake3, budget);
+    let outcome = crate::repair_transform::try_execute(
+        plan,
+        par2_set,
+        &mut CheckingAccess {
+            inner: &mut *file_access,
+            checker: &mut checker,
+        },
+        options,
+        budget,
+    );
+    match outcome {
+        Err(error) => {
+            return match checker.take_failure() {
+                Some(failure) => Ok(Err(failure)),
+                None => Err(error),
+            };
+        }
+        Ok(TransformOutcome::Executed) => return Ok(checker.finish()),
+        Ok(TransformOutcome::Declined(reason)) => {
+            debug!(reason, "repair transform arm declined");
+        }
+        Ok(TransformOutcome::Diverged) => {
+            warn!("repair transform arm diverged; rerunning the repair on the dense path");
+            checker = RebuiltSliceChecker::new(&targets, par2_set, blake3, budget);
+        }
+    }
+
+    let outcome = execute_repair_streaming(
+        plan,
+        par2_set,
+        &mut CheckingAccess {
+            inner: file_access,
+            checker: &mut checker,
+        },
+        options,
+        budget,
+    );
+    match outcome {
+        Err(error) => match checker.take_failure() {
+            Some(failure) => Ok(Err(failure)),
+            None => Err(error),
+        },
+        Ok(()) => Ok(checker.finish()),
+    }
 }
 
 #[cfg(test)]
@@ -6126,7 +6447,7 @@ pub(crate) mod tests {
             assert_plain(kernel);
         }
         #[cfg(target_arch = "x86_64")]
-        if let Some(width) = reedsolomon_rs::xor_jit::JitWidth::detect() {
+        if let Some(width) = repair_jit_width() {
             assert_plain(CpuKernelKind::XorJit(width));
         }
     }
@@ -6568,6 +6889,7 @@ pub(crate) mod tests {
                 cancel: None,
                 progress: None,
                 memory_limit,
+                ..RepairOptions::default()
             },
         );
         let executed = transform_arm_stats().executed - before;
@@ -7117,7 +7439,7 @@ pub(crate) mod tests {
 
         let verification = verify::verify_all(&par2_set, &access);
         let plan = plan_repair(&par2_set, &verification).unwrap();
-        assert_eq!(plan.input_factors.cols, 25);
+        assert_eq!(plan.input_factors().cols, 25);
         let trace = ControllerExecutionTrace::capture();
         execute_repair_streaming_with_trace(
             &plan,
@@ -7963,6 +8285,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn folded_repair_widens_its_batch_only_for_a_large_tile_set() {
+        let narrow = CpuKernelKind::Folded.method_for_outputs(64);
+        assert_eq!(narrow, CpuKernelKind::Folded.method());
+        assert_eq!(narrow.input_grouping(), 12);
+        assert_eq!(narrow.ideal_chunk_size, 8192);
+        let wide = CpuKernelKind::Folded.method_for_outputs(65);
+        assert_eq!(wide.input_grouping(), 36);
+        assert_eq!(wide.ideal_chunk_size, 16384);
+        assert_eq!(wide.staging_width(), 36);
+        assert_eq!(
+            CpuKernelKind::Plain.method_for_outputs(512),
+            CpuKernelKind::Plain.method()
+        );
+    }
+
+    #[test]
     fn established_cpu_chunk_preferences_are_unchanged() {
         assert_eq!(CpuKernelKind::Plain.method().ideal_chunk_size, 32768);
         assert_eq!(CpuKernelKind::Folded.method().ideal_chunk_size, 8192);
@@ -7975,6 +8313,60 @@ pub(crate) mod tests {
                 .ideal_chunk_size,
             xorjit_ideal_chunk_bytes()
         );
+        #[cfg(target_arch = "x86_64")]
+        {
+            let sse2 = CpuKernelKind::XorJit(reedsolomon_rs::xor_jit::JitWidth::Sse2).method();
+            assert_eq!(sse2.ideal_chunk_size, 64 * 1024);
+            assert_eq!((sse2.alignment, sse2.stride), (16, 256));
+        }
+    }
+
+    /// Repair on the SSE2 XOR-JIT width selects it, runs it, and restores
+    /// the original bytes. Hosts without AVX2 or GFNI select
+    /// the width on their own; elsewhere the test pins it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_xorjit_repair_is_selected_and_matches_the_non_jit_kernel() {
+        use reedsolomon_rs::xor_jit::JitWidth;
+        if !reedsolomon_rs::xor_jit::strict_wx_available() {
+            return;
+        }
+        let slice_size = 192 * 1024u64;
+        let slices = 20u32;
+        let file_data: Vec<u8> = (0..slice_size as u32 * slices)
+            .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+            .collect();
+        let (par2_set, file_id) = setup_repairable_set(&file_data, slice_size, 7);
+        let mut damaged = file_data.clone();
+        for slice in [1usize, 2, 9, 13, 19] {
+            let start = slice * slice_size as usize;
+            damaged[start..start + slice_size as usize].fill(0x77);
+        }
+        let repair_with = |pinned: Option<JitWidth>| {
+            let mut access = MemoryFileAccess::new();
+            access.add_file(file_id, damaged.clone());
+            let result = verify::verify_all(&par2_set, &access);
+            let plan = plan_repair(&par2_set, &result).unwrap();
+            assert_eq!(plan.missing_slices.len(), 5);
+            XORJIT_WIDTH_OVERRIDE.with(|cell| cell.set(pinned));
+            XORJIT_SELECTED_KERNEL.with(|cell| cell.set(None));
+            let outcome = execute_repair(&plan, &par2_set, &mut access);
+            XORJIT_WIDTH_OVERRIDE.with(|cell| cell.set(None));
+            outcome.unwrap();
+            let kernel = XORJIT_SELECTED_KERNEL.with(std::cell::Cell::get);
+            (kernel, access.read_file(&file_id).unwrap())
+        };
+        let (kernel, repaired) = repair_with(Some(JitWidth::Sse2));
+        assert_eq!(kernel, Some(CpuKernelKind::XorJit(JitWidth::Sse2)));
+        assert!(
+            repaired == file_data,
+            "SSE2 XOR-JIT repair changed the bytes"
+        );
+        if JitWidth::detect().is_none() && JitWidth::detect_sse2().is_some() {
+            let (kernel, repaired) = repair_with(None);
+            assert_eq!(kernel, Some(CpuKernelKind::XorJit(JitWidth::Sse2)));
+            assert!(repaired == file_data);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -8124,11 +8516,11 @@ pub(crate) mod tests {
                 cols: missing_slices,
                 data: vec![1; missing_slices.saturating_mul(missing_slices)],
             },
-            input_factors: matrix::Matrix {
+            input_factors: std::sync::OnceLock::from(matrix::Matrix {
                 rows: missing_slices,
                 cols: missing_slices,
                 data: vec![1; missing_slices.saturating_mul(missing_slices)],
-            },
+            }),
             slice_size,
             constants: vec![1; missing_slices],
             total_input_slices: missing_slices,
@@ -8158,14 +8550,14 @@ pub(crate) mod tests {
         #[cfg(target_arch = "x86_64")]
         let mut required = required;
         #[cfg(target_arch = "x86_64")]
-        if let Some(width) = reedsolomon_rs::xor_jit::JitWidth::detect() {
+        if let Some(width) = repair_jit_width() {
             let kernel = CpuKernelKind::XorJit(width);
             let controller_bytes = minimum_controller_bytes_for_test(plan, kernel);
             let memo = JitMemo::new(
                 width,
                 kernel.method(),
                 plan.missing_slices.len(),
-                &plan.input_factors.data,
+                &plan.input_factors().data,
                 0,
                 usize::MAX,
             )
@@ -8337,9 +8729,9 @@ pub(crate) mod tests {
     #[test]
     fn xorjit_declines_when_its_active_arenas_cost_a_repair_chunk() {
         // The arena mode regenerates code every pass, so a chunk it shrinks is
-        // paid for twice over. 64 MiB is the old default, 128 MiB the current
-        // one; neither buys these shapes their chunk back.
-        for budget in [64 * 1024 * 1024, DEFAULT_REPAIR_MEMORY_LIMIT] {
+        // paid for twice over. 64 MiB is the old default, 128 MiB the smallest
+        // current one; neither buys these shapes their chunk back.
+        for budget in [64 * 1024 * 1024, REPAIR_MEMORY_LIMIT_MIN] {
             for output_count in [2048usize, 3000] {
                 let selection = xorjit_selection_for_test(output_count, budget);
                 let decision =
@@ -8355,7 +8747,7 @@ pub(crate) mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn xorjit_is_selected_when_its_reservation_costs_no_chunk() {
-        let selection = xorjit_selection_for_test(4, DEFAULT_REPAIR_MEMORY_LIMIT);
+        let selection = xorjit_selection_for_test(4, REPAIR_MEMORY_LIMIT_MIN);
         let decision = selection.budget_decision(active_arena_reservation_for_test(selection));
         assert!(decision.accepted(), "{decision:?}");
     }
@@ -8365,7 +8757,7 @@ pub(crate) mod tests {
     fn xorjit_capacity_shortfall_selects_the_non_jit_kernel() {
         // Past 5462 outputs the arena bound saturates at one body per distinct
         // factor, about 80 MiB an arena; two of them cannot fit 128 MiB.
-        let mut selection = xorjit_selection_for_test(8192, DEFAULT_REPAIR_MEMORY_LIMIT);
+        let mut selection = xorjit_selection_for_test(8192, REPAIR_MEMORY_LIMIT_MIN);
         assert!(active_arena_reservation_for_test(selection) > selection.budget);
         // Capacity is what this test exercises; the strict-W^X precondition is
         // a host capability `JitMemo::new` checks first, so pin it on.
@@ -8419,6 +8811,7 @@ pub(crate) mod tests {
             stride: 32,
             alignment: 64,
             ideal_input_multiple: 1,
+            preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
             staging_multiple: 1,
             ideal_chunk_size: XORJIT_AVX2_IDEAL_CHUNK_BYTES,
             checksum_width: 2,
@@ -8589,7 +8982,7 @@ pub(crate) mod tests {
         let mut padded = file_data.clone();
         padded.resize(num_slices * ss, 0);
         let sources = seam_sources(&plan, &par2_set, &padded, ss);
-        let expected = serial_reconstruct(&plan.input_factors, &sources, word_count);
+        let expected = serial_reconstruct(plan.input_factors(), &sources, word_count);
 
         let source_refs: Vec<&[u8]> = sources.iter().map(|s| s.as_slice()).collect();
         let mut outputs: Vec<Vec<u8>> = vec![vec![0u8; ss]; n];
@@ -8606,7 +8999,7 @@ pub(crate) mod tests {
                 sources: &source_refs,
                 outputs: &mut out_refs,
             };
-            NativeRepairSolver::new(&plan.input_factors, word_count)
+            NativeRepairSolver::new(plan.input_factors(), word_count)
                 .reconstruct(&mut problem)
                 .unwrap();
         }
@@ -8708,6 +9101,39 @@ pub(crate) mod tests {
         assert_eq!(
             weaver_repair.data, host.data,
             "host repair matrix must be byte-identical to par2-rs's"
+        );
+    }
+
+    #[test]
+    fn the_default_is_an_eighth_of_host_memory_between_its_bounds() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            super::repair_memory_limit_for(None),
+            REPAIR_MEMORY_LIMIT_MIN
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(GIB / 2)),
+            REPAIR_MEMORY_LIMIT_MIN
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(GIB)),
+            REPAIR_MEMORY_LIMIT_MIN
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(2 * GIB)),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(4 * GIB)),
+            super::REPAIR_MEMORY_LIMIT_MAX
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(64 * GIB)),
+            super::REPAIR_MEMORY_LIMIT_MAX
+        );
+        assert_eq!(
+            super::repair_memory_limit_for(Some(u64::MAX)),
+            super::REPAIR_MEMORY_LIMIT_MAX
         );
     }
 }

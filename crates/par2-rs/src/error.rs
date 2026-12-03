@@ -54,6 +54,36 @@ pub enum Par2Error {
         total_slices: u32,
     },
 
+    /// The embedded BLAKE3 index marked a slice damaged that the set's
+    /// standard checksums (the IFSC MD5 and CRC32) accept, so the index does
+    /// not describe these files. Verify the set without the index instead.
+    #[error("BLAKE3 index disagrees with standard checksums: {filename} slice {slice}")]
+    Blake3IndexDisagreement {
+        /// The file whose slice the two checks disagree on.
+        file_id: crate::FileId,
+        /// The file's described name.
+        filename: String,
+        /// The slice's index within the file.
+        slice: u32,
+    },
+
+    /// Full BLAKE3 verification ([`VerifyOptions::fast_verify`](crate::VerifyOptions::fast_verify)
+    /// off) found a file's full-file or first-16-KiB digest in the embedded
+    /// index at odds with the index's own slice digests: the full-file digest
+    /// is not the one the slice digests determine, or the file's first 16 KiB
+    /// match their slice digests but not the 16 KiB digest. The index does not
+    /// describe the file consistently. Verify the set without the index
+    /// instead.
+    #[error("BLAKE3 index is inconsistent: the {digest} digest of {filename}")]
+    Blake3IndexInconsistent {
+        /// The file whose digests disagree.
+        file_id: crate::FileId,
+        /// The file's described name.
+        filename: String,
+        /// Which digest disagrees: `"full-file"` or `"first-16-KiB"`.
+        digest: &'static str,
+    },
+
     // --- Repair errors ---
     #[error(
         "insufficient recovery data: need {needed} blocks, have {available} (deficit: {deficit})"
@@ -67,11 +97,36 @@ pub enum Par2Error {
     #[error("reed-solomon decode failed: {reason}")]
     ReedSolomonError { reason: String },
 
+    /// A slice the repair rebuilt failed the in-memory check made as it was
+    /// written. The repair stopped; the slices already written were all
+    /// missing or damaged before it began.
+    #[error("rebuilt slice {slice} of {filename} failed its {check} check")]
+    RebuiltSliceCheckFailed {
+        /// The file the slice belongs to.
+        filename: String,
+        /// The slice's index within its file.
+        slice: u32,
+        /// The check that failed.
+        check: RebuiltSliceCheck,
+    },
+
     #[error("repair target write failed for {filename} at offset {offset}: {source}")]
     RepairWriteFailed {
         filename: String,
         offset: u64,
         source: std::io::Error,
+    },
+
+    /// A column repair's rebuilt slices failed the set's MD5 or CRC32, or a
+    /// source ended early outside the reported damage: the damage ranges did
+    /// not cover all of the damage. Nothing was written.
+    #[error(
+        "damage ranges did not cover the damage: {} slice(s) failed after rebuilding; nothing was written",
+        slices.len()
+    )]
+    DamageNotCovered {
+        /// The slices that failed, as (file, slice index within the file).
+        slices: Vec<(crate::types::FileId, u32)>,
     },
 
     // --- Cancellation ---
@@ -106,6 +161,38 @@ pub enum Par2Error {
 
     #[error("Metal creation failed after staging began: {reason}")]
     MetalExecutionFailed { reason: String },
+}
+
+/// The check a rebuilt slice failed, in
+/// [`Par2Error::RebuiltSliceCheckFailed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RebuiltSliceCheck {
+    /// The slice's CRC32 from the set's IFSC packet.
+    Crc32,
+    /// The slice's MD5 from the set's IFSC packet.
+    Md5,
+    /// The slice's digest from the BLAKE3 index named by
+    /// [`RebuiltCheckMode::Blake3`](crate::RebuiltCheckMode::Blake3).
+    /// The standard checksums were not computed, so the index may be what is
+    /// wrong: the same plan can run again with [`RebuiltCheckMode::Standard`](crate::RebuiltCheckMode::Standard).
+    Blake3,
+    /// The slice's bytes were not written in order.
+    WriteOrder,
+    /// The repair finished without writing all of the slice.
+    CompleteWrite,
+}
+
+impl std::fmt::Display for RebuiltSliceCheck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Crc32 => "CRC32",
+            Self::Md5 => "MD5",
+            Self::Blake3 => "BLAKE3",
+            Self::WriteOrder => "in-order write",
+            Self::CompleteWrite => "complete-write",
+        })
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Par2Error>;

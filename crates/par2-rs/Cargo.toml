@@ -2,9 +2,9 @@
 name = "par2-rs"
 description = "PAR2 parity verification and repair"
 readme = "README.md"
-version = "0.14.0"
+version = "0.15.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 license = "Apache-2.0"
 repository.workspace = true
 # The par2cmdline_turbo tests are adapted from par2cmdline's GPL tests; they
@@ -30,7 +30,7 @@ exclude = ["tests/fixtures/**", "fuzz/**", "tests/par2cmdline_turbo_*.rs", "test
 # independent MD5 to check the assembly against, which is why `md-5` also
 # appears under `[dev-dependencies]`: consumers never see that edge.
 [features]
-default = ["crypto-native", "crypto-aws-lc", "native-crypto"]
+default = ["crypto-native", "crypto-aws-lc", "native-crypto", "blake3"]
 crypto-native = []
 crypto-rust = ["dep:md-5", "blake3?/pure"]
 # Back-compat aliases for dependency declarations written before the assembly
@@ -40,8 +40,9 @@ crypto-rust = ["dep:md-5", "blake3?/pure"]
 crypto-aws-lc = ["crypto-native"]
 native-crypto = ["crypto-aws-lc", "crypto-native"]
 slow-tests = []
-# Experimental, opt-in PAR2 digest extension.
-blake3 = ["dep:blake3"]
+# Experimental PAR2 BLAKE3 digest extension. On by default; a consumer that
+# sets `default-features = false` gets it only by naming this feature.
+blake3 = ["dep:blake3", "blake3/rayon"]
 # Opt-in Apple-GPU (Metal) acceleration for repair and creation. Off by
 # default: repair may fall back to CPU, while creation follows its explicit
 # backend policy and admits Metal only when this feature is enabled on Apple
@@ -56,7 +57,7 @@ metal = ["reedsolomon-rs/metal"]
 wgpu = ["reedsolomon-rs/wgpu"]
 
 [dependencies]
-reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.5.0", default-features = false }
+reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.5.1", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }

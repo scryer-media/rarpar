@@ -407,6 +407,8 @@ fn repair_rejects_target_filesystem_aliases_before_installation() {
         CreationOptions {
             block_size: 256,
             recovery_count: 0,
+            // Both members are inline, so the set has no blocks for an FFT matrix.
+            codec: par3_rs::creation::CreationCodec::Cauchy,
             ..CreationOptions::default()
         },
     )
@@ -527,10 +529,13 @@ fn cauchy_create_verify_repair_preserves_clean_files_and_backups() {
             "256",
             "-c",
             "2",
+            "--codec",
+            "cauchy",
         ],
         0,
     );
     assert_eq!(created["outputs"][0], "set.par3");
+    assert_eq!(created["codec"], "cauchy");
     run(root, &["par3", "verify", "set.par3"], 0);
     let clean_time = std::fs::metadata(root.join("clean.txt"))
         .unwrap()
@@ -557,6 +562,112 @@ fn cauchy_create_verify_repair_preserves_clean_files_and_backups() {
         clean_time
     );
     run(root, &["par3", "verify", "set.par3"], 0);
+}
+
+/// Which matrix packets the carriers of `stem` hold: (Cauchy, FFT).
+fn matrix_packets(root: &Path, stem: &str) -> (usize, usize) {
+    let (mut cauchy, mut fft) = (0, 0);
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with(stem) || !name.ends_with(".par3") {
+            continue;
+        }
+        for (_, packet) in par3_rs::scan_packets_from_path(&path).unwrap() {
+            match packet.body() {
+                par3_rs::PacketBody::CauchyMatrix(_) => cauchy += 1,
+                par3_rs::PacketBody::FftMatrix(_) => fft += 1,
+                _ => {}
+            }
+        }
+    }
+    (cauchy, fft)
+}
+
+/// A plain create writes an FFT set sized to the requested recovery, which
+/// verifies and repairs; `--codec cauchy` still writes a Cauchy set.
+#[test]
+fn default_create_is_fft_and_cauchy_stays_selectable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bytes = input(root, "data.bin");
+    let created = run(
+        root,
+        &["par3", "create", "set", "data.bin", "-s", "64", "-r", "40"],
+        0,
+    );
+    // 16 blocks at 40% is 7 recovery blocks, held by a capacity of 8.
+    assert_eq!(created["codec"], "fft");
+    assert_eq!(created["capacity_log2"], 3);
+    assert_eq!(created["interleave"], 0);
+    assert_eq!(created["recovery_blocks"], 7);
+    let (cauchy, fft) = matrix_packets(root, "set.");
+    assert_eq!(cauchy, 0);
+    assert!(fft > 0);
+    run(root, &["par3", "verify", "set.par3"], 0);
+    let mut damaged = bytes.clone();
+    for block in [0usize, 3, 4, 9, 10, 11, 15] {
+        damaged[block * 64 + 7] ^= 0x5a;
+    }
+    std::fs::write(root.join("data.bin"), &damaged).unwrap();
+    run(root, &["par3", "verify", "set.par3"], 1);
+    run(root, &["par3", "repair", "set.par3"], 0);
+    assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
+
+    let created = run(
+        root,
+        &[
+            "par3", "create", "other", "data.bin", "-s", "64", "-r", "40", "--codec", "cauchy",
+        ],
+        0,
+    );
+    assert_eq!(created["codec"], "cauchy");
+    assert_eq!(created["capacity_log2"], serde_json::Value::Null);
+    assert_eq!(created["recovery_blocks"], 7);
+    let (cauchy, fft) = matrix_packets(root, "other.");
+    assert!(cauchy > 0);
+    assert_eq!(fft, 0);
+}
+
+/// A request no FFT geometry holds is a usage error that names the way to
+/// a Cauchy set; FFT is never swapped for Cauchy behind the operator's back.
+#[test]
+fn a_request_beyond_every_fft_geometry_is_a_usage_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("one.bin"), [7u8; 64]).unwrap();
+    std::fs::write(root.join("empty.bin"), []).unwrap();
+    for args in [
+        // One block can carry at most 32768 recovery blocks.
+        &[
+            "par3", "create", "set", "one.bin", "-s", "64", "-c", "32769",
+        ][..],
+        // No input block at all.
+        &["par3", "create", "set", "empty.bin", "-s", "64", "-c", "0"][..],
+        // A stream's length, and so its geometry, is unknown in advance.
+        &[
+            "par3", "create", "set", "-", "--name", "s.bin", "-s", "64", "-c", "2",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_rarpar"))
+            .current_dir(root)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("--codec cauchy"), "{args:?}: {stderr}");
+        assert!(!root.join("set.par3").exists());
+    }
+    let created = run(
+        root,
+        &[
+            "par3", "create", "set", "one.bin", "-s", "64", "-c", "32769", "--codec", "cauchy",
+        ],
+        0,
+    );
+    assert_eq!(created["codec"], "cauchy");
 }
 
 #[test]
@@ -1067,6 +1178,8 @@ fn base_path_and_inline_empty_files_are_supported() {
             "set",
             "empty",
             "tiny",
+            "--codec",
+            "cauchy",
             "--base-path",
             "inputs",
             "-c",

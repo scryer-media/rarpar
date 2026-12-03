@@ -131,8 +131,21 @@ fn open_directory_at(parent: &File, component: &OsStr, create: bool) -> io::Resu
     }
 }
 
-#[cfg(unix)]
 fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
+    open_confined_output(base_dir, destination, false)
+}
+
+/// Create `path`, which must not exist yet, for writing with owner-only
+/// permissions where the platform has them. Every component below
+/// `base_dir` is resolved as [`open_repair_output`] resolves it, without
+/// following a link, so a staging file lands only inside the working
+/// directory.
+pub(crate) fn create_new_within_base(base_dir: &Path, path: &Path) -> io::Result<File> {
+    open_confined_output(base_dir, path, true)
+}
+
+#[cfg(unix)]
+fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     let relative = destination.strip_prefix(base_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -154,7 +167,12 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
     }
 
     let filename = c_component(filename)?;
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let mut mode = 0o666;
+    if create_new {
+        flags |= libc::O_EXCL;
+        mode = 0o600;
+    }
     // SAFETY: the directory descriptor and C string are valid for the call,
     // and the returned descriptor is immediately adopted by `File`.
     let fd = unsafe {
@@ -162,7 +180,7 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
             directory.as_raw_fd(),
             filename.as_ptr(),
             flags,
-            0o666 as libc::c_uint,
+            mode as libc::c_uint,
         )
     };
     if fd < 0 {
@@ -170,6 +188,168 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
     } else {
         // SAFETY: `openat` returned a new, owned descriptor.
         Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+/// Truncate the file at `path`, inside `base_dir`, to `length` bytes when it
+/// is a regular file longer than that. Returns whether it was truncated.
+///
+/// The path is resolved as repair output is: every component below
+/// `base_dir` is opened relative to its parent without following a link, so
+/// the file that is checked and truncated is one handle inside the working
+/// directory. Nothing is created. A path that does not exist, or whose last
+/// component is not a regular file, is left alone and reported as `false`; a
+/// parent directory that is a link is an error.
+pub fn truncate_within_base(base_dir: &Path, path: &Path, length: u64) -> io::Result<bool> {
+    let Some(file) = open_confined_existing(base_dir, path)? else {
+        return Ok(false);
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() <= length {
+        return Ok(false);
+    }
+    file.set_len(length)?;
+    Ok(true)
+}
+
+/// Open the existing file at `path` for writing, or `None` when it does not
+/// exist or its last component cannot be a regular file.
+#[cfg(unix)]
+fn open_confined_existing(base_dir: &Path, path: &Path) -> io::Result<Option<File>> {
+    let relative = path.strip_prefix(base_dir).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "repair destination is outside the working directory",
+        )
+    })?;
+    let components = repair_path_components(relative)?;
+    let (filename, parent_components) = components.split_last().expect("checked non-empty");
+    let mut directory = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(base_dir)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    for component in parent_components {
+        directory = match open_directory_at(&directory, component, false) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+    }
+    let filename = c_component(filename)?;
+    // Non-blocking, so a FIFO fails at once instead of waiting for a reader.
+    let flags = libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    // SAFETY: the directory descriptor and C string are valid for the call,
+    // and the returned descriptor is immediately adopted by `File`.
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), filename.as_ptr(), flags) };
+    if fd >= 0 {
+        // SAFETY: `openat` returned a new, owned descriptor.
+        return Ok(Some(unsafe { File::from_raw_fd(fd) }));
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        // Absent, a link (the errno differs by system), a directory, or a
+        // FIFO or device with no peer: nothing to truncate.
+        Some(
+            libc::ENOENT
+            | libc::ELOOP
+            | libc::EMLINK
+            | libc::EISDIR
+            | libc::ENXIO
+            | libc::EOPNOTSUPP,
+        ) => Ok(None),
+        _ => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn open_confined_existing(base_dir: &Path, path: &Path) -> io::Result<Option<File>> {
+    use cap_std::ambient_authority;
+    use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
+
+    let relative = path.strip_prefix(base_dir).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "repair destination is outside the working directory",
+        )
+    })?;
+    let components = repair_path_components(relative)?;
+    let (filename, parent_components) = components.split_last().expect("checked non-empty");
+    let mut directory = match Dir::open_ambient_dir(base_dir, ambient_authority()) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    for component in parent_components {
+        match directory.symlink_metadata(component) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("repair destination traverses a link: {}", path.display()),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        // cap-std resolves each component relative to the held directory
+        // handle and refuses any link traversal that would escape the root.
+        directory = directory.open_dir(component)?;
+    }
+    match directory.symlink_metadata(filename) {
+        Ok(metadata) if !metadata.is_file() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut options = CapOpenOptions::new();
+    options.write(true);
+    match directory.open_with(filename, &options) {
+        Ok(file) => Ok(Some(file.into_std())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_confined_existing(base_dir: &Path, path: &Path) -> io::Result<Option<File>> {
+    let relative = path.strip_prefix(base_dir).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "repair destination is outside the working directory",
+        )
+    })?;
+    let components = repair_path_components(relative)?;
+    let mut current = base_dir.to_path_buf();
+    for component in &components[..components.len() - 1] {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("repair destination traverses a link: {}", current.display()),
+                ));
+            }
+            Ok(metadata) if !metadata.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => Ok(None),
+        Ok(_) => match OpenOptions::new().write(true).open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -280,7 +460,7 @@ pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Resul
 }
 
 #[cfg(windows)]
-fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
+fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     use cap_std::ambient_authority;
     use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 
@@ -338,7 +518,11 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
     }
 
     let mut options = CapOpenOptions::new();
-    options.write(true).create(true).truncate(false);
+    if create_new {
+        options.write(true).create_new(true);
+    } else {
+        options.write(true).create(true).truncate(false);
+    }
     directory
         .open_with(filename, &options)
         .map(cap_std::fs::File::into_std)
@@ -386,7 +570,7 @@ pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Resul
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
+fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     let relative = destination.strip_prefix(base_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -433,6 +617,10 @@ fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
             io::ErrorKind::InvalidInput,
             format!("repair destination is a link: {}", destination.display()),
         )),
+        Ok(_) | Err(_) if create_new => OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination),
         Ok(_) | Err(_) => OpenOptions::new()
             .write(true)
             .create(true)
@@ -1086,6 +1274,50 @@ mod tests {
 
         let content = access.read_file(&file_id).unwrap();
         assert_eq!(&content, b"created");
+    }
+
+    #[test]
+    fn truncate_within_base_trims_only_a_longer_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sub").join("data.bin");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(&path, b"0123456789").unwrap();
+
+        assert!(!truncate_within_base(dir.path(), &path, 10).unwrap());
+        assert!(!truncate_within_base(dir.path(), &path, 11).unwrap());
+        assert!(truncate_within_base(dir.path(), &path, 4).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"0123");
+
+        // Absent files and parents, and a directory, are left alone.
+        assert!(!truncate_within_base(dir.path(), &dir.path().join("absent"), 0).unwrap());
+        assert!(!truncate_within_base(dir.path(), &dir.path().join("no/such/file"), 0).unwrap());
+        assert!(!truncate_within_base(dir.path(), &dir.path().join("sub"), 0).unwrap());
+        // A path outside the base is refused.
+        assert!(truncate_within_base(&dir.path().join("sub"), &path.join("../../x"), 0).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncate_within_base_never_follows_a_link() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_path = outside.path().join("outside.dat");
+        std::fs::write(&outside_path, b"outside stays unchanged").unwrap();
+
+        // A link as the file itself is not a regular file: left alone.
+        let link = dir.path().join("victim.dat");
+        std::os::unix::fs::symlink(&outside_path, &link).unwrap();
+        assert!(!truncate_within_base(dir.path(), &link, 3).unwrap());
+
+        // A link as a parent directory is refused.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("sub")).unwrap();
+        let nested = dir.path().join("sub").join("outside.dat");
+        assert!(truncate_within_base(dir.path(), &nested, 3).is_err());
+
+        assert_eq!(
+            std::fs::read(&outside_path).unwrap(),
+            b"outside stays unchanged"
+        );
     }
 
     #[cfg(unix)]

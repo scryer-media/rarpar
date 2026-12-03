@@ -38,6 +38,7 @@ fn export_inserted_archives_for_reference_validation() {
                     128
                 },
                 recovery_count: 4,
+                codec: par3_rs::creation::CreationCodec::Cauchy,
                 ..CreationOptions::default()
             },
             &ContainerLimits::default(),
@@ -548,6 +549,7 @@ fn insertion_cleans_carriers_when_output_staging_fails() {
     let options = CreationOptions {
         block_size: 128,
         recovery_count: 4,
+        codec: par3_rs::creation::CreationCodec::Cauchy,
         ..CreationOptions::default()
     };
     let handles = options.execution.handles.clone();
@@ -591,6 +593,7 @@ fn staged_insertion_preserves_members_and_authenticates_embedded_layout() {
                 128
             },
             recovery_count: 4,
+            codec: par3_rs::creation::CreationCodec::Cauchy,
             ..CreationOptions::default()
         };
         let plan = InsertionPlan::build(
