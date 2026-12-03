@@ -21,7 +21,7 @@ const MAX_RECOVERY_EXPONENT: u32 = 65_535;
 const MEMORY_FLOOR_BYTES: usize = 256 * 1024 * 1024;
 const MEMORY_32_BIT_CAP_BYTES: usize = 1024 * 1024 * 1024;
 pub(crate) fn default_memory_limit() -> usize {
-    memory_limit_for(host_memory(), usize::BITS)
+    usize::try_from(memory_limit_for(host_memory(), usize::BITS)).unwrap_or(usize::MAX)
 }
 
 /// The memory this host gives the process, or `None` when it cannot be read.
@@ -29,13 +29,22 @@ pub(crate) fn host_memory() -> Option<u64> {
     hostmem_rs::host_memory()
 }
 
-fn memory_limit_for(physical_memory: Option<u64>, address_bits: u32) -> usize {
+/// The creation budget for a host with `physical_memory` bytes on a target
+/// with `address_bits`-bit pointers, computed in `u64` so that any target's
+/// arithmetic can be checked on any host.
+fn memory_limit_for(physical_memory: Option<u64>, address_bits: u32) -> u64 {
+    let address_max = if address_bits >= 64 {
+        u64::MAX
+    } else {
+        (1 << address_bits) - 1
+    };
+    let floor = MEMORY_FLOOR_BYTES as u64;
     let mut limit = physical_memory
-        .and_then(|bytes| usize::try_from(bytes / 8).ok())
-        .unwrap_or(MEMORY_FLOOR_BYTES)
-        .max(MEMORY_FLOOR_BYTES);
+        .map(|bytes| (bytes / 8).min(address_max))
+        .unwrap_or(floor)
+        .max(floor);
     if address_bits < 64 {
-        limit = limit.min(MEMORY_32_BIT_CAP_BYTES);
+        limit = limit.min(MEMORY_32_BIT_CAP_BYTES as u64);
     }
     limit
 }
@@ -996,14 +1005,28 @@ mod tests {
 
     #[test]
     fn memory_default_policy_has_floor_and_32_bit_cap() {
-        assert_eq!(memory_limit_for(None, 64), MEMORY_FLOOR_BYTES,);
-        assert_eq!(
-            memory_limit_for(Some((MEMORY_FLOOR_BYTES as u64) * 16), 64),
-            MEMORY_FLOOR_BYTES * 2,
-        );
-        assert_eq!(
-            memory_limit_for(Some(u64::MAX), 32),
-            MEMORY_32_BIT_CAP_BYTES,
-        );
+        let floor = MEMORY_FLOOR_BYTES as u64;
+        let cap = MEMORY_32_BIT_CAP_BYTES as u64;
+        assert_eq!(memory_limit_for(None, 64), floor);
+        assert_eq!(memory_limit_for(Some(floor * 16), 64), floor * 2);
+        assert_eq!(memory_limit_for(Some(u64::MAX), 32), cap);
+    }
+
+    /// On a 32-bit target the budget grows with the host up to its cap and
+    /// stays there: an eighth of the host that does not fit the address
+    /// space saturates instead of falling back to the floor.
+    #[test]
+    fn the_32_bit_memory_default_is_monotonic_in_host_memory() {
+        const GIB: u64 = 1 << 30;
+        let cap = MEMORY_32_BIT_CAP_BYTES as u64;
+        assert_eq!(memory_limit_for(Some(4 * GIB), 32), 512 << 20);
+        assert_eq!(memory_limit_for(Some(16 * GIB), 32), cap);
+        assert_eq!(memory_limit_for(Some(64 * GIB), 32), cap);
+        let mut previous = 0;
+        for gib in 0..=256 {
+            let limit = memory_limit_for(Some(gib * GIB), 32);
+            assert!(limit >= previous, "{gib} GiB: {limit} < {previous}");
+            previous = limit;
+        }
     }
 }

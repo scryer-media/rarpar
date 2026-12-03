@@ -841,7 +841,22 @@ pub fn default_memory_bytes() -> usize {
 #[must_use]
 pub fn default_creation_memory_bytes() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| creation_memory_bytes_for(hostmem_rs::host_memory(), usize::BITS))
+    *LIMIT.get_or_init(|| {
+        usize::try_from(creation_memory_bytes_for(
+            hostmem_rs::host_memory(),
+            usize::BITS,
+        ))
+        .unwrap_or(usize::MAX)
+    })
+}
+
+/// The largest address on a target with `address_bits`-bit pointers.
+fn address_max(address_bits: u32) -> u64 {
+    if address_bits >= 64 {
+        u64::MAX
+    } else {
+        (1 << address_bits) - 1
+    }
 }
 
 fn memory_bytes_for(host: Option<u64>) -> usize {
@@ -850,13 +865,17 @@ fn memory_bytes_for(host: Option<u64>) -> usize {
         .clamp(DEFAULT_MEMORY_MIN_BYTES, DEFAULT_MEMORY_MAX_BYTES)
 }
 
-fn creation_memory_bytes_for(host: Option<u64>, address_bits: u32) -> usize {
+/// The creation budget for a host with `host` bytes on a target with
+/// `address_bits`-bit pointers, computed in `u64` so that any target's
+/// arithmetic can be checked on any host.
+fn creation_memory_bytes_for(host: Option<u64>, address_bits: u32) -> u64 {
+    let floor = DEFAULT_CREATION_MEMORY_MIN_BYTES as u64;
     let limit = host
-        .and_then(|bytes| usize::try_from(bytes / 8).ok())
-        .unwrap_or(DEFAULT_CREATION_MEMORY_MIN_BYTES)
-        .max(DEFAULT_CREATION_MEMORY_MIN_BYTES);
+        .map(|bytes| (bytes / 8).min(address_max(address_bits)))
+        .unwrap_or(floor)
+        .max(floor);
     if address_bits < 64 {
-        limit.min(DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES)
+        limit.min(DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES as u64)
     } else {
         limit
     }
@@ -1003,6 +1022,23 @@ impl ExecutionOptions {
 #[cfg(test)]
 mod stripe_tests {
     use super::*;
+
+    /// On a 32-bit target the creation budget grows with the host up to its
+    /// cap and stays there: an eighth of the host that does not fit the
+    /// address space saturates instead of falling back to the floor.
+    #[test]
+    fn the_32_bit_creation_budget_is_monotonic_in_host_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(creation_memory_bytes_for(Some(4 * GIB), 32), 512 << 20);
+        assert_eq!(creation_memory_bytes_for(Some(16 * GIB), 32), 1 << 30);
+        assert_eq!(creation_memory_bytes_for(Some(64 * GIB), 32), 1 << 30);
+        let mut previous = 0;
+        for gib in 0..=256 {
+            let limit = creation_memory_bytes_for(Some(gib * GIB), 32);
+            assert!(limit >= previous, "{gib} GiB: {limit} < {previous}");
+            previous = limit;
+        }
+    }
 
     #[test]
     fn default_budgets_take_an_eighth_of_the_host_within_their_bounds() {

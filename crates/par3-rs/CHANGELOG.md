@@ -12,7 +12,9 @@
   takes an eighth of the memory the host gives the process (its cgroup limit
   when that is smaller), between 128 MiB and 512 MiB, and
   `CreationOptions::default` takes `ExecutionOptions::for_creation`, an
-  eighth of it and at least 256 MiB, at most 1 GiB on 32-bit targets. A host
+  eighth of it and at least 256 MiB, at most 1 GiB on 32-bit targets (a
+  32-bit target on a host with more than 32 GiB gets that 1 GiB, not the
+  floor). A host
   with 4 GiB or more verifies and repairs within 512 MiB; one whose memory
   cannot be read gets 128 MiB and 256 MiB. Host memory comes from the new
   `hostmem-rs` crate.
