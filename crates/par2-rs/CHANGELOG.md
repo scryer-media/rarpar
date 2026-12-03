@@ -42,7 +42,9 @@
   handle is retried through the path only when the path still names the
   same file (device and inode on Unix, volume and file index on Windows);
   otherwise it returns its error, so no read continues from a replacement.
-  A write to a file drops its read handle. Targets without positioned reads
+  A write to a file drops its read handle, and so does asking its length,
+  which each pass does before it reads the file: a file replaced between
+  two passes on one access is read anew. Targets without positioned reads
   keep opening the file per read. `MultiDirectoryFileAccess` finds a file in
   its directories once for its reads and its length instead of checking them
   on every read; a write to the file sends later reads to the primary
