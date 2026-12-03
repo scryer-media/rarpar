@@ -269,6 +269,9 @@ struct RarTestVolumeReport {
 #[derive(Serialize)]
 struct DiscoveryJson<'a> {
     dry_run: bool,
+    /// The run's `--read-strategy` choice and its detection cost.
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    read_strategy: serde_json::Value,
     #[serde(flatten)]
     report: &'a DiscoveryReport,
 }
@@ -396,6 +399,7 @@ pub fn emit_discovery(cli: &Cli, report: &DiscoveryReport) -> Result<(), RarparE
     if cli.json {
         let report = DiscoveryJson {
             dry_run: cli.dry_run,
+            read_strategy: crate::medium::json(),
             report,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);

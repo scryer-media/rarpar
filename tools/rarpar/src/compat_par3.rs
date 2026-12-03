@@ -862,10 +862,18 @@ fn prepare(invocation: &Invocation) -> Result<Context, Failure> {
     } else {
         current.join(native(&invocation.par_filename))
     };
+    let mut execution = execution_options(options.memory_limit, invocation.operation)?;
+    // The par3cmdline interface takes no read-shape option: the shape is
+    // picked from the storage under the PAR file, as `--read-strategy auto`
+    // picks it.
+    execution.read_strategy =
+        crate::medium::resolve(rarpar::cli::ReadStrategyArg::Auto, Some(&par_path))
+            .shape
+            .par3();
     Ok(Context {
         base,
         par_path,
-        execution: execution_options(options.memory_limit, invocation.operation)?,
+        execution,
     })
 }
 

@@ -79,6 +79,7 @@ pub fn execution_options(
         options.workers = workers;
     }
     options.max_cauchy_lost_blocks = max_lost;
+    options.read_strategy = crate::medium::shape().par3();
     if bytes == 0 {
         return Err(RarparError::Resource(
             "PAR3 allocation budget is zero".into(),
@@ -940,6 +941,9 @@ fn verify_repair_loaded(
         "installed":[], "reconstructed_blocks":0,
         "recovery_checked": unchecked_recovery == 0, "unchecked_recovery_packets": unchecked_recovery
     });
+    if let Some(resolution) = crate::medium::resolved() {
+        report["read_strategy"] = resolution.json();
+    }
     if repair {
         report["fsync"] = json!(fsync);
     }

@@ -43,6 +43,8 @@ struct ParCommandReport<'a> {
     recovery_blocks_needed: Option<u32>,
     blake3_pin: Option<&'a str>,
     message: &'a str,
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    read_strategy: serde_json::Value,
 }
 
 impl ParOutcome {
@@ -154,6 +156,7 @@ fn run_create(cli: &Cli, args: ParCreateArgs) -> Result<u8, RarparError> {
         Some(base_path),
         args.files.clone(),
     );
+    options.read_strategy = crate::medium::shape().par2();
     options.block_sizing = match (args.block_size, args.block_count) {
         (Some(bytes), None) => BlockSizing::Bytes(bytes),
         (None, Some(count)) => BlockSizing::Count(count),
@@ -326,6 +329,7 @@ fn emit_command_outcome(
             recovery_blocks_needed: outcome.recovery_blocks_needed,
             blake3_pin: outcome.blake3_pin.as_deref(),
             message: &outcome.message,
+            read_strategy: crate::medium::json(),
         };
         println!("{}", serde_json::to_string(&report)?);
     }
@@ -641,6 +645,7 @@ fn run_flow(
     );
     let mut options = par2_rs::verify::VerifyOptions::default();
     options.fast_verify = !strict;
+    options.read_strategy = crate::medium::shape().par2();
     let verify_started = std::time::Instant::now();
     let mut accelerated = embedded_verifier(resolved, &mut par2_set, experimental_blake3, quiet)?;
     // Strict checks every recovery packet of the set. One whose exponent the

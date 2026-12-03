@@ -491,6 +491,74 @@ fn par_commands_report_the_blake3_pin() {
     assert!(json(&verify)["blake3_pin"].is_null());
 }
 
+/// Every `--read-strategy` shape creates the same set and reaches the same
+/// verdicts, with and without the BLAKE3 index, and reports the named shape
+/// without detecting anything.
+#[test]
+fn par_read_strategies_agree() {
+    let temp = tempfile::tempdir().unwrap();
+    let original: Vec<u8> = (0..9_500_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(temp.path().join("data.bin"), &original).unwrap();
+    let invoke = |args: &[&str]| {
+        let output = Command::new(bin())
+            .current_dir(temp.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), json)
+    };
+    let shapes = ["sequential", "positioned", "prefetch"];
+    for index in [true, false] {
+        let mut sets = Vec::new();
+        for shape in shapes {
+            let name = format!("{shape}-{index}.par2");
+            let mut args = vec!["--read-strategy", shape, "par", "create", "-s", "65536"];
+            if !index {
+                args.push("--no-blake3");
+            }
+            args.extend(["--recovery-count", "4", &name, "data.bin"]);
+            let (code, _) = invoke(&args);
+            assert_eq!(code, Some(0), "create {shape}");
+            sets.push(name);
+        }
+        let first = std::fs::read(temp.path().join(&sets[0])).unwrap();
+        for set in &sets[1..] {
+            assert_eq!(
+                std::fs::read(temp.path().join(set)).unwrap(),
+                first,
+                "{set}"
+            );
+        }
+        for damaged in [false, true] {
+            let mut bytes = original.clone();
+            if damaged {
+                bytes[5_000_000] ^= 1;
+            }
+            std::fs::write(temp.path().join("data.bin"), &bytes).unwrap();
+            let mut verdicts = Vec::new();
+            for shape in shapes {
+                let (code, json) = invoke(&["--read-strategy", shape, "par", "verify", &sets[0]]);
+                assert_eq!(json["read_strategy"]["shape"], shape);
+                assert_eq!(json["read_strategy"]["requested"], shape);
+                assert!(json["read_strategy"]["medium"].is_null());
+                assert_eq!(json["read_strategy"]["detection_syscalls"], 0);
+                // The message leads with the elapsed time.
+                let message = json["message"].as_str().unwrap();
+                let message = message.split_once(": ").map_or(message, |(_, rest)| rest);
+                verdicts.push((code, json["success"].clone(), message.to_owned()));
+            }
+            assert_eq!(verdicts[0].0, Some(if damaged { 1 } else { 0 }));
+            assert!(
+                verdicts.iter().all(|verdict| *verdict == verdicts[0]),
+                "{verdicts:?}"
+            );
+        }
+        std::fs::write(temp.path().join("data.bin"), &original).unwrap();
+    }
+}
+
 /// `par create` embeds the BLAKE3 index unless `--no-blake3` is given, and
 /// writes a standard set when the index cannot cover the plan.
 #[test]

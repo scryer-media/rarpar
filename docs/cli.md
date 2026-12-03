@@ -492,8 +492,9 @@ cgroup limit: 128 to 512 MiB for verify and repair, at least 256 MiB for
 creation), `--par3-workers`, and
 `--par3-max-lost-blocks` (default 4096 for Cauchy) control resources. The memory
 budget covers engine allocations; CLI path/report storage is bounded separately
-by `--max-files` and metadata limits. `auto` repairs before rediscovering and
-extracting RAR inputs.
+by `--max-files` and metadata limits. `--read-strategy` sets how verification
+reads each file ([Read strategy](#read-strategy)). `auto` repairs before
+rediscovering and extracting RAR inputs.
 
 `par3 inside` (EXPERIMENTAL: the on-disk layout may change before it is
 stable, and output from this version may not verify with a later one) embeds
@@ -632,6 +633,39 @@ rarpar --max-depth 4 --max-files 5000 ./downloads
 
 Directory inputs recurse by default with a maximum depth of 8 and a maximum of
 20,000 files. Symlink directories are not traversed.
+
+## Read strategy
+
+Global `--read-strategy auto|sequential|positioned|prefetch` sets how PAR2 and
+PAR3 read one file from several threads: PAR2 and PAR3 verification, the PAR2
+repair scan of a damaged file, and the hashing read beside a PAR2 creation.
+Every shape reads the same bytes and gives the same results.
+
+- `sequential`: one reader per file, in file order.
+- `positioned`: several positioned reads of one file in flight at once.
+- `prefetch`: positioned reads behind readahead advice given in file order,
+  so the disk sees one ordered stream.
+
+`auto`, the default, picks once per run from the storage under the input
+(the first path, the PAR2 or PAR3 file, or the first file to protect):
+`prefetch` on rotating disks and `positioned` everywhere else. On Linux the
+input's block device is followed through sysfs: a partition to its disk, and a
+device built on others (md, dm, bcache, flashcache) to every member. Any
+rotating member makes the input rotating, so an SSD cache in front of spinning
+disks counts as spinning. A btrfs subvolume, whose device number names no
+block device, is followed through its mount's source. Network and other
+non-block file systems, and macOS and Windows, cannot be told and read
+`positioned`. Detection reads no file data: it makes about a dozen system
+calls on `/sys` and the input's metadata for a file on an md array, and about
+fifty for a btrfs volume on an SSD-cached dm and md stack, which also reads
+`/proc/self/mountinfo`. The walk visits at most 64 devices.
+
+The `--json` reports of `auto`, `inspect`, `cleanup`, `par verify`,
+`par repair`, `par3 verify` and `par3 repair` carry the choice as
+`read_strategy`: what was requested,
+the medium found (`rotational`, `non_rotational`, `unknown`, or `null` when a
+shape was named), the shape used and `detection_syscalls`. The `par3`
+command-line facade takes no such option and always picks as `auto` does.
 
 ## Passwords
 

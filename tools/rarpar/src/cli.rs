@@ -124,6 +124,15 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = 4096)]
     pub par3_max_lost_blocks: u64,
 
+    /// How PAR2 and PAR3 verification, PAR2 repair scans and PAR2 creation
+    /// read one file from several threads. auto picks from the storage under
+    /// the input, once per run: prefetch on rotating disks (or a layer with
+    /// a rotating member), positioned on flash and wherever the storage
+    /// cannot be told (macOS, Windows, network and other non-block file
+    /// systems).
+    #[arg(long, global = true, value_enum, default_value_t = ReadStrategyArg::Auto)]
+    pub read_strategy: ReadStrategyArg,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 
@@ -159,6 +168,19 @@ impl Cli {
             _ => output.to_path_buf(),
         }
     }
+}
+
+/// `--read-strategy`: the read shape PAR2 and PAR3 are given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ReadStrategyArg {
+    /// Pick from the storage under the input.
+    Auto,
+    /// One reader per file, in file order.
+    Sequential,
+    /// Several positioned reads of one file in flight at once.
+    Positioned,
+    /// Positioned reads behind readahead advice given in file order.
+    Prefetch,
 }
 
 #[derive(Debug, Clone, Subcommand)]

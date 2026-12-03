@@ -564,6 +564,47 @@ fn cauchy_create_verify_repair_preserves_clean_files_and_backups() {
     run(root, &["par3", "verify", "set.par3"], 0);
 }
 
+/// Every `--read-strategy` shape reaches the same verdict on a source large
+/// enough to be read from several threads, and reports the named shape
+/// without detecting anything.
+#[test]
+fn read_strategies_agree() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let original: Vec<u8> = (0..9_500_000u32)
+        .map(|index| ((index * 31 + index / 256) % 251) as u8)
+        .collect();
+    std::fs::write(root.join("data.bin"), &original).unwrap();
+    run(
+        root,
+        &[
+            "par3", "create", "set.par3", "data.bin", "-s", "65536", "-c", "4",
+        ],
+        0,
+    );
+    for damaged in [false, true] {
+        let mut bytes = original.clone();
+        if damaged {
+            bytes[5_000_000] ^= 1;
+        }
+        std::fs::write(root.join("data.bin"), &bytes).unwrap();
+        let mut verdicts = Vec::new();
+        for shape in ["sequential", "positioned", "prefetch"] {
+            let mut report = run(
+                root,
+                &["--read-strategy", shape, "par3", "verify", "set.par3"],
+                i32::from(damaged),
+            );
+            assert_eq!(report["read_strategy"]["shape"], shape);
+            assert!(report["read_strategy"]["medium"].is_null());
+            assert_eq!(report["read_strategy"]["detection_syscalls"], 0);
+            report.as_object_mut().unwrap().remove("read_strategy");
+            verdicts.push(report);
+        }
+        assert!(verdicts.iter().all(|verdict| *verdict == verdicts[0]));
+    }
+}
+
 /// Which matrix packets the carriers of `stem` hold: (Cauchy, FFT).
 fn matrix_packets(root: &Path, stem: &str) -> (usize, usize) {
     let (mut cauchy, mut fft) = (0, 0);

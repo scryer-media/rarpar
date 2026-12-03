@@ -555,8 +555,11 @@ the same reads at the same offsets and sizes and gives the same evidence:
 * `ReadStrategy::Sequential`: one reader in file order, hashing on every
   worker, as described above.
 
-`readers` is capped by the worker count, so `--par3-workers` in `rarpar`
-bounds the reads of one file in flight at once, and by what the budget admits
+`rarpar` picks the shape with `--read-strategy`; its default, `auto`, gives
+Prefetch when the input sits on rotating disks (on Linux, from sysfs, through
+md, dm and cache layers to their members) and Positioned otherwise, and gives
+`par2-rs` the same choice. `readers` is capped by the worker count, so
+`--par3-workers` in `rarpar` bounds the reads of one file in flight at once, and by what the budget admits
 for one window buffer per reader, charged to `SourceScratch`. A source falls
 back to the one reader when it is under 8 MiB, outside a pool, when its length
 differs from the layout's or the file has unprotected extents, when its access
