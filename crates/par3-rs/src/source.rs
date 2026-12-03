@@ -78,7 +78,8 @@ pub trait SourceAccess: Send + Sync {
     /// per call and without asking [`Self::next_available`] first. Only then
     /// do [`crate::runtime::ReadStrategy::Positioned`] and
     /// [`crate::runtime::ReadStrategy::Prefetch`] apply to it; otherwise it
-    /// is read sequentially.
+    /// is read sequentially. An access that wraps another forwards this and
+    /// [`Self::advise`]; the default reads every source sequentially.
     fn positioned_reads(&self, _source: SourceId) -> bool {
         false
     }
@@ -531,7 +532,7 @@ impl SourceAccess for DiskSourceAccess {
                 len: metadata.len(),
                 generation,
             },
-            file: std::sync::Mutex::new(file),
+            file,
             _reservation: reservation,
         })))
     }
@@ -806,7 +807,7 @@ fn hash_open_disk_contents(
 struct PinnedDiskSource {
     source: SourceId,
     snapshot: SourceSnapshot,
-    file: std::sync::Mutex<File>,
+    file: File,
     _reservation: crate::runtime::Reservation,
 }
 
@@ -823,19 +824,49 @@ impl SourceAccess for PinnedDiskSource {
                 "unregistered PAR3 source",
             ));
         }
-        use std::io::{Seek, SeekFrom};
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("poisoned PAR3 source lock"))?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read(out)
+        self.file.read_at(offset, out)
     }
 
     fn next_available(&self, source: SourceId, offset: u64) -> io::Result<Option<Range<u64>>> {
         Ok(self
             .snapshot(source)?
             .and_then(|value| (offset < value.len).then_some(offset..value.len)))
+    }
+
+    /// The pinned handle reads at an offset without a shared file position,
+    /// so several threads read it at once.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        source == self.source
+    }
+
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+        if source != self.source {
+            return Ok(false);
+        }
+        self.file.advise(offset, len)
+    }
+
+    /// Already the pinned view.
+    fn pin(
+        &self,
+        _source: SourceId,
+        _options: &ExecutionOptions,
+    ) -> io::Result<Option<Arc<dyn SourceAccess>>> {
+        Ok(None)
+    }
+
+    fn open_sequential(&self, _source: SourceId) -> io::Result<Option<Box<dyn Read + Send>>> {
+        Ok(None)
+    }
+
+    /// Staging clones through the unpinned registry; the pinned view offers
+    /// no file.
+    fn open_file(&self, _source: SourceId) -> io::Result<Option<SourceFile>> {
+        Ok(None)
+    }
+
+    fn mount_kind(&self, _source: SourceId) -> MountKind {
+        MountKind::Unknown
     }
 }
 
@@ -887,6 +918,33 @@ impl SourceAccess for MemorySourceAccess {
             .sources
             .get(&source)
             .map(|(_, data)| Box::new(io::Cursor::new(Arc::clone(data))) as Box<dyn Read + Send>))
+    }
+
+    /// Registered bytes never change, so they are their own pinned view.
+    fn pin(
+        &self,
+        _source: SourceId,
+        _options: &ExecutionOptions,
+    ) -> io::Result<Option<Arc<dyn SourceAccess>>> {
+        Ok(None)
+    }
+
+    /// Bytes in memory read from several threads at once.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.sources.contains_key(&source)
+    }
+
+    /// Bytes in memory have no storage to read ahead from.
+    fn advise(&self, _source: SourceId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn open_file(&self, _source: SourceId) -> io::Result<Option<SourceFile>> {
+        Ok(None)
+    }
+
+    fn mount_kind(&self, _source: SourceId) -> MountKind {
+        MountKind::Unknown
     }
 }
 
@@ -1103,6 +1161,47 @@ mod tests {
         assert_eq!(pinned.read_at(SourceId(1), 0, &mut out).unwrap(), 7);
         assert_eq!(&out, b"packets");
         drop(pinned);
+        assert_eq!(options.handles.used(), 0);
+    }
+
+    /// A pinned carrier keeps the registry's read shape: it reads at offsets
+    /// from several threads and gives the same advice the registry gives.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_source_offers_positioned_reads_and_advice() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("carrier");
+        let bytes: Vec<u8> = (0..64 << 10).map(|at| at as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ExecutionOptions::default();
+        let mut access = DiskSourceAccess::with_options(options.clone());
+        access.insert(SourceId(1), path.clone());
+        let pinned = access.pin(SourceId(1), &options).unwrap().unwrap();
+        assert_eq!(
+            pinned.positioned_reads(SourceId(1)),
+            access.positioned_reads(SourceId(1))
+        );
+        assert!(pinned.positioned_reads(SourceId(1)));
+        assert!(!pinned.positioned_reads(SourceId(2)));
+        assert_eq!(
+            pinned.advise(SourceId(1), 0, 4096).unwrap(),
+            access.advise(SourceId(1), 0, 4096).unwrap()
+        );
+        std::thread::scope(|scope| {
+            for part in 0..4u64 {
+                let (pinned, bytes, diagnostics) = (&pinned, &bytes, &options.diagnostics);
+                scope.spawn(move || {
+                    let mut out = vec![0; 16 << 10];
+                    for _ in 0..64 {
+                        let at = part * (16 << 10);
+                        read_exact_at(diagnostics, pinned.as_ref(), SourceId(1), at, &mut out)
+                            .unwrap();
+                        assert_eq!(out, bytes[at as usize..][..out.len()]);
+                    }
+                });
+            }
+        });
+        drop((pinned, access));
         assert_eq!(options.handles.used(), 0);
     }
 

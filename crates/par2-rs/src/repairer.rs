@@ -2651,6 +2651,23 @@ impl crate::verify::FileAccess for RepairExecutionAccess {
         Ok(buf)
     }
 
+    /// Single reader: each read of a source slice feeds that slice's
+    /// in-order stream validation and its copy into the staged output.
+    fn positioned_reads(&self, _file_id: &FileId) -> bool {
+        false
+    }
+
+    fn advise(&self, _file_id: &FileId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn open_range_reader(
+        &self,
+        _file_id: &FileId,
+    ) -> io::Result<Option<Box<dyn crate::verify::FileRangeReader>>> {
+        Ok(None)
+    }
+
     fn read_file_range_into(
         &self,
         file_id: &FileId,
@@ -3028,6 +3045,25 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::open(
             self.path_for(file_id)?,
         )?)))
+    }
+
+    /// Range readers serve repair input; verification reads through
+    /// [`Self::read_file_range_into`].
+    fn open_range_reader(
+        &self,
+        _file_id: &FileId,
+    ) -> io::Result<Option<Box<dyn crate::verify::FileRangeReader>>> {
+        Ok(None)
+    }
+
+    /// Verification reads no recovery data.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {

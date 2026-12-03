@@ -759,6 +759,16 @@ impl FileAccess for DiskFileAccess {
         Ok(Some(Box::new(File::open(path)?)))
     }
 
+    /// Recovery data comes from the set's volumes, never from source files.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
+    }
+
     fn file_exists(&self, file_id: &FileId) -> bool {
         self.path_for(file_id).map(|p| p.exists()).unwrap_or(false)
     }
@@ -900,6 +910,16 @@ impl FileAccess for PlacementFileAccess {
         Ok(Some(Box::new(File::open(path)?)))
     }
 
+    /// Recovery data comes from the set's volumes, never from source files.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
+    }
+
     fn file_exists(&self, file_id: &FileId) -> bool {
         self.path_for(file_id).map(|p| p.exists()).unwrap_or(false)
     }
@@ -1026,6 +1046,16 @@ impl FileAccess for MultiDirectoryFileAccess {
                 "file not found in any directory",
             )),
         }
+    }
+
+    /// Recovery data comes from the set's volumes, never from source files.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {

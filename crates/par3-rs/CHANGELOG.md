@@ -21,7 +21,10 @@
   handles and advises with `posix_fadvise(WILLNEED)` on Linux and
   `fcntl(F_RDADVISE)` on macOS; it opens a damaged file once per verification
   instead of once per pass. `ExecutionDiagnostics::source_advice` counts the
-  advice given, one system call per window per pass.
+  advice given, one system call per window per pass. A source pinned on
+  Windows reads at offsets without a lock and keeps the registry's read
+  shape, the PAR-inside archive and host views read as the file under them
+  does, and `MemorySourceAccess` reports positioned reads.
 
 - Block fingerprints are hashed with the new `blake3-scryer-media` crate, which
   `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON

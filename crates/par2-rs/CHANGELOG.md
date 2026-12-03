@@ -28,6 +28,7 @@
 - `DiskFileAccess`, `PlacementFileAccess` and `MultiDirectoryFileAccess`
   report positioned reads for the files they resolve and advise with
   `posix_fadvise(WILLNEED)` on Linux and `fcntl(F_RDADVISE)` on macOS.
+  `VerifiedRecoveryAccess` passes both through to the access it wraps.
 - **Behaviour change:** MD5 verification spreads one file over several
   workers only when its `FileAccess` reports `positioned_reads`, which
   defaults to `false`; a custom access reads such a file with one reader

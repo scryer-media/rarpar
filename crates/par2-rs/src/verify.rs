@@ -98,7 +98,9 @@ pub trait FileAccess {
     /// Whether every byte of `file_id` can be read with
     /// [`Self::read_file_range_into`] from several threads at once. Only then
     /// do [`ReadStrategy::Positioned`] and [`ReadStrategy::Prefetch`] apply to
-    /// it; otherwise it is read sequentially.
+    /// it; otherwise it is read sequentially. An access that wraps another
+    /// forwards this and [`Self::advise`]; the default reads every file
+    /// sequentially.
     fn positioned_reads(&self, _file_id: &FileId) -> bool {
         false
     }
@@ -141,13 +143,18 @@ pub trait FileAccess {
         _offset: u64,
         _dst: &mut [u8],
     ) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "recovery block {exponent} is provided by the caller, but this FileAccess does not read recovery data"
-            ),
-        ))
+        Err(no_recovery_data(exponent))
     }
+}
+
+/// The error of a [`FileAccess`] that reads no caller-provided recovery data.
+pub(crate) fn no_recovery_data(exponent: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "recovery block {exponent} is provided by the caller, but this FileAccess does not read recovery data"
+        ),
+    )
 }
 
 /// Simple in-memory file access for testing.
@@ -209,8 +216,30 @@ impl FileAccess for MemoryFileAccess {
         Ok(read_len)
     }
 
+    fn open_sequential_reader(&self, _file_id: &FileId) -> io::Result<Option<Box<dyn Read>>> {
+        Ok(None)
+    }
+
+    fn open_range_reader(&self, _file_id: &FileId) -> io::Result<Option<Box<dyn FileRangeReader>>> {
+        Ok(None)
+    }
+
     fn positioned_reads(&self, file_id: &FileId) -> bool {
         self.files.contains_key(file_id)
+    }
+
+    /// Bytes in memory have no storage to read ahead from.
+    fn advise(&self, _file_id: &FileId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(no_recovery_data(exponent))
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {
