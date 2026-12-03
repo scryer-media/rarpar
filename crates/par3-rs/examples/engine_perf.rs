@@ -13,6 +13,9 @@
 //! PAR3_BENCH_WHOLE_FILE_FIRST=0 makes disk verification hash extents and the
 //! whole file in one pass instead of the whole file first; `1` or unset keeps
 //! the default. The selected order is recorded in metrics.
+//! PAR3_BENCH_FFT_DECODER=matrix or full forces that FFT repair decoder;
+//! `auto` or unset keeps the default. The decoder and the additive transforms
+//! the run performed are recorded in metrics (the matrix decoder runs none).
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -22,6 +25,7 @@ use std::time::Instant;
 
 use par3_rs::ScanLimits;
 use par3_rs::creation::{CreationCodec, CreationOptions, CreationPlan, CreationSource};
+use par3_rs::fft::FftDecoder;
 use par3_rs::ingest::{PacketScanner, ScanEvent};
 use par3_rs::placement::{PlacementOptions, search_extent};
 use par3_rs::runtime::{ExecutionOptions, IoSnapshot, MemoryBudget, Stage};
@@ -125,6 +129,12 @@ fn main() -> Result<()> {
         Ok("1") => Some(true),
         Ok("0") => Some(false),
         _ => return Err("invalid PAR3_BENCH_WHOLE_FILE_FIRST".into()),
+    };
+    options.fft_decoder = match std::env::var("PAR3_BENCH_FFT_DECODER").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("auto") => FftDecoder::Auto,
+        Ok("matrix") => FftDecoder::Matrix,
+        Ok("full") => FftDecoder::Full,
+        _ => return Err("invalid PAR3_BENCH_FFT_DECODER".into()),
     };
     let mut access = DiskSourceAccess::with_options(options.clone());
     let mut sources = Vec::new();
@@ -433,6 +443,11 @@ fn main() -> Result<()> {
         admission.stripe_buffers,
         options.diagnostics.waits().stripe_narrowed,
         options.diagnostics.amplification().stripe_passes,
+    );
+    println!(
+        "{{\"fft_decoder\":\"{:?}\",\"fft_transform_calls\":{}}}",
+        options.fft_decoder,
+        options.diagnostics.codec().transform_calls
     );
     Ok(())
 }

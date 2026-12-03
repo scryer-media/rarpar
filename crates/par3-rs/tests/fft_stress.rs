@@ -10,8 +10,8 @@
 //! non-power-of-two input counts, 1,024 inputs and a cohort whose maps exceed
 //! the matrix retention limit; capacities below and above the input count;
 //! block sizes from one byte to past 64 KiB; losses densely around the 24-loss
-//! cutoff and up to the whole capacity; surplus recovery rows; and one and
-//! four workers. The `#[ignore]`d variants draw random shapes for as long as
+//! cutoff and up to the whole capacity; surplus recovery rows; one and four
+//! workers; and each decoder forced through `ExecutionOptions::fft_decoder`. The `#[ignore]`d variants draw random shapes for as long as
 //! `PAR3_STRESS_SECONDS` asks (300 by default).
 //!
 //! Memory sweeps step the budget from far too small to ample: each step either
@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use par3_rs::fft::{FftCodec, FftGeometry, FftInput};
+use par3_rs::fft::{FftCodec, FftDecoder, FftGeometry, FftInput};
 use par3_rs::runtime::{EngineError, ExecutionOptions, MemoryBudget};
 
 /// Deterministic random source; every failure message names its seed.
@@ -195,9 +195,6 @@ fn decode(
             for (slot, count) in consumed.into_inner().unwrap().into_iter().enumerate() {
                 let supplied = if slot < fx.geometry.inputs() {
                     !lost.contains(&slot)
-                } else if fx.geometry.is_trivial() {
-                    // A trivial geometry reads the first supplied row only.
-                    recovery[0] == slot - fx.geometry.inputs()
                 } else {
                     recovery.contains(&(slot - fx.geometry.inputs()))
                 };
@@ -310,6 +307,33 @@ fn sweep_losses(fx: &Fixture, stripes: &[usize], rng: &mut Rng, label: &str) -> 
                 }
                 cases += 1;
             }
+        }
+        if g.is_trivial() {
+            continue;
+        }
+        // Each forced decoder restores the same bytes at every loss count.
+        for (decoder, route) in [
+            (FftDecoder::Matrix, Route::Matrix),
+            (FftDecoder::Full, Route::Full),
+        ] {
+            let mut options = options(256 << 20, 1 + 3 * rng.below(2), stripes[rng.below(2)]);
+            options.fft_decoder = decoder;
+            let consume = rng.below(2) == 0;
+            let decoded =
+                decode(fx, &options, &lost, &recovery, consume, &none).unwrap_or_else(|error| {
+                    panic!(
+                        "{label}: forced {decoder:?}, {} inputs, capacity {}, block {}, \
+                         {losses} losses: {error:?}",
+                        g.inputs(),
+                        g.capacity(),
+                        fx.block
+                    )
+                });
+            assert_eq!(
+                decoded.route, route,
+                "{label}: forced {decoder:?}, {losses} losses"
+            );
+            cases += 1;
         }
     }
     cases
@@ -446,6 +470,52 @@ fn budget_sweeps_restore_or_refuse_on_every_route() {
                     limit += limit / 4;
                 }
                 assert!(admitted > 0, "{inputs}+2^{log2} {count} losses never fit");
+            }
+        }
+    }
+}
+
+/// A single-input set's recovery rows are copies of its one block, so the
+/// first supplied row restores it. A consumer still sees every supplied row
+/// once, as on the other decoders; without one the copies are not read.
+#[test]
+fn a_trivial_decode_hands_every_supplied_row_to_its_consumer() {
+    let mut rng = Rng::new("trivial consumer", 0);
+    let fx = fixture(1, 2, 3 * 1024 + 7, &mut rng);
+    for workers in [1, 4] {
+        for recovery in [vec![2, 0, 3], vec![1], vec![3, 2, 1, 0]] {
+            let options = options(1 << 20, workers, 1024);
+            // `decode` asserts each supplied row was consumed block-size bytes.
+            let decoded = decode(&fx, &options, &[0], &recovery, true, &none).unwrap();
+            assert_eq!(decoded.route, Route::Trivial);
+            let reads = Mutex::new(vec![0usize; fx.geometry.capacity()]);
+            let codec = FftCodec::new(fx.geometry, options).unwrap();
+            let mut out = Vec::new();
+            codec
+                .decode(
+                    fx.block as u64,
+                    &[0],
+                    &recovery,
+                    |row, offset, buffer| {
+                        let FftInput::Recovery(r) = row else {
+                            panic!("read {row:?}");
+                        };
+                        reads.lock().unwrap()[r] += buffer.len();
+                        let at = offset as usize;
+                        buffer.copy_from_slice(&fx.parity[r][at..at + buffer.len()]);
+                        Ok(())
+                    },
+                    |_, _, bytes| {
+                        out.extend_from_slice(bytes);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(out == fx.data[0], "{recovery:?} did not restore the block");
+            let reads = reads.into_inner().unwrap();
+            for (r, count) in reads.into_iter().enumerate() {
+                let expected = if r == recovery[0] { fx.block } else { 0 };
+                assert_eq!(count, expected, "{recovery:?}: row {r} read {count} bytes");
             }
         }
     }

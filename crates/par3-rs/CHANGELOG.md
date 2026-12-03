@@ -14,6 +14,13 @@
   of stopping with `EngineError::ResourceLimit`. The matrix decoder builds and
   charges no multiplication maps for supplied recovery rows beyond the loss
   count; it reads them after the surviving inputs.
+
+### Fixed
+
+- `FftCodec::decode_with` on a single-input geometry hands every supplied
+  recovery row to the consumer, as its documentation and the other decoders
+  do; it consumed only the first. The extra rows are read after the
+  surviving inputs and only when a consumer is given.
 - `CreationOptions::default()` now creates FFT sets: its codec is the new
   `CreationCodec::FftAuto`, which is also `CreationCodec::default()`. The
   plan picks the smallest FFT geometry that holds the requested recovery:
@@ -31,6 +38,11 @@
 
 ### Added
 
+- `ExecutionOptions::fft_decoder` and `fft::FftDecoder`: `Auto`, the
+  default, keeps the per-cohort selection; `Matrix` or `Full` forces one FFT
+  repair decoder at every loss count. A forced matrix decoder whose budget is
+  refused returns `EngineError::ResourceLimit` instead of falling back. The
+  `engine_perf` example reads `PAR3_BENCH_FFT_DECODER`.
 - `creation::fft_geometry_for`, the geometry `FftAuto` resolves to, and
   `FFT_MAX_COHORT_CAPACITY`.
 - `CreationRequirements::codec` (the codec the set is written with, never

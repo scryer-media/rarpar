@@ -15,7 +15,8 @@
 //! workers; in-memory sources, temporary files repaired into another
 //! directory, and temporary files repaired in place. Budget sweeps step the
 //! memory limit from far too small to ample; cancellation sweeps cancel at a
-//! random progress event of the repair. The `#[ignore]`d variant repeats
+//! random progress event of the repair. Each decoder forced through
+//! `ExecutionOptions::fft_decoder` repairs a mixed repair on its own. The `#[ignore]`d variant repeats
 //! random damage for `PAR3_STRESS_SECONDS` (300 by default).
 #![allow(clippy::field_reassign_with_default)]
 
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 use par3_rs::creation::{
     CreationCodec, CreationOptions, CreationPlan, CreationSource, Deduplication, VolumeLayout,
 };
+use par3_rs::fft::FftDecoder;
 use par3_rs::ingest::{PacketScanner, ScanEvent};
 use par3_rs::runtime::{
     EngineError, ExecutionOptions, MemoryBudget, ProgressCallback, ProgressPhase, Stage,
@@ -392,6 +394,38 @@ fn interleaved_cohorts_take_their_own_decoders_in_one_repair() {
     }
 }
 
+/// A forced decoder repairs every cohort of a mixed repair: the matrix on
+/// a 27-loss cohort, full FFT on 5-loss ones. `repair` checks every byte.
+#[test]
+fn a_forced_decoder_repairs_every_cohort() {
+    let set = create("forced", 4096, 240, 2, 5, 3);
+    let mut heavy = blocks(0, 3, 27);
+    heavy.extend(blocks(1, 3, 5));
+    heavy.extend(blocks(2, 3, 24));
+    for (decoder, transforms) in [(FftDecoder::Matrix, false), (FftDecoder::Full, true)] {
+        for workers in [1, 4] {
+            let damage = Damage {
+                blocks: heavy.clone(),
+                small: false,
+                withheld: vec![3, 7],
+            };
+            let mut options = options(256 << 20, workers);
+            options.fft_decoder = decoder;
+            let outcome = repair(&set, &damage, Sources::Files, &options);
+            assert!(
+                outcome.result.is_ok(),
+                "{decoder:?} w{workers}: {:?}",
+                outcome.result
+            );
+            assert_eq!(
+                outcome.transforms > 0,
+                transforms,
+                "{decoder:?} w{workers} took the other decoder"
+            );
+        }
+    }
+}
+
 /// Blocks four stripes wide: the matrix reads a group of adjacent stripes
 /// in one call where the repair adapter allows it, so it must read fewer
 /// times than one call per stripe of every input it needs.
@@ -425,9 +459,11 @@ fn grouped_reads_restore_every_byte_with_fewer_calls() {
 
 /// Budgets from far too small to ample, at 24 and 25 losses in each field:
 /// every step repairs every byte or refuses with a resource limit, and the
-/// ledger is empty afterwards.
+/// ledger is empty afterwards. At 24 losses the ample budgets run the matrix.
 #[test]
 fn session_budget_sweeps_repair_or_refuse() {
+    // Successful 24-loss repairs by decoder: [matrix, full FFT].
+    let mut light_budget_routes = [0; 2];
     for (label, block, count, log2) in [
         ("budget8", 4096u64, 100u64, 5i8),
         ("budget16", 2048, 300, 5),
@@ -447,7 +483,14 @@ fn session_budget_sweeps_repair_or_refuse() {
                     match outcome.result {
                         Ok(()) => {
                             admitted += 1;
-                            check_route(&outcome, &format!("{label} {losses} at {limit}"));
+                            // A budget that refuses the matrix sends a light
+                            // cohort to the full FFT, so only heavy damage
+                            // has one decoder here.
+                            if losses > 24 {
+                                check_route(&outcome, &format!("{label} {losses} at {limit}"));
+                            } else {
+                                light_budget_routes[usize::from(outcome.transforms > 0)] += 1;
+                            }
                         }
                         Err(EngineError::ResourceLimit(_)) => {}
                         Err(other) => panic!("{label} {losses} w{workers} at {limit}: {other:?}"),
@@ -458,6 +501,8 @@ fn session_budget_sweeps_repair_or_refuse() {
             }
         }
     }
+    eprintln!("24-loss repairs by budget, [matrix, full FFT]: {light_budget_routes:?}");
+    assert!(light_budget_routes[0] > 0, "no budget ran the matrix");
 }
 
 /// Cancel at a random progress event once the repair has begun, on the

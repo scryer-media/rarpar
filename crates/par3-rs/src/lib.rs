@@ -76,6 +76,7 @@
 //!   interleaved cohorts. Repair uses full FFT above 24 losses per cohort. At lighter
 //!   damage it also selects full FFT for GF16 stripes wider than 64 KiB if
 //!   multiplication maps would spill and the full-width transform fits.
+//!   [`runtime::ExecutionOptions::fft_decoder`] forces either decoder.
 //! - FFT by default, with the smallest geometry that holds the requested
 //!   recovery, plus aligned/sliding deduplication, Data packets, and
 //!   configurable volume layouts during advanced creation ([`creation`]);

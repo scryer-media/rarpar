@@ -741,6 +741,12 @@ pub struct ExecutionOptions {
     /// FFT butterfly CPU selection; `kernel()` reports the detected shuffle ISA.
     /// This does not change the independent Cauchy dispatch.
     pub fft_backend: reedsolomon_rs::gf_simd::LinearBackend,
+    /// FFT repair decoder. [`crate::fft::FftDecoder::Auto`], the default,
+    /// picks per cohort; forcing one lets a caller or benchmark compare the
+    /// two on the same set. A repair whose damaged cohorts all take the
+    /// matrix decoder runs it on at most `max(3, 2 + largest_cohort_loss / 2)`
+    /// workers, whichever choice put them there.
+    pub fft_decoder: crate::fft::FftDecoder,
     /// Whether disk verification hashes a file whole before its extents.
     /// Whole first, an intact file is read once, and a file the whole-file
     /// hash does not settle is read a second time to hash its extents. Side
@@ -778,6 +784,7 @@ impl Default for ExecutionOptions {
             retained_bytes: 64 << 20,
             workers: std::thread::available_parallelism().map_or(1, usize::from),
             fft_backend: reedsolomon_rs::gf_simd::LinearBackend::Auto,
+            fft_decoder: crate::fft::FftDecoder::Auto,
             disk_verify_whole_first: None,
             open_handles: 32,
             handles: HandleBudget::new(32),

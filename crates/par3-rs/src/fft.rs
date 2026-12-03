@@ -112,6 +112,28 @@ pub enum FftInput {
     Recovery(usize),
 }
 
+/// Which decoder FFT repair runs for a damaged cohort; see
+/// [`crate::runtime::ExecutionOptions::fft_decoder`]. Every choice restores
+/// the same bytes. Single-input and single-recovery geometries take neither:
+/// they copy or XOR their rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FftDecoder {
+    /// The direct matrix for up to 24 losses, full FFT above that. A wide
+    /// GF(2^16) stripe takes full FFT earlier when the matrix cannot retain
+    /// its multiplication maps and full-width FFT scratch fits, and a budget
+    /// that refuses the matrix's plan or banks before its first read falls
+    /// back to full FFT.
+    #[default]
+    Auto,
+    /// The direct matrix at every loss count. Its work grows with the
+    /// product of surviving inputs and losses; a budget that refuses it ends
+    /// the decode with [`EngineError::ResourceLimit`].
+    Matrix,
+    /// Full FFT at every loss count.
+    Full,
+}
+
 /// A consumer of decoded input stripes, as [`FftCodec::decode_with`] hands
 /// them out: the row, the stripe's byte offset within the block, and the
 /// bytes the input callback filled.
@@ -324,7 +346,14 @@ impl FftCodec {
         recovery: usize,
         hold: Option<&dyn StripeHold>,
     ) -> bool {
-        Self::light_losses(losses as u64) && !self.prefer_wide_fft(block, losses, recovery, hold)
+        match self.options.fft_decoder {
+            FftDecoder::Auto => {
+                Self::light_losses(losses as u64)
+                    && !self.prefer_wide_fft(block, losses, recovery, hold)
+            }
+            FftDecoder::Matrix => true,
+            FftDecoder::Full => false,
+        }
     }
 
     /// Allocate the field only after its memory requirement is admitted.
@@ -668,18 +697,7 @@ impl FftCodec {
             return Err(EngineError::InvalidState("insufficient FFT recovery"));
         }
         if g.is_trivial() {
-            let none = |_: FftInput, _: u64, _: &[u8]| Ok(());
-            let consume: &FftConsumer<'_> = consume.unwrap_or(&none);
-            return self.decode_trivial(
-                block_size,
-                lost,
-                recovery,
-                |row, offset, out| {
-                    read(row, offset, out)?;
-                    consume(row, offset, out)
-                },
-                write,
-            );
+            return self.decode_trivial(block_size, lost, recovery, read, consume, write);
         }
         if self.matrix_route(block_size, lost.len(), recovery.len(), hold) {
             // A budget that refuses the matrix decoder's plan or banks before
@@ -699,7 +717,8 @@ impl FftCodec {
                 )
             };
             match matrix {
-                Err(EngineError::ResourceLimit(_)) if !started.get() => {}
+                Err(EngineError::ResourceLimit(_))
+                    if !started.get() && self.options.fft_decoder == FftDecoder::Auto => {}
                 done => return done,
             }
         }
@@ -1032,8 +1051,13 @@ impl FftCodec {
         lost: &[usize],
         recovery: &[usize],
         mut read: impl FnMut(FftInput, u64, &mut [u8]) -> EngineResult<()>,
+        consume: Option<&FftConsumer<'_>>,
         mut write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
     ) -> EngineResult<()> {
+        let mut read = |row, offset, out: &mut [u8]| {
+            read(row, offset, out)?;
+            consume.map_or(Ok(()), |consume| consume(row, offset, out))
+        };
         if lost.len() != 1 || lost[0] >= self.geometry.inputs {
             return Err(EngineError::InvalidState("invalid or duplicate FFT loss"));
         }
@@ -1072,6 +1096,15 @@ impl FftCodec {
                 read(FftInput::Original(index), offset, &mut bytes[..take])?;
                 for (to, from) in sum[..take].iter_mut().zip(&bytes[..take]) {
                     *to ^= from;
+                }
+            }
+            // The other supplied rows add nothing to the sum; they are read
+            // only so a consumer sees every supplied row, as on the other
+            // decoders, and after the surviving inputs, as the matrix does.
+            if consume.is_some() {
+                for &row in &recovery[1..] {
+                    self.options.cancel.check()?;
+                    read(FftInput::Recovery(row), offset, &mut bytes[..take])?;
                 }
             }
             self.options.cancel.check()?;
