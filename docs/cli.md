@@ -392,9 +392,10 @@ rarpar par3 create fft.par3 part01.rar --codec fft --capacity-log2 8 \
 ```
 
 On FFT sets, repair selects a decoder for each damaged cohort. It uses full FFT
-above 24 losses. For lighter GF16 repairs it switches from the direct matrix
-to full FFT when stripes exceed 64 KiB, the maps would spill, and enough memory
-remains for the transform at that stripe width.
+above 24 losses. For lighter repairs it switches from the direct matrix to full
+FFT when the matrix maps would spill and enough memory remains for the
+transform at that stripe width: from 16 losses when the maps exceed 8 MiB, and
+at any loss count for GF16 stripes wider than 64 KiB.
 
 PAR3 creation takes an output stem (or `.par3` path) and explicit files. Names
 are recorded relative to `--base-path`, which defaults to the current directory.

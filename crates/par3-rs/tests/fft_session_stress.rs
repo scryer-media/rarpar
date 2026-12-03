@@ -6,7 +6,8 @@
 //! additive transforms: the direct matrix performs none, the full FFT always
 //! does. A cohort with more than 24 losses must therefore show transforms and
 //! a repair whose cohorts all lose 24 or fewer must show none (every stripe
-//! here is 64 KiB or narrower, so the wide-stripe rule does not apply).
+//! here is 64 KiB or narrower and no cohort is wide enough for its maps to
+//! exceed 8 MiB, so neither early full-FFT rule applies).
 //!
 //! Covered: both fields; one cohort and three interleaved cohorts whose
 //! damage sends them to different decoders in one repair; 256 KiB blocks

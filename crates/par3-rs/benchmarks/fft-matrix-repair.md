@@ -188,14 +188,21 @@ capped wall time stayed within 0.1 s of the best uncapped count on every host.
 
 ### Shipping rules
 
-The shipping constants did not change, because the hosts disagreed:
+These sweeps changed one rule:
+
+- **Spill test.** A light cohort whose maps exceed 8 MiB now takes full FFT
+  from 16 losses at any stripe width, if full FFT fits the budget. Before,
+  only GF16 stripes wider than 64 KiB did. In the 8,192-input and
+  50,000-input cohorts, whose maps spill, full FFT used less CPU time from 12
+  to 16 losses on every host. It was also as fast or faster in wall time from
+  8 to 20 losses on every host except Sapphire Rapids at 8,192 inputs. Below
+  16 losses the rule is unchanged.
+
+The other two rules did not change, because the hosts disagreed:
 
 - **Cutoff.** At the control shape the CPU-time crossover ran from 16 to 30
   losses, and the wall-time crossover from 18 to 96. The crossover also moved
   with cohort size and block size.
-- **Spill test.** Above the map limit the full FFT used less CPU time on
-  every host. In wall time it lost on Sapphire Rapids and on Zen 2 below 20
-  losses.
 - **Worker cap.** A lower cap saved CPU only on hosts with two threads per
   core. An explicit worker count already sets that.
 

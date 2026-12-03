@@ -5,8 +5,10 @@
 ### Changed
 
 - FFT repair selects its decoder per cohort. The direct matrix handles up to
-  24 losses. Wide GF16 repairs switch to full FFT earlier when the matrix
-  cannot retain its multiplication maps and full-width FFT scratch fits.
+  24 losses. Where the matrix cannot retain its multiplication maps and
+  full-width FFT scratch fits, a cohort switches to full FFT earlier: from 16
+  losses at any stripe width when the maps exceed 8 MiB, and at any loss
+  count for GF16 stripes wider than 64 KiB.
   The light-loss worker cap, `max(3, 2 + largest_cohort_loss / 2)`, applies
   only when every damaged cohort takes the matrix decoder; a repair that
   takes full FFT keeps the caller's worker limit. A light cohort whose budget

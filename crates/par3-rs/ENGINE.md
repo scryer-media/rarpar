@@ -473,10 +473,18 @@ about any other.
 
 FFT repair handles a single-input cohort by copying and a capacity-one cohort
 by XOR. For other geometries it chooses a decoder independently for each
-damaged cohort. Above 24 losses it uses full FFT. At lighter damage it also uses
-full FFT when the effective GF16 stripe exceeds 64 KiB, the matrix maps would
-exceed their retention budget, and the remaining memory covers the full-width
-FFT plan, both mandatory banks and the caller's proof frontiers. When the budget
+damaged cohort. Above 24 losses it uses full FFT. At lighter damage it estimates
+the matrix maps as weighted inputs (inputs plus supplied recovery rows minus
+losses) times losses times one map. It also uses full FFT, provided the
+remaining memory covers the full-width FFT plan, both mandatory banks and the
+caller's proof frontiers, in two cases:
+
+* the maps exceed 8 MiB and the cohort has lost 16 or more rows, at any
+  stripe width, because the matrix would rebuild every map for every stripe;
+* the effective GF16 stripe exceeds 64 KiB and the maps exceed their
+  retention budget, at any loss count.
+
+A GF8 cohort holds at most 256 rows, so its maps never reach 8 MiB. When the budget
 refuses the matrix decoder's plan or banks before it reads anything, the cohort
 falls back to full FFT, whose plan is half the size.
 

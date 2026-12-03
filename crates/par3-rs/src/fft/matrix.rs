@@ -81,9 +81,20 @@ fn input_batch(inputs: usize, losses: usize, row_bytes: usize, grouped_x86: bool
     inputs.min(((4 << 20) / row_bytes.max(1)).clamp(min, MAX))
 }
 
+/// The loss count from which a light cohort whose maps exceed [`MAP_LIMIT`]
+/// takes full FFT at any stripe width. Below it, only a wide GF16 stripe
+/// does.
+pub(super) const SPILL_LOSSES: usize = 16;
+
 impl FftCodec {
-    /// Both capacity banks must fit at the full effective stripe beside the caller's proof.
-    pub(super) fn prefer_wide_fft(
+    /// Whether a light decode takes full FFT instead of the matrix. It does
+    /// when the matrix maps would exceed [`MAP_LIMIT`], so the matrix would
+    /// rebuild them for every stripe, and either the cohort has lost at least
+    /// [`SPILL_LOSSES`] rows or its GF16 stripe is wider than 64 KiB. A wide
+    /// GF16 stripe also takes full FFT when the maps fit 8 MiB but not the
+    /// memory beside the matrix banks. Either way both full FFT banks must
+    /// fit at the full effective stripe beside the caller's proof.
+    pub(super) fn prefer_full_fft(
         &self,
         block: u64,
         losses: usize,
@@ -91,12 +102,22 @@ impl FftCodec {
         hold: Option<&dyn StripeHold>,
     ) -> bool {
         let g = self.geometry;
-        let stripe = block.min(self.options.stripe_bytes as u64) as usize / 2 * 2;
-        if stripe <= 64 << 10 || g.bits != 16 || recovery > g.capacity {
+        if recovery > g.capacity {
             return false;
         }
+        let stripe = block.min(self.options.stripe_bytes as u64) as usize / 2 * 2;
+        let wide = g.bits == 16 && stripe > 64 << 10;
         let inputs = g.inputs + recovery - losses;
-        let maps = inputs * losses * size_of::<LinearMap16>();
+        let map = if g.bits == 16 {
+            size_of::<LinearMap16>()
+        } else {
+            size_of::<LinearMap8>()
+        };
+        let maps = inputs.saturating_mul(losses).saturating_mul(map);
+        let spilled = losses >= SPILL_LOSSES && maps > MAP_LIMIT;
+        if !wide && !spilled {
+            return false;
+        }
         let available = self.options.memory.available();
         // Encoding and full decoding charge the same two capacity-wide banks.
         let fft_bytes = self
@@ -107,6 +128,7 @@ impl FftCodec {
         }
         // Wide stripes aren't grouped. If the matrix can retain its maps in
         // the space the FFT itself requires, skip the caller's frontier walk.
+        // A spilled cohort never retains them, so only the FFT banks count.
         let matrix = if maps <= MAP_LIMIT {
             let batch = input_batch(inputs, losses, stripe, grouped_x86());
             let Ok((per_byte, overhead)) = self.bank_charge::<u16>(2 * batch + losses, stripe, 0)

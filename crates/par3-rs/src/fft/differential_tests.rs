@@ -39,6 +39,7 @@ fn compare<L: matrix::MatrixLane>(
     workers: usize,
     budget: usize,
     retain: bool,
+    fft_decoder: FftDecoder,
 ) {
     const BLOCK: usize = 1154;
     const STRIPE: usize = 128;
@@ -50,6 +51,7 @@ fn compare<L: matrix::MatrixLane>(
             workers,
             stripe_bytes: STRIPE,
             memory: MemoryBudget::new(budget),
+            fft_decoder,
             ..ExecutionOptions::default()
         },
     )
@@ -168,11 +170,15 @@ fn compare<L: matrix::MatrixLane>(
 #[test]
 fn light_decoders_agree_on_random_losses_and_consume_every_stripe_once() {
     let ample = 256 << 20;
-    compare::<u8>(128, 1, 1, ample, true);
-    compare::<u8>(192, 24, 4, ample, true);
+    let auto = FftDecoder::Auto;
+    compare::<u8>(128, 1, 1, ample, true, auto);
+    compare::<u8>(192, 24, 4, ample, true, auto);
     // These maps fit under 8 MiB but exceed a quarter of this budget.
-    compare::<u8>(192, 24, 1, 384 << 10, false);
-    compare::<u16>(384, 7, 4, ample, true);
-    // The maps alone exceed 8 MiB even with ample free memory.
-    compare::<u16>(3072, 24, 4, ample, false);
+    compare::<u8>(192, 24, 1, 384 << 10, false, auto);
+    compare::<u16>(384, 7, 4, ample, true, auto);
+    // The maps alone exceed 8 MiB even with ample free memory. Below 16
+    // losses the matrix still runs; from 16 only a forced one does.
+    let spilled = (8 << 20) / size_of::<reedsolomon_rs::gf_simd::LinearMap16>() / 15 + 1;
+    compare::<u16>(spilled, 15, 4, ample, false, auto);
+    compare::<u16>(3072, 24, 4, ample, false, FftDecoder::Matrix);
 }

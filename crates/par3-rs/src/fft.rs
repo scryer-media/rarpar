@@ -119,9 +119,12 @@ pub enum FftInput {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FftDecoder {
-    /// The direct matrix for up to 24 losses, full FFT above that. A wide
-    /// GF(2^16) stripe takes full FFT earlier when the matrix cannot retain
-    /// its multiplication maps and full-width FFT scratch fits, and a budget
+    /// The direct matrix for up to 24 losses, full FFT above that. When the
+    /// matrix could not retain its multiplication maps (over 8 MiB, or for a
+    /// GF(2^16) stripe wider than 64 KiB, over the memory beside its banks),
+    /// full FFT is taken earlier if its full-width scratch fits: from 16
+    /// losses at any stripe width, and at any loss count for a GF(2^16)
+    /// stripe wider than 64 KiB. A budget
     /// that refuses the matrix's plan or banks before its first read falls
     /// back to full FFT.
     #[default]
@@ -349,7 +352,7 @@ impl FftCodec {
         match self.options.fft_decoder {
             FftDecoder::Auto => {
                 Self::light_losses(losses as u64)
-                    && !self.prefer_wide_fft(block, losses, recovery, hold)
+                    && !self.prefer_full_fft(block, losses, recovery, hold)
             }
             FftDecoder::Matrix => true,
             FftDecoder::Full => false,
@@ -1661,10 +1664,11 @@ mod lane_tests {
         let route = |bytes, recovery| codec.matrix_route(bytes, losses, recovery, None);
 
         assert!(route(width as u64, losses));
-        // One extra supplied recovery row puts the same cohort over 8 MiB.
+        // One extra supplied recovery row puts the same cohort over 8 MiB,
+        // which takes full FFT at 24 losses at any stripe width.
         assert!(!route(width as u64, losses + 1));
-        assert!(route(65536, losses + 1));
-        assert!(route(65537, losses + 1));
+        assert!(!route(65536, losses + 1));
+        assert!(!route(65537, losses + 1));
 
         let fft_bytes = codec.encode_stripe_bytes(width as u64) + geometry.domain * 32;
         let budget = &codec.options.memory;
@@ -1686,6 +1690,84 @@ mod lane_tests {
         assert!(route(width as u64, losses + 1));
         drop((last_byte, peer));
         assert!(!route(width as u64, losses + 1));
+    }
+
+    /// Spilled maps send 16 or more losses to full FFT at any stripe width;
+    /// 15 losses keep the matrix unless the GF16 stripe is wider than 64 KiB.
+    /// No GF8 cohort can spill.
+    #[test]
+    fn a_map_spill_takes_full_fft_from_16_losses_at_any_stripe() {
+        use super::matrix::SPILL_LOSSES;
+        use reedsolomon_rs::gf_simd::{LinearMap8, LinearMap16};
+        let (narrow, wide) = (64u64 << 10, 128u64 << 10);
+        let limit = 8usize << 20;
+        let fit = |losses: usize| limit / size_of::<LinearMap16>() / losses;
+        assert_eq!(SPILL_LOSSES, 16);
+        for losses in [15, 16] {
+            // inputs + recovery - losses weighted inputs; the last that fits.
+            let geometry = FftGeometry::new(fit(losses) as u64, 5).unwrap();
+            assert_eq!(geometry.bits, 16);
+            let codec = codec(geometry, wide as usize, 1, false);
+            let route = |block, recovery| codec.matrix_route(block, losses, recovery, None);
+            let spill = losses >= 16;
+            // Maps just under the limit keep the matrix at both widths.
+            assert!(route(narrow, losses), "{losses} losses, narrow, under");
+            assert!(route(wide, losses), "{losses} losses, wide, under");
+            // One more supplied row puts the maps just over it.
+            assert_eq!(
+                route(narrow, losses + 1),
+                !spill,
+                "{losses} losses, narrow, over"
+            );
+            assert!(!route(wide, losses + 1), "{losses} losses, wide, over");
+            // A forced matrix is unaffected.
+            let mut forced = codec.options.clone();
+            forced.fft_decoder = FftDecoder::Matrix;
+            let forced = FftCodec::new(geometry, forced).unwrap();
+            assert!(forced.matrix_route(narrow, losses, losses + 1, None));
+        }
+        // The widest GF8 cohort at 24 losses with every recovery row stays
+        // far below the limit.
+        let geometry = FftGeometry::new(224, 5).unwrap();
+        assert_eq!(geometry.bits, 8);
+        assert!((224 + 32 - 24) * 24 * size_of::<LinearMap8>() < limit);
+        let gf8 = codec(geometry, wide as usize, 1, false);
+        for block in [narrow, wide] {
+            assert!(gf8.matrix_route(block, 24, 32, None));
+        }
+        // Full FFT must fit beside the maps it replaces; a budget that
+        // refuses its banks keeps the matrix.
+        let geometry = FftGeometry::new(fit(16) as u64, 5).unwrap();
+        let codec = codec(geometry, narrow as usize, 1, false);
+        assert!(!codec.matrix_route(narrow, 16, 17, None));
+        let budget = &codec.options.memory;
+        let fft_bytes = codec.encode_stripe_bytes(narrow) + geometry.domain * 32;
+        let peer = budget.reserve(budget.available() - fft_bytes + 1).unwrap();
+        assert!(codec.matrix_route(narrow, 16, 17, None));
+        drop(peer);
+    }
+
+    /// A narrow-stripe cohort whose maps spill decodes through full FFT and
+    /// restores the lost rows exactly.
+    #[test]
+    fn a_spilled_narrow_decode_takes_full_fft_and_recovers_the_lost_rows() {
+        let losses = 16;
+        let inputs = (8 << 20) / size_of::<reedsolomon_rs::gf_simd::LinearMap16>() / losses + 1;
+        let block = 1024;
+        let geometry = FftGeometry::new(inputs as u64, 5).unwrap();
+        let data: Vec<_> = (0..inputs).map(|i| bytes(block, i as u64 + 5)).collect();
+        let lost: Vec<_> = (0..losses).map(|i| i * 181 % inputs).collect();
+        let recovery: Vec<_> = (0..losses).map(|i| 31 - 2 * i).collect();
+        for workers in [1, 4] {
+            let codec = codec(geometry, 64 << 10, workers, false);
+            assert!(!codec.matrix_route(block as u64, losses, losses, None));
+            assert!(codec.matrix_route(block as u64, losses - 1, losses - 1, None));
+            let (encoded, _) = encode_both(&codec, block, &data);
+            let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+            for &i in &lost {
+                assert_eq!(decoded[i], data[i], "{workers} workers: row {i}");
+            }
+        }
     }
 
     #[test]

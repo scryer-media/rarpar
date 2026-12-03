@@ -233,11 +233,24 @@ fn none(_: u64) {}
 /// The decoder each case must take with an ample budget: trivial geometries
 /// have one, losses past 24 take the full FFT, and lighter losses take the
 /// matrix unless the stripe is a wide GF(2^16) one, where either may run.
-fn expected(geometry: FftGeometry, losses: usize, block: usize, stripe: usize) -> Option<Route> {
+fn expected(
+    geometry: FftGeometry,
+    losses: usize,
+    recovery: usize,
+    block: usize,
+    stripe: usize,
+) -> Option<Route> {
+    // The selector's estimate of the matrix maps; see `ENGINE.md`.
+    let maps = (geometry.inputs() + recovery - losses.min(recovery))
+        * losses
+        * size_of::<reedsolomon_rs::gf_simd::LinearMap16>();
     if geometry.is_trivial() {
         Some(Route::Trivial)
     } else if losses > 24 {
         Some(Route::Full)
+    } else if geometry.field_bytes() == 2 && losses >= 16 && maps > 8 << 20 {
+        // A narrow stripe's two capacity banks always fit these budgets.
+        (block.min(stripe) <= 64 << 10).then_some(Route::Full)
     } else if geometry.field_bytes() == 1 || block.min(stripe) <= 64 << 10 {
         Some(Route::Matrix)
     } else {
@@ -248,7 +261,7 @@ fn expected(geometry: FftGeometry, losses: usize, block: usize, stripe: usize) -
 /// Loss counts for a cohort that can lose at most `most` rows: dense around
 /// the cutoff and at both ends, plus two random counts.
 fn loss_counts(most: usize, rng: &mut Rng) -> Vec<usize> {
-    let mut counts: Vec<usize> = [1, 2, 23, 24, 25, 26, most.saturating_sub(1), most]
+    let mut counts: Vec<usize> = [1, 2, 15, 16, 23, 24, 25, 26, most.saturating_sub(1), most]
         .into_iter()
         .chain([1 + rng.below(most), 1 + rng.below(most)])
         .filter(|&count| (1..=most).contains(&count))
@@ -296,7 +309,7 @@ fn sweep_losses(fx: &Fixture, stripes: &[usize], rng: &mut Rng, label: &str) -> 
                             fx.block
                         )
                     });
-                if let Some(route) = expected(g, losses, fx.block, stripe) {
+                if let Some(route) = expected(g, losses, recovery.len(), fx.block, stripe) {
                     assert_eq!(
                         decoded.route,
                         route,
