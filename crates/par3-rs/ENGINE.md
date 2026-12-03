@@ -32,6 +32,10 @@ providers cannot establish an exact carrier manifest.
    an unavailable byte. Preserve the scanner to resume its hash frontier, or
    explicitly seek beyond the hole and retain another scanner for that frontier.
    The same carrier may contain more than one set.
+   `defer_recovery_payloads` steps over recovery data instead of hashing it;
+   call `check_payloads` before trusting the recovery count, as rarpar does
+   when verification finds damage or runs strict. Repair authenticates every
+   payload it reads either way.
 3. Call `merge` and `assess`. `IncompleteMetadata` means referenced descriptions
    have not all arrived. Recovery and Data packets can arrive before metadata.
 4. Retain the session while downloading. `RecoveryRequirement` reports the

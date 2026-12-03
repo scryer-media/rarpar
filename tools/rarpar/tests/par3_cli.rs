@@ -1253,3 +1253,100 @@ fn directory_selection_uses_the_selected_carriers_directory() {
     assert_eq!(std::fs::read(root.join("nested/data.bin")).unwrap(), bytes);
     assert!(!root.join("data.bin").exists());
 }
+
+/// Overwrite the recovery data of every Recovery Data packet in `path` whose
+/// recovery block index `select`s, leaving its identity fields readable.
+fn damage_recovery_data(path: &Path, select: impl Fn(u64) -> bool) -> usize {
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut damaged = 0;
+    for (offset, packet) in par3_rs::scan_packets_from_path(path).unwrap() {
+        let par3_rs::PacketBody::RecoveryData(recovery) = packet.body() else {
+            continue;
+        };
+        if !select(recovery.recovery_block_index) {
+            continue;
+        }
+        let start = offset as usize + par3_rs::HEADER_SIZE + 40;
+        let end = offset as usize + packet.len() as usize;
+        for byte in &mut bytes[start..end] {
+            *byte ^= 0x5a;
+        }
+        damaged += 1;
+    }
+    std::fs::write(path, bytes).unwrap();
+    damaged
+}
+
+#[test]
+fn clean_verify_counts_recovery_unchecked_and_damage_refuses_a_bad_packet() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bytes = input(root, "data.bin");
+    run(
+        root,
+        &[
+            "par3",
+            "create",
+            "set",
+            "data.bin",
+            "-s",
+            "256",
+            "-c",
+            "4",
+            "--volume-blocks",
+            "1",
+        ],
+        0,
+    );
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "par3")
+        {
+            damaged += damage_recovery_data(&path, |index| index == 0);
+        }
+    }
+    assert_eq!(damaged, 1);
+
+    // A clean verify steps over recovery data and says so.
+    let clean = run(root, &["par3", "verify", "set.par3"], 0);
+    assert_eq!(clean["status"], "Complete");
+    assert_eq!(clean["recovery_checked"], false);
+    assert_eq!(clean["unchecked_recovery_packets"], 4);
+    // A strict one hashes it all and drops the damaged packet.
+    let strict = run(root, &["--strict", "par3", "verify", "set.par3"], 0);
+    assert_eq!(strict["status"], "Complete");
+    assert_eq!(strict["recovery_checked"], true);
+    assert_eq!(strict["unchecked_recovery_packets"], 0);
+
+    // Four lost blocks need all four recovery packets: the damaged one is
+    // refused, so the verify and the repair both come up one short.
+    let mut lost = bytes.clone();
+    for block in 0..4 {
+        lost[block * 256] ^= 0xff;
+    }
+    std::fs::write(root.join("data.bin"), &lost).unwrap();
+    let verify = run(root, &["par3", "verify", "set.par3"], 1);
+    assert_eq!(verify["status"], "NeedRecovery");
+    assert_eq!(verify["recovery_checked"], true);
+    assert_eq!(
+        verify["requirements"][0]["available"],
+        serde_json::json!([1, 2, 3])
+    );
+    assert_eq!(verify["requirements"][0]["additional"], 1);
+    let repair = run(root, &["par3", "repair", "set.par3"], 1);
+    assert_eq!(repair["status"], "NeedRecovery");
+    assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), lost);
+
+    // Three lost blocks repair from the three sound packets.
+    let mut three = bytes.clone();
+    for block in 0..3 {
+        three[block * 256] ^= 0xff;
+    }
+    std::fs::write(root.join("data.bin"), &three).unwrap();
+    let repaired = run(root, &["par3", "repair", "set.par3"], 0);
+    assert_eq!(repaired["status"], "Repaired");
+    assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
+}

@@ -125,7 +125,14 @@ fn carrier_options(
     Ok(options)
 }
 
-fn scan(paths: &[PathBuf], options: &ExecutionOptions) -> Result<Vec<LoadedSet>, RarparError> {
+/// Scan `paths` for PAR3 sets. With `defer`, recovery data is stepped over
+/// and checked only when a repair or a damaged verification needs it (see
+/// `verify_repair_loaded`); a strict verification hashes it in the scan.
+fn scan(
+    paths: &[PathBuf],
+    options: &ExecutionOptions,
+    defer: bool,
+) -> Result<Vec<LoadedSet>, RarparError> {
     let mut disk = DiskSourceAccess::with_options(options.clone());
     for (index, path) in paths.iter().enumerate() {
         reject_symlinks(path)?;
@@ -149,6 +156,9 @@ fn scan(paths: &[PathBuf], options: &ExecutionOptions) -> Result<Vec<LoadedSet>,
             options.clone(),
             ScanLimits::default(),
         )?;
+        if defer {
+            scanner = scanner.defer_recovery_payloads();
+        }
         loop {
             match scanner.poll()? {
                 ScanEvent::Packet(packet) => {
@@ -199,7 +209,7 @@ pub fn discover_sets(
     }
     // Identical sets in separate downloads still need independent repair.
     for paths in directories.into_values() {
-        for set in scan(&paths, &options)? {
+        for set in scan(&paths, &options, true)? {
             let metadata = set.packets.metadata()?;
             let layout = metadata
                 .as_ref()
@@ -404,7 +414,7 @@ fn load_selected(
         files.retain(|path| is_carrier_candidate(path));
         let paths: Vec<_> = files.into_iter().collect();
         let options = carrier_options(options, paths.len())?;
-        return select_loaded(scan(&paths, &options)?, args, &input);
+        return select_loaded(scan(&paths, &options, !cli.strict)?, args, &input);
     }
     files.insert(input.clone());
     // Siblings are candidates only; authenticated identities select the set.
@@ -435,7 +445,7 @@ fn load_selected(
     }
     let paths: Vec<_> = files.iter().cloned().collect();
     let named_options = carrier_options(options, paths.len())?;
-    let named = scan(&paths, &named_options)?;
+    let named = scan(&paths, &named_options, !cli.strict)?;
     let protected = top_level_protected_names(&named);
     let mut renamed = false;
     for (name, path) in unnamed {
@@ -460,7 +470,7 @@ fn load_selected(
     drop(named);
     let paths: Vec<_> = files.into_iter().collect();
     let options = carrier_options(options, paths.len())?;
-    select_loaded(scan(&paths, &options)?, args, &input)
+    select_loaded(scan(&paths, &options, !cli.strict)?, args, &input)
 }
 
 /// The names directly in the carriers' directory that the loaded sets protect,
@@ -647,6 +657,14 @@ fn emit(cli: &Cli, report: &Value) -> Result<(), RarparError> {
                 );
             }
         }
+        if let Some(unchecked) = report["unchecked_recovery_packets"]
+            .as_u64()
+            .filter(|count| *count != 0)
+        {
+            safe_println!(
+                "  {unchecked} recovery packet(s) counted without hashing their data (--strict hashes them)"
+            );
+        }
         if let Some(needs) = report["requirements"].as_array() {
             for need in needs {
                 safe_println!(
@@ -831,6 +849,14 @@ fn verify_repair_loaded(
     for (name, id) in bindings {
         session.bind_file(&name, id)?;
     }
+    // Unless strict, the scan stepped over recovery data. Damage, which makes
+    // the recovery count matter, checks all of it, as PAR2 verification does;
+    // a strict scan hashed it already. Packets that fail are dropped before
+    // the count is reported or a repair planned.
+    if cli.strict || session.assess()?.status != RepairStatus::Complete {
+        session.check_payloads()?;
+    }
+    let unchecked_recovery = session.unchecked_payloads();
     let mut assessment = session.assess()?;
     if cli.par_placement == ParPlacement::Smart
         && matches!(
@@ -903,7 +929,8 @@ fn verify_repair_loaded(
         "files":assessment.files.iter().map(|file| json!({"path":file.path,"complete":file.complete,"verified_prefix":file.verified_prefix,"unresolved":file.unresolved})).collect::<Vec<_>>(),
         "lost_blocks":assessment.lost_blocks,
         "requirements":assessment.requirements.iter().map(|need| json!({"matrix":need.matrix.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),"cohort":need.cohort,"cohorts":need.cohorts,"recovery_indices":need.recovery_indices,"available":need.available,"additional":need.additional})).collect::<Vec<_>>(),
-        "installed":[], "reconstructed_blocks":0
+        "installed":[], "reconstructed_blocks":0,
+        "recovery_checked": unchecked_recovery == 0, "unchecked_recovery_packets": unchecked_recovery
     });
     if repair {
         report["fsync"] = json!(fsync);
@@ -1011,7 +1038,7 @@ fn reject_obsolete_carriers(
         })
         .collect::<Result<_, _>>()?;
     let options = carrier_options(options, candidates.len())?;
-    for set in scan(&candidates, &options)? {
+    for set in scan(&candidates, &options, true)? {
         // Names select overwrite candidates only. Membership comes exclusively
         // from authenticated packets, including renamed copies of the old set.
         let selected = set.paths.iter().any(|path| {

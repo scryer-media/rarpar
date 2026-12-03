@@ -273,6 +273,31 @@ impl Par3RepairSession {
         Ok(effect)
     }
 
+    /// Payloads admitted without their packet hash checked, from a scan that
+    /// deferred recovery payloads; see
+    /// [`PayloadRef::is_checked`](crate::ingest::PayloadRef::is_checked). An
+    /// assessment counts them as available recovery data.
+    #[must_use]
+    pub fn unchecked_payloads(&self) -> usize {
+        self.input.unchecked_payloads()
+    }
+
+    /// Authenticate every unchecked payload in full and drop those whose hash
+    /// does not match, so that the next assessment counts only recovery data
+    /// that is sound: see [`IncrementalSet::check_payloads`]. Returns how many
+    /// were dropped.
+    pub fn check_payloads(&mut self) -> EngineResult<usize> {
+        if self.input.unchecked_payloads() == 0 {
+            return Ok(0);
+        }
+        self.assessment = None;
+        let outcome = self.input.check_payloads();
+        if let Err(error) = &outcome {
+            self.options.diagnostics.note_refusal(error);
+        }
+        outcome
+    }
+
     /// Bind an authenticated relative filename to a source selected by the host.
     /// Bindings may precede metadata; no path is opened implicitly.
     pub fn bind_file(&mut self, path: &str, source: SourceId) -> EngineResult<()> {

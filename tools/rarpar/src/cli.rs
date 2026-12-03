@@ -73,7 +73,7 @@ pub struct Cli {
     #[arg(short = 'C', long, global = true, value_name = "DIR")]
     pub working_dir: Option<PathBuf>,
 
-    /// Full PAR2 verify, even for clean sources: every slice, whole-file and 16 KiB digest and every recovery block. Uses the BLAKE3 index when valid, otherwise MD5.
+    /// Full PAR2 verify, even for clean sources: every slice, whole-file and 16 KiB digest and every recovery block. Uses the BLAKE3 index when valid, otherwise MD5. Full PAR3 verify: every recovery packet is hashed, not only when files are damaged.
     #[arg(long, global = true)]
     pub strict: bool,
 

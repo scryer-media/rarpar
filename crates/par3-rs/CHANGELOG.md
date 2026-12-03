@@ -57,6 +57,16 @@
 
 ### Added
 
+- `PacketScanner::defer_recovery_payloads` steps over the data of each
+  Recovery Data packet whose header length is exactly the one its set's block
+  size implies, once the scan has authenticated that set's Start packet,
+  instead of reading and hashing it. Such a payload is admitted unchecked:
+  `PayloadRef::is_checked` reports it, repair still authenticates it before
+  use, and `IncrementalSet::check_payloads` and
+  `Par3RepairSession::check_payloads` hash every unchecked payload and drop
+  the ones that fail, as a scan without deferral would have refused them.
+  `unchecked_payloads` counts the payloads still unchecked. Other packets are
+  hashed as before.
 - `ExecutionOptions::fft_decoder` and `fft::FftDecoder`: `Auto`, the
   default, keeps the per-cohort selection; `Matrix` or `Full` forces one FFT
   repair decoder at every loss count. A forced matrix decoder whose budget is
