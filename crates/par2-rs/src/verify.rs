@@ -2421,6 +2421,7 @@ fn check_slices_in_pieces(
 /// did. A span larger than [`VERIFY_SPAN_LANES_MAX_BYTES`] is not read whole:
 /// its slices are hashed together in lockstep pieces
 /// ([`check_slices_in_pieces`]).
+#[allow(clippy::too_many_arguments)]
 fn check_slice_span(
     access: &dyn FileAccess,
     file_id: &FileId,
@@ -2621,6 +2622,7 @@ impl<'a> UnitReads<'a> {
     /// `first`, when the caller allows several workers. Every fallback is
     /// [`UnitReads::Serial`] or the gated queue, both one reader in file
     /// order.
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         reads: Reads<'a>,
         access: &(dyn FileAccess + Sync),
