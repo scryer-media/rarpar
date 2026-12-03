@@ -22,8 +22,12 @@
 //! (16 KiB) go to the `blake3` crate whole. Every other target calls the
 //! `blake3` crate for everything.
 //!
-//! The output is BLAKE3: the tests compare it with the `blake3` crate at
-//! every length and offset shape.
+//! The output is BLAKE3. The tests compare every entry point with the
+//! `blake3` crate at every length to two chunks and around each batch, tree
+//! and `update_rayon` boundary, on each kernel build the CPU has, and with
+//! the official BLAKE3 test vectors; the `slow-tests` feature widens the
+//! sweep to every length to 24 chunks and boundaries to 4 MiB. A
+//! differential fuzz target lives in `fuzz/`.
 //!
 //! ```
 //! let data = vec![7u8; 1 << 20];
@@ -400,31 +404,36 @@ mod neon {
 
         #[inline(always)]
         fn add(self, other: Self) -> Self {
-            // SAFETY: NEON is part of the AArch64 baseline.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.zip(other, |a, b| unsafe { vaddq_u32(a, b) })
         }
 
         #[inline(always)]
         fn xor(self, other: Self) -> Self {
-            // SAFETY: as above.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.zip(other, |a, b| unsafe { veorq_u32(a, b) })
         }
 
         #[inline(always)]
         fn rot16(self) -> Self {
-            // SAFETY: as above.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.map(|x| unsafe { vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x))) })
         }
 
         #[inline(always)]
         fn rot12(self) -> Self {
-            // SAFETY: as above.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.map(|x| unsafe { vsriq_n_u32::<12>(vshlq_n_u32::<20>(x), x) })
         }
 
         #[inline(always)]
         fn rot8(self, table: uint8x16_t) -> Self {
-            // SAFETY: as above.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.map(|x| unsafe {
                 vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(x), table))
             })
@@ -432,7 +441,8 @@ mod neon {
 
         #[inline(always)]
         fn rot7(self) -> Self {
-            // SAFETY: as above.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.map(|x| unsafe { vsriq_n_u32::<7>(vshlq_n_u32::<25>(x), x) })
         }
 
@@ -441,7 +451,8 @@ mod neon {
         /// (and the rotation by 16 to `EOR` and `REV32`).
         #[inline(always)]
         fn xar<const L: i32, const R: i32>(self, other: Self) -> Self {
-            // SAFETY: as above.
+            // SAFETY: NEON is part of the AArch64 baseline, and the intrinsic
+            // only computes on vector values.
             self.xor(other)
                 .map(|x| unsafe { vorrq_u32(vshlq_n_u32::<L>(x), vshrq_n_u32::<R>(x)) })
         }
@@ -568,6 +579,14 @@ mod neon {
         unsafe { compress::<W, true>(input, blocks, counter, count, flags, first, last, out) }
     }
 
+    /// The body of [`hash_many`] and [`hash_many_sve2`], with the rotations
+    /// in the shift form for `XAR` when `XAR` is set.
+    ///
+    /// # Safety
+    ///
+    /// As [`hash_many`]. `XAR` changes only the instruction selection, so it
+    /// needs no CPU feature of its own: the SVE2 encoding comes from the
+    /// caller's `target_feature`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn compress<const W: usize, const XAR: bool>(
@@ -1089,7 +1108,9 @@ mod tests {
         });
     }
 
-    /// input that ends at the last byte before one.
+    /// Every entry point over input that starts at the first byte after an
+    /// inaccessible page, and over input that ends at the last byte before
+    /// one.
     #[cfg(unix)]
     #[test]
     fn kernel_stops_at_guard_page() {
@@ -1235,6 +1256,235 @@ mod tests {
                 assert_eq!(hasher.finalize(), blake3::hash(&bytes));
             });
         }
+    }
+
+    /// A subtree offset any sweep length may start at: chunk `5 << 32`, whose
+    /// subtrees may be up to `1 << 32` chunks long.
+    const SWEEP_OFFSET: u64 = (5 << 32) * 1024;
+
+    /// The pools the sweep runs `Hasher::update_rayon` on: one thread, two,
+    /// and three on [`SMALL_STACK`] stacks, each keeping its threads on the
+    /// NEON build when `neon_only` is set.
+    fn sweep_pools(neon_only: bool) -> Vec<rayon::ThreadPool> {
+        [(1usize, true), (2, false), (3, true)]
+            .into_iter()
+            .map(|(threads, small)| {
+                let mut builder = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .start_handler(move |_| set_neon_only(neon_only));
+                if small {
+                    builder = builder.stack_size(SMALL_STACK);
+                }
+                builder.build().unwrap()
+            })
+            .collect()
+    }
+
+    /// Every entry point over `data` against the `blake3` crate: `hash`;
+    /// `subtree` at [`SWEEP_OFFSET`]; `Hasher` fed whole, in three uneven
+    /// parts and through `update_rayon` on `pools`, as a message and as the
+    /// subtree at [`SWEEP_OFFSET`]; and `Piece`s cut at a third and two
+    /// thirds, made last to first and joined by an `Assembler`.
+    fn assert_every_entry_point(data: &[u8], pools: &[rayon::ThreadPool]) {
+        let len = data.len();
+        let root = blake3::hash(data);
+        assert_eq!(hash(data), root, "hash {len}");
+        let non_root = (len > 0).then(|| {
+            let mut reference = blake3::Hasher::new();
+            reference.set_input_offset(SWEEP_OFFSET).update(data);
+            reference.finalize_non_root()
+        });
+        if let Some(non_root) = non_root {
+            assert_eq!(subtree(SWEEP_OFFSET, data), non_root, "subtree {len}");
+        }
+        let (a, b) = (len / 3, len - len / 3);
+        let parts = [&data[..a], &data[a..b], &data[b..]];
+        let mut whole = Hasher::new();
+        whole.update(data);
+        assert_eq!(whole.finalize(), root, "update whole {len}");
+        let mut split = Hasher::new();
+        let mut offset = Hasher::with_input_offset(SWEEP_OFFSET);
+        for part in parts {
+            split.update(part);
+            offset.update(part);
+        }
+        assert_eq!(split.finalize(), root, "update in parts {len}");
+        if let Some(non_root) = non_root {
+            assert_eq!(offset.finalize_non_root(), non_root, "offset parts {len}");
+        }
+        for pool in pools {
+            let threads = pool.current_num_threads();
+            pool.install(|| {
+                let mut rayon = Hasher::new();
+                rayon.update_rayon(data);
+                assert_eq!(rayon.finalize(), root, "update_rayon {len} on {threads}");
+                let mut mixed = Hasher::with_input_offset(SWEEP_OFFSET);
+                mixed
+                    .update(parts[0])
+                    .update_rayon(parts[1])
+                    .update_rayon(parts[2]);
+                if let Some(non_root) = non_root {
+                    assert_eq!(
+                        mixed.finalize_non_root(),
+                        non_root,
+                        "mixed {len} on {threads}"
+                    );
+                }
+            });
+        }
+        let mut pieces: Vec<Piece> = [(0, a), (a, b), (b, len)]
+            .into_iter()
+            .rev()
+            .filter(|&(from, to)| to > from || len == 0)
+            .map(|(from, to)| Piece::new(from as u64, &data[from..to], to == len))
+            .collect();
+        pieces.reverse();
+        let mut assembler = Assembler::new();
+        for piece in &pieces {
+            assembler.push(piece);
+        }
+        assert_eq!(assembler.finalize(), root, "pieces {len}");
+    }
+
+    /// Lengths around every boundary the code switches at, each `delta`
+    /// bytes away: chunk counts through `chunks_to`, past the sixteen-chunk
+    /// minimum and every batch width (four, eight and sixteen chunks) and the
+    /// first parent levels the kernel batches; the power-of-two subtree sizes
+    /// through `2^pow_to` chunks; and `update_rayon`'s 64-chunk minimum share
+    /// per thread of each sweep pool.
+    fn boundary_lengths(chunks_to: usize, pow_to: u32, deltas: &[isize]) -> Vec<usize> {
+        let mut chunks: Vec<usize> = (1..=chunks_to).collect();
+        chunks.extend((5..=pow_to).map(|power| 1 << power));
+        for threads in [1usize, 2, 3] {
+            chunks.extend([64 * threads, 64 * threads + 1]);
+        }
+        let mut lengths: Vec<usize> = chunks
+            .into_iter()
+            .flat_map(|count| {
+                deltas
+                    .iter()
+                    .map(move |&delta| (count * 1024).saturating_add_signed(delta))
+            })
+            .collect();
+        lengths.sort_unstable();
+        lengths.dedup();
+        lengths
+    }
+
+    /// Run `sweep` on the NEON build and, on a CPU with SVE2, on the SVE2
+    /// build, requiring on AArch64 that the kernel ran and that each pass
+    /// used the build it asked for.
+    fn on_each_kernel_path(sweep: impl Fn(&[rayon::ThreadPool])) {
+        #[allow(unused_mut)]
+        let mut paths = vec![true];
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(target_vendor = "apple")
+        ))]
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            paths.push(false);
+        } else {
+            eprintln!("SKIP the SVE2 pass: the host has no SVE2");
+        }
+        for neon_only in paths {
+            let pools = sweep_pools(neon_only);
+            set_neon_only(neon_only);
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            let before = neon::SVE2_CALLS.get();
+            assert_kernel_ran(|| sweep(&pools));
+            #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+            assert_eq!(
+                neon::SVE2_CALLS.get() > before,
+                !neon_only,
+                "the pass did not run the build it asked for"
+            );
+            set_neon_only(false);
+        }
+    }
+
+    /// Every length to just past two chunks, then each boundary of
+    /// [`boundary_lengths`] through 80 chunks and 1 MiB subtrees, a byte and
+    /// a half chunk either side, through every entry point on each kernel
+    /// path. The exhaustive sweep is [`every_length_matches_blake3_exhaustively`].
+    #[test]
+    fn every_entry_point_matches_blake3_at_each_boundary() {
+        let bytes = pattern(1 + (1 << 20) + 1024);
+        let mut lengths: Vec<usize> = (0..=2049).collect();
+        lengths.extend(boundary_lengths(80, 10, &[-513, -1, 0, 1, 513]));
+        on_each_kernel_path(|pools| {
+            for (index, &len) in lengths.iter().enumerate() {
+                // Every other length starts one byte in, off any alignment.
+                let skew = index % 2;
+                // One pool per length, in turn, keeps the default run short.
+                let pool = &pools[index % pools.len()..][..1];
+                assert_every_entry_point(&bytes[skew..skew + len], pool);
+            }
+        });
+    }
+
+    /// Every length from zero to eight chunks past the widest batch, then
+    /// every [`boundary_lengths`] boundary through 300 chunks and 4 MiB
+    /// subtrees, a byte, a block and a half chunk either side, through every
+    /// entry point on every sweep pool and each kernel path. Minutes
+    /// unoptimised: behind `slow-tests`.
+    #[cfg(feature = "slow-tests")]
+    #[test]
+    fn every_length_matches_blake3_exhaustively() {
+        let bytes = pattern(1 + (4 << 20) + 1024);
+        let mut lengths: Vec<usize> = (0..=24 * 1024).collect();
+        lengths.extend(boundary_lengths(300, 12, &[-513, -64, -1, 0, 1, 64, 513]));
+        lengths.sort_unstable();
+        lengths.dedup();
+        on_each_kernel_path(|pools| {
+            for (index, &len) in lengths.iter().enumerate() {
+                let skew = index % 2;
+                assert_every_entry_point(&bytes[skew..skew + len], pools);
+            }
+        });
+    }
+
+    /// The official BLAKE3 test vectors, vendored byte for byte; see
+    /// `tests/test_vectors.json.license` for origin and licence.
+    const TEST_VECTORS: &str = include_str!("../tests/test_vectors.json");
+
+    /// `(input_len, hash)` of each case of [`TEST_VECTORS`]: the first 32
+    /// bytes of the extended `hash` output, which is the hash. Read by
+    /// position rather than by a JSON parser: the file is fixed.
+    fn test_vector_cases() -> Vec<(usize, [u8; 32])> {
+        let mut cases = Vec::new();
+        let mut rest = TEST_VECTORS;
+        while let Some(at) = rest.find("\"input_len\": ") {
+            rest = &rest[at + "\"input_len\": ".len()..];
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap();
+            let len = rest[..digits].parse().unwrap();
+            let at = rest.find("\"hash\": \"").unwrap() + "\"hash\": \"".len();
+            rest = &rest[at..];
+            let hex = &rest[..64];
+            let bytes =
+                core::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+            cases.push((len, bytes));
+        }
+        cases
+    }
+
+    /// Every entry point, on each kernel path, gives the official BLAKE3
+    /// test vectors' hash for each of their 35 input lengths (up to 100
+    /// chunks), over their repeating 251-byte input.
+    #[test]
+    fn every_entry_point_matches_the_official_test_vectors() {
+        let cases = test_vector_cases();
+        assert_eq!(cases.len(), 35, "the vendored vector file changed");
+        let longest = cases.iter().map(|&(len, _)| len).max().unwrap();
+        let input: Vec<u8> = (0..longest).map(|i| (i % 251) as u8).collect();
+        on_each_kernel_path(|pools| {
+            for &(len, expected) in &cases {
+                let data = &input[..len];
+                assert_eq!(*blake3::hash(data).as_bytes(), expected, "blake3 {len}");
+                assert_eq!(*hash(data).as_bytes(), expected, "hash {len}");
+                assert_every_entry_point(data, pools);
+            }
+        });
     }
 
     #[test]

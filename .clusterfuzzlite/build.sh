@@ -68,3 +68,6 @@ build_target par2-rs par2_packets par2.dict
 build_target par2-rs par2_verify_repair par2.dict
 
 build_target par3-rs par3_packets par3.dict
+
+# No dictionary: the input is a length, a seed and piece sizes, not a format.
+build_target blake3-scryer-media blake3_differential ""

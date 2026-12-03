@@ -1,0 +1,28 @@
+[package]
+name = "blake3-scryer-media-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+blake3-scryer-media = { path = ".." }
+# The reference. `pure` swaps its C and assembly kernels for Rust ones, which
+# ASan instruments and the C ones it would not; it unifies into the crate's
+# own `blake3`, so both sides hash with the same backend (docs/fuzzing.md).
+blake3 = { version = "1.8", default-features = false, features = ["pure", "rayon"] }
+# The crate's own dependency, for pools of chosen widths and stack sizes.
+rayon = { version = "1.12", default-features = false }
+
+[[bin]]
+name = "blake3_differential"
+path = "fuzz_targets/blake3_differential.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = []

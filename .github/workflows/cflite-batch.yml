@@ -42,7 +42,7 @@ jobs:
   batch-fuzzing:
     name: batch (address)
     runs-on: ubuntu-26.04
-    # The two-hour budget is fuzzing time only: the sanitizer build of six
+    # The two-hour budget is fuzzing time only: the sanitizer build of eight
     # targets comes first, and a job killed at its timeout discards the corpus
     # it just grew. An hour of headroom is cheap insurance for that.
     timeout-minutes: 180
@@ -197,13 +197,13 @@ jobs:
   # fuzz-seconds evenly across the targets and each merge stops when it has
   # replayed its corpus, then raises TimeoutError — failing the job — if it
   # has not. 600 s stopped being enough on 2026-11-06. With six targets that
-  # was 100 s each, seven now make it 85 s, and the rar_extract merge alone
+  # was 100 s each, eight now make it 75 s, and the rar_extract merge alone
   # needs more than 100 s and grows with its corpus
   # (7171 inputs on 2026-11-05: the first 4096 in 4 s, the larger tail at
   # about 27 ms each under ASan, 87 s in all). That night passed because
   # rar_extract was walked last and inherited the time the fast targets left
   # over; every night since it has come first and timed out.
-  # 3600 s gives every target over 500 s; a normal night still finishes in a
+  # 3600 s gives every target 450 s; a normal night still finishes in a
   # few minutes.
   prune:
     name: prune corpus

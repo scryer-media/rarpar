@@ -1,0 +1,10 @@
+SPDX-License-Identifier: CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception
+SPDX-FileCopyrightText: The BLAKE3 team
+
+test_vectors.json is the official BLAKE3 test vector file, vendored byte for
+byte from https://github.com/BLAKE3-team/BLAKE3, path
+test_vectors/test_vectors.json, tag 1.8.9 (the blake3 crate version in
+Cargo.lock). SHA-256 dcb91ea8accc77e6d6e632af7cdc1a99a9f3ae78cf648da595c7d064db32f624.
+Upstream releases it under CC0 1.0, or alternatively Apache 2.0 or Apache 2.0
+with LLVM exceptions. The unit tests read it with include_str!; nothing is
+fetched at test time.
