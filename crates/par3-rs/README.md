@@ -278,8 +278,10 @@ Scanning skips corrupt packets and keeps going. Malformed sets,
 contradictory metadata, running out of resources, and I/O failures are
 errors. Path components that would escape the output directory are refused.
 
-The only `unsafe` code is one Windows module that creates owner-only staging
-directories and reads file identities; every other target forbids `unsafe`.
+The only `unsafe` code is OS calls: a Windows module that creates owner-only
+staging directories and reads file identities, the macOS and Linux file-clone
+and in-kernel copy calls staging makes, the mount-type probe, and read-ahead
+advice on Linux and macOS.
 
 This is a clean-room implementation of the
 [PAR3 draft](https://parchive.github.io/doc/Parity_Volume_Set_Specification_v3.0.html)

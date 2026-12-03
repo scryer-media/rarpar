@@ -125,10 +125,18 @@ impl ReadDiagnostics {
     }
 }
 
+/// Whether [`advise_file`] can return `true` on this target, so a caller can
+/// skip opening a file only to be told no.
+pub(crate) const ADVISES: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+));
+
 /// Ask the storage behind `file` to start reading `len` bytes at `offset`
 /// into the page cache, without waiting for them. `Ok(false)` on a platform
-/// with no such advice. On macOS the advised pages land in the page cache
-/// even when the handle was opened to bypass it.
+/// with no such advice (see [`ADVISES`]). On macOS the advised pages land in
+/// the page cache even when the handle was opened to bypass it.
 pub(crate) fn advise_file(file: &File, offset: u64, len: u64) -> io::Result<bool> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

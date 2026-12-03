@@ -113,6 +113,9 @@ pub(crate) struct EngineFile {
     diagnostics: super::ExecutionDiagnostics,
 }
 impl EngineFile {
+    /// Whether [`Self::advise`] can return `true` on this target.
+    pub(crate) const ADVISES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
     pub(crate) fn open_with(
         options: &ExecutionOptions,
         open: impl FnOnce() -> io::Result<File>,

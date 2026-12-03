@@ -709,11 +709,14 @@ impl FileAccess for DiskFileAccess {
         self.path_for(file_id).is_some()
     }
 
-    /// Opens the file for the advice, as each read does.
+    /// Opens the file for the advice, as each read does; on a target with no
+    /// advice, opens nothing.
     fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
         match self.path_for(file_id) {
-            Some(path) => crate::read_strategy::advise_file(&File::open(path)?, offset, len),
-            None => Ok(false),
+            Some(path) if crate::read_strategy::ADVISES => {
+                crate::read_strategy::advise_file(&File::open(path)?, offset, len)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -860,11 +863,14 @@ impl FileAccess for PlacementFileAccess {
         self.path_for(file_id).is_some()
     }
 
-    /// Opens the file for the advice, as each read does.
+    /// Opens the file for the advice, as each read does; on a target with no
+    /// advice, opens nothing.
     fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
         match self.path_for(file_id) {
-            Some(path) => crate::read_strategy::advise_file(&File::open(path)?, offset, len),
-            None => Ok(false),
+            Some(path) if crate::read_strategy::ADVISES => {
+                crate::read_strategy::advise_file(&File::open(path)?, offset, len)
+            }
+            _ => Ok(false),
         }
     }
 

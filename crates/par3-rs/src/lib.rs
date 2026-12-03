@@ -235,9 +235,11 @@
 //! [`scan_packets_from_path`] reads an entire carrier before applying packet
 //! limits; use [`ingest::PacketScanner`] when that allocation must be bounded.
 //!
-//! Unsafe Rust is confined to the native Windows filesystem-security and
-//! file-identity wrapper, the macOS and Linux file-clone calls staging makes,
-//! and the Linux in-kernel copy staging makes; other targets forbid it.
+//! Unsafe Rust is confined to OS calls: the native Windows filesystem-security
+//! and file-identity wrapper, the macOS and Linux file-clone calls and the
+//! Linux in-kernel copy staging makes, the mount-type probe, and read-ahead
+//! advice (`posix_fadvise` on Linux, `F_RDADVISE` on macOS). Each sits behind
+//! a scoped `allow` under a crate-wide `deny(unsafe_code)`.
 //! Shared arithmetic uses CPU-specific kernels.
 //! Set construction bounds directory expansion and rejects cycles. Parsed path
 //! components reject traversal names and separators. These are lexical checks,
@@ -245,10 +247,6 @@
 //! to the tree during verification or repair.
 
 #![deny(unsafe_code)]
-#![cfg_attr(
-    not(any(windows, target_os = "macos", target_os = "linux")),
-    forbid(unsafe_code)
-)]
 #![warn(missing_docs)]
 
 // A wasm artifact built with `+simd128` must reach blake3's wasm SIMD kernels.

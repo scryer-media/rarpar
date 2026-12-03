@@ -657,9 +657,11 @@ impl SourceAccess for DiskSourceAccess {
     }
 
     /// Advice through the cached read handle, opening and caching it as a
-    /// positioned read would when there is none yet.
+    /// positioned read would when there is none yet. On a target with no
+    /// read-ahead advice this opens nothing: a caller that falls back to the
+    /// sequential reader then opens the file once, as that reader does.
     fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
-        if self.cached_handles() == 0 {
+        if self.cached_handles() == 0 || !File::ADVISES {
             return Ok(false);
         }
         match self.open_file(source)? {

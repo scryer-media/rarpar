@@ -19,12 +19,16 @@
   gives no advice through the new `SourceAccess::advise`) keep the single
   reader. `DiskSourceAccess` reports positioned reads while it caches read
   handles and advises with `posix_fadvise(WILLNEED)` on Linux and
-  `fcntl(F_RDADVISE)` on macOS; it opens a damaged file once per verification
-  instead of once per pass. `ExecutionDiagnostics::source_advice` counts the
+  `fcntl(F_RDADVISE)` on macOS, and opens nothing for advice on other
+  targets, so Prefetch there opens a file no more often than `Sequential`; it
+  opens a damaged file once per verification instead of once per pass. `ExecutionDiagnostics::source_advice` counts the
   advice given, one system call per window per pass. A source pinned on
   Windows reads at offsets without a lock and keeps the registry's read
   shape, the PAR-inside archive and host views read as the file under them
-  does, and `MemorySourceAccess` reports positioned reads.
+  does, and `MemorySourceAccess` reports positioned reads. The crate now
+  denies `unsafe_code` on every target instead of forbidding it outside
+  Windows, macOS and Linux, so the read-advice call can carry a scoped
+  `allow`.
 
 - Block fingerprints are hashed with the new `blake3-scryer-media` crate, which
   `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON
