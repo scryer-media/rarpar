@@ -1363,6 +1363,63 @@ fn a_rebuilt_slice_the_index_rejects_reports_no_pin() {
     assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
 }
 
+/// Recovery volumes added to an indexed set without the index hold rows the
+/// index has no digest for. When the indexed rows cannot cover the damage,
+/// verify and repair take the standard checks, which use those rows.
+#[test]
+fn rows_outside_the_index_keep_a_set_repairable() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    std::fs::write(dir.join("tail.bin"), b"partial slice").unwrap();
+    let create = |args: &[&str]| {
+        let output = Command::new(bin())
+            .current_dir(dir)
+            .args(["par", "create", "--quiet", "-s", "65536"])
+            .args(args)
+            .args(["data.bin", "tail.bin"])
+            .output()
+            .unwrap();
+        assert_success(&output, &format!("create {args:?}"));
+    };
+    create(&["--recovery-count", "2", "set.par2"]);
+    create(&[
+        "--no-blake3",
+        "-f",
+        "2",
+        "--recovery-count",
+        "4",
+        "set.more.par2",
+    ]);
+    // data.bin's five slices need five rows: two indexed, four more without
+    // a digest.
+    std::fs::remove_file(dir.join("data.bin")).unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(bin())
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let verify = invoke(&["par", "verify", "set.par2"]);
+    let stdout = String::from_utf8_lossy(&verify.stdout);
+    assert!(stdout.contains("repairability: repairable"), "{stdout}");
+    let verify = invoke(&["--json", "par", "verify", "set.par2"]);
+    let report: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(report["success"], false, "{report}");
+    assert!(report["blake3_pin"].is_null(), "{report}");
+
+    let repair = invoke(&["par", "repair", "set.par2"]);
+    assert_success(&repair, "repair with rows outside the index");
+    let stderr = String::from_utf8_lossy(&repair.stderr);
+    assert!(
+        stderr.contains("has no digest for") && stderr.contains("using standard PAR2 checks"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
 /// A file that placement moves to another description's name is not also
 /// realigned under its own: `b` holds `a`'s content, so it is renamed to `a`
 /// and `b` is rebuilt, though `b`'s slices sit in that content swapped. The

@@ -740,6 +740,7 @@ fn run_flow(
     // against its BLAKE3 digest even for clean sources, in place of the MD5
     // of every recovery packet the standard path computes.
     let mut verified_rows = None;
+    let mut unindexed_rows = 0;
     if let Some(verifier) = &accelerated
         && (strict || verification.needs_repair())
     {
@@ -765,7 +766,7 @@ fn run_flow(
             verification.repairable,
             par2_rs::Repairability::Insufficient { .. }
         ) {
-            add_rows_from_standard_scan(
+            unindexed_rows = add_rows_from_standard_scan(
                 verifier,
                 &resolved.par2_paths,
                 &mut par2_set,
@@ -774,6 +775,29 @@ fn run_flow(
             );
         }
         resolved.recovery_checked = true;
+    }
+    // Recovery volumes added to the set after its index was written hold
+    // rows the index has no digest for; only their packet MD5 checks them.
+    // When the indexed rows cannot cover the damage, the whole run takes the
+    // standard checks, which can use those rows, as strict does from the
+    // start.
+    if unindexed_rows > 0
+        && matches!(
+            verification.repairable,
+            par2_rs::Repairability::Insufficient { .. }
+        )
+    {
+        if !quiet {
+            safe_eprintln!(
+                "rarpar: the BLAKE3 index has no digest for {unindexed_rows} recovery block(s) the damage needs; using standard PAR2 checks"
+            );
+        }
+        accelerated = None;
+        blake3_pin = None;
+        verified_rows = None;
+        displaced = None;
+        par2_set = authenticated_set(&resolved.par2_paths)?;
+        (verification, placement_plan) = verify_set(resolved, &par2_set, &options)?;
     } else if accelerated.is_none()
         && verification
             .files
@@ -1674,9 +1698,11 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
             // As on disk: when the index open recovered too few rows, the
             // rows the standard scan finds count too, each checked against
             // its BLAKE3 digest.
+            // Without strict, rows the index has no digest for count by
+            // their packet MD5, as the standard checks count them.
             let mut added = 0;
             if found.len() < needed {
-                rows_from_standard_scan(
+                let unindexed = rows_from_standard_scan(
                     verifier,
                     &resolved.par2_paths,
                     &set,
@@ -1686,6 +1712,9 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
                         true
                     },
                 );
+                if !cli.strict {
+                    added += unindexed;
+                }
             }
             Some(found.len() + added)
         }
@@ -2362,18 +2391,22 @@ fn out_of_descriptors(error: &RarparError) -> bool {
 /// parity file. With `enough_for_repair` the search stops once the set has
 /// a row for every missing slice; otherwise every usable row is counted, as
 /// verification reports them. Nothing is added when the scan fails.
+///
+/// Returns the number of rows the scan authenticated by their packet MD5
+/// that the index has no digest for, as [`rows_from_standard_scan`] does.
 fn add_rows_from_standard_scan(
     verifier: &par2_rs::Blake3Verifier,
     paths: &[PathBuf],
     set: &mut par2_rs::Par2FileSet,
     verification: &mut par2_rs::VerificationResult,
     enough_for_repair: bool,
-) {
+) -> usize {
     let needed = verification.total_missing_blocks as usize;
     let mut rows = Vec::new();
     let mut have = set.recovery_slices.len();
+    let mut unindexed = 0;
     if !(enough_for_repair && have >= needed) {
-        rows_from_standard_scan(
+        unindexed = rows_from_standard_scan(
             verifier,
             paths,
             set,
@@ -2388,30 +2421,38 @@ fn add_rows_from_standard_scan(
     set.recovery_slices.extend(rows);
     verification.recovery_blocks_available = set.recovery_block_count();
     verification.refresh_repairability();
+    unindexed
 }
 
 /// Scan the parity files with the standard packet scanner and hand `each`
 /// every recovery row that `known` does not already hold and that matches
 /// its BLAKE3 digest in the index. `each` returns whether to go on.
+///
+/// Returns the number of rows, not in `known`, that the scan authenticated
+/// by their packet MD5 and that the index has no digest for, such as rows
+/// of recovery volumes added to the set after its index was written. They
+/// are not handed to `each`; only the standard checks can use them.
 fn rows_from_standard_scan(
     verifier: &par2_rs::Blake3Verifier,
     paths: &[PathBuf],
     set: &par2_rs::Par2FileSet,
     known: impl Fn(u32) -> bool,
     mut each: impl FnMut(u32, par2_rs::RecoverySlice) -> bool,
-) {
+) -> usize {
     let Ok(scanned) = authenticated_set(paths) else {
-        return;
+        return 0;
     };
     if scanned.recovery_set_id != set.recovery_set_id || scanned.slice_size != set.slice_size {
-        return;
+        return 0;
     }
     let mut payload = Vec::new();
+    let mut unindexed = 0;
     for (exponent, slice) in scanned.recovery_slices {
         if known(exponent) {
             continue;
         }
         let Some(mut check) = verifier.index().recovery_check(exponent) else {
+            unindexed += 1;
             continue;
         };
         payload.resize(slice.data.len(), 0);
@@ -2423,6 +2464,7 @@ fn rows_from_standard_scan(
             break;
         }
     }
+    unindexed
 }
 
 /// [`verify_set`] on the BLAKE3 path: the same placement policy, with files
