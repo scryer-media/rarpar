@@ -1483,9 +1483,25 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
         }
         verifier = None;
     }
-    let digests = verifier.as_ref().and_then(|v| v.file_digests(&file_id));
     // Strict checks the file against every digest the index holds for it:
-    // each slice, the full-file digest and the 16 KiB digest.
+    // each slice, the full-file digest and the 16 KiB digest. As on disk, an
+    // index whose full-file digest contradicts its slice digests is dropped
+    // before any byte is read, and the stream takes the standard checks.
+    if cli.strict
+        && verifier.as_ref().is_some_and(|verifier| {
+            verifier
+                .index()
+                .file_check(&file_id)
+                .is_some_and(|check| !check.full_digest_consistent())
+        })
+    {
+        if !cli.quiet && !cli.json {
+            safe_eprintln!(
+                "rarpar: the BLAKE3 index's full-file digest of {name} contradicts its slice digests; using standard PAR2 checks"
+            );
+        }
+        verifier = None;
+    }
     let mut file_check = if cli.strict {
         verifier
             .as_ref()
@@ -1493,6 +1509,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     } else {
         None
     };
+    let digests = verifier.as_ref().and_then(|v| v.file_digests(&file_id));
     let indexed = digests.is_some();
     let mut blake3_damaged = Vec::new();
     // The session verifies against the set already loaded above rather than
@@ -1521,7 +1538,11 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
     } else {
         (by_md5 || cli.strict).then(par2_rs::FileHashState::new)
     };
-    let mut prefix_hash = (cli.strict && !indexed).then(par2_rs::FileHashState::new);
+    // Strict also hashes the first 16 KiB with MD5 when it has the index: an
+    // index whose 16 KiB digest contradicts slices that match shows only once
+    // the bytes are read, and the description's digest then decides, as the
+    // disk verifier's fallback does.
+    let mut prefix_hash = cli.strict.then(par2_rs::FileHashState::new);
 
     // A slice the index rejects is checked against its standard MD5 and
     // CRC32 while it is still in the buffer: when those accept it, the index
@@ -1630,7 +1651,23 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
                 .map(|(index, _)| index),
         );
         full_matches = verdict.full_matches;
-        prefix_matches = verdict.prefix_matches;
+        // Slices that hold the first 16 KiB all match, yet the index's
+        // 16 KiB digest does not: the index contradicts itself there, and
+        // the description's MD5 decides.
+        let prefix_slices = (16384u64.min(expected)).div_ceil(slice_size.max(1)) as usize;
+        let prefix_intact = verdict.valid_slices[..prefix_slices.min(verdict.valid_slices.len())]
+            .iter()
+            .enumerate()
+            .all(|(index, valid)| *valid || index_overruled.contains(&index));
+        if !verdict.prefix_matches && prefix_intact && prefix_matches {
+            if !cli.quiet && !cli.json {
+                safe_eprintln!(
+                    "rarpar: the BLAKE3 index's first-16-KiB digest of {name} contradicts its slice digests; using the standard PAR2 digest"
+                );
+            }
+        } else {
+            prefix_matches = verdict.prefix_matches;
+        }
     }
     if let Some(first) = index_overruled.first()
         && !cli.quiet

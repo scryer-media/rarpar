@@ -219,9 +219,12 @@ slice checksums, when a file's full-file or 16 KiB digest contradicts the
 index's slice digests, when BLAKE3 verification runs out of file descriptors,
 and when the parity files hold a recovery block the index has no digest for.
 `par verify --name` checks standard input the same way, with the index when it
-is valid and with MD5 otherwise. It cannot read the stream twice, so there a
-full-file or 16 KiB digest that contradicts the index's slice digests fails the
-verify instead of falling back. A slice the index rejects whose standard MD5
+is valid and with MD5 otherwise. A full-file digest that contradicts the index's
+slice digests is found before the stream is read, and the stream then takes the
+MD5 checks. A 16 KiB digest that contradicts slice digests the stream matches
+is found only after reading, so strict also hashes the stream's first 16 KiB
+with MD5 and the description's digest decides, with one notice. A slice the
+index rejects whose standard MD5
 and CRC32 match counts as intact there, with one notice naming the file and
 slice. The recovery blocks it reports include those the standard scan finds
 when the index open reaches fewer than the damage needs.

@@ -1192,6 +1192,24 @@ fn break_index_slice_digest(dir: &Path, slice: usize) {
 
 /// [`break_index_slice_digest`] for one parity file.
 fn break_index_slice_digest_in(path: &Path, slice: usize) {
+    break_index_digest_in(path, |files| files * 64 + slice * 32);
+}
+
+/// Make the first file's full-file digest (`prefix` false) or first-16-KiB
+/// digest (`prefix` true) of the BLAKE3 index wrong in every parity file of
+/// `dir`, as [`break_index_slice_digest`] does for a slice digest.
+fn break_index_file_digest(dir: &Path, prefix: bool) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "par2") {
+            break_index_digest_in(&path, |_| if prefix { 32 } else { 0 });
+        }
+    }
+}
+
+/// Fill the 32-byte digest at `at(files)` bytes past the index body's
+/// counts with a wrong value and recompute the packet MD5.
+fn break_index_digest_in(path: &Path, at: impl Fn(usize) -> usize) {
     {
         let mut bytes = std::fs::read(path).unwrap();
         let mut from = 0;
@@ -1206,13 +1224,79 @@ fn break_index_slice_digest_in(path: &Path, slice: usize) {
             let len = u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()) as usize;
             let files =
                 u32::from_le_bytes(bytes[start + 104..start + 108].try_into().unwrap()) as usize;
-            let at = start + 64 + 44 + files * 64 + slice * 32;
+            let at = start + 64 + 44 + at(files);
             bytes[at..at + 32].fill(0x5a);
             let hash = par2_rs::checksum::md5(&bytes[start + 32..start + len]);
             bytes[start + 16..start + 32].copy_from_slice(&hash);
             from = start + len;
         }
         std::fs::write(path, bytes).unwrap();
+    }
+}
+
+/// An index whose full-file or first-16-KiB digest contradicts slice digests
+/// that match does not make a strict verify of a correct stream fail: the
+/// stream takes the standard checks, as the disk verify does. A damaged
+/// stream still fails.
+#[test]
+fn a_strict_stream_survives_an_index_that_contradicts_itself() {
+    let original: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for (prefix, notice) in [(false, "full-file digest"), (true, "first-16-KiB digest")] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        std::fs::write(dir.join("data.bin"), &original).unwrap();
+        let invoke = |args: &[&str]| {
+            Command::new(bin())
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let create = invoke(&[
+            "par",
+            "create",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "4",
+            "set.par2",
+            "data.bin",
+        ]);
+        assert_success(&create, "create");
+        break_index_file_digest(dir, prefix);
+        let disk = invoke(&["par", "verify", "--strict", "set.par2"]);
+        assert_success(&disk, "strict disk verify");
+        let stream = |bytes: &[u8]| {
+            let mut child = Command::new(bin())
+                .current_dir(dir)
+                .args([
+                    "par", "verify", "--strict", "set.par2", "--name", "data.bin",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let clean = stream(&original);
+        assert_success(&clean, notice);
+        let stderr = String::from_utf8_lossy(&clean.stderr);
+        assert!(
+            stderr.contains(notice) && stderr.contains("contradicts"),
+            "{notice}: {stderr}"
+        );
+        for at in [100, 299_000] {
+            let mut damaged = original.clone();
+            damaged[at] ^= 1;
+            assert!(
+                !stream(&damaged).status.success(),
+                "{notice}: a stream flipped at {at} verified"
+            );
+        }
     }
 }
 

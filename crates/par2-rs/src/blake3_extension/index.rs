@@ -598,6 +598,13 @@ impl Blake3FileCheck<'_> {
         self.valid.len() - before
     }
 
+    /// Whether the index's full-file digest is the one its slice digests
+    /// imply. When it is not, the index contradicts itself and no stream can
+    /// match it, so a caller checks this before feeding any bytes.
+    pub fn full_digest_consistent(&self) -> bool {
+        full_digest(self.length, self.slice_size, self.digests) == self.full
+    }
+
     /// Bytes fed so far, including any past the described length.
     pub fn bytes_fed(&self) -> u64 {
         self.fed
