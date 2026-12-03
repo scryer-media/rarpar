@@ -7,9 +7,12 @@
   piece at a time. On little-endian AArch64 inputs of 16 KiB or more run on a
   wide NEON kernel that compresses eight chunks at a time (sixteen on Apple
   targets); on non-Apple AArch64 a CPU with SVE2 runs the kernel built for
-  SVE2, fusing each xor and rotate by 12, 8 or 7 into one `XAR`. Everything
-  else calls the `blake3` crate. Moved out of `par2-rs`
-  so `par3-rs` and other callers can use the kernel.
+  SVE2, fusing each xor and rotate by 12, 8 or 7 into one `XAR`. Builds with
+  debug assertions keep the quarter-round out of line, so an unoptimised
+  kernel's frames stay within tens of KiB and it runs on 256 KiB thread
+  stacks; builds without them inline it as before. Everything else calls the
+  `blake3` crate. Moved out of `par2-rs` so `par3-rs` and other callers can
+  use the kernel.
 - `Hasher::update_rayon`: the same result as `update`, hashed on the current
   Rayon pool. On little-endian AArch64 it cuts the input into complete
   subtrees of at most an even share per pool thread (at least 64 KiB), hashes
