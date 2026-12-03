@@ -90,6 +90,12 @@
 
 ### Added
 
+- A `read_pattern` example, a storage probe for Linux and macOS: it reads one
+  file once in 1 MiB reads from one reader, from several readers taking
+  adjacent windows in order, from several readers at far-apart positions, or
+  from readers behind a readahead hint, optionally hashing with BLAKE3, and
+  reports wall and CPU time, read calls, hint calls, page-cache residency
+  before the read and, on Linux, per-device `/proc/diskstats` deltas.
 - Column repair for damage the caller can name by byte range.
   `Par3RepairSession::column_repair_need` reports, per cohort, the recovery
   blocks a `session::DamageMap` needs: the most blocks damaged at any one

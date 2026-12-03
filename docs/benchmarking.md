@@ -630,6 +630,38 @@ always read its one rarpar row, which runs at the largest worker count.
 In the fleet, a machine with a PAR2 oracle passes it to `par3 run` as
 `--par2`.
 
+### Read-pattern probe
+
+The `par3-rs` `read_pattern` example measures how a storage target takes the
+read shapes the engine can issue, apart from hashing. It writes seeded data
+(`write PATH BYTES SEED`, synced, and on macOS written with `F_NOCACHE`),
+reports page-cache residency (`resident PATH`), and reads a file once in
+1 MiB reads (`read PATH SHAPE THREADS [hash] [nocache]`):
+
+- `seq`: one reader, front to back;
+- `queue`: THREADS readers taking adjacent windows in file order;
+- `split`: THREADS readers each reading its own contiguous share, so the
+  reads sit at THREADS far-apart offsets;
+- `advise`: `queue` behind one thread issuing a readahead hint per window up
+  to 64 MiB ahead (`posix_fadvise` `WILLNEED` on Linux, `F_RDADVISE` on
+  macOS).
+
+On Linux it prints the `/proc/diskstats` deltas of the devices named in
+`READ_PATTERN_DISKS`. Every row needs a file nothing has read: check
+`cached_pages` is zero. A file larger than RAM, or a fresh one, keeps the page
+cache out; `nocache` (macOS) does the same for reads. On macOS `F_RDADVISE`
+fills the page cache even on an `F_NOCACHE` descriptor, so an `advise` run
+warms the file for the runs after it. A caching layer below the filesystem
+(an SSD cache in front of disks) can serve part of a freshly written file;
+read its device counters too.
+
+```sh
+cargo build --locked --release -p par3-rs --example read_pattern
+target/release/examples/read_pattern write /data/probe.bin 21474836480 11
+READ_PATTERN_DISKS="sda sdb md2" \
+  target/release/examples/read_pattern read /data/probe.bin queue 16
+```
+
 ### Network-mount rig
 
 `bench/nfs` is a compose project: a kernel nfsd server exporting one `async`
