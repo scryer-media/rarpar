@@ -858,7 +858,9 @@ fn verify_repair_loaded(
     drop(metadata);
     let access = Arc::new(PlacementSources(disk.into()));
     let mut session = Par3RepairSession::new(loaded.id, access.clone(), options.clone())?;
-    for packet in loaded.packets.packets() {
+    // Every copy, so a damaged recovery packet falls back to a sound copy
+    // in another carrier when the payloads are checked.
+    for packet in loaded.packets.copies() {
         session.merge(packet.clone())?;
     }
     for (name, id) in bindings {

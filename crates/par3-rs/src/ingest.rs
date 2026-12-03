@@ -2245,9 +2245,21 @@ impl IncrementalSet {
         self.packets.values().filter_map(IngestedPacket::payload)
     }
 
-    /// All authenticated packets, for carrier reconstruction or inspection.
+    /// All authenticated packets, one copy of each, for carrier
+    /// reconstruction or inspection. See [`Self::copies`] for every copy kept.
     pub fn packets(&self) -> impl Iterator<Item = &IngestedPacket> {
         self.packets.values()
+    }
+
+    /// Every copy kept: [`Self::packets`], then the further unchecked copies
+    /// of a payload kept from other places for [`Self::check_payloads`] to
+    /// fall back to, each in arrival order. Merging them in this order into
+    /// another set or a [`Par3RepairSession`](crate::session::Par3RepairSession)
+    /// keeps the same fallbacks there.
+    pub fn copies(&self) -> impl Iterator<Item = &IngestedPacket> {
+        self.packets
+            .values()
+            .chain(self.alternates.values().flatten())
     }
 
     /// Conservatively accounted retained bytes.

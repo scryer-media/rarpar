@@ -1391,3 +1391,69 @@ fn clean_verify_counts_recovery_unchecked_and_damage_refuses_a_bad_packet() {
     assert_eq!(repaired["status"], "Repaired");
     assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
 }
+
+#[test]
+fn a_damaged_recovery_packet_falls_back_to_a_sound_copy_in_another_carrier() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bytes = input(root, "data.bin");
+    run(
+        root,
+        &[
+            "par3",
+            "create",
+            "set",
+            "data.bin",
+            "-s",
+            "256",
+            "-c",
+            "4",
+            "--volume-blocks",
+            "1",
+        ],
+        0,
+    );
+    // The volume carrying recovery block 0, and a second carrier holding a
+    // copy of it.
+    let volume = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "par3")
+                && par3_rs::scan_packets_from_path(path)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, packet)| {
+                        matches!(
+                            packet.body(),
+                            par3_rs::PacketBody::RecoveryData(recovery)
+                                if recovery.recovery_block_index == 0
+                        )
+                    })
+        })
+        .expect("a volume with recovery block 0");
+    let copy = root.join("set.copy.par3");
+    std::fs::copy(&volume, &copy).unwrap();
+    let sound = std::fs::read(&volume).unwrap();
+
+    // Four lost blocks need all four recovery packets. Whichever carrier is
+    // read first holds the damaged copy, so damage each in turn: the check
+    // that refuses it falls back to the sound one.
+    let mut lost = bytes.clone();
+    for block in 0..4 {
+        lost[block * 256] ^= 0xff;
+    }
+    for damaged in [&volume, &copy] {
+        std::fs::write(&volume, &sound).unwrap();
+        std::fs::write(&copy, &sound).unwrap();
+        assert_eq!(damage_recovery_data(damaged, |index| index == 0), 1);
+        std::fs::write(root.join("data.bin"), &lost).unwrap();
+        let verify = run(root, &["par3", "verify", "set.par3"], 1);
+        assert_eq!(verify["status"], "Ready", "{}", damaged.display());
+        assert_eq!(verify["requirements"][0]["additional"], 0);
+        let repaired = run(root, &["par3", "repair", "set.par3"], 0);
+        assert_eq!(repaired["status"], "Repaired", "{}", damaged.display());
+        assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
+    }
+}

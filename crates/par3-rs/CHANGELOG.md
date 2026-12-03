@@ -171,7 +171,9 @@
   the ones that fail, as a scan without deferral would have refused them.
   An unchecked payload that arrives again from another carrier or offset is
   kept beside the first copy, and the check falls back to it when the first
-  copy fails.
+  copy fails. `IncrementalSet::packets` yields one copy of each packet; the
+  new `IncrementalSet::copies` yields the kept copies as well, so a set
+  carried into a `Par3RepairSession` keeps its fallbacks.
   `unchecked_payloads` counts the payloads still unchecked. Other packets are
   hashed as before.
 - `ExecutionOptions::fft_decoder` and `fft::FftDecoder`: `Auto`, the
