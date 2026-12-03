@@ -3559,13 +3559,23 @@ pub(crate) mod phase_probe {
 
     static LIVE: AtomicUsize = AtomicUsize::new(0);
     static PEAK: AtomicUsize = AtomicUsize::new(0);
+    static BUFFERS_LIVE: AtomicUsize = AtomicUsize::new(0);
+    static BUFFERS_PEAK: AtomicUsize = AtomicUsize::new(0);
+    static WINDOWS_LIVE: AtomicUsize = AtomicUsize::new(0);
+    static WINDOWS_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+    fn count(live: &AtomicUsize, peak: &AtomicUsize, bytes: usize) {
+        let now = live.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        peak.fetch_max(now, Ordering::SeqCst);
+    }
 
     pub(crate) fn allocated(bytes: usize) {
-        let now = LIVE.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        PEAK.fetch_max(now, Ordering::SeqCst);
+        count(&BUFFERS_LIVE, &BUFFERS_PEAK, bytes);
+        count(&LIVE, &PEAK, bytes);
     }
 
     pub(crate) fn released(bytes: usize) {
+        BUFFERS_LIVE.fetch_sub(bytes, Ordering::SeqCst);
         LIVE.fetch_sub(bytes, Ordering::SeqCst);
     }
 
@@ -3574,24 +3584,44 @@ pub(crate) mod phase_probe {
 
     impl Held {
         pub(crate) fn new(bytes: usize) -> Self {
-            allocated(bytes);
+            count(&WINDOWS_LIVE, &WINDOWS_PEAK, bytes);
+            count(&LIVE, &PEAK, bytes);
             Self(bytes)
         }
     }
 
     impl Drop for Held {
         fn drop(&mut self) {
-            released(self.0);
+            WINDOWS_LIVE.fetch_sub(self.0, Ordering::SeqCst);
+            LIVE.fetch_sub(self.0, Ordering::SeqCst);
         }
     }
 
-    /// Run `body` and return its result with the peak bytes held, on any
-    /// thread, above what was live when it started.
-    pub(crate) fn peak_during<T>(body: impl FnOnce() -> T) -> (T, usize) {
+    /// The peak bytes `body` held, on any thread, above what was live when it
+    /// started: together, and for each kind alone. The two kinds live on
+    /// different threads, so their own peaks need not coincide.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Peaks {
+        pub(crate) total: usize,
+        pub(crate) buffers: usize,
+        pub(crate) windows: usize,
+    }
+
+    /// Run `body` and return its result with the peaks it reached.
+    pub(crate) fn peak_during<T>(body: impl FnOnce() -> T) -> (T, Peaks) {
         let base = LIVE.load(Ordering::SeqCst);
+        let buffers = BUFFERS_LIVE.load(Ordering::SeqCst);
+        let windows = WINDOWS_LIVE.load(Ordering::SeqCst);
         PEAK.store(base, Ordering::SeqCst);
+        BUFFERS_PEAK.store(buffers, Ordering::SeqCst);
+        WINDOWS_PEAK.store(windows, Ordering::SeqCst);
         let result = body();
-        (result, PEAK.load(Ordering::SeqCst) - base)
+        let peaks = Peaks {
+            total: PEAK.load(Ordering::SeqCst) - base,
+            buffers: BUFFERS_PEAK.load(Ordering::SeqCst) - buffers,
+            windows: WINDOWS_PEAK.load(Ordering::SeqCst) - windows,
+        };
+        (result, peaks)
     }
 }
 
@@ -6193,36 +6223,41 @@ mod tests {
                     .unwrap();
                     assert!(estimate.processing_peak_bytes >= buffers.memory_bytes + windows);
                     let planned = buffers.data_bytes + windows;
-                    let (created, peak) = phase_probe::peak_during(|| {
+                    let (created, peaks) = phase_probe::peak_during(|| {
                         transform::test_policy::with(TransformPolicy::Never, || {
                             creator.create(&plan)
                         })
                     });
                     created.unwrap();
+                    let peak = peaks.total;
                     assert!(
                         peak <= planned,
                         "{slice_size} {stripe:?} {limit}: create phase allocated {peak}, \
                          planned {} stripe + {windows} hashing ({reads:?})",
                         buffers.data_bytes
                     );
+                    // The hashing runs on its own threads beside the encode,
+                    // so the two sides need not peak together: each is held to
+                    // its own plan. At least one read window and at most
+                    // `tasks` are live at once: how many depends on how many
+                    // workers the global pool has free beside the encode,
+                    // which varies with the host.
+                    let live = peaks.windows / reads.window.bytes;
+                    assert!(
+                        peaks.windows % reads.window.bytes == 0
+                            && (1..=reads.tasks).contains(&live),
+                        "{slice_size} {stripe:?} {limit}: hashing held {}, \
+                         planned {} x {} ({reads:?})",
+                        peaks.windows,
+                        reads.tasks,
+                        reads.window.bytes
+                    );
                     // The plan rounds each staged lane up to 64 bytes, a buffer
                     // rounds once: they meet when the stripe is on that grid.
-                    // There the stripe buffers are held in full beside at least
-                    // one read window and at most `tasks`: how many windows are
-                    // live at once depends on how many workers the global pool
-                    // has free beside the encode, which varies with the host.
                     if buffers.aligned_chunk_len % 64 == 0 {
-                        let hashing = peak.checked_sub(buffers.data_bytes);
-                        let live = hashing
-                            .filter(|bytes| bytes % reads.window.bytes == 0)
-                            .map(|bytes| bytes / reads.window.bytes);
-                        assert!(
-                            live.is_some_and(|live| (1..=reads.tasks).contains(&live)),
-                            "{slice_size} {stripe:?} {limit}: create phase allocated {peak}, \
-                             planned {} stripe + {} x {} hashing ({reads:?})",
-                            buffers.data_bytes,
-                            reads.tasks,
-                            reads.window.bytes
+                        assert_eq!(
+                            peaks.buffers, buffers.data_bytes,
+                            "{slice_size} {stripe:?} {limit}: stripe buffers ({reads:?})"
                         );
                         exact += 1;
                     }
