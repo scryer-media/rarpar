@@ -20,6 +20,7 @@ REQUIRED = {
         "kernel_respects_exact_allocations",
         "kernel_is_sound_at_each_batch_width",
         "kernel_matches_blake3_on_each_path",
+        "kernel_runs_on_a_small_stack",
         "kernel_stops_at_guard_page",
     )
 }

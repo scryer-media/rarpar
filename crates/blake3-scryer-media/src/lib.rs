@@ -445,7 +445,16 @@ mod neon {
 
     /// The quarter-round, with the rotations in the shift form for `XAR`
     /// when `XAR` is set.
-    #[inline(always)]
+    ///
+    /// Inlined only when debug assertions are off. An unoptimised build
+    /// still inlines `inline(always)` and gives every temporary of every
+    /// inlined call its own stack slot, which put all 56 quarter-rounds of a
+    /// compression in one frame of hundreds of KiB and overflowed pool
+    /// threads' stacks; out of line, each call's temporaries live only in
+    /// its own small frame. Builds without debug assertions, release among
+    /// them, inline it and produce the same code as before.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
     fn g<const W: usize, const XAR: bool>(
         v: &mut [Word<W>; 16],
@@ -1156,6 +1165,72 @@ mod tests {
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         check();
+    }
+
+    /// The stack of each thread in [`kernel_runs_on_a_small_stack`]: an
+    /// eighth of a spawned thread's default, and what `par3-rs` gives its
+    /// pool workers.
+    const SMALL_STACK: usize = 256 * 1024;
+
+    /// Keep the current thread on the NEON build, or let it take SVE2.
+    fn set_neon_only(neon_only: bool) {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        neon::NEON_ONLY.set(neon_only);
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        let _ = neon_only;
+    }
+
+    /// Every path of the kernel on a thread with a small stack, and the
+    /// parallel update on a pool whose threads have one, so that frames
+    /// which grow in an unoptimised build fail here rather than on a
+    /// caller's pool thread.
+    #[test]
+    fn kernel_runs_on_a_small_stack() {
+        #[allow(unused_mut)]
+        let mut paths = vec![true];
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            not(target_vendor = "apple")
+        ))]
+        if std::arch::is_aarch64_feature_detected!("sve2") {
+            paths.push(false);
+        }
+        let bytes = pattern(1024 * 1024 + 1);
+        for neon_only in paths {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(SMALL_STACK)
+                    .spawn_scoped(scope, || {
+                        set_neon_only(neon_only);
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        let before = neon::SVE2_CALLS.get();
+                        // Each batch width, the chunks left over and a
+                        // partial last chunk.
+                        assert_kernel_ran(|| {
+                            for len in [16 * 1024, 20 * 1024, 33 * 1024 + 1, 300 * 1024 + 7] {
+                                assert_all_match(&bytes[..len]);
+                            }
+                        });
+                        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+                        assert_eq!(neon::SVE2_CALLS.get() > before, !neon_only);
+                    })
+                    .unwrap()
+                    .join()
+                    .unwrap();
+            });
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .stack_size(SMALL_STACK)
+                .start_handler(move |_| set_neon_only(neon_only))
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut hasher = Hasher::new();
+                hasher.update_rayon(&bytes);
+                assert_eq!(hasher.finalize(), blake3::hash(&bytes));
+            });
+        }
     }
 
     #[test]

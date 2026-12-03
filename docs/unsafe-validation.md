@@ -144,7 +144,10 @@ The AArch64 BLAKE3 kernel in `blake3-scryer-media` is Rust NEON
 intrinsics, so Memcheck and AddressSanitizer both see it. Non-Apple targets
 also build it for SVE2; `kernel_matches_blake3_on_each_path` runs the NEON
 build and, where the runner has SVE2, the SVE2 build, and requires that the
-build it asked for ran. Its tests compare
+build it asked for ran. `kernel_runs_on_a_small_stack` runs each of those
+builds on a thread with a 256 KiB stack, and `Hasher::update_rayon` on a pool
+whose threads have one, so a frame that grows in an unoptimised build fails
+there, including in the AddressSanitizer job. The crate's tests compare
 every entry point with the `blake3` crate across tree shapes, subtree offsets
 and stream piece sizes, on inputs in exactly sized heap allocations at six
 alignments and on inputs that start and end at an inaccessible page. On
