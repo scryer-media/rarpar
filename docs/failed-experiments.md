@@ -421,3 +421,13 @@ Against the `blake3` crate built without AVX-512 (its AVX2 assembly), hash 716,8
 - **Why it lost:** no measurable change. On page-cached input the hash pass is bound by hashing, not by reading, so where the reads run does not move the wall time.
 - **Shipped instead:** pool workers issue every positioned read.
 - **Try again if:** a storage medium is measured where the hash pass waits on reads.
+
+## Streaming verification on a caller's pool
+
+### A minimum share per worker for a split fed piece
+
+- **Tried:** when `StreamingVerifier::feed` and `Blake3FileCheck::update` hash on the caller's pool, split a piece only into shares of at least 512 KiB or 1 MiB each (BLAKE3 subtrees capped at the share, block lists chunked to it), in place of the existing even split of a piece of 1 MiB or more across every pool thread.
+- **Measured:** Apple M5 Max (5 interleaved rounds, load average 8 to 14) and i5-1240P (3 rounds, whole machine and four P-cores pinned, load average 1.3 to 2.7). A 1 GiB file fed in pieces of 256 KiB to 16 MiB, pool widths 2 to all threads, 256 KiB PAR3 blocks. Through the PAR3 verifier at 1 MiB pieces on all threads, median wall / CPU (user + sys) against one thread: even split 4.35x / 2.63x and 512 KiB share 2.54x / 2.81x on the M5 Max; 2.81x / 3.47x and 1.70x / 3.61x on the i5-1240P.
+- **Why it lost:** the extra CPU of a split comes from the pool's idle workers waking on each fork, so it follows the pool's width, not the number of tasks. Capping the share removed tasks but not wake-ups: wall rose and CPU stayed where it was or grew.
+- **Shipped instead:** a floor per pool thread. A piece is split across the pool only when it holds at least 1 MiB per pool thread; between 1 MiB and that, the whole-file hash runs beside the piece's whole blocks as two tasks.
+- **Try again if:** the pool stops waking every idle worker on a fork, so that the cost of a split follows its task count.
