@@ -9,7 +9,9 @@
   cannot retain its multiplication maps and full-width FFT scratch fits.
   The light-loss worker cap, `max(3, 2 + largest_cohort_loss / 2)`, applies
   only when every damaged cohort takes the matrix decoder; a repair that
-  takes full FFT keeps the caller's worker limit.
+  takes full FFT keeps the caller's worker limit. A light cohort whose budget
+  refuses the matrix decoder's plan or banks decodes through full FFT instead
+  of stopping with `EngineError::ResourceLimit`.
 - `CreationOptions::default()` now creates FFT sets: its codec is the new
   `CreationCodec::FftAuto`, which is also `CreationCodec::default()`. The
   plan picks the smallest FFT geometry that holds the requested recovery:

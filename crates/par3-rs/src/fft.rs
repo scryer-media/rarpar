@@ -654,7 +654,7 @@ impl FftCodec {
         hold: Option<&dyn StripeHold>,
     ) -> EngineResult<()> {
         let mut progress = self.options.stage(crate::runtime::Stage::Decode)?;
-        let write = |index, offset, bytes: &[u8]| {
+        let mut write = |index, offset, bytes: &[u8]| {
             write(index, offset, bytes)?;
             self.options.diagnostics.note_reconstructed(bytes.len());
             progress.advance(bytes.len() as u64);
@@ -682,11 +682,26 @@ impl FftCodec {
             );
         }
         if self.matrix_route(block_size, lost.len(), recovery.len(), hold) {
-            return if g.bits == 8 {
-                self.decode_matrix::<u8>(block_size, lost, recovery, read, consume, write, hold)
-            } else {
-                self.decode_matrix::<u16>(block_size, lost, recovery, read, consume, write, hold)
+            // A budget that refuses the matrix decoder's plan or banks before
+            // its first read can still hold full FFT's narrower ones.
+            let started = std::cell::Cell::new(false);
+            let read = |row, offset, out: &mut [u8]| {
+                started.set(true);
+                read(row, offset, out)
             };
+            let matrix = if g.bits == 8 {
+                self.decode_matrix::<u8>(
+                    block_size, lost, recovery, read, consume, &mut write, hold,
+                )
+            } else {
+                self.decode_matrix::<u16>(
+                    block_size, lost, recovery, read, consume, &mut write, hold,
+                )
+            };
+            match matrix {
+                Err(EngineError::ResourceLimit(_)) if !started.get() => {}
+                done => return done,
+            }
         }
         if g.bits == 8 {
             self.decode_rows::<u8>(block_size, lost, recovery, read, consume, write, hold)
@@ -1685,6 +1700,43 @@ mod lane_tests {
             assert!(
                 !codec.matrix_route(block as u64, lost.len(), recovery.len(), None),
                 "{workers} workers: the decode must take full FFT"
+            );
+            let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
+            for i in lost {
+                assert_eq!(decoded[i], data[i], "{workers} workers: row {i}");
+            }
+            drop(peer);
+        }
+    }
+
+    /// A light decode whose budget refuses the matrix decoder's plan, which
+    /// is twice full FFT's, completes through full FFT.
+    #[test]
+    fn a_light_decode_the_matrix_cannot_admit_takes_full_fft() {
+        let block = 4096;
+        let geometry = FftGeometry::new(600, 2).unwrap();
+        for workers in [1, 4] {
+            let codec = codec(geometry, block, workers, false);
+            let data: Vec<_> = (0..600).map(|i| bytes(block, i + 3)).collect();
+            let (encoded, _) = encode_both(&codec, block, &data);
+            let (lost, recovery) = ([7, 300], [0, 2]);
+            assert!(codec.matrix_route(block as u64, lost.len(), recovery.len(), None));
+            let budget = &codec.options.memory;
+            let peer = budget
+                .reserve(budget.available() - geometry.domain * 64)
+                .unwrap();
+            let refused = codec.decode_matrix::<u16>(
+                block as u64,
+                &lost,
+                &recovery,
+                |_, _, _| panic!("the refused matrix read"),
+                None,
+                |_, _, _| panic!("the refused matrix wrote"),
+                None,
+            );
+            assert!(
+                matches!(refused, Err(EngineError::ResourceLimit(_))),
+                "{workers} workers: {refused:?}"
             );
             let decoded = decode_with(&codec, false, block, &data, &encoded, &lost, &recovery);
             for i in lost {

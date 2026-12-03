@@ -476,7 +476,9 @@ by XOR. For other geometries it chooses a decoder independently for each
 damaged cohort. Above 24 losses it uses full FFT. At lighter damage it also uses
 full FFT when the effective GF16 stripe exceeds 64 KiB, the matrix maps would
 exceed their retention budget, and the remaining memory covers the full-width
-FFT plan, both mandatory banks and the caller's proof frontiers.
+FFT plan, both mandatory banks and the caller's proof frontiers. When the budget
+refuses the matrix decoder's plan or banks before it reads anything, the cohort
+falls back to full FFT, whose plan is half the size.
 
 The matrix decoder reserves 64 bytes per domain point
 plus one bank alignment for its plan. It admits two input banks of up to 16
