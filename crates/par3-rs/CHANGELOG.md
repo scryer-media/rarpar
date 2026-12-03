@@ -97,7 +97,8 @@
   constants, and `ExecutionOptions::for_creation`.
 - `PacketScanner::defer_recovery_payloads` steps over the data of each
   Recovery Data packet whose header length is exactly the one its set's block
-  size implies, once the scan has authenticated that set's Start packet,
+  size implies, once the scan has authenticated that set's Start packet and
+  when the packet is followed by the carrier's end or another packet's magic,
   instead of reading and hashing it. Such a payload is admitted unchecked:
   `PayloadRef::is_checked` reports it, repair still authenticates it before
   use, and `IncrementalSet::check_payloads` and

@@ -1082,9 +1082,11 @@ impl PacketScanner {
     /// it, as a clean verification does not need it.
     ///
     /// Only a Recovery Data packet whose header length is exactly the one
-    /// its set's block size implies is stepped over, and only once this scan
-    /// has authenticated that set's Start packet; every other packet is
-    /// hashed as before. A stepped-over packet's header and identity fields
+    /// its set's block size implies is stepped over, only once this scan
+    /// has authenticated that set's Start packet, and only when the bytes
+    /// that length points to are the carrier's end or another packet's
+    /// magic; every other packet is hashed as before, so a body that lost
+    /// or gained bytes is refused and the scan finds the packet after it. A stepped-over packet's header and identity fields
     /// (root, matrix and recovery index) are read but not authenticated, and
     /// its payload is admitted unchecked ([`PayloadRef::is_checked`]):
     /// repair authenticates it in full before using it, and
@@ -1237,8 +1239,9 @@ impl PacketScanner {
                         .is_some_and(|block_size| {
                             block_size.checked_add((HEADER_SIZE + 40) as u64) == Some(header.length)
                         })
+                    && let Some(event) = self.defer(&header, &mut progress)?
                 {
-                    return self.defer(header, &mut progress);
+                    return Ok(event);
                 }
                 let retained_len = if prefix_len == 0 {
                     usize::try_from(header.length)
@@ -1358,11 +1361,19 @@ impl PacketScanner {
     /// Admit the recovery packet whose header sits at `self.offset` without
     /// reading its data: read the 40 identity bytes after the header, then
     /// step over the rest. See [`Self::defer_recovery_payloads`].
+    ///
+    /// The packet is stepped over only when the bytes its header says follow
+    /// it are the carrier's end or another packet's magic. A body that lost
+    /// or gained bytes ends somewhere else, and stepping over it would land
+    /// inside the next packet and lose it; such a packet returns `None` and
+    /// is hashed instead, which fails and resynchronizes as any damaged
+    /// packet does. The bytes checked are the ones the next poll reads
+    /// first, so on a sound carrier the check costs no read.
     fn defer(
         &mut self,
-        header: PacketHeader,
+        header: &PacketHeader,
         progress: &mut crate::runtime::StageGuard,
-    ) -> EngineResult<ScanEvent> {
+    ) -> EngineResult<Option<ScanEvent>> {
         let mut prefix = [0; 40];
         let mut read = 0;
         while read < prefix.len() {
@@ -1381,21 +1392,55 @@ impl PacketScanner {
             }
             if count == 0 {
                 self.confirm_generation()?;
-                return Ok(ScanEvent::NeedData {
+                return Ok(Some(ScanEvent::NeedData {
                     offset: self.offset + (HEADER_SIZE + read) as u64,
-                });
+                }));
             }
             read += count;
+        }
+        // The next packet is most often another recovery packet to step
+        // over, so the next fill reads no more than its header and prefix.
+        // The check below makes that fill, and the next poll reads its
+        // search and header from it.
+        self.read_ahead.short = true;
+        let end = self.offset + header.length;
+        if end != self.snapshot.len {
+            if self.snapshot.len - end < 8 {
+                self.read_ahead.short = false;
+                return Ok(None);
+            }
+            let mut magic = [0; 8];
+            let mut read = 0;
+            while read < magic.len() {
+                let count = self.read_ahead.read_at(
+                    self.access.as_ref(),
+                    self.source,
+                    self.snapshot,
+                    end + read as u64,
+                    &mut magic[read..],
+                    &self.options,
+                )?;
+                if count > magic.len() - read {
+                    return Err(EngineError::InvalidState("invalid source read length"));
+                }
+                if count == 0 {
+                    self.confirm_generation()?;
+                    return Ok(Some(ScanEvent::NeedData {
+                        offset: end + read as u64,
+                    }));
+                }
+                read += count;
+            }
+            if &magic != crate::MAGIC {
+                return Ok(None);
+            }
         }
         let reservation = self
             .options
             .memory
             .reserve_as(MemoryCategory::CarrierPackets, PACKET_OVERHEAD_BYTES)?;
-        // The next packet is most often another recovery packet to step
-        // over, so the next fill reads no more than its header and prefix.
-        self.read_ahead.short = true;
         self.admit(Authenticated {
-            header,
+            header: header.clone(),
             offset: self.offset,
             retained: Vec::new(),
             prefix,
@@ -1403,6 +1448,7 @@ impl PacketScanner {
             reservation,
             checked: false,
         })
+        .map(Some)
     }
 
     /// Fail if the source left the scanned generation. Every byte read before
@@ -2797,6 +2843,59 @@ mod admission_tests {
             assert_eq!(set.rejected_packets(), 1);
             assert_eq!(set.payloads().count(), rows - 1);
             assert!(set.failed_hash_bytes() > 0);
+        }
+    }
+
+    /// The payloads a set keeps from `packets` once their payloads are
+    /// checked.
+    fn checked_payloads(packets: Vec<super::IngestedPacket>) -> usize {
+        let id = packets[0].input_set_id();
+        let mut set = super::IncrementalSet::new(id, ExecutionOptions::default()).unwrap();
+        for packet in packets {
+            set.merge(packet).unwrap();
+        }
+        set.check_payloads().unwrap();
+        set.payloads().count()
+    }
+
+    /// A recovery packet whose header survived but whose body lost or gained
+    /// a byte does not end where its header says. A deferring scan that
+    /// stepped over it anyway would land inside the next packet and lose it;
+    /// it must keep every packet a hashing scan keeps.
+    #[test]
+    fn a_deferring_scan_keeps_the_neighbour_of_a_resized_recovery_packet() {
+        for archive in [
+            crate::test_reference::set_vol0_par3(),
+            crate::test_reference::set16_vol0_par3(),
+        ] {
+            let (clean, _) = packets(&archive, false);
+            let first = recovery(&clean)[0].origin.offset as usize;
+            let inside = first + crate::packet::HEADER_SIZE + 41;
+            let mut removed = archive.clone();
+            removed.remove(inside);
+            let mut inserted = archive.clone();
+            inserted.insert(inside, 0x5a);
+            for (name, damaged) in [("removed", removed), ("inserted", inserted)] {
+                let (hashed, _) = packets(&damaged, false);
+                let (deferred, _) = packets(&damaged, true);
+                let origins = |packets: &[super::IngestedPacket]| {
+                    packets
+                        .iter()
+                        .filter(|packet| packet.origin.offset as usize != first)
+                        .map(|packet| (packet.origin.offset, packet.origin.length, packet.hash()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    origins(&hashed),
+                    origins(&deferred),
+                    "a byte {name} inside the first recovery packet"
+                );
+                assert_eq!(
+                    checked_payloads(hashed),
+                    checked_payloads(deferred),
+                    "a byte {name} inside the first recovery packet"
+                );
+            }
         }
     }
 }
