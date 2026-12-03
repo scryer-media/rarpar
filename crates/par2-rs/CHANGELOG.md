@@ -28,7 +28,24 @@
 - `DiskFileAccess`, `PlacementFileAccess` and `MultiDirectoryFileAccess`
   report positioned reads for the files they resolve and advise with
   `posix_fadvise(WILLNEED)` on Linux and `fcntl(F_RDADVISE)` on macOS; on
-  other targets they open no file for advice. `VerifiedRecoveryAccess` passes both through to the access it wraps.
+  other targets they open no file for advice. `VerifiedRecoveryAccess`
+  passes both through to the access it wraps.
+- `DiskFileAccess` and `PlacementFileAccess` (and so
+  `MultiDirectoryFileAccess`) keep up to 32 source files open for reading
+  and read them at offsets, so every ranged read and piece of advice for one
+  file shares one open instead of opening the file each time. MD5
+  verification of a 4 GiB set on macOS now makes 17 opens in every read
+  shape, where it made about 4,000 (about 4,270 under `Prefetch`, whose
+  advice opened the file too). A read under way keeps reading the file it
+  opened even if the path is replaced. A read that fails through a kept
+  handle is retried through the path only when the path still names the
+  same file (device and inode on Unix, volume and file index on Windows);
+  otherwise it returns its error, so no read continues from a replacement.
+  A write to a file drops its read handle. Targets without positioned reads
+  keep opening the file per read. `MultiDirectoryFileAccess` finds a file in
+  its directories once for its reads and its length instead of checking them
+  on every read; a write to the file sends later reads to the primary
+  directory.
 - **Behaviour change:** MD5 verification spreads one file over several
   workers only when its `FileAccess` reports `positioned_reads`, which
   defaults to `false`; a custom access reads such a file with one reader

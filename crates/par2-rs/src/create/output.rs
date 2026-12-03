@@ -927,7 +927,7 @@ impl FileIdentity {
     }
 
     #[cfg(windows)]
-    fn from_file(file: &File) -> std::io::Result<Self> {
+    pub(crate) fn from_file(file: &File) -> std::io::Result<Self> {
         use std::os::windows::io::AsRawHandle;
 
         let mut information = MaybeUninit::<WindowsByHandleFileInformation>::uninit();
