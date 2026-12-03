@@ -703,6 +703,20 @@ impl DiskFileAccess {
 }
 
 impl FileAccess for DiskFileAccess {
+    /// Every read opens the file on its own, so reads of one file from
+    /// several threads share nothing.
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        self.path_for(file_id).is_some()
+    }
+
+    /// Opens the file for the advice, as each read does.
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        match self.path_for(file_id) {
+            Some(path) => crate::read_strategy::advise_file(&File::open(path)?, offset, len),
+            None => Ok(false),
+        }
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         let path = self
             .path_for(file_id)
@@ -830,6 +844,20 @@ impl PlacementFileAccess {
 }
 
 impl FileAccess for PlacementFileAccess {
+    /// Every read opens the file on its own, so reads of one file from
+    /// several threads share nothing.
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        self.path_for(file_id).is_some()
+    }
+
+    /// Opens the file for the advice, as each read does.
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        match self.path_for(file_id) {
+            Some(path) => crate::read_strategy::advise_file(&File::open(path)?, offset, len),
+            None => Ok(false),
+        }
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         let path = self
             .path_for(file_id)
@@ -942,6 +970,19 @@ impl MultiDirectoryFileAccess {
 }
 
 impl FileAccess for MultiDirectoryFileAccess {
+    /// Every read opens the file on its own, so reads of one file from
+    /// several threads share nothing.
+    fn positioned_reads(&self, _file_id: &FileId) -> bool {
+        true
+    }
+
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        match self.find_reader(file_id) {
+            Some(accessor) => accessor.advise(file_id, offset, len),
+            None => Ok(false),
+        }
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         match self.find_reader(file_id) {
             Some(accessor) => accessor.read_file_range(file_id, offset, len),

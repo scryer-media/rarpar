@@ -169,6 +169,20 @@ always writes real files.
 files from disk; your own implementation can verify bytes that are still
 arriving over the network, or that never exist as files.
 
+`ReadStrategy` says how one file is read while the worker pool hashes it,
+in verification, the read-back after repair and the repairer's scan of a
+damaged file. `Positioned`, the default, has several workers read adjacent
+pieces at once, which suits flash storage and the page cache. `Prefetch`
+adds readahead advice in file order ahead of the reads, for rotating disks;
+each advice is one system call, counted by `ReadDiagnostics::source_advice`.
+`Sequential` keeps one read in flight. The crate never inspects the
+storage: pass the strategy in `VerifyOptions`, `Par2RepairerOptions` or
+`Par2RepairSessionOptions`. A custom `FileAccess` gets several readers per
+file by returning `true` from `positioned_reads`, and gives advice through
+`advise`. Ordinary and column repair read each file with one reader.
+Creation takes `Par2CreatorOptions::read_strategy`: under `Sequential` the
+hashing read runs before a multi-stripe encode instead of beside it.
+
 For staged volume discovery, `par2_rs::par2_set::Par2FileSetScanner` keeps an
 unfinished, budgeted scan. Call `scan_path` for the seed, inspect
 `recovery_set_id` and `file_descriptions`, append other volumes, then `finish`.
@@ -331,9 +345,10 @@ Dense creation encodes each slice in stripes. By default
 staged sources fit about two thirds of the processor's last-level cache, as
 the host reports it (8 MiB when it does not), and at most 8 MiB per worker
 thread. This uses the least processor time and memory. The sources are read
-once in file order to hash them, on a thread of its own beside the encode,
-and once more in pieces: each stripe reads its part of every slice with a
-short positioned read. Worker threads split a stripe's recovery rows between
+once in file order to hash them, on a thread of its own beside the encode
+(before it under `ReadStrategy::Sequential`, so one read is in flight at a
+time), and once more in pieces: each stripe reads its part of every slice
+with a short positioned read. Worker threads split a stripe's recovery rows between
 them, except with the folded kernels on x86-64, which divide the stripe by
 byte range whenever it holds at least one kernel tile per worker, so each
 keeps a small part of every row in its own core's cache. On x86-64 processors

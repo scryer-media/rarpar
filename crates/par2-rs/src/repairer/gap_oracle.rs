@@ -317,12 +317,16 @@ impl RollingBlockScanner<'_> {
             .iter()
             .map(|(start, end)| (end - start).div_ceil(config.segment_bytes.max(1)))
             .sum::<usize>();
+        // The segments are the gaps between settled runs, so advice could not
+        // run ahead of them in one stream: Prefetch reads them as Positioned
+        // does, with its reader count.
+        let readers = self.reads.strategy.readers().unwrap_or(1).max(1);
         let Some(admission) = gap_oracle_admission(
             config.memory_limit,
             fixed_bytes,
             slice_size,
             config.segment_bytes,
-            segment_count.min(rayon::current_num_threads()),
+            segment_count.min(rayon::current_num_threads()).min(readers),
         ) else {
             return Ok(None);
         };

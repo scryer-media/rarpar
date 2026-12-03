@@ -178,6 +178,7 @@ pub mod packet;
 pub mod par2_set;
 pub mod path;
 pub mod placement;
+pub mod read_strategy;
 mod rebuilt_check;
 pub mod rename;
 pub mod repair;
@@ -233,6 +234,7 @@ pub use par2_set::{
 };
 pub use path::{translate_par2_name_to_local_path, translate_par2_name_to_relative};
 pub use placement::{PlacementEntry, PlacementPlan, apply_placement_plan, scan_placement};
+pub use read_strategy::{ReadDiagnostics, ReadStrategy};
 pub use reedsolomon_rs::{gf, gf_pmul, gf_simd, matrix_tiled};
 pub use rename::{
     MatchType, RenameSuggestion, SplitFileGroup, detect_split_files, identify_par2_files,

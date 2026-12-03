@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use blake3::hazmat::{Mode, merge_subtrees_non_root, merge_subtrees_root};
 use rayon::prelude::*;
 
+use crate::read_strategy::Prefetcher;
 use crate::repairer::read_exact_file_at;
+use crate::verify::Reads;
 use crate::{CancellationToken, Par2Error, Result};
 
 use super::{Digest, unavailable};
@@ -125,18 +127,50 @@ fn thread_limit() -> usize {
     rayon::current_num_threads()
 }
 
+/// Read and hash `tasks` in queue order, which is file order, in the shape
+/// `reads` names: up to its readers each take the next task, read it at its
+/// offset and hash it; under [`ReadStrategy::Sequential`] the queue lock is
+/// held over each read, so one read is in flight at a time while every
+/// worker hashes; under [`ReadStrategy::Prefetch`] advice runs ahead of the
+/// reads in file order. Fewer than two workers read and hash serially.
 fn calculate_values(
     tasks: &[ReadTask],
     inputs: &[Source<'_>],
     slice_size: usize,
     cancel: Option<&CancellationToken>,
+    reads: Reads<'_>,
 ) -> Result<Vec<Digest>> {
     let Some(buffer_bytes) = tasks.iter().map(|task| task.len).max() else {
         return Ok(Vec::new());
     };
-    let worker_count = thread_limit()
+    let pool_workers = thread_limit()
         .min(tasks.len())
         .min(BUFFER_BUDGET / buffer_bytes);
+    let advise = |task: &ReadTask, offset: u64, len: u64| {
+        crate::read_strategy::advise_file(inputs[task.input].file, offset, len)
+    };
+    let prefetch = match reads.strategy.ahead() {
+        Some(ahead) if pool_workers.min(reads.strategy.readers().unwrap_or(0)) >= 2 => {
+            let first = &tasks[0];
+            Prefetcher::start(
+                ahead,
+                SPAN_BYTES as u64,
+                first.input,
+                first.offset,
+                inputs[first.input].len,
+                reads.diagnostics,
+                |offset, len| advise(first, offset, len),
+            )
+        }
+        _ => None,
+    };
+    // Prefetch without advice reads as Sequential does.
+    let (worker_count, gate) = match reads.strategy.readers() {
+        Some(readers) if reads.strategy.ahead().is_none() || prefetch.is_some() => {
+            (pool_workers.min(readers), false)
+        }
+        _ => (pool_workers, true),
+    };
     let mut values = vec![[0; 32]; tasks.iter().map(|task| task.value_count).sum()];
     let mut remaining = values.as_mut_slice();
     let work: Vec<_> = tasks
@@ -154,11 +188,25 @@ fn calculate_values(
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(Par2Error::Cancelled);
             }
-            let Some((task, target)) = queue.lock().unwrap().next() else {
+            let mut next = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((task, target)) = next.next() else {
                 return Ok(());
             };
+            let held = if gate {
+                Some(next)
+            } else {
+                drop(next);
+                None
+            };
+            if let Some(prefetch) = &prefetch {
+                let end = task.offset + task.len as u64;
+                prefetch.before(task.input, end, inputs[task.input].len, |offset, len| {
+                    advise(task, offset, len)
+                });
+            }
             let data = &mut buf[..task.len];
             read_exact_file_at(inputs[task.input].file, data, task.offset)?;
+            drop(held);
             if let Some(offset) = task.subtree_offset {
                 target[0] = blake3_scryer_media::subtree(offset, data);
             } else {
@@ -171,7 +219,7 @@ fn calculate_values(
             }
         }
     };
-    if worker_count == 1 {
+    if worker_count < 2 {
         run_worker()?;
     } else {
         (0..worker_count)
@@ -240,6 +288,7 @@ pub(super) fn hash_selected_slices(
     slice_size: usize,
     indices: &[usize],
     cancel: Option<&CancellationToken>,
+    reads: Reads<'_>,
 ) -> Result<Vec<Digest>> {
     let slice = slice_size as u64;
     let mut tasks = Vec::new();
@@ -248,7 +297,13 @@ pub(super) fn hash_selected_slices(
         let end = ((run[run.len() - 1] as u64 + 1) * slice).min(source.len);
         push_range(&mut tasks, 0, source, start, end, slice_size)?;
     }
-    let values = calculate_values(&tasks, std::slice::from_ref(source), slice_size, cancel)?;
+    let values = calculate_values(
+        &tasks,
+        std::slice::from_ref(source),
+        slice_size,
+        cancel,
+        reads,
+    )?;
     if slice_size <= SPAN_BYTES {
         return Ok(values);
     }
@@ -269,6 +324,7 @@ pub(super) fn hash_files(
     inputs: &[Source<'_>],
     slice_size: usize,
     cancel: Option<&CancellationToken>,
+    reads: Reads<'_>,
 ) -> Result<Vec<Digest>> {
     if let [source] = inputs
         && source.len <= 16 * 1024
@@ -285,7 +341,7 @@ pub(super) fn hash_files(
             .collect());
     }
     let tasks = read_tasks(inputs, slice_size)?;
-    let values = calculate_values(&tasks, inputs, slice_size, cancel)?;
+    let values = calculate_values(&tasks, inputs, slice_size, cancel, reads)?;
     if slice_size > SPAN_BYTES {
         Ok(assemble_slices(inputs, slice_size, &values))
     } else {
@@ -298,6 +354,67 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use crate::{ReadDiagnostics, ReadStrategy};
+
+    /// Every shape, on a pool wide enough to run each.
+    fn shapes(diagnostics: &ReadDiagnostics) -> Vec<Reads<'_>> {
+        [
+            ReadStrategy::Sequential,
+            ReadStrategy::positioned(),
+            ReadStrategy::Positioned { readers: 2 },
+            ReadStrategy::prefetch(),
+            ReadStrategy::Prefetch {
+                readers: 3,
+                ahead: 0,
+            },
+        ]
+        .into_iter()
+        .map(|strategy| Reads::new(strategy, diagnostics))
+        .collect()
+    }
+
+    /// Prefetch advises each 1 MiB span once, in file order, and gives the
+    /// digests every other shape gives.
+    #[test]
+    fn prefetch_advises_every_span_once() {
+        let payload = (0..7 * SPAN_BYTES + 99)
+            .map(|index| ((index ^ (index >> 7)) % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&payload).unwrap();
+        let source = Source {
+            file: &file,
+            len: payload.len() as u64,
+            tree_root: None,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let expected = hash_files(
+                std::slice::from_ref(&source),
+                SPAN_BYTES,
+                None,
+                Reads::new(ReadStrategy::Sequential, &ReadDiagnostics::default()),
+            )
+            .unwrap();
+            let diagnostics = ReadDiagnostics::default();
+            let reads = Reads::new(ReadStrategy::prefetch(), &diagnostics);
+            let actual =
+                hash_files(std::slice::from_ref(&source), SPAN_BYTES, None, reads).unwrap();
+            assert_eq!(actual, expected);
+            if cfg!(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos"
+            )) {
+                assert_eq!(diagnostics.source_advice(), 8);
+            } else {
+                assert_eq!(diagnostics.source_advice(), 0);
+            }
+        });
+    }
 
     #[test]
     fn small_file_readback_preserves_slice_boundaries() {
@@ -315,7 +432,10 @@ mod tests {
                     len: len as u64,
                     tree_root: None,
                 };
-                assert_eq!(hash_files(&[source], slice_size, None).unwrap(), expected);
+                assert_eq!(
+                    hash_files(&[source], slice_size, None, Reads::standard()).unwrap(),
+                    expected
+                );
             }
         }
     }
@@ -334,17 +454,27 @@ mod tests {
                 len: payload.len() as u64,
                 tree_root: tree,
             };
-            let all = hash_files(std::slice::from_ref(&source), slice_size, None).unwrap();
+            let all = hash_files(
+                std::slice::from_ref(&source),
+                slice_size,
+                None,
+                Reads::standard(),
+            )
+            .unwrap();
             let last = all.len() - 1;
+            let diagnostics = ReadDiagnostics::default();
             for indices in [vec![0], vec![last], vec![0, 1, last], vec![1, last]] {
                 let mut indices = indices;
                 indices.dedup();
                 let expected: Vec<_> = indices.iter().map(|&index| all[index]).collect();
-                assert_eq!(
-                    hash_selected_slices(&source, slice_size, &indices, None).unwrap(),
-                    expected,
-                    "slice size {slice_size}, slices {indices:?}"
-                );
+                for reads in shapes(&diagnostics) {
+                    assert_eq!(
+                        hash_selected_slices(&source, slice_size, &indices, None, reads).unwrap(),
+                        expected,
+                        "slice size {slice_size}, slices {indices:?}, {:?}",
+                        reads.strategy
+                    );
+                }
             }
         }
     }
@@ -382,6 +512,7 @@ mod tests {
             (SPAN_BYTES + 8, SPAN_BYTES + 1, 2 * SPAN_BYTES),
             (15_000_000, 15_000_000, 3 * SPAN_BYTES + 11),
         ];
+        let diagnostics = ReadDiagnostics::default();
         for (slice, left, right) in layouts {
             let inputs = [
                 Source {
@@ -400,7 +531,9 @@ mod tests {
                 .flat_map(|file| file.chunks(slice))
                 .map(|slice| *blake3::hash(slice).as_bytes())
                 .collect::<Vec<_>>();
-            assert_eq!(hash_files(&inputs, slice, None).unwrap(), expected);
+            for reads in shapes(&diagnostics) {
+                assert_eq!(hash_files(&inputs, slice, None, reads).unwrap(), expected);
+            }
         }
     }
 }

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use crate::checksum;
 use crate::md5_simd;
 use crate::par2_set::Par2FileSet;
+use crate::read_strategy::{Prefetcher, ReadDiagnostics, ReadStrategy};
 use crate::types::{
     CancellationToken, FileId, MAX_SLICES_PER_FILE, ProgressCallback, ProgressPhase, ProgressStage,
     ProgressUpdate, SliceChecksum,
@@ -92,6 +93,23 @@ pub trait FileAccess {
     /// Open a reusable seekable reader for range-oriented repair input.
     fn open_range_reader(&self, _file_id: &FileId) -> io::Result<Option<Box<dyn FileRangeReader>>> {
         Ok(None)
+    }
+
+    /// Whether every byte of `file_id` can be read with
+    /// [`Self::read_file_range_into`] from several threads at once. Only then
+    /// do [`ReadStrategy::Positioned`] and [`ReadStrategy::Prefetch`] apply to
+    /// it; otherwise it is read sequentially.
+    fn positioned_reads(&self, _file_id: &FileId) -> bool {
+        false
+    }
+
+    /// Ask the storage behind `file_id` to start reading `len` bytes at
+    /// `offset` into the page cache, without waiting for them. Returns
+    /// whether the advice was given; `false` means this access or platform
+    /// has no such advice, and [`ReadStrategy::Prefetch`] then reads the file
+    /// sequentially.
+    fn advise(&self, _file_id: &FileId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
     }
 
     /// Check if a file exists on disk.
@@ -189,6 +207,10 @@ impl FileAccess for MemoryFileAccess {
         let read_len = end - offset;
         dst[..read_len].copy_from_slice(&data[offset..end]);
         Ok(read_len)
+    }
+
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        self.files.contains_key(file_id)
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {
@@ -1725,6 +1747,13 @@ pub struct VerifyOptions {
     /// pays for the per-slice MD5s, which mostly run on a second worker
     /// rather than lengthening the pass.
     pub single_read: bool,
+    /// How verification reads one file. The crate never inspects the
+    /// storage: the caller, which knows what the files sit on, picks the
+    /// shape. The default is [`ReadStrategy::Positioned`] on every worker.
+    pub read_strategy: ReadStrategy,
+    /// Counts what the reads did, such as the advice
+    /// [`ReadStrategy::Prefetch`] gives. Clones share the counters.
+    pub read_diagnostics: ReadDiagnostics,
 }
 
 impl Default for VerifyOptions {
@@ -1735,6 +1764,8 @@ impl Default for VerifyOptions {
             proven_slices: HashMap::new(),
             fast_verify: true,
             single_read: true,
+            read_strategy: ReadStrategy::positioned(),
+            read_diagnostics: ReadDiagnostics::default(),
         }
     }
 }
@@ -1857,12 +1888,20 @@ pub fn verify_selected_file_ids_parallel_with_options(
         // Per-slice evidence first: it subsumes the fast arm (both prove
         // from the same IFSC entries) and reads strictly less.
         if let Some(proven) = proven_slices_for_file(par2, options, file_id)
-            && let Some(file) =
-                verify_file_sliced_with_evidence(par2, access, file_id, span_parallel, Some(proven))
+            && let Some(file) = verify_file_sliced_with_evidence(
+                par2,
+                access,
+                file_id,
+                span_parallel,
+                Some(proven),
+                Reads::of(options),
+            )
         {
             return single_file_result(par2, file);
         }
-        if fast_verify && let Some(file) = verify_file_sliced(par2, access, file_id, span_parallel)
+        if fast_verify
+            && let Some(file) =
+                verify_file_sliced(par2, access, file_id, span_parallel, Reads::of(options))
         {
             return single_file_result(par2, file);
         }
@@ -1879,6 +1918,8 @@ pub fn verify_selected_file_ids_parallel_with_options(
             std::slice::from_ref(file_id),
             &VerifyOptions {
                 single_read: options.single_read,
+                read_strategy: options.read_strategy,
+                read_diagnostics: options.read_diagnostics.clone(),
                 ..VerifyOptions::default()
             },
             fast_verify,
@@ -1913,7 +1954,13 @@ pub fn verify_repaired_file_ids_parallel(
     access: &(dyn FileAccess + Sync),
     file_ids: &[FileId],
 ) -> VerificationResult {
-    verify_repaired_file_ids_parallel_with_proven(par2, access, file_ids, &HashMap::new())
+    verify_repaired_file_ids_parallel_with_proven(
+        par2,
+        access,
+        file_ids,
+        &HashMap::new(),
+        Reads::standard(),
+    )
 }
 
 /// [`verify_repaired_file_ids_parallel`] that skips the slices in `proven`:
@@ -1926,6 +1973,7 @@ pub(crate) fn verify_repaired_file_ids_parallel_with_proven(
     access: &(dyn FileAccess + Sync),
     file_ids: &[FileId],
     proven: &HashMap<FileId, Vec<bool>>,
+    reads: Reads<'_>,
 ) -> VerificationResult {
     use rayon::prelude::*;
     // Parallelism runs on exactly one axis: across files when there are
@@ -1948,11 +1996,18 @@ pub(crate) fn verify_repaired_file_ids_parallel_with_proven(
                     mask
                 })
             });
-            verify_file_sliced_with_evidence(par2, access, file_id, span_parallel, mask.as_deref())
-                .map(|file| single_file_result(par2, file))
-                .unwrap_or_else(|| {
-                    verify_selected_file_ids(par2, access, std::slice::from_ref(file_id))
-                })
+            verify_file_sliced_with_evidence(
+                par2,
+                access,
+                file_id,
+                span_parallel,
+                mask.as_deref(),
+                reads,
+            )
+            .map(|file| single_file_result(par2, file))
+            .unwrap_or_else(|| {
+                verify_selected_file_ids(par2, access, std::slice::from_ref(file_id))
+            })
         })
         .collect();
     combine_partial_results(par2, partials)
@@ -2181,6 +2236,7 @@ fn check_slice_batch(
     plan: &SlicedVerifyPlan,
     indices: &[usize],
     buffers: &mut Vec<Vec<u8>>,
+    gate: &mut Gate<'_>,
 ) -> Vec<bool> {
     let slice_size = plan.slice_size;
     let Ok(slice_len) = usize::try_from(slice_size) else {
@@ -2225,6 +2281,7 @@ fn check_slice_batch(
             }
         }
     }
+    gate.take();
 
     let inputs: Vec<&[u8]> = buffers
         .iter()
@@ -2256,7 +2313,9 @@ fn check_slice_indices(
     let lanes = slice_batch_lanes();
     indices
         .chunks(lanes)
-        .flat_map(|batch| check_slice_batch(access, file_id, checksums, plan, batch, buffers))
+        .flat_map(|batch| {
+            check_slice_batch(access, file_id, checksums, plan, batch, buffers, &mut None)
+        })
         .collect()
 }
 
@@ -2370,6 +2429,7 @@ fn check_slice_span(
     start: usize,
     count: usize,
     scratch: &mut Vec<u8>,
+    gate: &mut Gate<'_>,
 ) -> Vec<bool> {
     let slice_size = plan.slice_size;
     let offset = start as u64 * slice_size;
@@ -2393,6 +2453,7 @@ fn check_slice_span(
         let indices: Vec<_> = (start..start + count).collect();
         return check_slice_indices(access, file_id, checksums, plan, &indices, &mut Vec::new());
     }
+    gate.take();
     let data = &scratch[..want_len];
 
     let mut valid = Vec::with_capacity(count);
@@ -2457,9 +2518,10 @@ fn strict_slice_validity(
     span_access: Option<&(dyn FileAccess + Sync)>,
     file_id: &FileId,
     slice_count: usize,
+    reads: Reads<'_>,
 ) -> Vec<bool> {
     if let Some(span_access) = span_access
-        && let Some(file) = verify_file_sliced(par2, span_access, file_id, true)
+        && let Some(file) = verify_file_sliced(par2, span_access, file_id, true, reads)
         && file.valid_slices.len() == slice_count
     {
         return file.valid_slices;
@@ -2500,8 +2562,170 @@ fn verify_file_sliced(
     access: &(dyn FileAccess + Sync),
     file_id: &FileId,
     span_parallel: bool,
+    reads: Reads<'_>,
 ) -> Option<FileVerification> {
-    verify_file_sliced_with_evidence(par2, access, file_id, span_parallel, None)
+    verify_file_sliced_with_evidence(par2, access, file_id, span_parallel, None, reads)
+}
+
+/// The read shape a path that reads one file on several workers runs under,
+/// and the counters it reports to.
+#[derive(Clone, Copy)]
+pub(crate) struct Reads<'a> {
+    pub(crate) strategy: ReadStrategy,
+    pub(crate) diagnostics: &'a ReadDiagnostics,
+}
+
+impl<'a> Reads<'a> {
+    pub(crate) fn new(strategy: ReadStrategy, diagnostics: &'a ReadDiagnostics) -> Self {
+        Self {
+            strategy,
+            diagnostics,
+        }
+    }
+
+    pub(crate) fn of(options: &'a VerifyOptions) -> Self {
+        Self::new(options.read_strategy, &options.read_diagnostics)
+    }
+}
+
+impl Reads<'static> {
+    /// The default shape, for entry points that take no options.
+    pub(crate) fn standard() -> Self {
+        static DIAGNOSTICS: std::sync::LazyLock<ReadDiagnostics> =
+            std::sync::LazyLock::new(ReadDiagnostics::default);
+        Self::new(ReadStrategy::default(), &DIAGNOSTICS)
+    }
+}
+
+/// Held by a reader under [`ReadStrategy::Sequential`] from taking a unit off
+/// the queue until its reads are done, so one read is in flight at a time,
+/// in file order, while hashing runs on every worker. `None` otherwise.
+type Gate<'g> = Option<std::sync::MutexGuard<'g, usize>>;
+
+/// How the units of one file are read when several workers hash them.
+enum UnitReads<'a> {
+    /// One worker reads and hashes every unit in order.
+    Serial,
+    /// `workers` take units from an in-order queue. `gate` holds the queue
+    /// lock over each read ([`ReadStrategy::Sequential`]); `prefetch` advises
+    /// ahead of the reads ([`ReadStrategy::Prefetch`]).
+    Queue {
+        workers: usize,
+        gate: bool,
+        prefetch: Option<Prefetcher<'a>>,
+    },
+}
+
+impl<'a> UnitReads<'a> {
+    /// The shape for `units` units of `file_id`, the first starting at byte
+    /// `first`, when the caller allows several workers. Every fallback is
+    /// [`UnitReads::Serial`] or the gated queue, both one reader in file
+    /// order.
+    fn plan(
+        reads: Reads<'a>,
+        access: &(dyn FileAccess + Sync),
+        file_id: &FileId,
+        units: usize,
+        first: u64,
+        len: u64,
+        piece: u64,
+        parallel: bool,
+    ) -> Self {
+        let threads = rayon::current_num_threads().min(units);
+        if !parallel || threads < 2 || !access.positioned_reads(file_id) {
+            return Self::Serial;
+        }
+        let gated = Self::Queue {
+            workers: threads,
+            gate: true,
+            prefetch: None,
+        };
+        let Some(readers) = reads.strategy.readers() else {
+            return gated;
+        };
+        let workers = readers.min(threads);
+        if workers < 2 {
+            return Self::Serial;
+        }
+        let prefetch = match reads.strategy.ahead() {
+            None => None,
+            Some(ahead) => match Prefetcher::start(
+                ahead,
+                piece,
+                0,
+                first,
+                len,
+                reads.diagnostics,
+                |offset, count| access.advise(file_id, offset, count),
+            ) {
+                Some(prefetch) => Some(prefetch),
+                None => return gated,
+            },
+        };
+        Self::Queue {
+            workers,
+            gate: false,
+            prefetch,
+        }
+    }
+
+    /// Run `unit` over `0..units` in this shape and return the results in
+    /// unit order. `end` gives the byte a unit's reads end at, for advice.
+    fn run<T: Send, S>(
+        &self,
+        units: usize,
+        len: u64,
+        end: impl Fn(usize) -> u64 + Sync,
+        advise: impl Fn(u64, u64) -> io::Result<bool> + Sync,
+        init: impl Fn() -> S + Sync,
+        unit: impl Fn(usize, &mut S, &mut Gate<'_>) -> T + Sync,
+    ) -> Vec<T> {
+        let Self::Queue {
+            workers,
+            gate,
+            prefetch,
+        } = self
+        else {
+            let mut state = init();
+            return (0..units).map(|i| unit(i, &mut state, &mut None)).collect();
+        };
+        let next = std::sync::Mutex::new(0usize);
+        let worker = || {
+            let mut state = init();
+            let mut done = Vec::new();
+            loop {
+                let mut queue = next.lock().unwrap_or_else(|e| e.into_inner());
+                let index = *queue;
+                if index >= units {
+                    return done;
+                }
+                *queue += 1;
+                let mut held = if *gate {
+                    Some(queue)
+                } else {
+                    drop(queue);
+                    None
+                };
+                if let Some(prefetch) = prefetch {
+                    prefetch.before(0, end(index), len, &advise);
+                }
+                let result = unit(index, &mut state, &mut held);
+                drop(held);
+                done.push((index, result));
+            }
+        };
+        // A worker runs until the queue is empty, so one that starts after
+        // another on the same thread finds nothing left.
+        let mut results: Vec<(usize, T)> = {
+            use rayon::prelude::*;
+            (0..*workers)
+                .into_par_iter()
+                .flat_map_iter(|_| worker())
+                .collect()
+        };
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
+    }
 }
 
 /// [`verify_file_sliced`] over only the slices the caller has not proven.
@@ -2519,55 +2743,104 @@ fn verify_file_sliced_with_evidence(
     file_id: &FileId,
     span_parallel: bool,
     proven: Option<&[bool]>,
+    reads: Reads<'_>,
 ) -> Option<FileVerification> {
-    use rayon::prelude::*;
     let plan = sliced_verify_plan(par2, access, file_id, span_parallel, proven)?;
     let checksums = par2.file_checksums(file_id)?;
-    let results: Vec<Vec<bool>> = match (&plan.work, span_parallel) {
-        // `map_init` hands each rayon job its own read buffer, reused across
-        // the units that job takes; `collect` preserves order.
-        (SlicedVerifyWork::Spans(spans), true) => spans
-            .par_iter()
-            .map_init(Vec::new, |scratch, &(start, count)| {
-                check_slice_span(access, file_id, checksums, &plan, start, count, scratch)
-            })
-            .collect(),
-        (SlicedVerifyWork::Spans(spans), false) => {
-            let mut scratch = Vec::new();
-            spans
-                .iter()
-                .map(|&(start, count)| {
+    let slice_size = plan.slice_size;
+    let advise = |offset, count| access.advise(file_id, offset, count);
+    let results: Vec<Vec<bool>> = match &plan.work {
+        // Spans tile the file in order: each is one unit of the queue, read
+        // into the worker's own buffer, reused across the spans it takes.
+        SlicedVerifyWork::Spans(spans) => {
+            let span_bytes = spans
+                .first()
+                .map_or(slice_size, |&(_, count)| count as u64 * slice_size);
+            let shape = UnitReads::plan(
+                reads,
+                access,
+                file_id,
+                spans.len(),
+                0,
+                plan.length,
+                span_bytes,
+                span_parallel,
+            );
+            shape.run(
+                spans.len(),
+                plan.length,
+                |index| {
+                    let (start, count) = spans[index];
+                    ((start + count) as u64 * slice_size).min(plan.length)
+                },
+                advise,
+                Vec::new,
+                |index, scratch, gate| {
+                    let (start, count) = spans[index];
                     check_slice_span(
+                        access, file_id, checksums, &plan, start, count, scratch, gate,
+                    )
+                },
+            )
+        }
+        // Scattered slices are read where they are, so no advice runs ahead
+        // of them: Prefetch reads them as Positioned does. Under the gate a
+        // unit is one lane batch, released once its slices are read.
+        SlicedVerifyWork::Slices(indices) => {
+            let lanes = slice_batch_lanes();
+            let mut shape = UnitReads::plan(
+                Reads::new(
+                    match reads.strategy {
+                        ReadStrategy::Prefetch { readers, .. } => {
+                            ReadStrategy::Positioned { readers }
+                        }
+                        strategy => strategy,
+                    },
+                    reads.diagnostics,
+                ),
+                access,
+                file_id,
+                indices.len().div_ceil(lanes),
+                0,
+                plan.length,
+                slice_size,
+                span_parallel,
+            );
+            let task = match shape {
+                UnitReads::Queue { gate: true, .. } => lanes,
+                UnitReads::Queue { .. } => slice_task_slices(slice_size, lanes),
+                UnitReads::Serial => indices.len().max(1),
+            };
+            let units: Vec<&[usize]> = indices.chunks(task).collect();
+            if units.len() < 2 {
+                shape = UnitReads::Serial;
+            }
+            shape.run(
+                units.len(),
+                plan.length,
+                |_| 0,
+                advise,
+                Vec::new,
+                |index, buffers, gate| match gate {
+                    Some(_) => check_slice_batch(
                         access,
                         file_id,
                         checksums,
                         &plan,
-                        start,
-                        count,
-                        &mut scratch,
-                    )
-                })
-                .collect()
-        }
-        (SlicedVerifyWork::Slices(indices), true) => {
-            let lanes = slice_batch_lanes();
-            indices
-                .par_chunks(slice_task_slices(plan.slice_size, lanes))
-                .map_init(Vec::new, |buffers, chunk| {
-                    check_slice_indices(access, file_id, checksums, &plan, chunk, buffers)
-                })
-                .collect()
-        }
-        (SlicedVerifyWork::Slices(indices), false) => {
-            let mut buffers = Vec::new();
-            vec![check_slice_indices(
-                access,
-                file_id,
-                checksums,
-                &plan,
-                indices,
-                &mut buffers,
-            )]
+                        units[index],
+                        buffers,
+                        gate,
+                    ),
+                    None => check_slice_indices(
+                        access,
+                        file_id,
+                        checksums,
+                        &plan,
+                        units[index],
+                        buffers,
+                    ),
+                },
+            )
         }
     };
     let valid_slices = assemble_valid_slices(&plan, results);
@@ -2613,6 +2886,7 @@ fn verify_file_sliced_serial_with_evidence(
                         start,
                         count,
                         &mut scratch,
+                        &mut None,
                     )
                 })
                 .collect()
@@ -2888,7 +3162,14 @@ fn verify_selected_file_ids_resolved(
         }
 
         if actual_len != desc.length {
-            let valid = strict_slice_validity(par2, access, span_access, file_id, slice_count);
+            let valid = strict_slice_validity(
+                par2,
+                access,
+                span_access,
+                file_id,
+                slice_count,
+                Reads::of(options),
+            );
             let damaged = valid.iter().filter(|&&v| !v).count() as u32;
             total_missing_blocks = total_missing_blocks.saturating_add(damaged);
             files.push(FileVerification {
@@ -2986,7 +3267,14 @@ fn verify_selected_file_ids_resolved(
             } else {
                 // Only a pass that could not cover the file reads it again.
                 let valid = single.valid_slices.unwrap_or_else(|| {
-                    strict_slice_validity(par2, access, span_access, file_id, slice_count)
+                    strict_slice_validity(
+                        par2,
+                        access,
+                        span_access,
+                        file_id,
+                        slice_count,
+                        Reads::of(options),
+                    )
                 });
                 let damaged = valid.iter().filter(|&&v| !v).count() as u32;
                 total_missing_blocks = total_missing_blocks.saturating_add(damaged);
@@ -3043,7 +3331,14 @@ fn verify_selected_file_ids_resolved(
                 missing_slice_count: 0,
             });
         } else {
-            let valid = strict_slice_validity(par2, access, span_access, file_id, slice_count);
+            let valid = strict_slice_validity(
+                par2,
+                access,
+                span_access,
+                file_id,
+                slice_count,
+                Reads::of(options),
+            );
             let damaged = valid.iter().filter(|&&v| !v).count() as u32;
             total_missing_blocks = total_missing_blocks.saturating_add(damaged);
             // Slice checks can identify usable blocks, but only a full
@@ -4555,12 +4850,108 @@ mod tests {
         access.add_file(file_id, data);
 
         let serial = verify_slices(&set, &file_id, &access).expect("slice vector");
-        let spanned = verify_file_sliced(&set, &access, &file_id, true).expect("span scan");
-        assert_eq!(spanned.valid_slices, serial);
-        assert_eq!(
-            strict_slice_validity(&set, &access, Some(&access), &file_id, serial.len()),
-            serial
-        );
+        let diagnostics = ReadDiagnostics::default();
+        for strategy in test_strategies() {
+            let reads = Reads::new(strategy, &diagnostics);
+            let spanned =
+                verify_file_sliced(&set, &access, &file_id, true, reads).expect("span scan");
+            assert_eq!(spanned.valid_slices, serial);
+            assert_eq!(
+                strict_slice_validity(&set, &access, Some(&access), &file_id, serial.len(), reads),
+                serial
+            );
+        }
+    }
+
+    /// Every shape gives the same slice verdicts, for whole spans and for
+    /// the evidence path's scattered slices, with the same reads and bytes;
+    /// Sequential keeps one read in flight and costs what one reader costs,
+    /// and only Prefetch advises.
+    #[test]
+    fn every_read_strategy_gives_the_same_verdicts_and_reads() {
+        let slice_size = 64 * 1024u64;
+        let pristine = deterministic_file(slice_size as usize * 300 + 4321);
+        let mut data = pristine.clone();
+        for damaged in [0usize, 77, 150, 300] {
+            data[damaged * slice_size as usize + 5] ^= 0x5a;
+        }
+        let (set, _, file_id) = setup_test_set(&pristine, slice_size);
+        let mut inner = MemoryFileAccess::new();
+        inner.add_file(file_id, data);
+        let access = CountingAccess::new(inner);
+        let serial = verify_slices(&set, &file_id, &access.inner).expect("slice vector");
+        let proven: Vec<bool> = (0..serial.len()).map(|index| index % 3 == 0).collect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let diagnostics = ReadDiagnostics::default();
+            let run = |strategy| {
+                let reads = Reads::new(strategy, &diagnostics);
+                let before = diagnostics.source_advice();
+                let spans = verify_file_sliced(&set, &access, &file_id, true, reads)
+                    .expect("span scan")
+                    .valid_slices;
+                let span_counts = access.take_counts();
+                let evidence = verify_file_sliced_with_evidence(
+                    &set,
+                    &access,
+                    &file_id,
+                    true,
+                    Some(&proven),
+                    reads,
+                )
+                .expect("evidence scan")
+                .valid_slices;
+                let evidence_counts = access.take_counts();
+                let advice = diagnostics.source_advice() - before;
+                (spans, evidence, span_counts, evidence_counts, advice)
+            };
+            // One reader on the same plan: the cost every shape is held to.
+            let (_, one_evidence, one_spans, one_scattered, _) =
+                run(ReadStrategy::Positioned { readers: 1 });
+            assert_eq!(one_spans.3, 1);
+            for strategy in test_strategies() {
+                let (spans, evidence, span_counts, evidence_counts, advice) = run(strategy);
+                eprintln!(
+                    "{strategy:?}: spans (reads, bytes, advice, in flight) {span_counts:?}, \
+                     scattered {evidence_counts:?}, counted advice {advice}"
+                );
+                assert_eq!(spans, serial, "{strategy:?}");
+                assert_eq!(evidence, one_evidence, "{strategy:?}");
+                assert_eq!(span_counts.0, one_spans.0, "{strategy:?}");
+                assert_eq!(span_counts.1, one_spans.1, "{strategy:?}");
+                assert_eq!(evidence_counts.1, one_scattered.1, "{strategy:?}");
+                assert_eq!(evidence_counts.2, 0, "scattered slices take no advice");
+                assert_eq!(span_counts.2 as u64, advice, "{strategy:?}");
+                match strategy {
+                    ReadStrategy::Sequential => {
+                        assert_eq!(span_counts.3, 1);
+                        assert_eq!(evidence_counts.3, 1);
+                        assert!(evidence_counts.0 <= one_scattered.0);
+                    }
+                    ReadStrategy::Positioned { readers } => {
+                        assert!(span_counts.3 <= readers);
+                        assert_eq!(advice, 0);
+                    }
+                    ReadStrategy::Prefetch { .. } => assert!(advice > 0),
+                }
+            }
+        });
+    }
+
+    fn test_strategies() -> [ReadStrategy; 5] {
+        [
+            ReadStrategy::Sequential,
+            ReadStrategy::positioned(),
+            ReadStrategy::Positioned { readers: 2 },
+            ReadStrategy::prefetch(),
+            ReadStrategy::Prefetch {
+                readers: 3,
+                ahead: 0,
+            },
+        ]
     }
 
     /// Measures what the CRC32 ride-along costs an intact file — the one case
@@ -4639,6 +5030,9 @@ mod tests {
         inner: MemoryFileAccess,
         bytes_read: AtomicUsize,
         range_reads: AtomicUsize,
+        advice: AtomicUsize,
+        in_flight: AtomicUsize,
+        most_in_flight: AtomicUsize,
     }
 
     impl CountingAccess {
@@ -4647,7 +5041,21 @@ mod tests {
                 inner,
                 bytes_read: AtomicUsize::new(0),
                 range_reads: AtomicUsize::new(0),
+                advice: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                most_in_flight: AtomicUsize::new(0),
             }
+        }
+
+        /// `(range reads, bytes, advice calls, most reads in flight at once)`
+        /// since the last call.
+        fn take_counts(&self) -> (usize, usize, usize, usize) {
+            (
+                self.range_reads.swap(0, Ordering::Relaxed),
+                self.bytes_read.swap(0, Ordering::Relaxed),
+                self.advice.swap(0, Ordering::Relaxed),
+                self.most_in_flight.swap(0, Ordering::Relaxed),
+            )
         }
 
         fn take_bytes_read(&self) -> usize {
@@ -4669,9 +5077,24 @@ mod tests {
             dst: &mut [u8],
         ) -> io::Result<usize> {
             self.range_reads.fetch_add(1, Ordering::Relaxed);
-            let read = self.inner.read_file_range_into(file_id, offset, dst)?;
+            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, Ordering::SeqCst);
+            // Hold the read open long enough for overlapping readers to show.
+            std::thread::sleep(std::time::Duration::from_micros(200));
+            let read = self.inner.read_file_range_into(file_id, offset, dst);
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let read = read?;
             self.bytes_read.fetch_add(read, Ordering::Relaxed);
             Ok(read)
+        }
+
+        fn positioned_reads(&self, file_id: &FileId) -> bool {
+            self.inner.positioned_reads(file_id)
+        }
+
+        fn advise(&self, _file_id: &FileId, _offset: u64, _len: u64) -> io::Result<bool> {
+            self.advice.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
         }
 
         fn file_exists(&self, file_id: &FileId) -> bool {
@@ -5188,6 +5611,7 @@ mod tests {
             0,
             slice_count,
             &mut Vec::new(),
+            &mut None,
         );
         assert_eq!(
             whole,

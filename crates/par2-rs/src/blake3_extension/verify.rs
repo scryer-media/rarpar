@@ -218,6 +218,7 @@ impl Blake3Verifier {
                     slice_size as usize,
                     batch,
                     options.cancel.as_ref(),
+                    crate::verify::Reads::of(options),
                 )?;
                 for (&index, actual) in batch.iter().zip(&actual) {
                     let start = index as u64 * slice_size;
@@ -409,8 +410,12 @@ impl Blake3Verifier {
                     .then_some(source.described <= set.slice_size),
             })
             .collect();
-        let computed =
-            hashing::hash_files(&inputs, set.slice_size as usize, options.cancel.as_ref())?;
+        let computed = hashing::hash_files(
+            &inputs,
+            set.slice_size as usize,
+            options.cancel.as_ref(),
+            crate::verify::Reads::of(options),
+        )?;
         let mut actuals = computed.iter();
         let mut files = opened.iter();
         let mut cross_check = CrossCheck::new(set);
@@ -749,6 +754,7 @@ pub(super) fn file_digest(
         }],
         slice_size as usize,
         options.cancel.as_ref(),
+        crate::verify::Reads::of(options),
     )?;
     Ok(super::list_digest(&slices))
 }
@@ -775,6 +781,7 @@ pub(super) fn whole_file_digest(
             }],
             size,
             options.cancel.as_ref(),
+            crate::verify::Reads::of(options),
         )?[0]);
     }
     use std::io::{Seek, SeekFrom};

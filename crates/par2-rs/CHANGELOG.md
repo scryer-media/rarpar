@@ -2,6 +2,43 @@
 
 ## 0.15.0
 
+- Add `ReadStrategy` and `ReadDiagnostics`, the same shapes `par3-rs` takes:
+  how one file is read while a worker pool hashes it. `Positioned { readers }`,
+  the default with every worker, has workers take adjacent pieces of the file
+  from a shared queue in file order and read each with a positioned read;
+  `Prefetch { readers, ahead }` adds readahead advice in file order up to
+  `ahead` bytes (64 MiB by default) in front of the pieces, for rotating
+  disks; `Sequential` keeps one read in flight, in file order, while every
+  worker hashes. The crate never inspects the storage; the caller picks.
+  Every shape issues the same reads and gives the same verdicts.
+  `VerifyOptions`, `Par2RepairerOptions` and `Par2RepairSessionOptions` take
+  `read_strategy` and `read_diagnostics`; `ReadDiagnostics::source_advice`
+  counts the advice given, one system call per piece. The strategy covers
+  MD5 verification spans (4 MiB and up), BLAKE3 verification (1 MiB spans),
+  the read-back of staged files after repair, and the repairer's parallel
+  scan of a damaged file (8 MiB segments). Where a shape cannot run, the file
+  is read by one reader in file order: outside a pool or on a pool of one
+  thread, for an access without the new `FileAccess::positioned_reads`, when
+  the budget admits fewer than two read buffers, under Prefetch when the file
+  gives no advice through the new `FileAccess::advise`, and for a reader
+  count of zero. Scattered slices (verification that skips proven slices, and
+  the repairer's pass over the gaps between settled slices) take no advice:
+  Prefetch reads them as Positioned. Under `Sequential` the repairer scans a
+  damaged file with its serial scanner.
+- `DiskFileAccess`, `PlacementFileAccess` and `MultiDirectoryFileAccess`
+  report positioned reads for the files they resolve and advise with
+  `posix_fadvise(WILLNEED)` on Linux and `fcntl(F_RDADVISE)` on macOS.
+- **Behaviour change:** MD5 verification spreads one file over several
+  workers only when its `FileAccess` reports `positioned_reads`, which
+  defaults to `false`; a custom access reads such a file with one reader
+  until it implements the method. The repairer's parallel scan of a damaged
+  file, and MD5 verification of one file across workers, take pieces from an
+  in-order queue instead of splitting the file into halves, so the reads in
+  flight are adjacent.
+- Add `Par2CreatorOptions::read_strategy`. Under `ReadStrategy::Sequential`
+  the file-order hashing read that runs beside a multi-stripe encode runs
+  before it instead, so one read of a file is in flight at a time. Output is
+  unchanged; the other shapes keep it beside the encode.
 - Host memory detection (physical memory narrowed by the cgroup v1 or v2
   limit) moved to the new `hostmem-scryer-media` crate, which `par3-rs` shares.
   Default budgets are unchanged.

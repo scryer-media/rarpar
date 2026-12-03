@@ -1179,6 +1179,16 @@ pub struct Par2RepairerOptions {
     /// look at, and carried block locations are only a complete account of the
     /// tree for a pass that was allowed to look at the same ones.
     pub scan_carry: Option<Arc<ScanCarry>>,
+    /// How the scan and the read-back of staged files read one file. The
+    /// crate never inspects the storage: the caller, which knows what the
+    /// files sit on, picks the shape. The default is
+    /// [`ReadStrategy::Positioned`](crate::ReadStrategy::Positioned) on every
+    /// worker.
+    pub read_strategy: crate::ReadStrategy,
+    /// Counts what the reads did, such as the advice
+    /// [`ReadStrategy::Prefetch`](crate::ReadStrategy::Prefetch) gives.
+    /// Clones share the counters.
+    pub read_diagnostics: crate::ReadDiagnostics,
 }
 
 impl Par2RepairerOptions {
@@ -1201,6 +1211,8 @@ impl Par2RepairerOptions {
             cancel: None,
             progress: None,
             scan_carry: None,
+            read_strategy: crate::ReadStrategy::positioned(),
+            read_diagnostics: crate::ReadDiagnostics::default(),
         }
     }
 }
@@ -1782,6 +1794,7 @@ impl Par2Repairer {
             &state.files,
             state.source_access.clone(),
             &verification,
+            verify::Reads::new(self.options.read_strategy, &self.options.read_diagnostics),
         ) {
             Ok(post) => post,
             Err(error) => {
@@ -2230,6 +2243,7 @@ impl RepairInstall {
         files: &[SourceFileEntry],
         source_access: Option<Arc<dyn FileAccess + Send + Sync>>,
         verification: &VerificationResult,
+        reads: verify::Reads<'_>,
     ) -> Result<VerificationResult> {
         if let Some(failure) = &self.rebuilt_failure {
             return Err(failure.clone().into_error());
@@ -2251,6 +2265,7 @@ impl RepairInstall {
             &repaired_access,
             &staged_ids,
             &self.rebuilt_checked,
+            reads,
         );
         let post = verify::merge_verification_results(set, verification, post_staged);
         if post.total_missing_blocks > 0
@@ -2954,6 +2969,22 @@ impl RepairVerificationAccess {
 }
 
 impl crate::verify::FileAccess for RepairVerificationAccess {
+    /// A staged file is opened for every read, so reads of it from several
+    /// threads share nothing; an unstaged one answers through its access.
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        match self.unstaged(file_id) {
+            Some(access) => access.positioned_reads(file_id),
+            None => self.paths.contains_key(file_id),
+        }
+    }
+
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        if let Some(access) = self.unstaged(file_id) {
+            return access.advise(file_id, offset, len);
+        }
+        crate::read_strategy::advise_file(&File::open(self.path_for(file_id)?)?, offset, len)
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         if let Some(access) = self.unstaged(file_id) {
             return access.read_file_range(file_id, offset, len);
@@ -4132,7 +4163,9 @@ impl RepairState {
                     .cloned()
             })
             .flatten();
-        let scanner = RollingBlockScanner::new(hash_table, slice_size);
+        let scanner = RollingBlockScanner::new(hash_table, slice_size).with_reads(
+            verify::Reads::new(options.read_strategy, &options.read_diagnostics),
+        );
         let mut scan_blocks = ScanBlockState::new(baseline_blocks);
         let stats = if let Some(target_file) = ordered_target.as_ref() {
             // Seeded-evidence skipping reaches exactly here: the ordered
@@ -5220,6 +5253,8 @@ impl VerificationHashTable {
 struct RollingBlockScanner<'a> {
     table: &'a VerificationHashTable,
     window_table: [u32; 256],
+    /// How the ordered canonical scan reads one file across workers.
+    reads: verify::Reads<'a>,
     #[cfg(test)]
     after_ordered_facts: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -6140,9 +6175,16 @@ impl<'a> RollingBlockScanner<'a> {
         Self {
             table,
             window_table: generate_window_table(slice_size),
+            reads: verify::Reads::standard(),
             #[cfg(test)]
             after_ordered_facts: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Read in the shape `reads` names instead of the default.
+    fn with_reads(mut self, reads: verify::Reads<'a>) -> Self {
+        self.reads = reads;
+        self
     }
 
     #[cfg(test)]
@@ -6329,8 +6371,16 @@ impl<'a> RollingBlockScanner<'a> {
         // the file is serial, a parallel pre-pass reads the unsettled ranges
         // and tells the walk which offsets it can step over (see
         // `gap_oracle`), and the walk keeps every selection.
+        //
+        // Under `ReadStrategy::Sequential` the serial scanner is the one
+        // reader in file order, and the gap pre-pass does not run beside it.
         let has_settled_skips = settled.contains(&true);
-        let parallel_allowed = reedsolomon_rs::threading::parallel_enabled()
+        let parallel_allowed = self
+            .reads
+            .strategy
+            .readers()
+            .is_some_and(|readers| readers > 1)
+            && reedsolomon_rs::threading::parallel_enabled()
             && !scan_options.skip_data
             && cursor_kind == WalkCursorKind::Ring
             && !ordered_scan_force_serial()
@@ -6937,6 +6987,8 @@ impl<'a> RollingBlockScanner<'a> {
         let window_count = last_full_offset / slice_size + 1;
         let segment_windows = segment_windows.max(1);
         let mut facts: Vec<AlignedWindowFacts> = Vec::new();
+        let workers = ordered_scan_workers(window_count, segment_windows)
+            .min(self.reads.strategy.readers().unwrap_or(1));
         // The header reservation runs only once the accounting admits the
         // scan, and is itself fallible; either refusal takes the serial path.
         let admission = ordered_scan_admission(
@@ -6944,10 +6996,31 @@ impl<'a> RollingBlockScanner<'a> {
             segment_windows,
             slice_size,
             self.table.max_crc_bucket,
-            ordered_scan_workers(window_count, segment_windows),
+            workers,
             memory_limit,
         )
         .filter(|_| facts.try_reserve_exact(window_count).is_ok());
+        let segment_bytes = (segment_windows * slice_size) as u64;
+        let advise = |offset, count| crate::read_strategy::advise_file(&file, offset, count);
+        // Prefetch whose first advice fails reads as Sequential does: on the
+        // serial scanner.
+        let prefetch = match (admission.is_some(), self.reads.strategy.ahead()) {
+            (true, Some(ahead)) => Some(crate::read_strategy::Prefetcher::start(
+                ahead,
+                segment_bytes,
+                0,
+                0,
+                len as u64,
+                self.reads.diagnostics,
+                advise,
+            )),
+            _ => None,
+        };
+        let (admission, prefetch) = match prefetch {
+            Some(None) => (None, None),
+            Some(prefetch) => (admission, prefetch),
+            None => (admission, None),
+        };
         let Some(admission) = admission else {
             #[allow(clippy::drop_non_drop)]
             drop(file);
@@ -6971,25 +7044,43 @@ impl<'a> RollingBlockScanner<'a> {
         let baseline = blocks.baseline();
         let shared_file = &file;
         let match_budget = OrderedScanMatchBudget::new(admission.match_budget);
-        let phase_a = facts
-            .par_chunks_mut(segment_windows)
-            .enumerate()
-            .try_for_each_init(
-                || (Vec::new(), Vec::new()),
-                |(read_buffer, candidates), (segment_index, segment)| {
-                    self.compute_aligned_window_facts(
-                        shared_file,
-                        baseline,
-                        segment,
-                        segment_index * segment_windows,
-                        admission.read_windows,
-                        read_buffer,
-                        candidates,
-                        &match_budget,
-                        cancel,
-                    )
-                },
-            );
+        // Segments leave an in-order queue, so the reads in flight are on
+        // adjacent segments, each read front to back by one worker.
+        let queue = std::sync::Mutex::new(facts.chunks_mut(segment_windows).enumerate());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let phase_a = (0..workers).into_par_iter().try_for_each(|_| {
+            let mut read_buffer = Vec::new();
+            let mut candidates = Vec::new();
+            loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((segment_index, segment)) = next else {
+                    return Ok(());
+                };
+                let first_window = segment_index * segment_windows;
+                if let Some(prefetch) = &prefetch {
+                    let end = ((first_window + segment.len()) * slice_size).min(len) as u64;
+                    prefetch.before(0, end, len as u64, advise);
+                }
+                let result = self.compute_aligned_window_facts(
+                    shared_file,
+                    baseline,
+                    segment,
+                    first_window,
+                    admission.read_windows,
+                    &mut read_buffer,
+                    &mut candidates,
+                    &match_budget,
+                    cancel,
+                );
+                if result.is_err() {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return result;
+                }
+            }
+        });
         match phase_a {
             Ok(()) => {}
             // Cancellation and I/O keep the pre-existing story: the caller
@@ -11303,7 +11394,24 @@ mod tests {
         segment_windows: usize,
         memory_limit: usize,
     ) -> (BlockLocationSummary, FileScanStats) {
-        let scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
+        scan_ordered_parallel_direct_with_reads(
+            state,
+            path,
+            segment_windows,
+            memory_limit,
+            verify::Reads::standard(),
+        )
+    }
+
+    fn scan_ordered_parallel_direct_with_reads(
+        state: &RepairState,
+        path: &Path,
+        segment_windows: usize,
+        memory_limit: usize,
+        reads: verify::Reads<'_>,
+    ) -> (BlockLocationSummary, FileScanStats) {
+        let scanner =
+            RollingBlockScanner::new(&state.hash_table, state.set.slice_size).with_reads(reads);
         let mut blocks = state.blocks.clone();
         let baseline = blocks.clone();
         let mut scan_state = ScanBlockState::new(&baseline);
@@ -11363,8 +11471,75 @@ mod tests {
                 scan_stat_counters(serial_stats),
                 "scan counters diverged with segment_windows={segment_windows}"
             );
+            let diagnostics = crate::ReadDiagnostics::default();
+            for strategy in [
+                crate::ReadStrategy::Sequential,
+                crate::ReadStrategy::Positioned { readers: 2 },
+                crate::ReadStrategy::prefetch(),
+                crate::ReadStrategy::Prefetch {
+                    readers: 3,
+                    ahead: 0,
+                },
+            ] {
+                let (locations, stats) = scan_ordered_parallel_direct_with_reads(
+                    state,
+                    path,
+                    segment_windows,
+                    default_repair_memory_limit(),
+                    verify::Reads::new(strategy, &diagnostics),
+                );
+                assert_eq!(locations, serial_locations, "{strategy:?}");
+                assert_eq!(
+                    scan_stat_counters(stats),
+                    scan_stat_counters(serial_stats),
+                    "{strategy:?}"
+                );
+            }
         }
         (serial_locations, serial_stats)
+    }
+
+    /// Prefetch advises the parallel scan's segments once each, in file
+    /// order, with the locations the serial scanner finds.
+    #[test]
+    fn ordered_parallel_scan_prefetch_advises_each_segment_once() {
+        let dir = tempdir().unwrap();
+        let slice_size = 64u64;
+        let mut target = Vec::new();
+        for seed in 0..40u8 {
+            target.extend_from_slice(&seeded_block(seed, slice_size as usize));
+        }
+        let set = synthetic_set(&[("target.bin", &target)], slice_size);
+        let candidate = dir.path().join("target.bin");
+        fs::write(&candidate, &target).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let (serial_locations, _) = scan_ordered_serial_direct(&state, &candidate);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let diagnostics = crate::ReadDiagnostics::default();
+        let (locations, stats) = pool.install(|| {
+            scan_ordered_parallel_direct_with_reads(
+                &state,
+                &candidate,
+                4,
+                default_repair_memory_limit(),
+                verify::Reads::new(crate::ReadStrategy::prefetch(), &diagnostics),
+            )
+        });
+        assert_eq!(locations, serial_locations);
+        if cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos"
+        )) {
+            assert_eq!(stats.mode, FileScanMode::OrderedCanonicalParallel);
+            assert_eq!(diagnostics.source_advice(), 10);
+        } else {
+            // No advice: the serial scanner reads the file.
+            assert_eq!(diagnostics.source_advice(), 0);
+        }
     }
 
     fn seeded_block(seed: u8, slice_size: usize) -> Vec<u8> {

@@ -1580,7 +1580,10 @@ pub(crate) fn write_outputs(
         // the reference runs its reader and hasher beside the compute
         // threads (one compute thread at `-t1`), rather than before it. Its
         // read windows come out of the memory limit (see `plan_creation_feed`).
-        let hash_beside = beside.filter(|_| !hydrated);
+        // Under `ReadStrategy::Sequential` the hashing read runs first, on its
+        // own, so one read of a file is in flight at a time.
+        let hash_beside = beside
+            .filter(|_| !hydrated && options.read_strategy != crate::ReadStrategy::Sequential);
         let hash_beside_encode = hash_beside.is_some();
         if let Some(observer) = observer {
             observer.begin_attempt()?;

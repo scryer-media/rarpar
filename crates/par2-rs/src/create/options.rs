@@ -89,6 +89,15 @@ pub struct Par2CreatorOptions {
     /// default, or [`StripePolicy::SinglePass`] to read the sources once, in
     /// order.
     pub stripe: StripePolicy,
+    /// How creation reads one source file. Creation reads each file with one
+    /// reader in file order; with [`StripePolicy::CacheSized`] a second
+    /// in-order read hashes the files beside the stripe encoder. Under
+    /// [`ReadStrategy::Sequential`](crate::ReadStrategy::Sequential) that
+    /// hashing read runs before the encoder instead, so one read of a file is
+    /// in flight at a time. The other shapes keep it beside the encoder, and
+    /// creation gives no readahead advice. The default is
+    /// [`ReadStrategy::Positioned`](crate::ReadStrategy::Positioned).
+    pub read_strategy: crate::ReadStrategy,
     /// Backend policy requested for recovery-data creation.
     pub backend: CreationBackend,
     /// Permit replacing existing output files after a successful staged write.
@@ -116,6 +125,7 @@ impl fmt::Debug for Par2CreatorOptions {
             .field("memory_limit", &self.memory_limit)
             .field("forward_kernel", &self.forward_kernel)
             .field("stripe", &self.stripe)
+            .field("read_strategy", &self.read_strategy)
             .field("backend", &self.backend)
             .field("overwrite", &self.overwrite)
             .field("dry_run", &self.dry_run)
@@ -140,6 +150,7 @@ impl Par2CreatorOptions {
             memory_limit: None,
             forward_kernel: ForwardKernel::Auto,
             stripe: StripePolicy::default(),
+            read_strategy: crate::ReadStrategy::default(),
             backend: CreationBackend::default(),
             overwrite: false,
             dry_run: false,
