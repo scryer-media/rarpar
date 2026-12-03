@@ -1035,3 +1035,70 @@ fn a_plan_made_before_a_file_was_rebound_is_refused() {
     case.session.bind_file("input.bin", source).unwrap();
     case.repair(&damage);
 }
+
+#[test]
+fn damage_left_out_of_an_inline_extent_is_not_covered() {
+    use par3_rs::creation::{CreationOptions, CreationPlan, CreationSource};
+    // A set created here whose file ends in a ten-byte tail the metadata
+    // carries inline. Two of its bytes are damaged; the map names one.
+    let tree = common::TempTree::new("column-inline-tail");
+    let input: Vec<u8> = (0..2 * 1024 + 10u32)
+        .map(|i| ((i * 41 + i / 7) % 256) as u8)
+        .collect();
+    let mut access = MemorySourceAccess::default();
+    access.insert(SourceId(1), 1, input.clone().into());
+    let options = CreationOptions {
+        block_size: 1024,
+        recovery_count: 2,
+        ..CreationOptions::default()
+    };
+    let sources = [CreationSource {
+        name: "input.bin".to_owned(),
+        source: SourceId(1),
+    }];
+    let plan = CreationPlan::build(Arc::new(access), &sources, options).unwrap();
+    let carriers: Vec<Vec<u8>> = plan
+        .execute(&tree.path().join("set"), tree.path())
+        .unwrap()
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let damage = |bytes: &mut Vec<u8>| {
+        bytes[2048 + 2] ^= 0x5a;
+        bytes[2048 + 7] ^= 0x5a;
+    };
+    left_out_damage_is_not_covered(
+        &carriers,
+        &input,
+        "input.bin",
+        damage,
+        std::slice::from_ref(&(2048 + 2..2048 + 3)),
+    );
+    // Named whole, the same damage is repaired from the metadata's bytes.
+    let mut case = open(
+        &carriers,
+        |_| input.clone(),
+        |_, bytes| {
+            damage(bytes);
+            true
+        },
+    );
+    let source = case.source("input.bin");
+    let mut map = DamageMap::new();
+    map.add_range(source, 2048 + 2..2048 + 3);
+    map.add_range(source, 2048 + 7..2048 + 8);
+    let plan = case.session.plan_column_repair(&map).unwrap();
+    let mut written = Vec::new();
+    let outcome = case
+        .session
+        .execute_column_repair(&plan, &mut |_, at, bytes| {
+            written.push((at, bytes.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(outcome.checked_extents, 1);
+    assert_eq!(
+        written,
+        [(2050, vec![input[2050]]), (2055, vec![input[2055]]),]
+    );
+}

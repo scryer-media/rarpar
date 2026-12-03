@@ -49,7 +49,8 @@ type ColumnWriter<'a> = dyn FnMut(SourceId, u64, &[u8]) -> std::io::Result<()> +
 /// named as damaged is rebuilt to the value it already has. They must not
 /// under-report, and the repair catches under-reporting only in part. The
 /// extents the map names (the targets) are checked against their
-/// fingerprints, so a damaged byte left out inside a target, or in a column
+/// fingerprints, or an inline extent against the bytes the metadata carries
+/// for it, so a damaged byte left out inside a target, or in a column
 /// of another block a target is rebuilt from, makes
 /// [`Par3RepairSession::execute_column_repair`] return
 /// [`EngineError::DamageNotCovered`] having written nothing. Damage in an
@@ -345,7 +346,8 @@ pub struct ColumnRepairOutcome {
     pub windows: usize,
     /// Bytes the decodes rebuilt.
     pub rebuilt_bytes: u64,
-    /// Damaged extents checked against their fingerprints.
+    /// Damaged extents checked against their fingerprints, or inline ones
+    /// against the bytes the metadata carries.
     pub checked_extents: usize,
     /// Calls made to the writer.
     pub writes: usize,
@@ -791,8 +793,9 @@ impl Par3RepairSession {
 
     /// Execute a column repair, handing each rebuilt damaged range to `write`
     /// as `(source, file offset, bytes)`: one call per damaged range within
-    /// each extent, and only after the rebuilt bytes of every extent the plan
-    /// targets match its fingerprint. A mismatch returns
+    /// each extent, and only after every extent the plan targets, as the
+    /// writes will leave it, matches its fingerprint, or for an inline extent
+    /// the bytes the metadata carries. A mismatch returns
     /// [`EngineError::DamageNotCovered`] with nothing written.
     ///
     /// `Ok` means every range the map named was rebuilt and every extent it
@@ -914,12 +917,34 @@ impl Par3RepairSession {
         let mut buffer = vec![0u8; widest as usize];
         for target in &plan.targets {
             session.options.cancel.check()?;
-            let Place::Block { block, offset } = target.place else {
-                continue;
-            };
             let len = (target.range.end - target.range.start) as usize;
             let bytes = &mut buffer[..len];
-            session.extent_bytes(&checks, plan, &rebuilt, target, block, offset, bytes)?;
+            let (block, offset) = match target.place {
+                Place::Block { block, offset } => (block, offset),
+                Place::Inline => {
+                    // The metadata carries the extent's bytes, so the image
+                    // the writes leave must be those bytes.
+                    let inline = layout.files[target.file]
+                        .extents
+                        .inline_bytes(target.extent)
+                        .ok_or(EngineError::InvalidState("inline extent lost its bytes"))?;
+                    session.extent_bytes(target, bytes, &mut |at, out| {
+                        out.copy_from_slice(&inline[at as usize..at as usize + out.len()]);
+                        Ok(())
+                    })?;
+                    if *bytes != *inline {
+                        return Err(EngineError::DamageNotCovered {
+                            source_id: target.source,
+                            range: target.range.clone(),
+                        });
+                    }
+                    outcome.checked_extents += 1;
+                    continue;
+                }
+            };
+            session.extent_bytes(target, bytes, &mut |at, out| {
+                session.rebuilt_bytes(&checks, plan, &rebuilt, block, offset + at, out)
+            })?;
             let expected = match layout.files[target.file].extents.get(target.extent) {
                 Some(crate::layout::FileExtent {
                     kind:
@@ -1014,22 +1039,18 @@ impl Par3RepairSession {
         Ok(())
     }
 
-    /// A damaged extent as the repair leaves it: the rebuilt bytes over the
-    /// ranges the writer is handed, the source's bytes everywhere else. The
-    /// windows, symbol-aligned and merged across small gaps, and a Data
-    /// packet rebuild more than those ranges; the extra is not written, so it
-    /// is not in the image either, and damage the map left out of it fails
-    /// the check.
-    #[allow(clippy::too_many_arguments)]
+    /// A damaged extent as the repair leaves it: the bytes the writer is
+    /// handed over the damaged ranges, which `repaired` gives at their offset
+    /// in the extent, and the source's bytes everywhere else. The windows,
+    /// symbol-aligned and merged across small gaps, and a Data packet rebuild
+    /// more than those ranges; the extra is not written, so it is not in the
+    /// image either, and damage the map left out of it fails the check, as it
+    /// does in an inline extent.
     fn extent_bytes(
         &self,
-        checks: &PayloadChecks<'_>,
-        plan: &ColumnRepairPlan,
-        rebuilt: &Rebuilt,
         target: &Target,
-        block: u64,
-        offset: u64,
         out: &mut [u8],
+        repaired: &mut dyn FnMut(u64, &mut [u8]) -> EngineResult<()>,
     ) -> EngineResult<()> {
         let mut done = target.range.start;
         let fill = |from: u64, to: u64, out: &mut [u8]| -> EngineResult<()> {
@@ -1049,12 +1070,8 @@ impl Par3RepairSession {
         for damaged in &target.damaged {
             fill(done, damaged.start, out)?;
             let at = damaged.start - target.range.start;
-            self.rebuilt_bytes(
-                checks,
-                plan,
-                rebuilt,
-                block,
-                offset + at,
+            repaired(
+                at,
                 &mut out[at as usize..(damaged.end - target.range.start) as usize],
             )?;
             done = damaged.end;

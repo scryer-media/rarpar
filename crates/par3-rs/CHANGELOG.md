@@ -162,10 +162,11 @@
   ordinary repair (bytes read, read calls, field multiplications).
   `execute_column_repair` decodes only the damaged columns, Cauchy or FFT,
   GF(2⁸) or GF(2¹⁶), checks every extent the map names against its
-  fingerprint, as the writes will leave it, and only then hands each damaged
-  range to a writer callback once. Damage the map misses inside a named
-  extent, even where the decode rebuilt it (a merged window, a field symbol,
-  a Data packet), or in a column a named
+  fingerprint, or an inline extent against the bytes the metadata carries,
+  as the writes will leave it, and only then hands each damaged range to a
+  writer callback once. Damage the map misses inside a named extent, even
+  where the decode rebuilt it (a merged window, a field symbol, a Data
+  packet) or in an inline extent, or in a column a named
   extent is rebuilt from, returns the new `EngineError::DamageNotCovered`
   with nothing written; extents the map does not name are not examined, so
   success does not mean the set is intact. A source shorter than recorded

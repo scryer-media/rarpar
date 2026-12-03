@@ -90,7 +90,8 @@ pub enum EngineError {
         cause: Box<EngineError>,
     },
     /// Column repair rebuilt an extent the [`crate::session::DamageMap`]
-    /// names and it still disagrees with its fingerprint: the map left out
+    /// names and it still disagrees with its fingerprint, or with the bytes
+    /// the metadata carries for an inline extent: the map left out
     /// damage inside that extent, or in a column of another block it was
     /// rebuilt from. Nothing was written. Damage in extents the map does not
     /// name, at other columns, is not examined and does not raise this.
