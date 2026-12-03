@@ -489,6 +489,8 @@ read several adjacent stripes together at stripe settings up to 64 KiB.
 Consumers and writers still receive at most one admitted stripe per callback.
 The decoder retains multiplication maps when they fit in both 8 MiB and a
 quarter of the remaining budget. Otherwise it builds maps as it accumulates.
+Supplied recovery rows beyond the loss count are still read and handed to the
+consumer, after the surviving inputs, but carry no weight and get no map.
 When every damaged cohort takes the matrix decoder, the session caps its worker
 limit at `max(3, 2 + largest_cohort_loss / 2)`, using integer division. When any
 cohort takes full FFT, the caller's worker limit applies unchanged. The caller's

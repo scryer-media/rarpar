@@ -11,7 +11,9 @@
   only when every damaged cohort takes the matrix decoder; a repair that
   takes full FFT keeps the caller's worker limit. A light cohort whose budget
   refuses the matrix decoder's plan or banks decodes through full FFT instead
-  of stopping with `EngineError::ResourceLimit`.
+  of stopping with `EngineError::ResourceLimit`. The matrix decoder builds and
+  charges no multiplication maps for supplied recovery rows beyond the loss
+  count; it reads them after the surviving inputs.
 - `CreationOptions::default()` now creates FFT sets: its codec is the new
   `CreationCodec::FftAuto`, which is also `CreationCodec::default()`. The
   plan picks the smallest FFT geometry that holds the requested recovery:

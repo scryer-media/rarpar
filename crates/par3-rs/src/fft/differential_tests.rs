@@ -131,7 +131,8 @@ fn compare<L: matrix::MatrixLane>(
                         Some(&hold),
                     )
                     .unwrap();
-                let maps = (inputs + recovery.len() - losses) * losses * size_of::<L::Map>();
+                // Surplus recovery rows carry no weight and get no map.
+                let maps = inputs * losses * size_of::<L::Map>();
                 assert_eq!(map_charge, Some(if retain { maps } else { 0 }));
                 assert_eq!(max_read > STRIPE, L::is_direct(geometry.field_bytes()));
             } else {

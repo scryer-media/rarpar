@@ -181,16 +181,11 @@ impl FftCodec {
             })
             .collect();
         let mut inputs = Vec::with_capacity(g.inputs + supplied.len() - lost.len());
-        for (i, &r) in supplied.iter().enumerate() {
+        for &r in parity {
             inputs.push(WeightedInput {
                 row: FftInput::Recovery(r.into()),
                 point: r,
-                // The caller still consumes surplus recovery rows in order.
-                weight: if i < parity.len() {
-                    divide(product(f, r, &missing), product(f, r, parity))
-                } else {
-                    0
-                },
+                weight: divide(product(f, r, &missing), product(f, r, parity)),
             });
         }
         for i in 0..g.inputs {
@@ -205,6 +200,16 @@ impl FftCodec {
                     subspace(f, g.capacity, x),
                     divide(product(f, x, &missing), product(f, x, parity)),
                 ),
+            });
+        }
+        // The caller still reads and consumes surplus recovery rows. They
+        // come last and carry no weight, so no map is built for them.
+        let weighted = inputs.len();
+        for &r in &supplied[parity.len()..] {
+            inputs.push(WeightedInput {
+                row: FftInput::Recovery(r.into()),
+                point: r,
+                weight: 0,
             });
         }
         // The repair adapter reads a group of adjacent stripes at once and
@@ -258,7 +263,7 @@ impl FftCodec {
         };
         // The same linear maps apply to every stripe and every cache-sized
         // tile. Retain them only when the admitted decode has room to spare.
-        let map_count = inputs.len() * lost.len();
+        let map_count = weighted * lost.len();
         let map_bytes = map_count.saturating_mul(size_of::<L::Map>());
         let map_charge = maps_fit(map_bytes, self.options.memory.available())
             .then(|| {
@@ -270,7 +275,7 @@ impl FftCodec {
             .flatten();
         let maps = map_charge.as_ref().map(|_| {
             (0..map_count)
-                .map(|n| map_for(n / inputs.len(), &inputs[n % inputs.len()]))
+                .map(|n| map_for(n / weighted, &inputs[n % weighted]))
                 .collect::<Vec<_>>()
         });
         let band = stripe * stripes_per_group;
@@ -326,8 +331,10 @@ impl FftCodec {
                     let accumulate = |j: usize, start: usize, out: &mut [L]| {
                         let end = start + out.len();
                         if let Some(maps) = &maps {
-                            let base = j * inputs.len() + first;
-                            let (groups, tail) = maps[base..base + chunk.len()].as_chunks::<4>();
+                            // Surplus recovery rows at the end have no map.
+                            let mapped = chunk.len().min(weighted.saturating_sub(first));
+                            let base = j * weighted + first.min(weighted);
+                            let (groups, tail) = maps[base..base + mapped].as_chunks::<4>();
                             for (k, group) in groups.iter().enumerate() {
                                 let sources = std::array::from_fn(|i| &src[k * 4 + i][start..end]);
                                 L::four(group, sources, out);
