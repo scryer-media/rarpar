@@ -105,7 +105,8 @@
   when the packet is followed by the carrier's end or another packet's magic,
   instead of reading and hashing it. Such a payload is admitted unchecked:
   `PayloadRef::is_checked` reports it, repair still authenticates it before
-  use, and `IncrementalSet::check_payloads` and
+  use (a damaged one it picks refuses the repair rather than falling back to
+  another row), and `IncrementalSet::check_payloads` and
   `Par3RepairSession::check_payloads` hash every unchecked payload and drop
   the ones that fail, as a scan without deferral would have refused them.
   An unchecked payload that arrives again from another carrier or offset is

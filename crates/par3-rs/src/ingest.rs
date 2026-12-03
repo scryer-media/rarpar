@@ -124,7 +124,10 @@ impl PayloadRef {
     /// the set's full length on its header and identity fields alone, without
     /// reading its data. Repair still authenticates every payload in full
     /// before it uses it, and [`IncrementalSet::check_payloads`] does so up
-    /// front.
+    /// front. A repair that picks a damaged unchecked payload fails with
+    /// that payload's error rather than falling back to another recovery
+    /// row; check the payloads first to drop the damaged ones, so the repair
+    /// chooses among sound rows.
     #[must_use]
     pub fn is_checked(&self) -> bool {
         self.checked
@@ -1092,7 +1095,9 @@ impl PacketScanner {
     /// repair authenticates it in full before using it, and
     /// [`IncrementalSet::check_payloads`] authenticates every unchecked
     /// payload at once, for a verification that finds damage or a strict
-    /// one.
+    /// one. Without that check, a repair that picks a damaged payload is
+    /// refused with its error instead of falling back to another row, so
+    /// check before repairing.
     #[must_use]
     pub fn defer_recovery_payloads(mut self) -> Self {
         self.defer_recovery = true;

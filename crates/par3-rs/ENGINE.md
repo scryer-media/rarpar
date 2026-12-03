@@ -35,7 +35,9 @@ providers cannot establish an exact carrier manifest.
    `defer_recovery_payloads` steps over recovery data instead of hashing it;
    call `check_payloads` before trusting the recovery count, as rarpar does
    when verification finds damage or runs strict. Repair authenticates every
-   payload it reads either way.
+   payload it reads either way, but a damaged unchecked payload it picks
+   refuses the repair rather than falling back to another row: check before
+   repairing.
 3. Call `merge` and `assess`. `IncompleteMetadata` means referenced descriptions
    have not all arrived. Recovery and Data packets can arrive before metadata.
 4. Retain the session while downloading. `RecoveryRequirement` reports the

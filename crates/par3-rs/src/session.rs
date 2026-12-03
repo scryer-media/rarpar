@@ -291,7 +291,9 @@ impl Par3RepairSession {
     /// Authenticate every unchecked payload in full and drop those whose hash
     /// does not match, so that the next assessment counts only recovery data
     /// that is sound: see [`IncrementalSet::check_payloads`]. Returns how many
-    /// were dropped.
+    /// were dropped. Call it before a repair when payloads are unchecked: a
+    /// repair, ordinary or column, that picks a damaged unchecked payload is
+    /// refused with its error and does not fall back to another row.
     pub fn check_payloads(&mut self) -> EngineResult<usize> {
         if self.input.unchecked_payloads() == 0 {
             return Ok(0);

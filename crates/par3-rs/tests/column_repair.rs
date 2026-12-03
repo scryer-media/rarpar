@@ -59,7 +59,7 @@ impl Case {
 
 /// Open a session over `carriers` and bind every file of the layout to its
 /// bytes from `input`, damaged by `damage(name, bytes)`. A file `damage`
-/// returns `None` for is missing.
+/// returns false for is missing.
 fn open(
     carriers: &[Vec<u8>],
     input: impl Fn(&str) -> Vec<u8>,
@@ -70,6 +70,16 @@ fn open(
         .iter()
         .flat_map(|bytes| common::scanned_packets(bytes.clone(), &options))
         .collect();
+    open_packets(packets, input, damage)
+}
+
+/// [`open`] over packets already scanned.
+fn open_packets(
+    packets: Vec<par3_rs::ingest::IngestedPacket>,
+    input: impl Fn(&str) -> Vec<u8>,
+    damage: impl Fn(&str, &mut Vec<u8>) -> bool,
+) -> Case {
+    let options = ExecutionOptions::default();
     let id = packets[0].input_set_id();
     let mut probe =
         Par3RepairSession::new(id, Arc::new(MemorySourceAccess::default()), options.clone())
@@ -599,6 +609,71 @@ fn a_truncated_source_is_repaired_and_a_longer_one_is_not_cut() {
     damage.add_range(input, 2 * 1024..2 * 1024 + 8);
     let (_, writes) = case.repair(&damage);
     assert_eq!(writes, vec![(input, 2 * 1024..2 * 1024 + 8)]);
+}
+
+/// Packets of `carrier`, scanned with recovery payloads deferred.
+fn deferred_packets(carrier: Vec<u8>) -> Vec<par3_rs::ingest::IngestedPacket> {
+    let mut access = MemorySourceAccess::default();
+    access.insert(SourceId(9), 1, carrier.into());
+    let mut scanner = par3_rs::ingest::PacketScanner::new(
+        Arc::new(access),
+        SourceId(9),
+        ExecutionOptions::default(),
+        par3_rs::ScanLimits::default(),
+    )
+    .unwrap()
+    .defer_recovery_payloads();
+    let mut packets = Vec::new();
+    while let par3_rs::ingest::ScanEvent::Packet(packet) = scanner.poll().unwrap() {
+        packets.push(packet);
+    }
+    packets
+}
+
+/// A repair that picks a damaged unchecked recovery payload is refused; it
+/// does not fall back to another row. Checking the payloads first drops the
+/// damaged one, and the repair then uses another.
+#[test]
+fn a_damaged_unchecked_row_refuses_the_repair_until_payloads_are_checked() {
+    let [index, volume] = advanced(&["fft.par3", "fft.vol1+2.par3"])
+        .try_into()
+        .unwrap();
+    let options = ExecutionOptions::default();
+    let first_row = common::scanned_packets(volume.clone(), &options)
+        .into_iter()
+        .filter_map(|packet| match packet.payload()?.kind() {
+            par3_rs::ingest::PayloadKind::Recovery { index, .. } => {
+                Some((index, packet.origin().offset))
+            }
+            _ => None,
+        })
+        .min()
+        .expect("the volume holds recovery packets");
+    let mut damaged_volume = volume;
+    // Inside the payload, past the 48-byte header and the 40 identity bytes.
+    damaged_volume[first_row.1 as usize + 48 + 40 + 5] ^= 0x01;
+    let mut packets = common::scanned_packets(index, &options);
+    packets.extend(deferred_packets(damaged_volume));
+    let mut case = open_packets(
+        packets,
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 3 * 1024 + 10..3 * 1024 + 20);
+            true
+        },
+    );
+    assert!(case.session.unchecked_payloads() > 1);
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 3 * 1024 + 10..3 * 1024 + 20);
+    let plan = case.session.plan_column_repair(&damage).unwrap();
+    let refused = case
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| panic!("nothing is written"));
+    assert!(refused.is_err(), "{refused:?}");
+
+    assert_eq!(case.session.check_payloads().unwrap(), 1);
+    case.repair(&damage);
 }
 
 #[test]
