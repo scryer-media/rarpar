@@ -316,7 +316,11 @@ fn sweep_losses(fx: &Fixture, stripes: &[usize], rng: &mut Rng, label: &str) -> 
             (FftDecoder::Matrix, Route::Matrix),
             (FftDecoder::Full, Route::Full),
         ] {
-            let mut options = options(256 << 20, 1 + 3 * rng.below(2), stripes[rng.below(stripes.len())]);
+            let mut options = options(
+                256 << 20,
+                1 + 3 * rng.below(2),
+                stripes[rng.below(stripes.len())],
+            );
             options.fft_decoder = decoder;
             let consume = rng.below(2) == 0;
             let decoded =
