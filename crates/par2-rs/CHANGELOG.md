@@ -84,6 +84,7 @@
 - AArch64 multi-buffer MD5 runs three or four slices as independent scalar chains and five to eight as two interleaved 4-lane vector sets, using SVE2 `xar` and `eor3` when the processor has them. `md5_simd::max_lanes` is 8 on AArch64.
 - Fast verification reads each file in spans of up to 16 MiB so that slices fill the multi-buffer MD5 lanes. It uses 26% to 64% fewer cycles on an AVX-512 host, depending on slice size, and up to 16 MiB more memory per thread.
 - Fast verification keeps every multi-buffer MD5 lane busy at large slice sizes. A span of slices larger than 16 MiB is hashed side by side in pieces, carrying each lane's MD5 state between pieces, instead of falling back to one or two slices at a time. With 8 MiB slices on an AVX2 host, one thread verifies 1 GiB in 0.41 s in place of 1.37 s. Memory per thread stays within 16 MiB.
+- A checked repair running on a pool worker runs queued pool work while it waits for its slice checks, so checked repairs running at once on every worker of a small pool no longer deadlock.
 - On 32-bit targets, `FileChecksumStream::update`, `Blake3FileCheck::update`, whole-file verification reads and `MemoryFileAccess::read_file_range` no longer truncate a remaining length or offset of 4 GiB or more, which could hash or return too few bytes.
 
 ## 0.14.0

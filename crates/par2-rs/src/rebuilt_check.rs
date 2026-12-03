@@ -490,10 +490,8 @@ impl RebuiltSliceChecker {
     }
 
     fn receive_one(&mut self) {
-        let done = self
-            .rx
-            .recv()
-            .expect("the checker holds a sender, so the channel stays open");
+        let done =
+            receive(&self.rx).expect("the checker holds a sender, so the channel stays open");
         self.in_flight -= 1;
         let bytes: usize = done.iter().map(|job| job.bytes.len()).sum();
         self.in_flight_bytes = self.in_flight_bytes.saturating_sub(bytes);
@@ -563,8 +561,34 @@ impl RebuiltSliceChecker {
 impl Drop for RebuiltSliceChecker {
     fn drop(&mut self) {
         // Let no worker outlive the repair that fed it.
-        while self.in_flight > 0 && self.rx.recv().is_ok() {
+        while self.in_flight > 0 && receive(&self.rx).is_some() {
             self.in_flight -= 1;
+        }
+    }
+}
+
+/// Take the next finished group. On a pool worker the wait runs queued pool
+/// work meanwhile: checked repairs on every worker of a small pool would
+/// otherwise all block while the jobs that unblock them stay queued.
+fn receive(rx: &mpsc::Receiver<Vec<JobDone>>) -> Option<Vec<JobDone>> {
+    if rayon::current_thread_index().is_none() {
+        return rx.recv().ok();
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(done) => return Some(done),
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if rayon::yield_now() == Some(rayon::Yield::Executed) {
+            continue;
+        }
+        // Nothing queued here: every job is running. Wait briefly, then
+        // look for queued work again.
+        match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+            Ok(done) => return Some(done),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -954,5 +978,42 @@ mod tests {
             .unwrap();
         let failure = checker.finish().unwrap_err();
         assert_eq!(failure.check, RebuiltSliceCheck::CompleteWrite);
+    }
+
+    /// Checked repairs running at once on every worker of a pool finish:
+    /// a checker waiting for its jobs runs queued pool work meanwhile, so the
+    /// jobs that would unblock it are not left behind blocked workers.
+    #[test]
+    fn concurrent_checks_on_every_worker_finish() {
+        let directory = tempfile::tempdir().unwrap();
+        let (paths, sources) = make_set(directory.path());
+        let set = Par2FileSet::from_paths(&paths).unwrap();
+        let file_id = set
+            .recovery_file_ids
+            .iter()
+            .copied()
+            .find(|id| set.file_description(id).unwrap().filename == "source0.bin")
+            .unwrap();
+        let data = sources[0].1.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let check = || {
+                barrier.wait();
+                let mut checker = checker_for(&set, file_id, data.len() as u64);
+                checker.accept(&file_id, 0, &data).unwrap();
+                checker.finish().unwrap().checked[&file_id].clone()
+            };
+            let (a, b) = pool.install(|| rayon::join(check, check));
+            let _ = done_tx.send((a, b));
+        });
+        let (a, b) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("concurrent checked repairs deadlocked");
+        assert!(a.iter().all(|&ok| ok) && b.iter().all(|&ok| ok));
     }
 }
