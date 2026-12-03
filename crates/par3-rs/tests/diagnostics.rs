@@ -1461,10 +1461,12 @@ fn a_planning_pool_changes_scratch_and_nothing_else() {
         assert_eq!(serial_stacks, 0, "{case}");
         let (pooled, pooled_reads, pooled_verify, pooled_stacks, pooled_scratch) = run(4);
         assert!(pooled_stacks > 0, "{case}: planning started no pool");
+        // The default budget has room for the wide pair: two 8 MiB buffers,
+        // as the source is longer than 8 MiB.
         assert_eq!(
             pooled_scratch - serial_scratch,
-            2 << 20,
-            "{case}: not two parallel-hash buffers"
+            16 << 20,
+            "{case}: not two wide parallel-hash buffers"
         );
         assert_eq!(
             pooled_reads, serial_reads,
