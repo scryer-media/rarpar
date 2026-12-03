@@ -3276,7 +3276,9 @@ mod tests {
     fn strict_discovery_scans_a_renamed_volume_once_with_the_set() {
         let temp = tempfile::tempdir().unwrap();
         let (_, outcome) = create_small_set(temp.path());
-        let renamed = &temp.path().join("renamed.par2");
+        // Discovery spells every sibling under the main volume's directory,
+        // which the create resolved (`/private/var` for `/var` on macOS).
+        let renamed = &outcome.main_path.parent().unwrap().join("renamed.par2");
         std::fs::rename(&outcome.volume_paths[0], renamed).unwrap();
         let discover = || {
             let (paths, seed) = discover_matching_par2_paths(&outcome.main_path, true).unwrap();
