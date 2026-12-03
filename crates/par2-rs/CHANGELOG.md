@@ -5,7 +5,7 @@
 - Host memory detection (physical memory narrowed by the cgroup v1 or v2
   limit) moved to the new `hostmem-rs` crate, which `par3-rs` shares.
   Default budgets are unchanged.
-- The AArch64 NEON BLAKE3 kernel moved to the new `blake3-wide-rs` crate,
+- The AArch64 NEON BLAKE3 kernel moved to the new `blake3-turbo` crate,
   which `par3-rs` shares; the `blake3` feature depends on it. Digests and
   speed are unchanged.
 - **Breaking:** `Par2Error` has a new variant, `Blake3IndexDisagreement { file_id, filename, slice }`. Exhaustive matches on `Par2Error` need an arm for it.

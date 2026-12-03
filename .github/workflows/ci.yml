@@ -62,7 +62,7 @@ jobs:
       unrar: ${{ steps.detect.outputs.unrar }}
       par2: ${{ steps.detect.outputs.par2 }}
       par3: ${{ steps.detect.outputs.par3 }}
-      blake3-wide: ${{ steps.detect.outputs.blake3-wide }}
+      blake3-turbo: ${{ steps.detect.outputs.blake3-turbo }}
       rarpar: ${{ steps.detect.outputs.rarpar }}
       xtask: ${{ steps.detect.outputs.xtask }}
       packaging: ${{ steps.detect.outputs.packaging }}
@@ -1814,7 +1814,7 @@ jobs:
           # Cargo's temporary registry verifies PAR3 against the sibling archives
           # (its arithmetic, host-memory and BLAKE3 crates) before they are
           # published.
-          package_and_list reedsolomon-rs hostmem-rs blake3-wide-rs par3-rs
+          package_and_list reedsolomon-rs hostmem-rs blake3-turbo par3-rs
 
           if registry_has_version reedsolomon-rs "$reed_version"; then
             package_and_list unrar-rs
@@ -2618,7 +2618,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: [linux-x86_64, linux-aarch64]
-        crate: [reedsolomon-rs, unrar-rs, par2-rs, par3-rs, blake3-wide-rs]
+        crate: [reedsolomon-rs, unrar-rs, par2-rs, par3-rs, blake3-turbo]
         include:
           - platform: linux-x86_64
             runner: ubuntu-26.04
@@ -2649,8 +2649,8 @@ jobs:
             changed: par3
             # statfs and the clone/copy FFI, the hashing and FFT pools.
             filter: test(/^(mount::|repair_tree::|session_repair::|hash::|fft::|runtime::|gf::)/)
-          - crate: blake3-wide-rs
-            changed: blake3-wide
+          - crate: blake3-turbo
+            changed: blake3-turbo
             # The AArch64 NEON BLAKE3 kernel and its guard-page mapping.
             filter: test(/^tests::/)
     env:
@@ -2703,14 +2703,14 @@ jobs:
           cargo nextest run --locked --cargo-profile memcheck --no-fail-fast -p par2-rs --lib \
             -E 'test(/^checksum::/) | test(/^verify::tests::single_read_/)' --success-output immediate
       - name: Require the BLAKE3 kernel tests before Memcheck
-        if: steps.gate.outputs.run == 'true' && matrix.crate == 'blake3-wide-rs'
+        if: steps.gate.outputs.run == 'true' && matrix.crate == 'blake3-turbo'
         run: |
           set -euo pipefail
-          python3 .github/scripts/ci/blake3-wide-coverage.py --self-test
-          cargo nextest list --locked --cargo-profile memcheck -p blake3-wide-rs --lib \
-            --message-format json -E "$FILTER" > "$RUNNER_TEMP/blake3-wide-memcheck.json"
-          python3 .github/scripts/ci/blake3-wide-coverage.py \
-            --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/blake3-wide-memcheck.json"
+          python3 .github/scripts/ci/blake3-turbo-coverage.py --self-test
+          cargo nextest list --locked --cargo-profile memcheck -p blake3-turbo --lib \
+            --message-format json -E "$FILTER" > "$RUNNER_TEMP/blake3-turbo-memcheck.json"
+          python3 .github/scripts/ci/blake3-turbo-coverage.py \
+            --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/blake3-turbo-memcheck.json"
       - name: Run the crate's unsafe-bearing lib tests under Memcheck
         # Default features: AWS-LC's assembly and the native SIMD kernels are
         # what Memcheck can see and the sanitizers cannot. Memcheck's CPUID
@@ -2744,12 +2744,12 @@ jobs:
       matrix:
         platform: [linux-x86_64, linux-aarch64]
         sanitizer: [address, thread]
-        crate: [reedsolomon-rs, unrar-rs, par2-rs, par3-rs, blake3-wide-rs]
+        crate: [reedsolomon-rs, unrar-rs, par2-rs, par3-rs, blake3-turbo]
         exclude:
           # ThreadSanitizer is for the crates whose own code runs threads it
           # coordinates: unrar-rs's parallel decoder and hash pipeline, and
           # par3-rs's hashing, FFT and repair pools. reedsolomon-rs and par2-rs
-          # thread through rayon over disjoint slices, and blake3-wide-rs runs
+          # thread through rayon over disjoint slices, and blake3-turbo runs
           # no threads; see
           # docs/unsafe-validation.md.
           - sanitizer: thread
@@ -2757,7 +2757,7 @@ jobs:
           - sanitizer: thread
             crate: par2-rs
           - sanitizer: thread
-            crate: blake3-wide-rs
+            crate: blake3-turbo
         include:
           - platform: linux-x86_64
             runner: ubuntu-26.04
@@ -2785,8 +2785,8 @@ jobs:
             features: ""
             address: test(/^(mount::|repair_tree::|session_repair::|hash::|fft::|runtime::|gf::)/)
             thread: test(/^(hash::|fft::|runtime::|session_repair::|session::|evidence::|creation::)/)
-          - crate: blake3-wide-rs
-            changed: blake3-wide
+          - crate: blake3-turbo
+            changed: blake3-turbo
             # The kernel is Rust the sanitizer instruments; the portable
             # `blake3` reference keeps the C and assembly backends out.
             features: --features blake3/pure
@@ -2845,12 +2845,12 @@ jobs:
               --message-format json > "$RUNNER_TEMP/par2-md5-asan.json"
             python3 .github/scripts/ci/par2-md5-coverage.py --mode rust --strict \
               --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/par2-md5-asan.json"
-          elif [ "$CRATE" = blake3-wide-rs ]; then
+          elif [ "$CRATE" = blake3-turbo ]; then
             cargo "+$SANITIZER_TOOLCHAIN" nextest list -Zbuild-std --target "$TARGET" \
               --locked -p "$CRATE" ${features[@]+"${features[@]}"} --lib -E "$FILTER" \
-              --message-format json > "$RUNNER_TEMP/blake3-wide-asan.json"
-            python3 .github/scripts/ci/blake3-wide-coverage.py \
-              --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/blake3-wide-asan.json"
+              --message-format json > "$RUNNER_TEMP/blake3-turbo-asan.json"
+            python3 .github/scripts/ci/blake3-turbo-coverage.py \
+              --expected-arch "$RUNNER_ARCH" --listing "$RUNNER_TEMP/blake3-turbo-asan.json"
           fi
           cargo "+$SANITIZER_TOOLCHAIN" nextest run -Zbuild-std --target "$TARGET" \
             --locked --no-fail-fast -p "$CRATE" ${features[@]+"${features[@]}"} --lib -E "$FILTER"
@@ -2880,7 +2880,7 @@ jobs:
         env:
           UNRAR: ${{ needs.changes.outputs.unrar }}
           REEDSOLOMON: ${{ needs.changes.outputs.reedsolomon }}
-          BLAKE3_WIDE: ${{ needs.changes.outputs.blake3-wide }}
+          BLAKE3_TURBO: ${{ needs.changes.outputs.blake3-turbo }}
         run: |
           set -euo pipefail
           listings=()
@@ -2905,15 +2905,15 @@ jobs:
               > "$RUNNER_TEMP/miri-reedsolomon.json"
             listings+=("reedsolomon-rs=$RUNNER_TEMP/miri-reedsolomon.json")
           fi
-          if [ "$BLAKE3_WIDE" = true ]; then
+          if [ "$BLAKE3_TURBO" = true ]; then
             # Only the BLAKE3 NEON kernel, at a size an interpreter finishes:
             # the matrix script sends it to ARM64 runners. The portable
             # `blake3` reference, since Miri cannot call C or assembly.
-            cargo +nightly-2026-11-23 miri nextest list --locked -p blake3-wide-rs --lib \
+            cargo +nightly-2026-11-23 miri nextest list --locked -p blake3-turbo --lib \
               --features blake3/pure --message-format json \
               -E 'test(/^tests::kernel_is_sound_at_each_batch_width$/)' \
-              > "$RUNNER_TEMP/miri-blake3-wide.json"
-            listings+=("blake3-wide-rs=$RUNNER_TEMP/miri-blake3-wide.json")
+              > "$RUNNER_TEMP/miri-blake3-turbo.json"
+            listings+=("blake3-turbo=$RUNNER_TEMP/miri-blake3-turbo.json")
           fi
           if [ "${#listings[@]}" -eq 0 ]; then
             echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
@@ -2953,7 +2953,7 @@ jobs:
           features=()
           if [ "$MIRI_PACKAGE" = unrar-rs ]; then
             features=(--no-default-features --features crypto-rust)
-          elif [ "$MIRI_PACKAGE" = blake3-wide-rs ]; then
+          elif [ "$MIRI_PACKAGE" = blake3-turbo ]; then
             features=(--features blake3/pure)
           fi
           cargo +nightly-2026-11-23 miri nextest run --locked -p "$MIRI_PACKAGE" --lib \

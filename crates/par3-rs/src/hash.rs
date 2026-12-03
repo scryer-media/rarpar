@@ -64,11 +64,11 @@ pub const TAIL_HASH_LEN: usize = 40;
 /// of what `b3sum` reports for the same file.
 ///
 /// It hashes on the calling thread; on little-endian AArch64 an input of 16 KiB
-/// or more runs on the wide NEON kernel of `blake3-wide-rs`.
+/// or more runs on the wide NEON kernel of `blake3-turbo`.
 #[must_use]
 pub fn fingerprint(data: &[u8]) -> Fingerprint {
     let mut out = [0u8; FINGERPRINT_LEN];
-    out.copy_from_slice(&blake3_wide::hash(data).as_bytes()[..FINGERPRINT_LEN]);
+    out.copy_from_slice(&blake3_turbo::hash(data).as_bytes()[..FINGERPRINT_LEN]);
     out
 }
 

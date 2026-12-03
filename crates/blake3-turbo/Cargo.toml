@@ -1,5 +1,5 @@
 [package]
-name = "blake3-wide-rs"
+name = "blake3-turbo"
 description = "BLAKE3 whole-buffer, subtree and streaming hashing with a wide AArch64 NEON kernel, on the blake3 crate's public API"
 readme = "README.md"
 version = "0.1.0"
@@ -11,7 +11,7 @@ keywords = ["blake3", "hash", "neon", "simd"]
 categories = ["cryptography", "algorithms"]
 
 [lib]
-name = "blake3_wide"
+name = "blake3_turbo"
 
 [dependencies]
 blake3 = { workspace = true }

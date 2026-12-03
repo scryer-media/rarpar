@@ -16,7 +16,7 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 #[derive(Default)]
 struct State {
     consumed: u64,
-    hasher: Option<Box<blake3_wide::Hasher>>,
+    hasher: Option<Box<blake3_turbo::Hasher>>,
     digest: Option<Digest>,
     md5: Option<[u8; 16]>,
 }
@@ -46,7 +46,7 @@ impl Slot {
         }
         state.consumed = end;
         let hasher = state.hasher.get_or_insert_with(|| {
-            let mut hasher = blake3_wide::Hasher::new();
+            let mut hasher = blake3_turbo::Hasher::new();
             hasher.update(prefix);
             Box::new(hasher)
         });
@@ -66,7 +66,7 @@ fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
     use rayon::prelude::*;
 
     let hash = |(index, span): (usize, &[u8])| {
-        blake3_wide::subtree(base + (index * SPAN_BYTES) as u64, span)
+        blake3_turbo::subtree(base + (index * SPAN_BYTES) as u64, span)
     };
     if reedsolomon_rs::threading::parallel_enabled() {
         bytes.par_chunks(SPAN_BYTES).enumerate().map(hash).collect()
@@ -81,8 +81,8 @@ fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
 fn whole_slice(bytes: &[u8], position: Option<u64>) -> Digest {
     if bytes.len() <= SPAN_BYTES {
         return match position {
-            Some(start) => blake3_wide::subtree(start, bytes),
-            None => *blake3_wide::hash(bytes).as_bytes(),
+            Some(start) => blake3_turbo::subtree(start, bytes),
+            None => *blake3_turbo::hash(bytes).as_bytes(),
         };
     }
     let cvs = span_cvs(bytes, position.unwrap_or(0));
@@ -311,8 +311,8 @@ impl CreateByteObserver for Capture {
         }
         let hasher = state.hasher.get_or_insert_with(|| {
             Box::new(match position {
-                Some(start) => blake3_wide::Hasher::with_input_offset(start),
-                None => blake3_wide::Hasher::new(),
+                Some(start) => blake3_turbo::Hasher::with_input_offset(start),
+                None => blake3_turbo::Hasher::new(),
             })
         });
         hasher.update(bytes);

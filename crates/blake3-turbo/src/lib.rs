@@ -19,9 +19,9 @@
 //!
 //! ```
 //! let data = vec![7u8; 1 << 20];
-//! assert_eq!(blake3_wide::hash(&data), blake3::hash(&data));
+//! assert_eq!(blake3_turbo::hash(&data), blake3::hash(&data));
 //!
-//! let mut hasher = blake3_wide::Hasher::new();
+//! let mut hasher = blake3_turbo::Hasher::new();
 //! for piece in data.chunks(100_000) {
 //!     hasher.update(piece);
 //! }

@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Block fingerprints are hashed with the new `blake3-wide-rs` crate, which
+- Block fingerprints are hashed with the new `blake3-turbo` crate, which
   `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON
   kernel when hashed on one thread. Fingerprints are unchanged.
 - The default memory budget is sized from the host instead of a fixed

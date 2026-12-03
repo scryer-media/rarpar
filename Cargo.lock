@@ -243,7 +243,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "blake3-wide-rs"
+name = "blake3-turbo"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -2050,7 +2050,7 @@ name = "par2-rs"
 version = "0.15.0"
 dependencies = [
  "blake3",
- "blake3-wide-rs",
+ "blake3-turbo",
  "bytes",
  "cap-std",
  "crc-turbo",
@@ -2072,7 +2072,7 @@ name = "par3-rs"
 version = "0.9.0"
 dependencies = [
  "blake3",
- "blake3-wide-rs",
+ "blake3-turbo",
  "cap-std",
  "crc-turbo",
  "hostmem-rs",

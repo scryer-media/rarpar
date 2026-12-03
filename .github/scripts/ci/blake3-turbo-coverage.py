@@ -27,10 +27,10 @@ REQUIRED = {
 def validate_listing(listing):
     suites = [
         suite for suite in listing["rust-suites"].values()
-        if suite["package-name"] == "blake3-wide-rs" and suite["kind"] == "lib"
+        if suite["package-name"] == "blake3-turbo" and suite["kind"] == "lib"
     ]
     if len(suites) != 1 or suites[0]["status"] != "listed":
-        raise ValueError("expected one listed blake3-wide-rs lib test binary")
+        raise ValueError("expected one listed blake3-turbo lib test binary")
     cases = suites[0]["testcases"]
     for name in sorted(REQUIRED):
         case = cases.get(name)
@@ -49,8 +49,8 @@ def normalized_arch(value):
 class CoverageChecks(unittest.TestCase):
     @staticmethod
     def listing(names=REQUIRED):
-        return {"rust-suites": {"blake3-wide-rs": {
-            "package-name": "blake3-wide-rs", "kind": "lib", "status": "listed",
+        return {"rust-suites": {"blake3-turbo": {
+            "package-name": "blake3-turbo", "kind": "lib", "status": "listed",
             "testcases": {name: {
                 "kind": "test", "ignored": False, "filter-match": {"status": "matches"},
             } for name in names},
@@ -65,13 +65,13 @@ class CoverageChecks(unittest.TestCase):
             validate_listing(self.listing(REQUIRED - {name}))
         for field, value in (("ignored", True), ("filter-match", {"status": "mismatch"})):
             listing = self.listing()
-            listing["rust-suites"]["blake3-wide-rs"]["testcases"][name][field] = value
+            listing["rust-suites"]["blake3-turbo"]["testcases"][name][field] = value
             with self.assertRaises(ValueError):
                 validate_listing(listing)
 
     def test_skipped_binary_is_an_error(self):
         listing = self.listing()
-        listing["rust-suites"]["blake3-wide-rs"]["status"] = "skipped"
+        listing["rust-suites"]["blake3-turbo"]["status"] = "skipped"
         with self.assertRaises(ValueError):
             validate_listing(listing)
 
