@@ -152,11 +152,13 @@ impl FileAccess for MemoryFileAccess {
             .files
             .get(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
-        let offset = offset as usize;
-        let end = (offset + len as usize).min(data.len());
-        if offset >= data.len() {
+        // Compared as u64 first, so a 32-bit target does not wrap an offset
+        // or length of 4 GiB or more into the data.
+        if offset >= data.len() as u64 {
             return Ok(Vec::new());
         }
+        let offset = offset as usize;
+        let end = offset + len.min((data.len() - offset) as u64) as usize;
         Ok(data[offset..end].to_vec())
     }
 
@@ -506,7 +508,7 @@ fn stream_strict_hashes(
     let mut reader = access.open_sequential_reader(file_id).ok()?;
 
     while total_read < actual_len {
-        let want = ((actual_len - total_read) as usize).min(chunk_bytes);
+        let want = (actual_len - total_read).min(chunk_bytes as u64) as usize;
         let read_len = match reader.as_mut() {
             // Chunks are filled exactly, not by a single `read`, so the chunk
             // boundary stays slice-aligned for the CRC32 ride-along.
@@ -860,7 +862,7 @@ impl<'a> FileChecksumStream<'a> {
     /// Hash the next bytes of the file. Bytes past the described length are
     /// counted but not hashed, and fail the whole-file verdict.
     pub fn update(&mut self, bytes: &[u8]) {
-        let inside = (self.length.saturating_sub(self.fed) as usize).min(bytes.len());
+        let inside = self.length.saturating_sub(self.fed).min(bytes.len() as u64) as usize;
         self.fed += bytes.len() as u64;
         let bytes = &bytes[..inside];
         if bytes.is_empty() {
@@ -967,7 +969,7 @@ impl<'a> StitchedVerdictStream<'a> {
             let end = ((self.slices.fed / self.slices.slice_size + 1) * self.slices.slice_size)
                 .min(self.slices.file_len);
             let quick_end = (QUICK_CHECK_16K_BYTES as u64).min(self.slices.file_len);
-            let mut take = ((end - self.slices.fed) as usize).min(data.len());
+            let mut take = (end - self.slices.fed).min(data.len() as u64) as usize;
             if self.slices.fed < quick_end {
                 take = take.min((quick_end - self.slices.fed) as usize);
             }
@@ -1181,7 +1183,7 @@ fn stream_strict_single_read(
     };
 
     while total_read < actual_len {
-        let want = ((actual_len - total_read) as usize).min(chunk_bytes);
+        let want = (actual_len - total_read).min(chunk_bytes as u64) as usize;
         let read = match reader.as_mut() {
             Some(reader) => read_from_sequential_reader(&mut **reader, &mut buf[..want], want),
             None => access.read_file_range_into(file_id, total_read, &mut buf[..want]),
@@ -1314,7 +1316,7 @@ fn verify_full_hash_streaming(
     } else {
         let mut offset = 0u64;
         while offset < actual_len {
-            let chunk_len = ((actual_len - offset) as usize).min(buf.len());
+            let chunk_len = (actual_len - offset).min(buf.len() as u64) as usize;
             let read_len = access
                 .read_file_range_into(file_id, offset, &mut buf[..chunk_len])
                 .ok()?;

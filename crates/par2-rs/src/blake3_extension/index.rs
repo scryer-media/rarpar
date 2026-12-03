@@ -565,7 +565,7 @@ impl Blake3FileCheck<'_> {
             let take = ((prefix_end - self.fed) as usize).min(bytes.len());
             self.prefix_hasher.update(&bytes[..take]);
         }
-        let inside = (self.length.saturating_sub(self.fed) as usize).min(bytes.len());
+        let inside = self.length.saturating_sub(self.fed).min(bytes.len() as u64) as usize;
         self.fed += bytes.len() as u64;
         let mut bytes = &bytes[..inside];
         let whole_file = self.length <= self.slice_size;
