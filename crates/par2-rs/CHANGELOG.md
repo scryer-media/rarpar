@@ -3,13 +3,13 @@
 ## 0.15.0
 
 - Host memory detection (physical memory narrowed by the cgroup v1 or v2
-  limit) moved to the new `hostmem-rs` crate, which `par3-rs` shares.
+  limit) moved to the new `hostmem-scryer-media` crate, which `par3-rs` shares.
   Default budgets are unchanged.
 - The default creation memory limit on a 32-bit target is 1 GiB on a host
   with more than 32 GiB of memory. An eighth of such a host does not fit a
   32-bit address, and the limit fell to its 256 MiB floor; it now grows
   with the host up to the 1 GiB cap and stays there.
-- The AArch64 NEON BLAKE3 kernel moved to the new `blake3-turbo` crate,
+- The AArch64 NEON BLAKE3 kernel moved to the new `blake3-scryer-media` crate,
   which `par3-rs` shares; the `blake3` feature depends on it. Digests and
   speed are unchanged.
 - **Breaking:** `Par2Error` has a new variant, `Blake3IndexDisagreement { file_id, filename, slice }`. Exhaustive matches on `Par2Error` need an arm for it.

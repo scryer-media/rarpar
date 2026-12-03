@@ -304,7 +304,7 @@ On Zen 4 at eight threads it took 1.12 s against 0.81 s at 1 MiB and 1.66 s agai
 
 ### One AArch64 BLAKE3 kernel shape for Apple and Neoverse cores
 
-- **Tried:** a single shape for the NEON BLAKE3 kernel (then `par2-rs`'s `blake3_extension::wide`, now `blake3-turbo`) on every AArch64 core: first four interleaved four-lane states (sixteen chunks a pass), then two; and separately one looped round body against seven unrolled rounds with constant message words.
+- **Tried:** a single shape for the NEON BLAKE3 kernel (then `par2-rs`'s `blake3_extension::wide`, now `blake3-scryer-media`) on every AArch64 core: first four interleaved four-lane states (sixteen chunks a pass), then two; and separately one looped round body against seven unrolled rounds with constant message words.
 - **Measured:** one core, whole chunks of a 716,800-byte buffer, GB/s. State counts, with looped rounds:
 
 | Core | 1 state | 2 states | 3 states | 4 states |

@@ -27,7 +27,7 @@ pub struct Blake3IndexStream {
     /// See [`tree_layout`].
     tree: bool,
     slices: Vec<Digest>,
-    current: Box<blake3_turbo::Hasher>,
+    current: Box<blake3_scryer_media::Hasher>,
     /// Bytes of the slice `current` holds; zero before its first byte.
     filled: u64,
     prefix: blake3::Hasher,
@@ -64,11 +64,11 @@ impl Blake3IndexStream {
             }
             if self.filled == 0 {
                 *self.current = if self.tree {
-                    blake3_turbo::Hasher::with_input_offset(
+                    blake3_scryer_media::Hasher::with_input_offset(
                         self.slices.len() as u64 * self.slice_size,
                     )
                 } else {
-                    blake3_turbo::Hasher::new()
+                    blake3_scryer_media::Hasher::new()
                 };
             }
             let take = ((self.slice_size - self.filled).min(bytes.len() as u64)) as usize;
@@ -109,7 +109,7 @@ impl Blake3IndexStream {
         }
         super::hashing::validate_source_work(self.slice_size as usize, std::iter::once(self.len))?;
         let row = |(exponent, md5, data): (u32, [u8; 16], &[u8])| {
-            let mut hasher = blake3_turbo::Hasher::new();
+            let mut hasher = blake3_scryer_media::Hasher::new();
             hasher.update(&recovery_prefix(set_id, exponent));
             hasher.update(data);
             (exponent, (md5, *hasher.finalize().as_bytes()))

@@ -1,4 +1,4 @@
-# blake3-turbo
+# blake3-scryer-media
 
 BLAKE3 over a whole buffer, as a subtree of a longer message, and over a
 stream of pieces, built on the public API of the [`blake3`] crate. The output
@@ -12,15 +12,15 @@ four. Shorter inputs, a final partial chunk and the top of the tree go to the
 
 ```rust
 let data = vec![7u8; 1 << 20];
-assert_eq!(blake3_turbo::hash(&data), blake3::hash(&data));
+assert_eq!(blake3_scryer_media::hash(&data), blake3::hash(&data));
 
 // The chaining value of the same bytes as the subtree at offset 1 MiB of a
 // longer message, fed in pieces.
-let mut hasher = blake3_turbo::Hasher::with_input_offset(1 << 20);
+let mut hasher = blake3_scryer_media::Hasher::with_input_offset(1 << 20);
 for piece in data.chunks(100_000) {
     hasher.update(piece);
 }
-assert_eq!(hasher.finalize_non_root(), blake3_turbo::subtree(1 << 20, &data));
+assert_eq!(hasher.finalize_non_root(), blake3_scryer_media::subtree(1 << 20, &data));
 ```
 
 `subtree` and `Hasher::with_input_offset` follow the conditions of the

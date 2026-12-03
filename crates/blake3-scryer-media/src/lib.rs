@@ -1,3 +1,8 @@
+//! **Internal crate.** It is part of the scryer-media archive crates
+//! (`par2-rs`, `par3-rs`) and is published only so they can depend on it. Its
+//! API carries no stability promise and outside use is not supported; use the
+//! [`blake3`] crate.
+//!
 //! BLAKE3 over a whole buffer ([`hash`]), as a subtree of a longer message
 //! ([`subtree`]), and over a stream of pieces ([`Hasher`]), built on the
 //! [`blake3`] crate's public API.
@@ -19,9 +24,9 @@
 //!
 //! ```
 //! let data = vec![7u8; 1 << 20];
-//! assert_eq!(blake3_turbo::hash(&data), blake3::hash(&data));
+//! assert_eq!(blake3_scryer_media::hash(&data), blake3::hash(&data));
 //!
-//! let mut hasher = blake3_turbo::Hasher::new();
+//! let mut hasher = blake3_scryer_media::Hasher::new();
 //! for piece in data.chunks(100_000) {
 //!     hasher.update(piece);
 //! }

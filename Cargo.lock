@@ -243,7 +243,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "blake3-turbo"
+name = "blake3-scryer-media"
 version = "0.1.0"
 dependencies = [
  "blake3",
@@ -1314,7 +1314,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hostmem-rs"
+name = "hostmem-scryer-media"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -2050,12 +2050,12 @@ name = "par2-rs"
 version = "0.15.0"
 dependencies = [
  "blake3",
- "blake3-turbo",
+ "blake3-scryer-media",
  "bytes",
  "cap-std",
  "crc-turbo",
  "criterion",
- "hostmem-rs",
+ "hostmem-scryer-media",
  "libc",
  "md-5",
  "memmap2",
@@ -2072,10 +2072,10 @@ name = "par3-rs"
 version = "0.9.0"
 dependencies = [
  "blake3",
- "blake3-turbo",
+ "blake3-scryer-media",
  "cap-std",
  "crc-turbo",
- "hostmem-rs",
+ "hostmem-scryer-media",
  "libc",
  "rayon",
  "reedsolomon-rs",

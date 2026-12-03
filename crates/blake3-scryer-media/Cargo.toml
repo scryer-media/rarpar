@@ -1,6 +1,6 @@
 [package]
-name = "blake3-turbo"
-description = "BLAKE3 whole-buffer, subtree and streaming hashing with a wide AArch64 NEON kernel, on the blake3 crate's public API"
+name = "blake3-scryer-media"
+description = "Internal crate of the scryer-media archive crates (par2-rs, par3-rs): BLAKE3 hashing with a wide AArch64 NEON kernel. No API stability or outside support; use the blake3 crate."
 readme = "README.md"
 version = "0.1.0"
 edition.workspace = true
@@ -11,7 +11,7 @@ keywords = ["blake3", "hash", "neon", "simd"]
 categories = ["cryptography", "algorithms"]
 
 [lib]
-name = "blake3_turbo"
+name = "blake3_scryer_media"
 
 [dependencies]
 blake3 = { workspace = true }

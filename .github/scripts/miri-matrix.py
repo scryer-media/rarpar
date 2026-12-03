@@ -50,7 +50,7 @@ POLICY = {
             "transforms_match_direct_polynomial_evaluation_and_round_trip",
         },
     },
-    "blake3-turbo": {
+    "blake3-scryer-media": {
         "prefixes": ("tests::",),
         "required": {"kernel_is_sound_at_each_batch_width"},
         # The BLAKE3 kernel is AArch64 NEON, and Apple targets add the

@@ -159,15 +159,15 @@ pub(crate) fn tree_layout(slice_size: u64) -> bool {
 /// otherwise it is the BLAKE3 of the slice alone.
 fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> Digest {
     if !tree_layout(slice_size) || file_length <= slice_size {
-        return *blake3_turbo::hash(bytes).as_bytes();
+        return *blake3_scryer_media::hash(bytes).as_bytes();
     }
-    blake3_turbo::subtree(start, bytes)
+    blake3_scryer_media::subtree(start, bytes)
 }
 
 /// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
 #[derive(Clone)]
 pub(crate) struct SliceHasher {
-    hasher: blake3_turbo::Hasher,
+    hasher: blake3_scryer_media::Hasher,
     root: bool,
 }
 
@@ -175,9 +175,9 @@ impl SliceHasher {
     pub(crate) fn new(file_length: u64, slice_size: u64, start: u64) -> Self {
         let root = !tree_layout(slice_size) || file_length <= slice_size;
         let hasher = if root {
-            blake3_turbo::Hasher::new()
+            blake3_scryer_media::Hasher::new()
         } else {
-            blake3_turbo::Hasher::with_input_offset(start)
+            blake3_scryer_media::Hasher::with_input_offset(start)
         };
         Self { hasher, root }
     }
@@ -750,7 +750,7 @@ impl Blake3Verifier {
                     {
                         continue;
                     }
-                    let mut hash = blake3_turbo::Hasher::new();
+                    let mut hash = blake3_scryer_media::Hasher::new();
                     if hash.update(&prefix).update(bytes).finalize() == expected {
                         return (Some(i), i as u32);
                     }

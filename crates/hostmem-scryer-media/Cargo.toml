@@ -1,6 +1,6 @@
 [package]
-name = "hostmem-rs"
-description = "The memory a host gives the process: physical memory narrowed by the Linux cgroup limit"
+name = "hostmem-scryer-media"
+description = "Internal crate of the scryer-media archive crates (par2-rs, par3-rs): the memory a host gives the process. No API stability or outside support."
 readme = "README.md"
 version = "0.1.0"
 edition.workspace = true

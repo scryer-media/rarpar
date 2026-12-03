@@ -56,7 +56,7 @@ from dataclasses import dataclass, field
 
 # Output names the workflow declares. Members outside this list still get an
 # output, but the workflow has no lane for them; the summary says so.
-KNOWN = ("reedsolomon", "unrar", "par2", "par3", "blake3-turbo", "rarpar", "xtask")
+KNOWN = ("reedsolomon", "unrar", "par2", "par3", "blake3-scryer-media", "rarpar", "xtask")
 
 # Repository-level paths that are nobody's manifest directory. Globs are
 # matched with fnmatch against the repository-relative path, where `*` also

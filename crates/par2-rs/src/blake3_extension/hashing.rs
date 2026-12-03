@@ -25,9 +25,9 @@ pub(super) struct Source<'a> {
 /// One slice's digest at file offset `start` for `source`'s layout.
 fn slice_hash(source: &Source<'_>, start: u64, bytes: &[u8]) -> Digest {
     if source.tree_root == Some(false) {
-        blake3_turbo::subtree(start, bytes)
+        blake3_scryer_media::subtree(start, bytes)
     } else {
-        *blake3_turbo::hash(bytes).as_bytes()
+        *blake3_scryer_media::hash(bytes).as_bytes()
     }
 }
 
@@ -160,7 +160,7 @@ fn calculate_values(
             let data = &mut buf[..task.len];
             read_exact_file_at(inputs[task.input].file, data, task.offset)?;
             if let Some(offset) = task.subtree_offset {
-                target[0] = blake3_turbo::subtree(offset, data);
+                target[0] = blake3_scryer_media::subtree(offset, data);
             } else {
                 let source = &inputs[task.input];
                 for (index, (out, slice)) in

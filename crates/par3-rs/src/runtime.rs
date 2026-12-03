@@ -822,7 +822,7 @@ pub const DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES: usize = 1 << 30;
 
 /// The memory budget [`ExecutionOptions::default`] gives verification and
 /// repair: an eighth of the memory the host gives this process
-/// ([`hostmem_rs::host_memory`], its cgroup limit when that is smaller), held
+/// ([`hostmem_scryer_media::host_memory`], its cgroup limit when that is smaller), held
 /// between [`DEFAULT_MEMORY_MIN_BYTES`] and [`DEFAULT_MEMORY_MAX_BYTES`].
 /// That is 512 MiB on a host with 4 GiB or more and 128 MiB on one with
 /// 1 GiB or less, the derivation `par2-rs` repair uses. Read once per
@@ -830,7 +830,7 @@ pub const DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES: usize = 1 << 30;
 #[must_use]
 pub fn default_memory_bytes() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| memory_bytes_for(hostmem_rs::host_memory()))
+    *LIMIT.get_or_init(|| memory_bytes_for(hostmem_scryer_media::host_memory()))
 }
 
 /// The memory budget [`ExecutionOptions::for_creation`] gives creation: an
@@ -843,7 +843,7 @@ pub fn default_creation_memory_bytes() -> usize {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         usize::try_from(creation_memory_bytes_for(
-            hostmem_rs::host_memory(),
+            hostmem_scryer_media::host_memory(),
             usize::BITS,
         ))
         .unwrap_or(usize::MAX)

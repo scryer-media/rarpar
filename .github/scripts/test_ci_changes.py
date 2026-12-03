@@ -3,7 +3,7 @@
 
 The graph mirrors the real one's shape: reedsolomon-rs at the bottom,
 unrar-rs and par2-rs above it (par2-rs uses unrar-rs in its tests), par3-rs
-standing alone, blake3-turbo a member without edges, and the rarpar CLI building against a *registry* unrar-rs
+standing alone, blake3-scryer-media a member without edges, and the rarpar CLI building against a *registry* unrar-rs
 rather than the workspace one, as it does between releases.
 """
 
@@ -44,7 +44,7 @@ PACKAGES = {
     "unrar-rs": _pkg("unrar-rs", "0.10.0", "crates/unrar-rs"),
     "par2-rs": _pkg("par2-rs", "0.9.1", "crates/par2-rs"),
     "par3-rs": _pkg("par3-rs", "0.1.0", "crates/par3-rs"),
-    "blake3-turbo": _pkg("blake3-turbo", "0.1.0", "crates/blake3-turbo"),
+    "blake3-scryer-media": _pkg("blake3-scryer-media", "0.1.0", "crates/blake3-scryer-media"),
     "rarpar": _pkg("rarpar", "0.4.1", "tools/rarpar"),
     "xtask": _pkg("xtask", "0.4.3", "xtask"),
     "blake3": _pkg("blake3", "1.8.7"),
@@ -57,7 +57,7 @@ EDGES = {
     "unrar-rs": ["reedsolomon-rs", "crc-turbo"],
     "par2-rs": ["reedsolomon-rs", "unrar-rs", "crc-turbo"],
     "par3-rs": ["blake3"],
-    "blake3-turbo": [],
+    "blake3-scryer-media": [],
     "rarpar": ["unrar-rs@registry", "crc-turbo"],
     "xtask": ["rarpar"],
     "blake3": [],
@@ -65,7 +65,7 @@ EDGES = {
     "unrar-rs@registry": ["crc-turbo"],
 }
 
-MEMBERS = ["reedsolomon-rs", "unrar-rs", "par2-rs", "par3-rs", "blake3-turbo", "rarpar", "xtask"]
+MEMBERS = ["reedsolomon-rs", "unrar-rs", "par2-rs", "par3-rs", "blake3-scryer-media", "rarpar", "xtask"]
 
 
 def metadata(members=MEMBERS):
@@ -271,7 +271,7 @@ class CommandLine(unittest.TestCase):
                     unrar=true
                     par2=true
                     par3=true
-                    blake3-turbo=false
+                    blake3-scryer-media=false
                     rarpar=true
                     xtask=true
                     packaging=false

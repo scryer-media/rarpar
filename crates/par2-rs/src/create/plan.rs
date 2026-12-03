@@ -26,7 +26,7 @@ pub(crate) fn default_memory_limit() -> usize {
 
 /// The memory this host gives the process, or `None` when it cannot be read.
 pub(crate) fn host_memory() -> Option<u64> {
-    hostmem_rs::host_memory()
+    hostmem_scryer_media::host_memory()
 }
 
 /// The creation budget for a host with `physical_memory` bytes on a target

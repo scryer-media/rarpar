@@ -323,7 +323,7 @@ impl Blake3Index {
     /// pieces of any size and is never held whole.
     pub fn recovery_check(&self, exponent: u32) -> Option<Blake3RecoveryCheck> {
         let (_, expected) = self.index.rows.get(&exponent)?;
-        let mut hasher = blake3_turbo::Hasher::new();
+        let mut hasher = blake3_scryer_media::Hasher::new();
         hasher.update(&recovery_prefix(self.metadata.recovery_set_id, exponent));
         Some(Blake3RecoveryCheck {
             hasher,
@@ -492,7 +492,7 @@ impl Blake3Index {
 
 /// Recovery payload check from [`Blake3Index::recovery_check`].
 pub struct Blake3RecoveryCheck {
-    hasher: blake3_turbo::Hasher,
+    hasher: blake3_scryer_media::Hasher,
     expected: Digest,
     fed: u64,
     size: u64,
@@ -532,7 +532,7 @@ pub struct Blake3FileCheck<'a> {
     length: u64,
     slice_size: u64,
     tree: bool,
-    current: Box<blake3_turbo::Hasher>,
+    current: Box<blake3_scryer_media::Hasher>,
     /// Bytes of the slice `current` holds; zero before its first byte.
     filled: u64,
     computed: Vec<Digest>,
@@ -572,11 +572,11 @@ impl Blake3FileCheck<'_> {
         while !bytes.is_empty() {
             if self.filled == 0 {
                 *self.current = if self.tree && !whole_file {
-                    blake3_turbo::Hasher::with_input_offset(
+                    blake3_scryer_media::Hasher::with_input_offset(
                         self.computed.len() as u64 * self.slice_size,
                     )
                 } else {
-                    blake3_turbo::Hasher::new()
+                    blake3_scryer_media::Hasher::new()
                 };
             }
             let start = self.computed.len() as u64 * self.slice_size;
