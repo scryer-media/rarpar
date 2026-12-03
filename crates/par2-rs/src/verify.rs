@@ -26,6 +26,15 @@ const VERIFY_SPAN_TARGET_BYTES: usize = 4 * 1024 * 1024;
 /// kernel's lanes; one that then fits is read whole, and a larger one is
 /// hashed in lockstep pieces of this budget divided by its slice count.
 const VERIFY_SPAN_LANES_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// What a span widened to fill the kernel's lanes should fit in to be read
+/// whole. A kernel wider than [`VERIFY_SPAN_NARROW_LANES`] whose full width
+/// does not fit narrows to a half or a quarter of its lanes that does: one
+/// read per span in place of a strided read per slice piece, and a smaller
+/// buffer per worker.
+const VERIFY_SPAN_WHOLE_BYTES: usize = 8 * 1024 * 1024;
+/// The narrowest batch a span is narrowed to: one full vector set on every
+/// multi-buffer kernel wider than this.
+const VERIFY_SPAN_NARROW_LANES: u64 = 8;
 /// The least one worker stages however small its share of the budget: a 16 KiB
 /// piece for each of sixteen lanes.
 const VERIFY_STAGING_MIN_BYTES: usize = 256 * 1024;
@@ -2065,17 +2074,20 @@ fn sliced_verify_plan(
 
 /// Slices per span when a whole file is read for slice proof.
 ///
-/// At least the target span, and as many slices as the MD5 kernel has lanes
-/// at every slice size: a span too large for [`VERIFY_SPAN_LANES_MAX_BYTES`]
-/// is hashed in lockstep pieces ([`check_slices_in_pieces`]), so filling the
-/// lanes costs no memory. Without that, a 4 MiB span of 4 MiB slices hashes
-/// one slice at a time, which costs as much CPU as strict verification.
+/// At least the target span, and at least [`span_lanes`] slices at every
+/// slice size: a span too large for [`VERIFY_SPAN_LANES_MAX_BYTES`] is hashed
+/// in lockstep pieces ([`check_slices_in_pieces`]), so filling the lanes
+/// costs no memory. Without that, a 4 MiB span of 4 MiB slices hashes one
+/// slice at a time, which costs as much CPU as strict verification.
 ///
 /// When spans are the parallel axis, a span widened past what fits the
 /// budget whole is held to the file's share per worker, so widening never
 /// leaves workers without a span.
 fn span_slices(slice_size: u64, expected_slices: usize, span_parallel: bool) -> usize {
-    let lanes = md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES) as u64;
+    let lanes = span_lanes(
+        md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES) as u64,
+        slice_size,
+    );
     let by_target = (VERIFY_SPAN_TARGET_BYTES as u64 / slice_size).max(1);
     let mut span = by_target.max(lanes);
     if span_parallel {
@@ -2087,6 +2099,21 @@ fn span_slices(slice_size: u64, expected_slices: usize, span_parallel: bool) -> 
     usize::try_from(span)
         .unwrap_or(usize::MAX)
         .clamp(1, expected_slices.max(1))
+}
+
+/// How many slices a span is widened to for a kernel of `lanes` lanes.
+///
+/// The kernel's full width when that many slices fit
+/// [`VERIFY_SPAN_WHOLE_BYTES`]. Otherwise the widest half or quarter of it,
+/// down to [`VERIFY_SPAN_NARROW_LANES`], that does fit, so the span is still
+/// read whole. When none fits, the full width again, hashed in pieces.
+fn span_lanes(lanes: u64, slice_size: u64) -> u64 {
+    let fits = |width: u64| width.saturating_mul(slice_size) <= VERIFY_SPAN_WHOLE_BYTES as u64;
+    let mut width = lanes;
+    while width > VERIFY_SPAN_NARROW_LANES && !fits(width) {
+        width /= 2;
+    }
+    if fits(width) { width } else { lanes }
 }
 
 /// How many slices one lane batch of a scattered read takes: the kernel's
@@ -5205,14 +5232,38 @@ mod tests {
         }
     }
 
-    /// Without evidence a span holds as many slices as the MD5 kernel has
-    /// lanes at every slice size, so large slices no longer hash one at a
-    /// time; as the parallel axis it never narrows below the spans that fit
-    /// the budget whole.
+    /// A wide kernel's span narrows only to a width it can read whole, and
+    /// never below one full vector set; narrower kernels keep their width.
+    #[test]
+    fn span_lanes_narrow_a_wide_kernel_to_a_whole_read() {
+        const KIB: u64 = 1024;
+        // Fits whole at full width.
+        assert_eq!(span_lanes(32, 256 * KIB), 32);
+        // Half, then a quarter, of the lanes fit whole.
+        assert_eq!(span_lanes(32, 512 * KIB), 16);
+        assert_eq!(span_lanes(32, 716_800), 8);
+        assert_eq!(span_lanes(32, 1024 * KIB), 8);
+        // No width fits whole: full width, hashed in pieces.
+        assert_eq!(span_lanes(32, 1025 * KIB), 32);
+        assert_eq!(span_lanes(32, 64 * 1024 * KIB), 32);
+        // Kernels of eight lanes or fewer are never narrowed.
+        for lanes in [1, 4, 8] {
+            for slice_size in [16 * KIB, 716_800, 4096 * KIB, 65_536 * KIB] {
+                assert_eq!(span_lanes(lanes, slice_size), lanes);
+            }
+        }
+    }
+
+    /// Without evidence a span holds at least [`span_lanes`] slices at every
+    /// slice size, so large slices no longer hash one at a time; as the
+    /// parallel axis it never narrows below the spans that fit the budget
+    /// whole.
     #[test]
     fn spans_fill_the_kernel_lanes_at_every_slice_size() {
-        let lanes = md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES);
+        let kernel_lanes = md5_simd::max_lanes().clamp(1, VERIFY_SIMD_MAX_LANES);
         for slice_size in [256u64 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20, 64 << 20] {
+            let lanes = span_lanes(kernel_lanes as u64, slice_size) as usize;
+            assert!(lanes >= kernel_lanes.min(VERIFY_SPAN_NARROW_LANES as usize));
             let serial = span_slices(slice_size, 4096, false);
             assert!(
                 serial >= lanes,
