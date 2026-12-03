@@ -493,7 +493,7 @@ creation), `--par3-workers`, and
 `--par3-max-lost-blocks` (default 4096 for Cauchy) control resources. The memory
 budget covers engine allocations; CLI path/report storage is bounded separately
 by `--max-files` and metadata limits. `--read-strategy` sets how verification
-reads each file ([Read strategy](#read-strategy)). `auto` repairs before
+and creation read each file ([Read strategy](#read-strategy)). `auto` repairs before
 rediscovering and extracting RAR inputs.
 
 `par3 inside` (EXPERIMENTAL: the on-disk layout may change before it is
@@ -638,7 +638,8 @@ Directory inputs recurse by default with a maximum depth of 8 and a maximum of
 
 Global `--read-strategy auto|sequential|positioned|prefetch` sets how PAR2 and
 PAR3 read one file from several threads: PAR2 and PAR3 verification, the PAR2
-repair scan of a damaged file, and the hashing read beside a PAR2 creation.
+repair scan of a damaged file, the hashing read beside a PAR2 creation, and the hashing pass of `par3 create`
+and `par3 inside insert`.
 Every shape reads the same bytes and gives the same results.
 
 - `sequential`: one reader per file, in file order.
@@ -647,7 +648,9 @@ Every shape reads the same bytes and gives the same results.
   so the disk sees one ordered stream.
 
 `auto`, the default, picks once per run from the storage under the input
-(the first path, the PAR2 or PAR3 file, or the first file to protect):
+(the first path, the PAR2 or PAR3 file, the first file to protect, or the
+first archive for `par3 inside insert`; nothing when PAR3 creation reads
+standard input):
 `prefetch` on rotating disks and `positioned` everywhere else. On Linux the
 input's block device is followed through sysfs: a partition to its disk, and a
 device built on others (md, dm, bcache, flashcache) to every member. Any
@@ -667,7 +670,8 @@ device. A spinning disk `auto` could not tell gets the disk-ordered reads
 with `--read-strategy prefetch`. Naming a shape skips detection.
 
 The `--json` reports of `auto`, `inspect`, `cleanup`, `par verify`,
-`par repair`, `par3 verify` and `par3 repair` carry the choice as
+`par repair`, `par3 create`, `par3 verify`, `par3 repair` and
+`par3 inside insert` carry the choice as
 `read_strategy`. Its fields are:
 
 - what was requested;

@@ -30,12 +30,85 @@ const WINDOWS_PER_READER: usize = 8;
 pub(super) struct Plan {
     readers: usize,
     window: usize,
-    /// The distance readahead advice runs in front of the readers, under
-    /// [`ReadStrategy::Prefetch`].
-    ahead: Option<u64>,
+    /// Readahead advice, under [`ReadStrategy::Prefetch`].
+    advice: Option<Advice>,
+    _buffers: Reservation,
+}
+
+/// Readahead advice in file order for [`ReadStrategy::Prefetch`], shared by
+/// verification and creation's hash pass: one window at a time, up to
+/// `ahead` bytes in front of the window about to be read. Advice is a hint: a
+/// failure to give it stops further advice and never fails the read.
+pub(crate) struct Advice {
+    ahead: u64,
+    window: u64,
+    len: u64,
     /// Where the advice given so far ends.
     advised: Mutex<u64>,
-    _buffers: Reservation,
+}
+
+impl Advice {
+    /// Advise the first window of a source of `len` bytes read in windows of
+    /// `window`. `None` when the access gives no advice or its first advice
+    /// fails, so the caller reads sequentially instead, as a later failed
+    /// advice stops the advice.
+    pub(crate) fn start(
+        options: &ExecutionOptions,
+        access: &dyn SourceAccess,
+        source: SourceId,
+        len: u64,
+        window: usize,
+        ahead: u64,
+    ) -> EngineResult<Option<Self>> {
+        let window = (window as u64).max(1);
+        let first = window.min(len);
+        if first == 0
+            || !matches!(
+                options.diagnostics.advise(access, source, 0, first),
+                Ok(true)
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ahead,
+            window,
+            len,
+            advised: Mutex::new(first),
+        }))
+    }
+
+    /// Advise through `through` plus the distance ahead, one window at a
+    /// time and in file order.
+    pub(crate) fn through(
+        &self,
+        options: &ExecutionOptions,
+        access: &dyn SourceAccess,
+        source: SourceId,
+        through: u64,
+    ) {
+        let target = through.saturating_add(self.ahead).min(self.len);
+        let mut advised = self
+            .advised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *advised < target {
+            let take = self.window.min(target - *advised);
+            match options.diagnostics.advise(access, source, *advised, take) {
+                Ok(true) => *advised += take,
+                Ok(false) | Err(_) => *advised = self.len,
+            }
+        }
+    }
+
+    /// Start the advice over, for a pass that reads the source from its
+    /// start again.
+    fn restart(&self) {
+        *self
+            .advised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+    }
 }
 
 /// The plan for reading `source` with several workers, or `None` when it is
@@ -44,7 +117,7 @@ pub(super) struct Plan {
 /// the layout's, for a file with unprotected extents, for an access without
 /// [`SourceAccess::positioned_reads`], when the budget admits fewer than two
 /// window buffers, and under [`ReadStrategy::Prefetch`] when the access gives
-/// no advice.
+/// no advice or its first advice fails.
 pub(super) fn plan(
     verifier: &StreamingVerifier,
     access: &dyn SourceAccess,
@@ -53,10 +126,8 @@ pub(super) fn plan(
     options: &ExecutionOptions,
     parallel: bool,
 ) -> EngineResult<Option<Plan>> {
-    let (readers, ahead) = match options.read_strategy {
-        ReadStrategy::Positioned { readers } => (readers, None),
-        ReadStrategy::Prefetch { readers, ahead } => (readers, Some(ahead)),
-        _ => return Ok(None),
+    let Some(readers) = options.read_strategy.readers() else {
+        return Ok(None);
     };
     let file = &verifier.layout.files[verifier.file];
     if !parallel
@@ -84,24 +155,17 @@ pub(super) fn plan(
             Err(error) => return Err(error),
         }
     };
-    let mut advised = 0;
-    if ahead.is_some() {
-        let first = (window as u64).min(snapshot.len);
-        // Advice is a hint: a source that refuses it or fails to take it is
-        // read sequentially, as a later failed hint stops the hints.
-        if !matches!(
-            options.diagnostics.advise(access, source, 0, first),
-            Ok(true)
-        ) {
-            return Ok(None);
-        }
-        advised = first;
-    }
+    let advice = match options.read_strategy.ahead() {
+        Some(ahead) => match Advice::start(options, access, source, snapshot.len, window, ahead)? {
+            Some(advice) => Some(advice),
+            None => return Ok(None),
+        },
+        None => None,
+    };
     Ok(Some(Plan {
         readers,
         window,
-        ahead,
-        advised: Mutex::new(advised),
+        advice,
         _buffers: buffers,
     }))
 }
@@ -219,14 +283,12 @@ impl Walk<'_> {
         extents: bool,
     ) -> EngineResult<bool> {
         self.parts.clear();
-        if self.passes != 0 {
+        if self.passes != 0
+            && let Some(advice) = &self.plan.advice
+        {
             // A second pass reads the file from the start again; the advice
             // starts over with it.
-            *self
-                .plan
-                .advised
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = 0;
+            advice.restart();
         }
         self.passes += 1;
         let window = self.plan.window as u64;
@@ -299,7 +361,9 @@ impl Walk<'_> {
         self.options.cancel.check()?;
         let offset = index as u64 * self.plan.window as u64;
         let len = (self.len - offset).min(self.plan.window as u64) as usize;
-        self.advise(offset + len as u64);
+        if let Some(advice) = &self.plan.advice {
+            advice.through(self.options, self.access, self.source, offset + len as u64);
+        }
         let bytes = &mut buffer[..len];
         let mut done = 0;
         while done < len {
@@ -353,34 +417,6 @@ impl Walk<'_> {
             whole,
             extents: results,
         }))
-    }
-
-    /// Advise the storage through `through` plus the plan's distance ahead,
-    /// one window at a time and in file order. Advice is a hint: a failure
-    /// to give it stops further advice and never fails the verification.
-    fn advise(&self, through: u64) {
-        let Some(ahead) = self.plan.ahead else {
-            return;
-        };
-        let target = through.saturating_add(ahead).min(self.len);
-        let mut advised = self
-            .plan
-            .advised
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *advised < target {
-            let take = (self.plan.window as u64).min(target - *advised);
-            match self
-                .options
-                .diagnostics
-                .advise(self.access, self.source, *advised, take)
-            {
-                Ok(true) => *advised += take,
-                Ok(false) | Err(_) => {
-                    *advised = self.len;
-                }
-            }
-        }
     }
 
     /// Join one window's hashes into the verifier, in file order.

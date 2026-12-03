@@ -22,7 +22,7 @@
   `fcntl(F_RDADVISE)` on macOS, and opens nothing for advice on other
   targets, so Prefetch there reads as `Sequential` does, with the same
   opens. A source whose first advice fails with an error is read
-  sequentially too, rather than failing verification.
+  sequentially too, rather than failing verification or creation.
   `ExecutionDiagnostics::source_advice` counts the advice given, one system
   call per window per pass. A source pinned on
   Windows reads at offsets without a lock and keeps the registry's read
@@ -31,6 +31,21 @@
   denies `unsafe_code` on every target instead of forbidding it outside
   Windows, macOS and Linux, so the read-advice call can carry a scoped
   `allow`.
+- `CreationPlan`'s hash pass reads in the same shape, through
+  `CreationOptions::execution.read_strategy`, for the sources it hashes on a
+  pool (8 MiB or more, outside sliding deduplication). Under `Positioned` and
+  `Prefetch`, up to `readers` pool workers issue the sequential reader's reads,
+  at the same offsets and sizes and in file order, at their offsets straight
+  into the hash pass's buffers, while the pool hashes the previous buffer;
+  `Prefetch` gives one advice per read in file order. No buffer is added, and
+  no forward reader is opened: the reads go through the provider's cached
+  handle, which execution reuses. Created sets are byte-identical under every
+  shape, and a source that changes during the pass is still reported. The
+  same fallbacks as verification keep the single reader. PAR-inside and
+  embedded insertion plans read the same way. `create::create` is unchanged.
+  The `engine_perf` example takes the shape from `PAR3_BENCH_READ_STRATEGY`,
+  records advice calls, and its counting provider now forwards
+  `positioned_reads` and `advise`, which it had left at their defaults.
 
 - Block fingerprints are hashed with the new `blake3-scryer-media` crate, which
   `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON

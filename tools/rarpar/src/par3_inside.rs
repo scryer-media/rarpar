@@ -44,7 +44,13 @@ pub fn run(cli: &Cli, command: Par3InsideCommand) -> Result<u8, RarparError> {
         safe_eprintln!("{EXPERIMENTAL_NOTICE}");
     }
     let (success, mut report) = match command {
-        Par3InsideCommand::Insert(args) => insert(cli, &args)?,
+        Par3InsideCommand::Insert(args) => {
+            let (success, mut report) = insert(cli, &args)?;
+            if let Some(resolution) = crate::medium::resolved() {
+                report["read_strategy"] = resolution.json();
+            }
+            (success, report)
+        }
         Par3InsideCommand::Verify(args) => verify(cli, &args)?,
         Par3InsideCommand::Repair(args) => repair(cli, &args)?,
         Par3InsideCommand::Remove(args) => remove(cli, &args)?,

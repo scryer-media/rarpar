@@ -738,16 +738,18 @@ impl ScanWorkBudget {
     }
 }
 
-/// How verification reads one source file of 8 MiB or more while a worker
-/// pool hashes it. The engine never inspects the storage: the caller, which
-/// knows what its files sit on, picks the shape. Every shape issues the same
-/// reads, at the same offsets and sizes, and gives the same evidence; only
-/// the order and the concurrency of the reads differ.
+/// How verification, and creation's hash pass
+/// ([`crate::creation::CreationPlan`]), read one source file of 8 MiB or
+/// more while a worker pool hashes it. The engine never inspects the storage:
+/// the caller, which knows what its files sit on, picks the shape. Every shape
+/// issues the same reads, at the same offsets and sizes, and gives the same
+/// evidence and the same created set; only the order and the concurrency of
+/// the reads differ.
 ///
 /// The default is [`ReadStrategy::Positioned`] on every worker. Where a
 /// shape cannot run, the file is read by one reader in file order, as under
 /// [`ReadStrategy::Sequential`]: for a source under 8 MiB, outside a worker
-/// pool, for an access without
+/// pool, under sliding deduplication in creation, for an access without
 /// [`crate::source::SourceAccess::positioned_reads`] (a stream, or disk
 /// reads with handle caching off), when the memory budget admits fewer than
 /// two window buffers, and, under [`ReadStrategy::Prefetch`], when the
@@ -812,6 +814,23 @@ impl ReadStrategy {
             ahead: Self::DEFAULT_PREFETCH_AHEAD,
         }
     }
+
+    /// Readers this shape allows, before the worker and budget caps:
+    /// `None` for [`ReadStrategy::Sequential`].
+    pub(crate) fn readers(self) -> Option<usize> {
+        match self {
+            Self::Sequential => None,
+            Self::Positioned { readers } | Self::Prefetch { readers, .. } => Some(readers),
+        }
+    }
+
+    /// Bytes of advice ahead, for [`ReadStrategy::Prefetch`] only.
+    pub(crate) fn ahead(self) -> Option<u64> {
+        match self {
+            Self::Prefetch { ahead, .. } => Some(ahead),
+            _ => None,
+        }
+    }
 }
 
 /// Synchronous execution controls for a session.
@@ -846,9 +865,11 @@ pub struct ExecutionOptions {
     /// both orders on the same build; the evidence is identical either way.
     #[doc(hidden)]
     pub disk_verify_whole_first: Option<bool>,
-    /// How verification reads a source file. The engine never inspects the
-    /// storage: the caller, which knows what the files sit on, picks the
-    /// shape. The default is [`ReadStrategy::Positioned`] on every worker.
+    /// How verification and creation's hash pass read a source file. The
+    /// engine never inspects the storage: the caller, which knows what the
+    /// files sit on, picks the shape. The default is
+    /// [`ReadStrategy::Positioned`] on every worker. In creation the readers
+    /// fill the hash pass's buffers, which the pool hashes as before.
     pub read_strategy: ReadStrategy,
     /// Maximum concurrently open engine-owned handles.
     pub open_handles: usize,

@@ -314,8 +314,13 @@ impl CreationPlan {
     /// Read and hash explicit sources, then expose exact output and scratch
     /// requirements. Holes and changed generations are typed failures.
     /// File, quick-prefix, block, and tail hashes share one source pass; sliding
-    /// deduplication additionally reads candidate windows. Forward readers are
-    /// used when available, with at most one retained input handle per file.
+    /// deduplication additionally reads candidate windows. A source of 8 MiB
+    /// or more hashed on a pool is read in the shape
+    /// [`ExecutionOptions::read_strategy`] names; otherwise, and under
+    /// [`ReadStrategy::Sequential`](crate::runtime::ReadStrategy::Sequential),
+    /// forward readers are used when available, with at most one retained
+    /// input handle per file. Every shape makes the same reads and the same
+    /// set.
     ///
     /// When every source fits beside the plan under
     /// [`ExecutionOptions::retained_bytes`] and the budget has room for it,
@@ -552,14 +557,32 @@ impl CreationPlan {
             if names.insert(source.name.clone(), ()).is_some() {
                 return Err(EngineError::InvalidState("duplicate creation path"));
             }
+            let ahead_pool = pool
+                .as_ref()
+                .filter(|_| snapshot.len >= crate::hash::PARALLEL_SOURCE_BYTES);
+            let positioned = match ahead_pool {
+                Some(pool) => PositionedReads::plan(
+                    access.as_ref(),
+                    source.source,
+                    snapshot.len,
+                    stripe,
+                    pool,
+                    &options.execution,
+                )?,
+                None => None,
+            };
             let mut reader = PlanningReader {
                 access: access.as_ref(),
                 source: source.source,
                 snapshot,
                 options: &options.execution,
                 // Sliding searches may need a second handle; keep that mode
-                // usable with a one-handle shared budget.
-                forward: if options.deduplication != Deduplication::Sliding && snapshot.len != 0 {
+                // usable with a one-handle shared budget. Positioned reads
+                // go through the provider's cached handle instead.
+                forward: if options.deduplication != Deduplication::Sliding
+                    && snapshot.len != 0
+                    && positioned.is_none()
+                {
                     access.open_sequential(source.source)?
                 } else {
                     None
@@ -569,12 +592,15 @@ impl CreationPlan {
                 quick_crc: RollingHasher::new(),
                 keep: (resident.is_some() && !kept.contains_key(&source.source))
                     .then(|| vec![0; snapshot.len as usize]),
-                ahead: pool
-                    .as_ref()
-                    .filter(|_| snapshot.len >= crate::hash::PARALLEL_SOURCE_BYTES)
-                    .map(|pool| {
-                        HashAhead::new(pool.pool(), &mut ahead_buffers, options.block_size, stripe)
-                    }),
+                ahead: ahead_pool.map(|pool| {
+                    HashAhead::new(
+                        pool.pool(),
+                        &mut ahead_buffers,
+                        options.block_size,
+                        stripe,
+                        positioned,
+                    )
+                }),
                 window: &mut buffer,
                 window_at: 0,
                 window_len: 0,
@@ -2676,6 +2702,13 @@ struct HashAhead<'a> {
     inline: Option<(u64, Vec<u8>)>,
     /// A read that failed ahead of the walk, returned when the walk gets there.
     failed: Option<EngineError>,
+    /// Under [`ReadStrategy::Positioned`] and [`ReadStrategy::Prefetch`], the
+    /// buffers' reads are issued by pool workers at their offsets; otherwise
+    /// this thread reads them in order.
+    ///
+    /// [`ReadStrategy::Positioned`]: crate::runtime::ReadStrategy::Positioned
+    /// [`ReadStrategy::Prefetch`]: crate::runtime::ReadStrategy::Prefetch
+    positioned: Option<PositionedReads>,
 }
 
 impl<'a> HashAhead<'a> {
@@ -2684,6 +2717,7 @@ impl<'a> HashAhead<'a> {
         buffers: &'a mut [Vec<u8>],
         block_size: u64,
         stripe: usize,
+        positioned: Option<PositionedReads>,
     ) -> Self {
         Self {
             pool,
@@ -2698,7 +2732,168 @@ impl<'a> HashAhead<'a> {
             ready: VecDeque::new(),
             inline: None,
             failed: None,
+            positioned,
         }
+    }
+}
+
+/// How the hash pass reads one source with several workers, under
+/// [`ReadStrategy::Positioned`] and [`ReadStrategy::Prefetch`]. Each buffer's
+/// reads are the sequential reader's, at the same offsets and sizes
+/// ([`fill_ahead`]); up to `readers` pool workers take them in file order and
+/// read each at its offset straight into the buffer, so no buffer is added.
+///
+/// [`ReadStrategy::Positioned`]: crate::runtime::ReadStrategy::Positioned
+/// [`ReadStrategy::Prefetch`]: crate::runtime::ReadStrategy::Prefetch
+struct PositionedReads {
+    readers: usize,
+    /// Readahead advice in file order, under Prefetch.
+    advice: Option<crate::evidence::Advice>,
+}
+
+impl PositionedReads {
+    /// The plan for reading `source` with several workers, or `None` when the
+    /// sequential reader reads it: under [`ReadStrategy::Sequential`], for an
+    /// access without [`SourceAccess::positioned_reads`], when the pool or the
+    /// strategy admits fewer than two readers, and under
+    /// [`ReadStrategy::Prefetch`] when the access gives no advice. The
+    /// sources this is asked about are those the hash pass hashes on a pool.
+    ///
+    /// [`ReadStrategy::Sequential`]: crate::runtime::ReadStrategy::Sequential
+    /// [`ReadStrategy::Prefetch`]: crate::runtime::ReadStrategy::Prefetch
+    fn plan(
+        access: &dyn SourceAccess,
+        source: SourceId,
+        len: u64,
+        stripe: usize,
+        pool: &crate::runtime::WorkerPool,
+        options: &ExecutionOptions,
+    ) -> EngineResult<Option<Self>> {
+        let Some(readers) = options.read_strategy.readers() else {
+            return Ok(None);
+        };
+        let readers = readers.min(options.workers).min(pool.current_num_threads());
+        if readers < 2 || !access.positioned_reads(source) {
+            return Ok(None);
+        }
+        let advice = match options.read_strategy.ahead() {
+            Some(ahead) => {
+                match crate::evidence::Advice::start(options, access, source, len, stripe, ahead)? {
+                    Some(advice) => Some(advice),
+                    None => return Ok(None),
+                }
+            }
+            None => None,
+        };
+        Ok(Some(Self { readers, advice }))
+    }
+}
+
+/// One buffer's reads for [`PositionedReads`]: [`fill_ahead`]'s reads, as
+/// disjoint parts of the buffer, taken by readers in file order.
+struct BufferReads<'b> {
+    queue: std::sync::Mutex<std::vec::IntoIter<(usize, u64, &'b mut [u8])>>,
+    results: Vec<std::sync::Mutex<Option<EngineResult<()>>>>,
+    stop: std::sync::atomic::AtomicBool,
+    /// File offset of the buffer and bytes it is filled with.
+    start: u64,
+    filled: usize,
+}
+
+impl<'b> BufferReads<'b> {
+    /// Plan the reads [`fill_ahead`] would make into `buffer` from `*read`,
+    /// advancing `*read` past them as it does.
+    fn plan(
+        buffer: &'b mut [u8],
+        read: &mut u64,
+        len: u64,
+        block_size: u64,
+        stripe: usize,
+    ) -> EngineResult<Self> {
+        let start = *read;
+        let mut sizes = Vec::new();
+        let filled = fill_ahead(
+            &mut |at, out: &mut [u8]| {
+                sizes.push((at, out.len()));
+                Ok(())
+            },
+            buffer,
+            read,
+            len,
+            block_size,
+            stripe,
+        )?;
+        let mut parts = Vec::with_capacity(sizes.len());
+        let mut rest = &mut buffer[..filled];
+        for (index, (at, size)) in sizes.into_iter().enumerate() {
+            let (part, tail) = rest.split_at_mut(size);
+            parts.push((index, at, part));
+            rest = tail;
+        }
+        Ok(Self {
+            results: (0..parts.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect(),
+            queue: std::sync::Mutex::new(parts.into_iter()),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            start,
+            filled,
+        })
+    }
+
+    /// Readers to start: the plan's, at most one per read.
+    fn readers(&self, positioned: &PositionedReads) -> usize {
+        positioned.readers.min(self.results.len())
+    }
+
+    /// Take reads in file order until none are left or one has failed.
+    fn run(
+        &self,
+        access: &dyn SourceAccess,
+        source: SourceId,
+        options: &ExecutionOptions,
+        advice: Option<&crate::evidence::Advice>,
+    ) {
+        use std::sync::atomic::Ordering;
+        while !self.stop.load(Ordering::Relaxed) {
+            let next = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
+            let Some((index, at, out)) = next else {
+                break;
+            };
+            if let Some(advice) = advice {
+                advice.through(options, access, source, at + out.len() as u64);
+            }
+            let result = options
+                .cancel
+                .check()
+                .and_then(|()| read_exact_at(&options.diagnostics, access, source, at, out));
+            if result.is_err() {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            *self.results[index]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        }
+    }
+
+    /// The buffer's offset and length once every read is in, or the error of
+    /// the lowest failing read, as the sequential reader would meet it first.
+    fn finish(self) -> EngineResult<(u64, usize)> {
+        for result in self.results {
+            match result
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                Some(Ok(())) => {}
+                Some(Err(error)) => return Err(error),
+                None => return Err(EngineError::InvalidState("creation read not taken")),
+            }
+        }
+        Ok((self.start, self.filled))
     }
 }
 
@@ -2739,7 +2934,9 @@ fn inline_tail(length: u64, block_size: u64) -> bool {
 /// Read forward from `*read` into `buffer` while reads fit, at most `stripe`
 /// bytes each. Reads run across chunk boundaries, since the hash step splits
 /// a buffer into its chunks, but stop at an inline tail, which is read whole
-/// in one read so that it lands in one buffer.
+/// in one read so that it lands in one buffer. A buffer narrower than the
+/// tail (the serial walk's window under a stripe below the tail's length)
+/// takes it in parts, a buffer at a time; the pool's buffers always hold it.
 fn fill_ahead(
     fetch: &mut impl FnMut(u64, &mut [u8]) -> EngineResult<()>,
     buffer: &mut [u8],
@@ -2759,6 +2956,8 @@ fn fill_ahead(
         let room = (buffer.len() - filled) as u64;
         let end = if *read < tail {
             tail.min(*read + (stripe as u64).min(room))
+        } else if filled == 0 {
+            len.min(*read + room)
         } else {
             len
         };
@@ -2947,14 +3146,18 @@ impl PlanningReader<'_> {
 
     /// Hash the oldest buffer read ahead: the pool runs the file hash and the
     /// chunk hashes side by side while this thread takes the CRCs and, with a
-    /// second buffer, reads the next one. Reads stay on this thread, in the
-    /// serial walk's order. BLAKE3 gives the same digest however
+    /// second buffer, reads the next one: on this thread in the serial walk's
+    /// order, or, under [`PositionedReads`], the same reads issued by pool
+    /// workers at their offsets. BLAKE3 gives the same digest however
     /// its input is split, so the hashes are the serial walk's.
     fn step(&mut self) -> EngineResult<()> {
         let (access, source, options, len) =
             (self.access, self.source, self.options, self.snapshot.len);
         let (forward, keep) = (&mut self.forward, &mut self.keep);
-        let mut read = |at: u64, out: &mut [u8]| {
+        let read = |forward: &mut Option<Box<dyn Read + Send>>,
+                    keep: &mut Option<Vec<u8>>,
+                    at: u64,
+                    out: &mut [u8]| {
             fetch(access, source, options, forward, at, out)?;
             keep_read(keep, at, out);
             Ok(())
@@ -2966,13 +3169,39 @@ impl PlanningReader<'_> {
             return Err(error);
         }
         let (block_size, stripe) = (ahead.block_size, ahead.stripe);
-        let (index, start, filled) = match ahead.filled.take() {
-            Some(filled) => filled,
-            None => {
+        let (index, start, filled) = match (ahead.filled.take(), &ahead.positioned) {
+            (Some(filled), _) => filled,
+            (None, Some(positioned)) => {
+                let reads = BufferReads::plan(
+                    &mut ahead.buffers[0],
+                    &mut ahead.read,
+                    len,
+                    block_size,
+                    stripe,
+                )?;
+                ahead.pool.in_place_scope(|scope| {
+                    for _ in 0..reads.readers(positioned) {
+                        let reads = &reads;
+                        scope.spawn(move |_| {
+                            reads.run(access, source, options, positioned.advice.as_ref());
+                        });
+                    }
+                });
+                let (start, filled) = reads.finish()?;
+                keep_read(keep, start, &ahead.buffers[0][..filled]);
+                (0, start, filled)
+            }
+            (None, None) => {
                 let start = ahead.read;
                 let buffer = &mut ahead.buffers[0];
-                let filled =
-                    fill_ahead(&mut read, buffer, &mut ahead.read, len, block_size, stripe)?;
+                let filled = fill_ahead(
+                    &mut |at, out| read(forward, keep, at, out),
+                    buffer,
+                    &mut ahead.read,
+                    len,
+                    block_size,
+                    stripe,
+                )?;
                 (0, start, filled)
             }
         };
@@ -2982,10 +3211,20 @@ impl PlanningReader<'_> {
             ));
         }
         let (low, high) = ahead.buffers.split_at_mut(1);
-        let (current, spare) = if index == 0 {
+        let (current, mut spare) = if index == 0 {
             (&low[0], high.first_mut())
         } else {
             (&high[0], Some(&mut low[0]))
+        };
+        // Under a positioned shape the next buffer's reads are planned here
+        // and issued by pool workers beside the hash; otherwise this thread
+        // reads them in order while the pool hashes.
+        let positioned = ahead.positioned.as_ref();
+        let spare_reads = match positioned {
+            Some(_) if ahead.read < len => spare
+                .take()
+                .map(|buffer| BufferReads::plan(buffer, &mut ahead.read, len, block_size, stripe)),
+            _ => None,
         };
         let data = &current[..filled];
         let mut chunk_hash = std::mem::take(&mut ahead.chunk_hash);
@@ -2993,6 +3232,16 @@ impl PlanningReader<'_> {
         let mut finished = Vec::new();
         let mut next = None;
         ahead.pool.in_place_scope(|scope| {
+            // The reads go to the pool first: tasks from this thread are taken
+            // in the order given, so idle workers start the reads and the rest
+            // take the hash.
+            if let (Some(positioned), Some(Ok(reads))) = (positioned, &spare_reads) {
+                for _ in 0..reads.readers(positioned) {
+                    scope.spawn(move |_| {
+                        reads.run(access, source, options, positioned.advice.as_ref());
+                    });
+                }
+            }
             scope.spawn(|_| {
                 rayon::join(
                     || file_hash.update_admitted(data, true),
@@ -3049,8 +3298,15 @@ impl PlanningReader<'_> {
             {
                 let at = ahead.read;
                 next = Some(
-                    fill_ahead(&mut read, spare, &mut ahead.read, len, block_size, stripe)
-                        .map(|filled| (at, filled)),
+                    fill_ahead(
+                        &mut |at, out| read(forward, keep, at, out),
+                        spare,
+                        &mut ahead.read,
+                        len,
+                        block_size,
+                        stripe,
+                    )
+                    .map(|filled| (at, filled)),
                 );
             }
             let quick = (QUICK_HASH_LEN as u64)
@@ -3077,6 +3333,15 @@ impl PlanningReader<'_> {
                 }
             }
         });
+        if let Some(reads) = spare_reads {
+            next = Some(
+                reads
+                    .and_then(BufferReads::finish)
+                    .inspect(|&(at, filled)| {
+                        keep_read(keep, at, &ahead.buffers[1 - index][..filled]);
+                    }),
+            );
+        }
         ahead.chunk_hash = chunk_hash;
         for ((chunk, length, rolling), fingerprint) in finished.into_iter().zip(fingerprints) {
             if !inline_tail(length, block_size) {
@@ -3280,6 +3545,112 @@ mod tests {
             offset: u64,
         ) -> std::io::Result<Option<std::ops::Range<u64>>> {
             self.inner.next_available(source, offset)
+        }
+    }
+
+    /// A source rewritten while the hash pass reads it: from the first read
+    /// at or past `from`, its snapshot names a new generation, and, when
+    /// `truncate` is set, it ends at `from`.
+    struct Rewritten {
+        inner: crate::source::MemorySourceAccess,
+        from: u64,
+        truncate: bool,
+        changed: std::sync::atomic::AtomicBool,
+        advice: bool,
+    }
+
+    impl SourceAccess for Rewritten {
+        fn snapshot(&self, source: SourceId) -> std::io::Result<Option<SourceSnapshot>> {
+            let snapshot = self.inner.snapshot(source)?;
+            if !self.changed.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(snapshot);
+            }
+            Ok(snapshot.map(|snapshot| SourceSnapshot {
+                len: if self.truncate {
+                    self.from
+                } else {
+                    snapshot.len
+                },
+                generation: snapshot.generation + 1,
+            }))
+        }
+        fn read_at(&self, source: SourceId, offset: u64, out: &mut [u8]) -> std::io::Result<usize> {
+            if offset >= self.from {
+                self.changed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if self.truncate {
+                    return Ok(0);
+                }
+            }
+            self.inner.read_at(source, offset, out)
+        }
+        fn next_available(
+            &self,
+            source: SourceId,
+            offset: u64,
+        ) -> std::io::Result<Option<std::ops::Range<u64>>> {
+            self.inner.next_available(source, offset)
+        }
+        fn positioned_reads(&self, _source: SourceId) -> bool {
+            true
+        }
+        fn advise(&self, _source: SourceId, _offset: u64, _len: u64) -> std::io::Result<bool> {
+            Ok(self.advice)
+        }
+    }
+
+    /// A source rewritten or cut short part-way through the hash pass is
+    /// reported as changed under every read shape, read by pool workers or
+    /// by one reader.
+    #[test]
+    fn a_source_changed_during_the_hash_pass_is_reported_under_every_shape() {
+        use crate::runtime::ReadStrategy;
+        let len = (20 << 20) + 17;
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 131 + i / 977) as u8).collect();
+        for strategy in [
+            ReadStrategy::Sequential,
+            ReadStrategy::positioned(),
+            ReadStrategy::prefetch(),
+        ] {
+            for (from, truncate) in [(5 << 20, false), (5 << 20, true), (len - 17, false)] {
+                let label = format!("{strategy:?} from {from} truncate {truncate}");
+                let mut inner = crate::source::MemorySourceAccess::default();
+                inner.insert(SourceId(1), 1, bytes.clone().into());
+                let mut options = CreationOptions {
+                    block_size: 1 << 20,
+                    recovery_count: 2,
+                    ..CreationOptions::default()
+                };
+                options.execution.workers = 4;
+                options.execution.read_strategy = strategy;
+                let execution = options.execution.clone();
+                let result = CreationPlan::build(
+                    Arc::new(Rewritten {
+                        inner,
+                        from,
+                        truncate,
+                        changed: false.into(),
+                        advice: true,
+                    }),
+                    &[CreationSource {
+                        name: "fixture.bin".into(),
+                        source: SourceId(1),
+                    }],
+                    options,
+                );
+                assert!(
+                    matches!(result, Err(EngineError::SourceChanged(SourceId(1)))),
+                    "{label}: {:?}",
+                    result.err()
+                );
+                // Advice is given only by the pool's readers.
+                let advised = execution.diagnostics.source_advice() > 0;
+                assert_eq!(
+                    advised,
+                    matches!(strategy, ReadStrategy::Prefetch { .. }),
+                    "{label}"
+                );
+            }
         }
     }
 

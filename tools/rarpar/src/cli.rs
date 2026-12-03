@@ -124,8 +124,8 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = 4096)]
     pub par3_max_lost_blocks: u64,
 
-    /// How PAR2 and PAR3 verification, PAR2 repair scans and PAR2 creation
-    /// read one file from several threads. auto picks from the storage under
+    /// How PAR2 and PAR3 verification, PAR2 repair scans, and PAR2 and PAR3
+    /// creation read one file from several threads. auto picks from the storage under
     /// the input, once per run: prefetch on rotating disks (or a layer with
     /// a rotating member), positioned on flash and wherever the storage
     /// cannot be told quickly (macOS, Windows, network and other non-block

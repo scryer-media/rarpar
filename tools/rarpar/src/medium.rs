@@ -168,7 +168,8 @@ pub fn resolve_for(cli: &Cli) {
 }
 
 /// The path whose storage decides `auto` for a command, or `None` for a
-/// command whose reads no shape governs (RAR, xz, PAR3 creation and removal).
+/// command whose reads no shape governs (RAR, xz, PAR3 creation from
+/// standard input, `par3 archive`, and PAR3-inside removal).
 pub fn probe_path(cli: &Cli) -> Option<PathBuf> {
     fn under(base: Option<&PathBuf>, file: Option<&PathBuf>) -> Option<PathBuf> {
         let file = file?;
@@ -184,6 +185,10 @@ pub fn probe_path(cli: &Cli) -> Option<PathBuf> {
             ParCommand::Verify(args) | ParCommand::Repair(args) => Some(args.input.clone()),
         },
         Some(Command::Par3 { command }) => match command {
+            // Standard input is a stream, which no shape governs.
+            Par3Command::Create(args) => under(args.base_path.as_ref(), args.files.first())
+                .filter(|path| !crate::streams::is_stdio(path)),
+            Par3Command::Inside(Par3InsideCommand::Insert(args)) => args.archives.first().cloned(),
             Par3Command::Verify(args) => Some(args.input.clone()),
             Par3Command::Repair(args) => Some(args.set.input.clone()),
             Par3Command::Inside(Par3InsideCommand::Verify(args)) => args.archives.first().cloned(),
@@ -1015,7 +1020,24 @@ mod tests {
         );
         assert_eq!(probe(&["par3", "verify", "s.par3"]), Some("s.par3".into()));
         assert_eq!(probe(&["par3", "repair", "s.par3"]), Some("s.par3".into()));
-        assert_eq!(probe(&["par3", "create", "o.par3", "f1"]), None);
+        assert_eq!(
+            probe(&["par3", "create", "o.par3", "f1"]),
+            Some("f1".into())
+        );
+        assert_eq!(
+            probe(&["par3", "create", "--base-path", "src", "o.par3", "f1"]),
+            Some(PathBuf::from("src").join("f1"))
+        );
+        assert_eq!(probe(&["par3", "create", "o.par3", "-"]), None);
+        assert_eq!(probe(&["par3", "create", "o.par3"]), None);
+        assert_eq!(
+            probe(&["par3", "inside", "insert", "--in-place", "a.rar"]),
+            Some("a.rar".into())
+        );
+        assert_eq!(
+            probe(&["par3", "inside", "remove", "--in-place", "a.rar"]),
+            None
+        );
         assert_eq!(probe(&["xz", "test", "a.xz"]), None);
 
         let cli = Cli::parse_from([
