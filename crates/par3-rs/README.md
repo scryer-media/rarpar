@@ -187,6 +187,15 @@ shortfall, and how files are identified without rereading them.
   losses when the maps exceed 8 MiB, and at any loss count for GF16 stripes
   wider than 64 KiB. `ExecutionOptions::fft_decoder` forces either decoder.
   See the [repair measurements](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
+- Column repair, when the caller knows which bytes are damaged (for example
+  articles that failed to download): `Par3RepairSession::plan_column_repair`
+  takes a `session::DamageMap` of byte ranges and rebuilds only those
+  columns of the damaged blocks. It needs as many recovery blocks per cohort
+  as the most blocks damaged at any one column, not one per damaged block,
+  reads only the damaged columns of each surviving block, checks every
+  rebuilt extent against its fingerprint before anything is written, and
+  hands the bytes to a writer callback, so it opens no path. The plan
+  estimates its cost against ordinary repair; the caller picks.
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.

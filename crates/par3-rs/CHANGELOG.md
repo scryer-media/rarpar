@@ -79,6 +79,19 @@
 
 ### Added
 
+- Column repair for damage the caller can name by byte range.
+  `Par3RepairSession::column_repair_need` reports, per cohort, the recovery
+  blocks a `session::DamageMap` needs: the most blocks damaged at any one
+  column, which can be fewer than the damaged blocks.
+  `plan_column_repair` picks the matrix, the recovery rows and the column
+  windows, and `ColumnRepairPlan::cost_estimate` prices the repair against
+  ordinary repair (bytes read, read calls, field multiplications).
+  `execute_column_repair` decodes only the damaged columns, Cauchy or FFT,
+  GF(2⁸) or GF(2¹⁶), checks every rebuilt extent against its fingerprint,
+  and only then hands each damaged range to a writer callback once. Damage
+  missing from the map returns the new `EngineError::DamageNotCovered` with
+  nothing written. The `engine_perf` example gains a `column` operation
+  reading `PAR3_BENCH_DAMAGE`.
 - `runtime::default_memory_bytes` and `runtime::default_creation_memory_bytes`,
   the host-derived default budgets, their bounds as `runtime::DEFAULT_*`
   constants, and `ExecutionOptions::for_creation`.

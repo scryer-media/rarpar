@@ -821,7 +821,7 @@ struct HeldPayloads {
     reservations: Vec<crate::runtime::Reservation>,
 }
 
-struct PayloadChecks<'a> {
+pub(crate) struct PayloadChecks<'a> {
     session: &'a Par3RepairSession,
     /// Payloads already authenticated: `(is data, block or recovery index)`.
     done: Mutex<std::collections::BTreeSet<(bool, u64)>>,
@@ -834,7 +834,7 @@ struct PayloadChecks<'a> {
 }
 
 impl<'a> PayloadChecks<'a> {
-    fn new(session: &'a Par3RepairSession) -> Self {
+    pub(crate) fn new(session: &'a Par3RepairSession) -> Self {
         Self {
             session,
             done: Mutex::new(std::collections::BTreeSet::new()),
@@ -878,7 +878,7 @@ impl<'a> PayloadChecks<'a> {
 
     /// Read `payload` from `offset` into `out`, zero past its end, once the
     /// packet is known to match its hash.
-    fn read(
+    pub(crate) fn read(
         &self,
         payload: &crate::ingest::PayloadRef,
         offset: u64,

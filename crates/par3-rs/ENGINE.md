@@ -50,6 +50,29 @@ providers cannot establish an exact carrier manifest.
    Inspect each installed file in the report. A `RepairInterrupted` error carries
    already installed outputs, retained temporary paths, and the underlying cause.
 
+When the host knows which bytes are bad, for example the ranges of articles
+that failed to download, column repair is the alternative to step 6. Build a
+`session::DamageMap` of file-coordinate ranges per bound source. A bound
+source with no snapshot counts as damaged whole. Then:
+
+- `column_repair_need` reports per cohort the recovery blocks needed: the
+  most blocks of that cohort damaged at any one column. Use it to decide
+  how many recovery blocks to fetch.
+- `plan_column_repair` chooses the matrix, rows and column windows. It is
+  tied to the layout and the source snapshots it saw.
+- `ColumnRepairPlan::cost_estimate` prices the plan against ordinary repair.
+  Many small scattered windows make ordinary repair cheaper; the host
+  chooses.
+- `execute_column_repair` reads only the damaged columns of each surviving
+  block and of the chosen recovery rows. It decodes each window, then checks
+  every damaged extent against its fingerprint, reading that extent's intact
+  bytes. Only after every check passes does it hand each damaged range to the
+  host's writer callback, once. It writes no path itself and synchronises
+  nothing; durability is the host's.
+- An under-reported map makes an extent fail its check:
+  `EngineError::DamageNotCovered` names it and nothing is written. Ranges
+  outside any named extent are not examined.
+
 Unchanged reassessment reads snapshots only. Recovery-only merges preserve
 source evidence and Data admissions. Identical packet replay does not increase
 recovery availability. A newly authenticated replay can replace a stale payload

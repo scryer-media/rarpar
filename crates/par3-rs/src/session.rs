@@ -13,8 +13,14 @@ use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory
 use crate::source::{OwedChecks, SourceAccess, SourceId, ensure_snapshot, read_exact_at};
 use crate::{Fingerprint, InputSetId, Packet, Par3Set};
 
+#[path = "column_repair.rs"]
+mod column;
 #[path = "session_data.rs"]
 mod data;
+
+pub use column::{
+    CohortNeed, ColumnNeed, ColumnRepairCost, ColumnRepairOutcome, ColumnRepairPlan, DamageMap,
+};
 
 /// Readiness of one retained assessment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

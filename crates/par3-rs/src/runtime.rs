@@ -89,6 +89,16 @@ pub enum EngineError {
         #[source]
         cause: Box<EngineError>,
     },
+    /// Column repair rebuilt a protected extent that still disagrees with its
+    /// fingerprint: the [`crate::session::DamageMap`] left out damage inside
+    /// it. Nothing was written.
+    #[error("PAR3 damage map missed damage in {source_id:?} at {range:?}")]
+    DamageNotCovered {
+        /// Source holding the extent.
+        source_id: crate::source::SourceId,
+        /// The extent's file-coordinate range.
+        range: std::ops::Range<u64>,
+    },
 }
 
 /// Why a budgeted request was refused.

@@ -1,8 +1,10 @@
 //! Stage-level native benchmark driver, not a supported CLI.
 //!
 //! Arguments: OP DATA CARRIERS OUTPUT WORKERS MEMORY_MIB [CODEC BLOCK RECOVERY INTERLEAVE].
-//! OP is create, scan, verify, assess, reassess, repair, placement, or inside;
-//! assess accepts whatever status the assessment finds. Inputs are explicitly
+//! OP is create, scan, verify, assess, reassess, repair, column, placement, or
+//! inside; assess accepts whatever status the assessment finds. `column`
+//! repairs the damage named in PAR3_BENCH_DAMAGE (`NAME:START-END;...`) in
+//! place in DATA, without an assessment, and prints the plan's estimate. Inputs are explicitly
 //! generated `.bin` files in DATA; carriers are `.par3` files in CARRIERS.
 //! `inside` embeds PAR3 in the one `.zip`/`.7z` archive in DATA, with CARRIERS
 //! as its scratch directory and the result written into OUTPUT.
@@ -102,6 +104,74 @@ fn metric(name: &str, started: Instant, before: IoSnapshot, options: &ExecutionO
         options.diagnostics.file_opens(),
         SNAPSHOTS.load(Ordering::Relaxed),
     );
+}
+
+/// Column repair of the damage in `PAR3_BENCH_DAMAGE`, written in place into
+/// the files in DATA. No assessment runs: the damage is given.
+fn column_repair(
+    session: &mut Par3RepairSession,
+    data: &Path,
+    sources: &[CreationSource],
+    options: &ExecutionOptions,
+) -> Result<()> {
+    use par3_rs::session::DamageMap;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let spec = std::env::var("PAR3_BENCH_DAMAGE").map_err(|_| "column needs PAR3_BENCH_DAMAGE")?;
+    let mut damage = DamageMap::new();
+    for item in spec.split(';').filter(|item| !item.is_empty()) {
+        let (name, range) = item.split_once(':').ok_or("damage is NAME:START-END")?;
+        let (start, end) = range.split_once('-').ok_or("damage is NAME:START-END")?;
+        let source = sources
+            .iter()
+            .find(|source| source.name == name)
+            .ok_or("damage names an unknown file")?
+            .source;
+        damage.add_range(source, start.parse()?..end.parse()?);
+    }
+    let before = options.diagnostics.source_io();
+    let start = Instant::now();
+    let plan = session.plan_column_repair(&damage)?;
+    metric("column_plan", start, before, options);
+    let cost = plan.cost_estimate();
+    println!(
+        "{{\"need\":{},\"damaged_blocks\":{},\"windows\":{},\"rebuilt_bytes\":{},\"estimate_column\":{},\"estimate_ordinary\":{},\"ordinary_is_cheaper\":{}}}",
+        plan.need().need(),
+        plan.damaged_blocks(),
+        plan.windows(),
+        plan.rebuilt_bytes(),
+        cost.column(),
+        cost.ordinary(),
+        cost.ordinary_is_cheaper()
+    );
+    let mut files = std::collections::HashMap::new();
+    let (mut writes, mut written) = (0u64, 0u64);
+    let before = options.diagnostics.source_io();
+    let start = Instant::now();
+    session.execute_column_repair(&plan, &mut |source, offset, bytes| {
+        let file = match files.entry(source) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let name = &sources[source.0 as usize].name;
+                entry.insert(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(data.join(name))?,
+                )
+            }
+        };
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        writes += 1;
+        written += bytes.len() as u64;
+        Ok(())
+    })?;
+    metric("column_repair", start, before, options);
+    println!(
+        "{{\"column_writes\":{writes},\"column_written_bytes\":{written},\"column_opens\":{}}}",
+        files.len()
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -326,6 +396,8 @@ fn main() -> Result<()> {
                 report.matches.len(),
                 report.read_bytes
             );
+        } else if operation == "column" {
+            column_repair(&mut session, data, &sources, &options)?;
         } else {
             let before = options.diagnostics.source_io();
             let start = Instant::now();

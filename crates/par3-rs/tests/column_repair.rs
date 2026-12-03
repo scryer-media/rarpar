@@ -1,0 +1,495 @@
+//! Column repair against reference sets: damage is made in memory on copies
+//! of the inputs, the repair is handed to an in-memory writer, and the result
+//! must equal the original bytes.
+mod common;
+
+use par3_rs::runtime::{EngineError, ExecutionOptions};
+use par3_rs::session::{DamageMap, Par3RepairSession};
+use par3_rs::source::{MemorySourceAccess, SourceId};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Files bound to sources 1, 2, ... in layout order, with their original and
+/// damaged contents.
+struct Case {
+    session: Par3RepairSession,
+    names: Vec<String>,
+    original: Vec<Vec<u8>>,
+    damaged: Vec<Vec<u8>>,
+}
+
+impl Case {
+    fn source(&self, name: &str) -> SourceId {
+        SourceId(self.names.iter().position(|n| n == name).expect(name) as u64 + 1)
+    }
+
+    /// Plan and execute, apply every write to the damaged copies, and return
+    /// the plan's need and the writes made.
+    fn repair(
+        &mut self,
+        damage: &DamageMap,
+    ) -> (
+        par3_rs::session::ColumnRepairPlan,
+        Vec<(SourceId, Range<u64>)>,
+    ) {
+        let plan = self.session.plan_column_repair(damage).expect("plan");
+        let mut writes = Vec::new();
+        let mut repaired = self.damaged.clone();
+        self.session
+            .execute_column_repair(&plan, &mut |source, offset, bytes| {
+                let file = &mut repaired[source.0 as usize - 1];
+                let end = offset as usize + bytes.len();
+                if file.len() < end {
+                    file.resize(end, 0);
+                }
+                file[offset as usize..end].copy_from_slice(bytes);
+                writes.push((source, offset..end as u64));
+                Ok(())
+            })
+            .expect("execute");
+        for (index, name) in self.names.iter().enumerate() {
+            let mut actual = repaired[index].clone();
+            actual.truncate(self.original[index].len());
+            assert!(actual == self.original[index], "{name} was not restored");
+        }
+        (plan, writes)
+    }
+}
+
+/// Open a session over `carriers` and bind every file of the layout to its
+/// bytes from `input`, damaged by `damage(name, bytes)`. A file `damage`
+/// returns `None` for is missing.
+fn open(
+    carriers: &[Vec<u8>],
+    input: impl Fn(&str) -> Vec<u8>,
+    damage: impl Fn(&str, &mut Vec<u8>) -> bool,
+) -> Case {
+    let options = ExecutionOptions::default();
+    let packets: Vec<_> = carriers
+        .iter()
+        .flat_map(|bytes| common::scanned_packets(bytes.clone(), &options))
+        .collect();
+    let id = packets[0].input_set_id();
+    let mut probe =
+        Par3RepairSession::new(id, Arc::new(MemorySourceAccess::default()), options.clone())
+            .unwrap();
+    for packet in packets.iter().cloned() {
+        probe.merge(packet).unwrap();
+    }
+    let layout = probe.layout().unwrap().expect("the set has its metadata");
+    let names: Vec<String> = layout
+        .files()
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let mut access = MemorySourceAccess::default();
+    let mut original = Vec::new();
+    let mut damaged = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let bytes = input(name);
+        let mut copy = bytes.clone();
+        if damage(name, &mut copy) {
+            access.insert(SourceId(index as u64 + 1), 1, copy.clone().into());
+        } else {
+            copy.clear();
+        }
+        original.push(bytes);
+        damaged.push(copy);
+    }
+    let mut session = Par3RepairSession::new(id, Arc::new(access), options).unwrap();
+    for (index, name) in names.iter().enumerate() {
+        session.bind_file(name, SourceId(index as u64 + 1)).unwrap();
+    }
+    for packet in packets {
+        session.merge(packet).unwrap();
+    }
+    Case {
+        session,
+        names,
+        original,
+        damaged,
+    }
+}
+
+fn flip(bytes: &mut [u8], range: Range<usize>) {
+    for byte in &mut bytes[range] {
+        *byte ^= 0xa5;
+    }
+}
+
+fn fft_input() -> Vec<u8> {
+    (0..14000)
+        .map(|i| ((i * 73 + i / 29) % 256) as u8)
+        .collect()
+}
+
+fn advanced(names: &[&str]) -> Vec<Vec<u8>> {
+    names
+        .iter()
+        .map(|name| common::advanced_fixture(name))
+        .collect()
+}
+
+fn corpus(case: &str, names: &[&str]) -> Vec<Vec<u8>> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(case);
+    names
+        .iter()
+        .map(|name| std::fs::read(dir.join(name)).expect("corpus fixture"))
+        .collect()
+}
+
+fn corpus_input(case: &str) -> impl Fn(&str) -> Vec<u8> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(case)
+        .join("in");
+    move |name| std::fs::read(dir.join(name)).expect("corpus input")
+}
+
+const FFT: &[&str] = &[
+    "fft.par3",
+    "fft.vol0+1.par3",
+    "fft.vol1+2.par3",
+    "fft.vol3+4.par3",
+    "fft.vol7+1.par3",
+];
+
+#[test]
+fn fft_gf8_repairs_three_damaged_blocks_from_two_recovery_blocks() {
+    // Blocks 2, 5 and 9 are damaged, but never more than two at one column.
+    // The set's index file and the two-block volume are all that is offered.
+    let carriers = advanced(&["fft.par3", "fft.vol1+2.par3"]);
+    let mut case = open(
+        &carriers,
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 2 * 1024 + 100..2 * 1024 + 300);
+            flip(bytes, 5 * 1024 + 200..5 * 1024 + 900);
+            flip(bytes, 9 * 1024..9 * 1024 + 50);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage
+        .add_range(input, 2 * 1024 + 100..2 * 1024 + 300)
+        .add_range(input, 5 * 1024 + 200..5 * 1024 + 900)
+        .add_range(input, 9 * 1024..9 * 1024 + 50);
+    let need = case.session.column_repair_need(&damage).unwrap();
+    assert_eq!(need.need(), 2);
+    assert_eq!(need.cohort_needs[0].damaged_blocks, 3);
+    assert!(need.is_ready());
+    let (plan, writes) = case.repair(&damage);
+    assert_eq!(plan.damaged_blocks(), 3);
+    assert_eq!(plan.write_bytes(), 200 + 700 + 50);
+    assert_eq!(writes.len(), 3, "one write per damaged range");
+}
+
+#[test]
+fn fft_gf8_repairs_a_damaged_tail() {
+    let mut case = open(
+        &advanced(FFT),
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 13 * 1024 + 7..13 * 1024 + 600);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 13 * 1024..14000);
+    let (_, writes) = case.repair(&damage);
+    assert_eq!(writes, vec![(input, 13 * 1024..14000)]);
+}
+
+#[test]
+fn fft_gf16_repairs_odd_byte_damage_on_symbol_boundaries() {
+    let carriers = advanced(&[
+        "fft16.par3",
+        "fft16.vol00+1.par3",
+        "fft16.vol01+2.par3",
+        "fft16.vol03+4.par3",
+        "fft16.vol07+8.par3",
+        "fft16.vol15+1.par3",
+    ]);
+    let mut case = open(
+        &carriers,
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 7 * 64 + 33..7 * 64 + 34);
+            flip(bytes, 100 * 64 + 1..100 * 64 + 62);
+            flip(bytes, 13990..13999);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage
+        .add_range(input, 7 * 64 + 33..7 * 64 + 34)
+        .add_range(input, 100 * 64 + 1..100 * 64 + 62)
+        .add_range(input, 13990..13999);
+    let (plan, writes) = case.repair(&damage);
+    assert_eq!(plan.damaged_blocks(), 3);
+    // Only the named bytes are written, though whole symbols were rebuilt.
+    let written: u64 = writes
+        .iter()
+        .map(|(_, range)| range.end - range.start)
+        .sum();
+    assert_eq!(written, 1 + 61 + 9);
+}
+
+#[test]
+fn interleaved_fft_needs_recovery_per_cohort() {
+    let carriers = advanced(&[
+        "interleaved.par3",
+        "interleaved.vol0+1.par3",
+        "interleaved.vol1+2.par3",
+    ]);
+    // Blocks 0 and 3 share cohort 0 and overlap; block 1 is in cohort 1.
+    let mut case = open(
+        &carriers,
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 10..400);
+            flip(bytes, 3 * 1024 + 300..3 * 1024 + 800);
+            flip(bytes, 1024 + 5..1024 + 6);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage
+        .add_range(input, 10..400)
+        .add_range(input, 3 * 1024 + 300..3 * 1024 + 800)
+        .add_range(input, 1024 + 5..1024 + 6);
+    let need = case.session.column_repair_need(&damage).unwrap();
+    assert_eq!(need.cohorts, 3);
+    let per_cohort: Vec<(u64, u64, u64)> = need
+        .cohort_needs
+        .iter()
+        .map(|cohort| (cohort.cohort, cohort.damaged_blocks, cohort.need))
+        .collect();
+    assert_eq!(per_cohort, vec![(0, 2, 2), (1, 1, 1)]);
+    let (plan, _) = case.repair(&damage);
+    assert_eq!(plan.windows(), 4);
+}
+
+#[test]
+fn cauchy_gf8_repairs_full_blocks_and_packed_tails() {
+    let carriers = corpus(
+        "gf8_packed",
+        &[
+            "set.par3",
+            "set.vol00+1.par3",
+            "set.vol01+2.par3",
+            "set.vol03+4.par3",
+            "set.vol07+8.par3",
+            "set.vol15+1.par3",
+        ],
+    );
+    let input = corpus_input("gf8_packed");
+    let lengths: BTreeMap<String, usize> = ["big.bin", "odd.bin", "sub/mid.bin", "tiny.bin"]
+        .iter()
+        .map(|name| (name.to_string(), input(name).len()))
+        .collect();
+    let damaged = |name: &str, len: usize| -> Vec<Range<usize>> {
+        match name {
+            "big.bin" => vec![4096 + 17..4096 + 2000, len - 10..len],
+            "odd.bin" => vec![0..1, len - 3..len],
+            _ => Vec::new(),
+        }
+    };
+    let mut case = open(&carriers, &input, |name, bytes| {
+        let len = bytes.len();
+        for range in damaged(name, len) {
+            flip(bytes, range);
+        }
+        true
+    });
+    let mut damage = DamageMap::new();
+    for (name, len) in &lengths {
+        let source = case.source(name);
+        for range in damaged(name, *len) {
+            damage.add_range(source, range.start as u64..range.end as u64);
+        }
+    }
+    case.repair(&damage);
+}
+
+#[test]
+fn cauchy_gf16_repairs_damage_across_files() {
+    let carriers = corpus(
+        "gf16_blocks",
+        &[
+            "set.par3",
+            "set.vol00+01.par3",
+            "set.vol01+02.par3",
+            "set.vol03+04.par3",
+        ],
+    );
+    let input = corpus_input("gf16_blocks");
+    let mut case = open(&carriers, &input, |name, bytes| {
+        if name == "long.bin" {
+            flip(bytes, 1001..1999);
+            flip(bytes, 9001..9002);
+        }
+        if name == "a.bin" {
+            let len = bytes.len();
+            flip(bytes, len / 2..len / 2 + 77);
+        }
+        true
+    });
+    let mut damage = DamageMap::new();
+    let long = case.source("long.bin");
+    let a = case.source("a.bin");
+    let a_len = case.original[a.0 as usize - 1].len() as u64;
+    damage
+        .add_range(long, 1001..1999)
+        .add_range(long, 9001..9002)
+        .add_range(a, a_len / 2..a_len / 2 + 77);
+    case.repair(&damage);
+}
+
+#[test]
+fn a_missing_file_is_rebuilt_from_its_columns() {
+    let carriers = corpus(
+        "gf8_packed",
+        &[
+            "set.par3",
+            "set.vol00+1.par3",
+            "set.vol01+2.par3",
+            "set.vol03+4.par3",
+            "set.vol07+8.par3",
+            "set.vol15+1.par3",
+        ],
+    );
+    let input = corpus_input("gf8_packed");
+    let mut case = open(&carriers, &input, |name, _| name != "odd.bin");
+    let (_, writes) = case.repair(&DamageMap::new());
+    let odd = case.source("odd.bin");
+    assert!(writes.iter().all(|(source, _)| *source == odd));
+}
+
+#[test]
+fn damage_left_out_of_the_map_is_caught_before_anything_is_written() {
+    let mut case = open(
+        &advanced(FFT),
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 4 * 1024 + 10..4 * 1024 + 20);
+            flip(bytes, 4 * 1024 + 900..4 * 1024 + 901);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 4 * 1024 + 10..4 * 1024 + 20);
+    let plan = case.session.plan_column_repair(&damage).unwrap();
+    let mut writes = 0;
+    let error = case
+        .session
+        .execute_column_repair(&plan, &mut |_, _, _| {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(writes, 0);
+    match error {
+        EngineError::DamageNotCovered { source_id, range } => {
+            assert_eq!(source_id, input);
+            assert_eq!(range, 4 * 1024..5 * 1024);
+        }
+        other => panic!("expected DamageNotCovered, got {other:?}"),
+    }
+}
+
+#[test]
+fn too_little_recovery_is_refused_at_plan_time() {
+    let carriers = advanced(&["fft.par3", "fft.vol0+1.par3"]);
+    let mut case = open(
+        &carriers,
+        |_| fft_input(),
+        |_, bytes| {
+            flip(bytes, 0..10);
+            flip(bytes, 1024..1034);
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    damage.add_range(input, 0..10).add_range(input, 1024..1034);
+    let need = case.session.column_repair_need(&damage).unwrap();
+    assert_eq!((need.need(), need.additional()), (2, 1));
+    assert!(case.session.plan_column_repair(&damage).is_err());
+}
+
+#[test]
+fn widespread_scattered_damage_prefers_ordinary_repair() {
+    // A byte every 128 columns of every block, at a different column in each
+    // block: over a hundred one-byte windows, each a separate decode with a
+    // read call per block.
+    let damaged: Vec<Range<usize>> = (0..13)
+        .flat_map(|block| (0..8).map(move |k| block * 1024 + block * 8 + k * 128))
+        .map(|at| at..at + 1)
+        .collect();
+    let carriers = advanced(&["fft.par3", "fft.vol1+2.par3"]);
+    let mut case = open(
+        &carriers,
+        |_| fft_input(),
+        |_, bytes| {
+            for range in &damaged {
+                flip(bytes, range.clone());
+            }
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    for range in &damaged {
+        damage.add_range(input, range.start as u64..range.end as u64);
+    }
+    let plan = case.session.plan_column_repair(&damage).unwrap();
+    assert!(
+        plan.cost_estimate().ordinary_is_cheaper(),
+        "{:?}",
+        plan.cost_estimate()
+    );
+}
+
+#[test]
+fn a_few_damaged_columns_of_wide_blocks_prefer_column_repair() {
+    let tree = common::TempTree::new("column-wide");
+    let set = common::fft_block_set(16, 1 << 20, 4, b"column wide", &tree);
+    let carriers: Vec<Vec<u8>> = set
+        .paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
+    let contents = set.contents.clone();
+    let damaged = [
+        3 << 20 | 4096..3 << 20 | 8192,
+        11 << 20 | 6000..11 << 20 | 6100,
+    ];
+    let mut case = open(
+        &carriers,
+        |name| contents.iter().find(|(n, _)| n == name).unwrap().1.clone(),
+        |_, bytes| {
+            for range in &damaged {
+                flip(bytes, range.clone());
+            }
+            true
+        },
+    );
+    let input = case.source("input.bin");
+    let mut damage = DamageMap::new();
+    for range in &damaged {
+        damage.add_range(input, range.start as u64..range.end as u64);
+    }
+    let (plan, _) = case.repair(&damage);
+    let cost = plan.cost_estimate();
+    assert!(!cost.ordinary_is_cheaper(), "{cost:?}");
+    assert_eq!(plan.rebuilt_bytes(), 4096 + 100);
+}

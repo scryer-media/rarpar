@@ -78,6 +78,12 @@
 //!   the full-width transform fits: from 16 losses when the maps exceed 8 MiB,
 //!   and at any loss count for GF16 stripes wider than 64 KiB.
 //!   [`runtime::ExecutionOptions::fft_decoder`] forces either decoder.
+//! - Column repair of known damaged byte ranges
+//!   ([`Par3RepairSession::plan_column_repair`], [`session::DamageMap`]): per
+//!   cohort it needs as many recovery blocks as the most blocks damaged at one
+//!   column, decodes only the damaged columns, checks each rebuilt extent
+//!   against its fingerprint before writing, and writes through a caller
+//!   callback. [`session::ColumnRepairCost`] compares it with ordinary repair.
 //! - FFT by default, with the smallest geometry that holds the requested
 //!   recovery, plus aligned/sliding deduplication, Data packets, and
 //!   configurable volume layouts during advanced creation ([`creation`]);
