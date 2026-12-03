@@ -1058,7 +1058,10 @@ fn run_flow(
                         "rarpar: BLAKE3 check of rebuilt slice {slice} of {filename} failed; repeating the repair with standard PAR2 checks"
                     );
                 }
+                // The index rejected bytes the standard checks then accept:
+                // like the other rejections, it and its pin are dropped.
                 index_disagreed = true;
+                blake3_pin = None;
                 run(&standard_options)?;
             }
             Err(error) => return Err(error.into()),

@@ -1321,6 +1321,48 @@ fn an_index_that_disagrees_with_the_standard_checksums_is_dropped() {
     }
 }
 
+/// An index whose digest rejects a correctly rebuilt slice repeats the
+/// repair with the standard checks; the report carries no pin for it.
+#[test]
+fn a_rebuilt_slice_the_index_rejects_reports_no_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let original: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write(dir.join("data.bin"), &original).unwrap();
+    std::fs::write(dir.join("tail.bin"), b"partial slice").unwrap();
+    let create = Command::new(bin())
+        .current_dir(dir)
+        .args([
+            "par",
+            "create",
+            "--quiet",
+            "-s",
+            "65536",
+            "--recovery-count",
+            "6",
+            "set.par2",
+            "data.bin",
+            "tail.bin",
+        ])
+        .output()
+        .unwrap();
+    assert_success(&create, "create");
+    // data.bin's five slices are rebuilt from nothing; digest 2 is one of
+    // them whichever file the index lists first.
+    break_index_slice_digest(dir, 2);
+    std::fs::remove_file(dir.join("data.bin")).unwrap();
+    let repair = Command::new(bin())
+        .current_dir(dir)
+        .args(["--json", "par", "repair", "set.par2"])
+        .output()
+        .unwrap();
+    assert_success(&repair, "repair after the index rejects a rebuilt slice");
+    let report: serde_json::Value = serde_json::from_slice(&repair.stdout).unwrap();
+    assert_eq!(report["success"], true, "{report}");
+    assert!(report["blake3_pin"].is_null(), "{report}");
+    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), original);
+}
+
 /// A damaged Creator length that spans intact recovery packets hides them
 /// from the BLAKE3 open, which steps over the packet by that length. The
 /// standard scan still finds them, and the BLAKE3 path uses them once their
