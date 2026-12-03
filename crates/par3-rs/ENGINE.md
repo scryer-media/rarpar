@@ -333,6 +333,13 @@ same-length replacements with preserved timestamps, at the cost of snapshot
 reads. Weaver's virtual sources should supply their own immutable generations
 through `SourceAccess` to retain read-free reassessment.
 
+A scanner checks its carrier's snapshot when it is created, before it returns
+`NeedData` or `End`, and before it offers again a packet a budget refused:
+about two snapshots per carrier on a whole scan. Packets are returned between
+checks, each authenticated by its own hash, and a carrier that changes during
+the scan ends it in `SourceChanged` instead of `End`. A streaming consumer
+that acted on such packets drops them with `discard_changed_payloads`.
+
 Windows scanners instead use `SourceAccess::pin`: a read-only sharing lock
 prevents writes and deletion. Acquisition hashes content once; subsequent
 generation checks need no content reads. Each

@@ -974,10 +974,15 @@ impl<W: std::io::Write> std::io::Write for AuthenticatingWriter<'_, W> {
 /// range and a separate scanner to revisit the hole later. Neither operation
 /// assumes that holes contain zero bytes.
 /// A budgeted read-ahead reuses bytes across packet boundaries. Seeking
-/// discards it. The source generation is checked before any packet, end or
-/// missing-byte boundary is returned, unless no byte has been read since the
-/// last check, so packets parsed from bytes already confirmed cost no further
-/// check. The scanner reserves a stripe of at most 64 KiB and a read-ahead of
+/// discards it. The source generation is checked when the scanner is
+/// created, before an end or missing-byte boundary is returned, and before a
+/// packet a budget refused is offered again, unless no byte has been read
+/// since the last check: about two checks per carrier on a whole scan.
+/// Packets are returned without one, so a carrier changed mid-scan may still
+/// yield packets read after the change: each is authenticated by its own hash
+/// (or, deferred, marked unchecked), its payload is checked against the
+/// generation again before use, and the scan ends in
+/// [`EngineError::SourceChanged`] instead of [`ScanEvent::End`]. The scanner reserves a stripe of at most 64 KiB and a read-ahead of
 /// at most a mebibyte, no larger than the source; a budget without room for
 /// that read-ahead gets a stripe-sized one. A provider may also pin a
 /// budgeted handle for the scanner and its authenticated packets' lifetime.
@@ -1319,9 +1324,6 @@ impl PacketScanner {
                 }
                 candidate.consumed += read as u64;
             }
-            if self.read_ahead.unchecked {
-                self.confirm_generation()?;
-            }
             let candidate = self.candidate.take().expect("candidate present");
             if candidate.hash.finalize() != candidate.header.hash {
                 self.failed_hash_bytes = self
@@ -1333,6 +1335,9 @@ impl PacketScanner {
                         .len
                         .saturating_mul(self.limits.max_failed_hash_passes)
                 {
+                    // Hashes that fail because the carrier changed report
+                    // the change, not the work they wasted.
+                    self.confirm_generation()?;
                     return Err(EngineError::resource_limit("failed packet hashing work"));
                 }
                 self.offset = candidate.offset + 8;
@@ -1386,9 +1391,6 @@ impl PacketScanner {
             .options
             .memory
             .reserve_as(MemoryCategory::CarrierPackets, PACKET_OVERHEAD_BYTES)?;
-        if self.read_ahead.unchecked {
-            self.confirm_generation()?;
-        }
         // The next packet is most often another recovery packet to step
         // over, so the next fill reads no more than its header and prefix.
         self.read_ahead.short = true;

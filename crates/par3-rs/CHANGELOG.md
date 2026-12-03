@@ -33,6 +33,16 @@
   blocks takes 20,480 reads instead of 329,553. Fingerprints, carriers and
   the order of reads are unchanged, with or without a worker pool; a budget
   without room for the larger buffer keeps 64 KiB reads.
+- `PacketScanner` checks its carrier's generation when it is created,
+  before it returns `NeedData` or `End`, and before it offers again a packet
+  a budget refused: about two checks per carrier on a whole scan, where it
+  checked after every read-ahead refill. Packets are returned between checks,
+  each authenticated by its own hash or, deferred, marked unchecked; a
+  carrier that changes during the scan still ends it in
+  `EngineError::SourceChanged` instead of `End`, and every payload is checked
+  against the generation again before it is read. The generation itself is
+  unchanged. A scan stopped by failed hashing work reports a changed carrier
+  as `SourceChanged`.
 
 ### Fixed
 
