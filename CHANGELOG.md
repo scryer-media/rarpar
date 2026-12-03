@@ -56,6 +56,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - On x86-64 processors with AVX-512, default PAR2 verification hashes up to 32 slices at once and uses a quarter to two thirds less processor time, depending on slice size, for up to 16 MiB more memory per thread.
 - Default PAR2 verification of sets with slices over 2 MiB hashes as many slices at once as smaller slices do, and uses up to two thirds less processor time there.
 - With `--strict`, PAR2 volumes of the set found under other names are scanned together with the named volumes, so every volume is read and authenticated once. Before, finding one scanned all the set's volumes a second time.
+- The lockfile takes BLAKE3 1.8.9, which fixes out-of-bounds reads in its AVX2 and AVX-512 assembly. No crate's requirement changes.
 
 ## rarpar 0.10.0
 
