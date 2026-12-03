@@ -18,6 +18,9 @@
 //! PAR3_BENCH_FFT_DECODER=matrix or full forces that FFT repair decoder;
 //! `auto` or unset keeps the default. The decoder and the additive transforms
 //! the run performed are recorded in metrics (the matrix decoder runs none).
+//! PAR3_BENCH_READ_STRATEGY=sequential, positioned or prefetch selects the
+//! read strategy; unset keeps the default (positioned). Metrics record the
+//! readahead advice calls.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,7 @@ use par3_rs::creation::{CreationCodec, CreationOptions, CreationPlan, CreationSo
 use par3_rs::fft::FftDecoder;
 use par3_rs::ingest::{PacketScanner, ScanEvent};
 use par3_rs::placement::{PlacementOptions, search_extent};
-use par3_rs::runtime::{ExecutionOptions, IoSnapshot, MemoryBudget, Stage};
+use par3_rs::runtime::{ExecutionOptions, IoSnapshot, MemoryBudget, ReadStrategy, Stage};
 use par3_rs::session::{Par3RepairSession, RepairStatus};
 use par3_rs::source::{DiskSourceAccess, SourceAccess, SourceId, SourceSnapshot};
 
@@ -72,6 +75,12 @@ impl SourceAccess for Counted {
     ) -> std::io::Result<Option<Box<dyn std::io::Read + Send>>> {
         self.0.open_sequential(source)
     }
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.0.positioned_reads(source)
+    }
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> std::io::Result<bool> {
+        self.0.advise(source, offset, len)
+    }
     fn open_file(&self, source: SourceId) -> std::io::Result<Option<par3_rs::source::SourceFile>> {
         self.0.open_file(source)
     }
@@ -95,7 +104,7 @@ fn files(directory: &Path, extension: &str) -> Result<Vec<PathBuf>> {
 fn metric(name: &str, started: Instant, before: IoSnapshot, options: &ExecutionOptions) {
     let after = options.diagnostics.source_io();
     println!(
-        "{{\"stage\":\"{name}\",\"seconds\":{:.9},\"source_read_bytes\":{},\"source_read_calls\":{},\"reserved_peak\":{},\"handle_peak\":{},\"file_opens\":{},\"snapshots\":{}}}",
+        "{{\"stage\":\"{name}\",\"seconds\":{:.9},\"source_read_bytes\":{},\"source_read_calls\":{},\"reserved_peak\":{},\"handle_peak\":{},\"file_opens\":{},\"snapshots\":{},\"advice_calls\":{}}}",
         started.elapsed().as_secs_f64(),
         after.read_bytes - before.read_bytes,
         after.read_calls - before.read_calls,
@@ -103,6 +112,7 @@ fn metric(name: &str, started: Instant, before: IoSnapshot, options: &ExecutionO
         options.handles.peak(),
         options.diagnostics.file_opens(),
         SNAPSHOTS.load(Ordering::Relaxed),
+        options.diagnostics.source_advice(),
     );
 }
 
@@ -205,6 +215,13 @@ fn main() -> Result<()> {
         Ok("matrix") => FftDecoder::Matrix,
         Ok("full") => FftDecoder::Full,
         _ => return Err("invalid PAR3_BENCH_FFT_DECODER".into()),
+    };
+    options.read_strategy = match std::env::var("PAR3_BENCH_READ_STRATEGY").as_deref() {
+        Err(std::env::VarError::NotPresent) => options.read_strategy,
+        Ok("sequential") => ReadStrategy::Sequential,
+        Ok("positioned") => ReadStrategy::positioned(),
+        Ok("prefetch") => ReadStrategy::prefetch(),
+        _ => return Err("invalid PAR3_BENCH_READ_STRATEGY".into()),
     };
     let mut access = DiskSourceAccess::with_options(options.clone());
     let mut sources = Vec::new();

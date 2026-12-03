@@ -10,6 +10,7 @@ use crate::source::{SourceAccess, SourceId, SourceSnapshot, ensure_snapshot};
 use crate::{Fingerprint, FingerprintHasher};
 
 mod windows;
+pub(crate) use windows::Advice;
 
 #[path = "evidence_checkpoint.rs"]
 mod checkpoint;

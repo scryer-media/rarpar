@@ -411,3 +411,13 @@ Against the `blake3` crate built without AVX-512 (its AVX2 assembly), hash 716,8
 - **Why it lost:** larger tiles help a solve over many rows and cost the missing-file case, so no single tile wins every row. The runs went in a fixed order, so the later tiles may carry some drift.
 - **Shipped instead:** 4 KiB.
 - **Try again if:** the tile is chosen from the class's row count.
+
+## PAR3 creation reads
+
+### The hashing thread as one of the creation hash pass's positioned readers
+
+- **Tried:** under `Positioned` and `Prefetch`, the thread that drives the creation hash pass took reads from the same queue as the pool readers, one fewer pool reader was started, and the thread joined the reads before its CRCs, as it reads alone under `Sequential`. Same reads, offsets and sizes; byte-identical output.
+- **Measured:** Apple M5 Max, `engine_perf create`, one page-cached 8 GiB file, 716,800-byte blocks, 600 FFT recovery blocks, 18 workers, five interleaved rounds under a load average of 9 to 12. Hash pass seconds, sequential / positioned / prefetch: 0.81 to 0.94 / 0.85 to 1.04 / 0.85 to 0.96, the same 4 to 5% gap to sequential as with pool readers only.
+- **Why it lost:** no measurable change. On page-cached input the hash pass is bound by hashing, not by reading, so where the reads run does not move the wall time.
+- **Shipped instead:** pool workers issue every positioned read.
+- **Try again if:** a storage medium is measured where the hash pass waits on reads.
