@@ -41,8 +41,10 @@ pub enum PayloadKind {
 
 /// An authenticated packet payload that remains in a source owned by the caller.
 ///
-/// Construction is private: an unchecked header cannot create a usable payload.
-/// Reads check the original generation, and `validate` rechecks packet contents.
+/// Construction is private. A scan that defers recovery payloads admits one on
+/// its header alone, as an unchecked payload; nothing reads its bytes for use
+/// without authenticating the whole packet first. Reads check the original
+/// generation, and `validate` rechecks packet contents.
 #[derive(Clone)]
 pub struct PayloadRef {
     diagnostics: crate::runtime::ExecutionDiagnostics,
@@ -54,6 +56,9 @@ pub struct PayloadRef {
     data_offset: u64,
     kind: PayloadKind,
     reservation: Arc<Reservation>,
+    /// Whether the scan hashed the packet. An unchecked payload was admitted
+    /// on its header alone; see [`PayloadRef::is_checked`].
+    checked: bool,
 }
 
 impl std::fmt::Debug for PayloadRef {
@@ -111,6 +116,21 @@ impl PayloadRef {
     #[must_use]
     pub fn packet_length(&self) -> u64 {
         self.header.length
+    }
+
+    /// Whether the scan that admitted this payload hashed its packet. A scan
+    /// that defers recovery payloads (see
+    /// [`PacketScanner::defer_recovery_payloads`]) admits a recovery packet of
+    /// the set's full length on its header and identity fields alone, without
+    /// reading its data. Repair still authenticates every payload in full
+    /// before it uses it, and [`IncrementalSet::check_payloads`] does so up
+    /// front. A repair that picks a damaged unchecked payload fails with
+    /// that payload's error rather than falling back to another recovery
+    /// row; check the payloads first to drop the damaged ones, so the repair
+    /// chooses among sound rows.
+    #[must_use]
+    pub fn is_checked(&self) -> bool {
+        self.checked
     }
 
     /// Whether the packet represents only implicit zero padding.
@@ -187,27 +207,11 @@ impl PayloadRef {
                 "empty reauthentication buffer",
             )));
         }
-        let size = buffer.len();
-        let mut hash = FingerprintHasher::new();
-        let mut offset = 24;
-        while offset < self.header.length {
-            options.cancel.check().map_err(spent)?;
-            let take = (self.header.length - offset).min(size as u64) as usize;
-            read_exact_at(
-                &options.diagnostics,
-                self.access.as_ref(),
-                self.source,
-                self.packet_offset + offset,
-                &mut buffer[..take],
-            )
-            .map_err(spent)?;
-            hash.update(&buffer[..take]);
-            offset += take as u64;
-        }
+        let hash = self.hash_in(options, buffer).map_err(spent)?;
         // Everything from here on has cost a full pass over the packet.
         ensure_snapshot(self.access.as_ref(), self.source, self.snapshot)
             .map_err(|error| (error, true))?;
-        if hash.finalize() != self.header.hash {
+        if hash != self.header.hash {
             return Err((
                 Par3Error::PacketHashMismatch {
                     offset: self.packet_offset,
@@ -217,6 +221,28 @@ impl PayloadRef {
             ));
         }
         Ok(())
+    }
+
+    /// The packet hash over its bytes as the carrier holds them now, read in
+    /// `buffer`-sized pieces, without checking the carrier's generation.
+    fn hash_in(&self, options: &ExecutionOptions, buffer: &mut [u8]) -> EngineResult<Fingerprint> {
+        let size = buffer.len();
+        let mut hash = FingerprintHasher::new();
+        let mut offset = 24;
+        while offset < self.header.length {
+            options.cancel.check()?;
+            let take = (self.header.length - offset).min(size as u64) as usize;
+            read_exact_at(
+                &options.diagnostics,
+                self.access.as_ref(),
+                self.source,
+                self.packet_offset + offset,
+                &mut buffer[..take],
+            )?;
+            hash.update(&buffer[..take]);
+            offset += take as u64;
+        }
+        Ok(hash.finalize())
     }
 
     /// Read the whole payload into the front of `out`, zero the rest, and
@@ -550,6 +576,10 @@ struct ScanReadAhead {
     /// Bytes have been read from the source since its generation was last
     /// confirmed.
     unchecked: bool,
+    /// The next fill reads only a header and a recovery prefix: set after a
+    /// deferred recovery payload is stepped over, when the next packet
+    /// most often is another one to step over.
+    short: bool,
 }
 
 impl ScanReadAhead {
@@ -569,6 +599,9 @@ impl ScanReadAhead {
                 .len
                 .saturating_sub(offset)
                 .min(self.bytes.len() as u64) as usize;
+            if std::mem::take(&mut self.short) {
+                take = take.min(HEADER_SIZE + 40);
+            }
             // A fill is charged what it asks for, and handed back what a
             // short read did not return beyond one stripe: a whole scan
             // costs its bytes and an empty poll a stripe, whatever the
@@ -621,7 +654,8 @@ struct Candidate {
     reservation: Reservation,
 }
 
-/// A packet whose bytes are read and whose hash has been checked, waiting to
+/// A packet whose bytes are read and whose hash has been checked, or a
+/// deferred recovery packet whose header and identity fields are read, waiting to
 /// be admitted to a budget.
 ///
 /// Authentication and admission are two steps, and only the second can be
@@ -637,6 +671,8 @@ struct Authenticated {
     prefix: [u8; 40],
     prefix_len: usize,
     reservation: Reservation,
+    /// Whether the packet hash was checked; see [`PayloadRef::is_checked`].
+    checked: bool,
 }
 
 /// Why an authenticated packet was not admitted.
@@ -941,10 +977,15 @@ impl<W: std::io::Write> std::io::Write for AuthenticatingWriter<'_, W> {
 /// range and a separate scanner to revisit the hole later. Neither operation
 /// assumes that holes contain zero bytes.
 /// A budgeted read-ahead reuses bytes across packet boundaries. Seeking
-/// discards it. The source generation is checked before any packet, end or
-/// missing-byte boundary is returned, unless no byte has been read since the
-/// last check, so packets parsed from bytes already confirmed cost no further
-/// check. The scanner reserves a stripe of at most 64 KiB and a read-ahead of
+/// discards it. The source generation is checked when the scanner is
+/// created, before an end or missing-byte boundary is returned, and before a
+/// packet a budget refused is offered again, unless no byte has been read
+/// since the last check: about two checks per carrier on a whole scan.
+/// Packets are returned without one, so a carrier changed mid-scan may still
+/// yield packets read after the change: each is authenticated by its own hash
+/// (or, deferred, marked unchecked), its payload is checked against the
+/// generation again before use, and the scan ends in
+/// [`EngineError::SourceChanged`] instead of [`ScanEvent::End`]. The scanner reserves a stripe of at most 64 KiB and a read-ahead of
 /// at most a mebibyte, no larger than the source; a budget without room for
 /// that read-ahead gets a stripe-sized one. A provider may also pin a
 /// budgeted handle for the scanner and its authenticated packets' lifetime.
@@ -964,6 +1005,12 @@ pub struct PacketScanner {
     packets: usize,
     buffer: Vec<u8>,
     read_ahead: ScanReadAhead,
+    /// Step over recovery payloads of a known block size instead of hashing
+    /// them; see [`Self::defer_recovery_payloads`].
+    defer_recovery: bool,
+    /// Block size of each input set, from the Start packets this scan
+    /// authenticated.
+    block_sizes: BTreeMap<InputSetId, u64>,
     _buffer_reservation: Reservation,
 }
 
@@ -1026,9 +1073,35 @@ impl PacketScanner {
                 offset: 0,
                 len: 0,
                 unchecked: false,
+                short: false,
             },
             _buffer_reservation: reservation,
+            defer_recovery: false,
+            block_sizes: BTreeMap::new(),
         })
+    }
+
+    /// Step over the data of recovery packets instead of reading and hashing
+    /// it, as a clean verification does not need it.
+    ///
+    /// Only a Recovery Data packet whose header length is exactly the one
+    /// its set's block size implies is stepped over, only once this scan
+    /// has authenticated that set's Start packet, and only when the bytes
+    /// that length points to are the carrier's end or another packet's
+    /// magic; every other packet is hashed as before, so a body that lost
+    /// or gained bytes is refused and the scan finds the packet after it. A stepped-over packet's header and identity fields
+    /// (root, matrix and recovery index) are read but not authenticated, and
+    /// its payload is admitted unchecked ([`PayloadRef::is_checked`]):
+    /// repair authenticates it in full before using it, and
+    /// [`IncrementalSet::check_payloads`] authenticates every unchecked
+    /// payload at once, for a verification that finds damage or a strict
+    /// one. Without that check, a repair that picks a damaged payload is
+    /// refused with its error instead of falling back to another row, so
+    /// check before repairing.
+    #[must_use]
+    pub fn defer_recovery_payloads(mut self) -> Self {
+        self.defer_recovery = true;
+        self
     }
 
     /// Resume searching at an explicit byte offset, discarding a pending hash.
@@ -1163,6 +1236,18 @@ impl PacketScanner {
                     self.offset += 8;
                     continue;
                 }
+                if self.defer_recovery
+                    && header.packet_type == PacketType::RecoveryData
+                    && self
+                        .block_sizes
+                        .get(&header.input_set_id)
+                        .is_some_and(|block_size| {
+                            block_size.checked_add((HEADER_SIZE + 40) as u64) == Some(header.length)
+                        })
+                    && let Some(event) = self.defer(&header, &mut progress)?
+                {
+                    return Ok(event);
+                }
                 let retained_len = if prefix_len == 0 {
                     usize::try_from(header.length)
                         .map_err(|_| EngineError::resource_limit("metadata packet size"))?
@@ -1247,9 +1332,6 @@ impl PacketScanner {
                 }
                 candidate.consumed += read as u64;
             }
-            if self.read_ahead.unchecked {
-                self.confirm_generation()?;
-            }
             let candidate = self.candidate.take().expect("candidate present");
             if candidate.hash.finalize() != candidate.header.hash {
                 self.failed_hash_bytes = self
@@ -1261,6 +1343,9 @@ impl PacketScanner {
                         .len
                         .saturating_mul(self.limits.max_failed_hash_passes)
                 {
+                    // Hashes that fail because the carrier changed report
+                    // the change, not the work they wasted.
+                    self.confirm_generation()?;
                     return Err(EngineError::resource_limit("failed packet hashing work"));
                 }
                 self.offset = candidate.offset + 8;
@@ -1273,8 +1358,102 @@ impl PacketScanner {
                 prefix: candidate.prefix,
                 prefix_len: candidate.prefix_len,
                 reservation: candidate.reservation,
+                checked: true,
             });
         }
+    }
+
+    /// Admit the recovery packet whose header sits at `self.offset` without
+    /// reading its data: read the 40 identity bytes after the header, then
+    /// step over the rest. See [`Self::defer_recovery_payloads`].
+    ///
+    /// The packet is stepped over only when the bytes its header says follow
+    /// it are the carrier's end or another packet's magic. A body that lost
+    /// or gained bytes ends somewhere else, and stepping over it would land
+    /// inside the next packet and lose it; such a packet returns `None` and
+    /// is hashed instead, which fails and resynchronizes as any damaged
+    /// packet does. The bytes checked are the ones the next poll reads
+    /// first, so on a sound carrier the check costs no read.
+    fn defer(
+        &mut self,
+        header: &PacketHeader,
+        progress: &mut crate::runtime::StageGuard,
+    ) -> EngineResult<Option<ScanEvent>> {
+        let mut prefix = [0; 40];
+        let mut read = 0;
+        while read < prefix.len() {
+            self.options.cancel.check()?;
+            let count = self.read_ahead.read_at(
+                self.access.as_ref(),
+                self.source,
+                self.snapshot,
+                self.offset + (HEADER_SIZE + read) as u64,
+                &mut prefix[read..],
+                &self.options,
+            )?;
+            progress.advance(count as u64);
+            if count > prefix.len() - read {
+                return Err(EngineError::InvalidState("invalid source read length"));
+            }
+            if count == 0 {
+                self.confirm_generation()?;
+                return Ok(Some(ScanEvent::NeedData {
+                    offset: self.offset + (HEADER_SIZE + read) as u64,
+                }));
+            }
+            read += count;
+        }
+        // The next packet is most often another recovery packet to step
+        // over, so the next fill reads no more than its header and prefix.
+        // The check below makes that fill, and the next poll reads its
+        // search and header from it.
+        self.read_ahead.short = true;
+        let end = self.offset + header.length;
+        if end != self.snapshot.len {
+            if self.snapshot.len - end < 8 {
+                self.read_ahead.short = false;
+                return Ok(None);
+            }
+            let mut magic = [0; 8];
+            let mut read = 0;
+            while read < magic.len() {
+                let count = self.read_ahead.read_at(
+                    self.access.as_ref(),
+                    self.source,
+                    self.snapshot,
+                    end + read as u64,
+                    &mut magic[read..],
+                    &self.options,
+                )?;
+                if count > magic.len() - read {
+                    return Err(EngineError::InvalidState("invalid source read length"));
+                }
+                if count == 0 {
+                    self.confirm_generation()?;
+                    return Ok(Some(ScanEvent::NeedData {
+                        offset: end + read as u64,
+                    }));
+                }
+                read += count;
+            }
+            if &magic != crate::MAGIC {
+                return Ok(None);
+            }
+        }
+        let reservation = self
+            .options
+            .memory
+            .reserve_as(MemoryCategory::CarrierPackets, PACKET_OVERHEAD_BYTES)?;
+        self.admit(Authenticated {
+            header: header.clone(),
+            offset: self.offset,
+            retained: Vec::new(),
+            prefix,
+            prefix_len: 40,
+            reservation,
+            checked: false,
+        })
+        .map(Some)
     }
 
     /// Fail if the source left the scanned generation. Every byte read before
@@ -1300,6 +1479,7 @@ impl PacketScanner {
         }
         let offset = authenticated.offset;
         let length = authenticated.header.length;
+        let id = authenticated.header.input_set_id;
         let contents = match self.contents_of(authenticated) {
             Ok(contents) => contents,
             Err(Admission::Refused(error, authenticated)) => {
@@ -1316,6 +1496,12 @@ impl PacketScanner {
         self.packets += 1;
         self.offset = offset + length;
         self.at_packet_boundary = true;
+        if self.defer_recovery
+            && let IngestedContents::Metadata(packet, _) = &contents
+            && let crate::packet::PacketBody::Start(start) = packet.body()
+        {
+            self.block_sizes.entry(id).or_insert(start.block_size);
+        }
         Ok(ScanEvent::Packet(IngestedPacket {
             contents,
             origin: PacketOrigin {
@@ -1342,6 +1528,7 @@ impl PacketScanner {
             prefix,
             prefix_len,
             mut reservation,
+            checked,
         } = authenticated;
         if prefix_len == 0 {
             // The carrier copy and the parsed body are live at the same
@@ -1369,6 +1556,7 @@ impl PacketScanner {
                         prefix,
                         prefix_len,
                         reservation,
+                        checked,
                     }),
                 ));
             }
@@ -1395,6 +1583,7 @@ impl PacketScanner {
                             prefix,
                             prefix_len,
                             reservation,
+                            checked,
                         }),
                     ));
                 }
@@ -1429,6 +1618,7 @@ impl PacketScanner {
                 header,
                 kind,
                 reservation: Arc::new(reservation),
+                checked,
             })))
         }
     }
@@ -1449,6 +1639,10 @@ pub enum MergeEffect {
 pub struct IncrementalSet {
     id: InputSetId,
     packets: BTreeMap<Fingerprint, IngestedPacket>,
+    /// Further unchecked copies of a payload whose kept copy is unchecked
+    /// too, from other origins, in arrival order. A check that drops the
+    /// kept copy promotes the next one; a check that passes it drops these.
+    alternates: BTreeMap<Fingerprint, Vec<IngestedPacket>>,
     retained: usize,
     options: ExecutionOptions,
     /// Monotonic tallies of the work this set threw away. Atomic because a
@@ -1464,6 +1658,7 @@ impl IncrementalSet {
         Ok(Self {
             id,
             packets: BTreeMap::new(),
+            alternates: BTreeMap::new(),
             retained: 0,
             options,
             failed_hash_bytes: AtomicU64::new(0),
@@ -1472,6 +1667,10 @@ impl IncrementalSet {
     }
 
     /// Admit one authenticated packet, deduplicating by fingerprint.
+    ///
+    /// A later copy of an unchecked payload from another carrier or offset
+    /// is a [`MergeEffect::Replay`], but is kept for
+    /// [`Self::check_payloads`] to fall back to; see there.
     ///
     /// Every refusal is counted once on [`Self::rejected_packets`], whatever
     /// its cause, so a host does not have to keep that tally itself.
@@ -1490,16 +1689,57 @@ impl IncrementalSet {
                 "packet belongs to another input set",
             ));
         }
-        if let Some(previous) = self.packets.get(&packet.hash()) {
+        let hash = packet.hash();
+        if let Some(previous) = self.packets.get(&hash) {
+            // A checked copy replaces an unchecked one, and the unchecked
+            // copies kept beside it are no longer needed.
+            let previous_unchecked = previous
+                .payload()
+                .is_some_and(|payload| !payload.is_checked());
+            let checked_copy =
+                previous_unchecked && packet.payload().is_some_and(PayloadRef::is_checked);
             if let Some(payload) = previous.payload()
-                && !payload
-                    .access
-                    .snapshot(payload.source)
-                    .is_ok_and(|current| current == Some(payload.snapshot))
+                && (checked_copy
+                    || !payload
+                        .access
+                        .snapshot(payload.source)
+                        .is_ok_and(|current| current == Some(payload.snapshot)))
             {
                 packet.rehome(&self.options)?;
-                self.packets.insert(packet.hash(), packet);
+                self.packets.insert(hash, packet);
+                if checked_copy {
+                    self.drop_alternates(&hash);
+                }
                 return Ok(MergeEffect::Payload);
+            }
+            // Two unchecked copies from different origins cannot be told
+            // apart until they are hashed, and either may be the damaged
+            // one, so the later copy is kept beside the first rather than
+            // discarded: `check_payloads` falls back to it if the first
+            // fails. Availability does not change, so this is a replay.
+            if previous_unchecked
+                && let Some(payload) = packet.payload()
+                && !payload.is_checked()
+                && !std::iter::once(previous)
+                    .chain(self.alternates.get(&hash).into_iter().flatten())
+                    .filter_map(IngestedPacket::payload)
+                    .any(|kept| kept.same_binding(payload))
+            {
+                let retained = self
+                    .retained
+                    .checked_add(packet.retained_bytes())
+                    .ok_or(EngineError::resource_limit("retained metadata"))?;
+                if retained > self.options.retained_bytes {
+                    return Err(EngineError::budget_limit(
+                        "retained metadata",
+                        retained,
+                        self.options.retained_bytes,
+                        self.options.retained_bytes.saturating_sub(self.retained),
+                    ));
+                }
+                packet.rehome(&self.options)?;
+                self.alternates.entry(hash).or_default().push(packet);
+                self.retained = retained;
             }
             return Ok(MergeEffect::Replay);
         }
@@ -1635,6 +1875,141 @@ impl IncrementalSet {
         self.packets.get(hash)
     }
 
+    /// Payloads admitted without their packet hash checked; see
+    /// [`PayloadRef::is_checked`].
+    #[must_use]
+    pub fn unchecked_payloads(&self) -> usize {
+        self.packets
+            .values()
+            .filter(|packet| {
+                packet
+                    .payload()
+                    .is_some_and(|payload| !payload.is_checked())
+            })
+            .count()
+    }
+
+    /// Authenticate every unchecked payload in full, as a verification that
+    /// found damage or a strict one does before it counts recovery data.
+    /// A payload whose packet hash does not match is dropped and counted on
+    /// [`Self::rejected_packets`] and [`Self::failed_hash_bytes`]; the rest
+    /// are checked from then on. Returns how many were dropped. Any other
+    /// failure, such as a changed carrier, stops the pass and is returned.
+    ///
+    /// The pass reads each carrier's unchecked packets in carrier order, in
+    /// reads of the scan's size, and confirms the carrier's generation before
+    /// its first packet and after its last; a packet is dropped only once
+    /// that second check shows the carrier unchanged.
+    ///
+    /// When an unchecked payload arrived more than once from different
+    /// carriers or offsets, only the first copy is read. If it fails, the next
+    /// copy takes its place and is checked in a further pass, so a damaged
+    /// first copy does not cost a sound later one; once a copy passes, the
+    /// others are forgotten unread. Every copy that fails counts as dropped.
+    pub fn check_payloads(&mut self) -> EngineResult<usize> {
+        let mut dropped = 0;
+        loop {
+            let (failed, promoted) = self.check_payloads_once()?;
+            dropped += failed;
+            if !promoted {
+                return Ok(dropped);
+            }
+        }
+    }
+
+    /// Forget the unchecked copies kept beside `hash`'s payload.
+    fn drop_alternates(&mut self, hash: &Fingerprint) {
+        for packet in self.alternates.remove(hash).into_iter().flatten() {
+            self.retained -= packet.retained_bytes();
+        }
+    }
+
+    /// One pass of [`Self::check_payloads`]: the copies dropped, and whether
+    /// any dropped copy was replaced by another still to check.
+    fn check_payloads_once(&mut self) -> EngineResult<(usize, bool)> {
+        let mut unchecked: Vec<(Arc<PayloadRef>, Fingerprint)> = self
+            .packets
+            .iter()
+            .filter_map(|(hash, packet)| match &packet.contents {
+                IngestedContents::Payload(payload) if !payload.checked => {
+                    Some((Arc::clone(payload), *hash))
+                }
+                _ => None,
+            })
+            .collect();
+        let carrier =
+            |payload: &PayloadRef| (Arc::as_ptr(&payload.access).cast::<()>(), payload.source);
+        unchecked.sort_by_key(|(payload, _)| (carrier(payload), payload.packet_offset));
+        let Some(longest) = unchecked
+            .iter()
+            .map(|(payload, _)| payload.header.length)
+            .max()
+        else {
+            return Ok((0, false));
+        };
+        self.options.validate()?;
+        let small = self.options.stripe_bytes.clamp(HEADER_SIZE, 64 << 10);
+        let wide = crate::source::sequential_read_bytes(&self.options, longest).max(small);
+        let (_reservation, size) = match self
+            .options
+            .memory
+            .reserve_as(MemoryCategory::CarrierPackets, wide)
+        {
+            Ok(reservation) => (reservation, wide),
+            Err(EngineError::ResourceLimit(_)) => (
+                self.options
+                    .memory
+                    .reserve_as(MemoryCategory::CarrierPackets, small)?,
+                small,
+            ),
+            Err(error) => return Err(error),
+        };
+        let mut buffer = vec![0; size];
+        let mut dropped = 0;
+        let mut promoted = false;
+        for group in unchecked.chunk_by(|(a, _), (b, _)| carrier(a) == carrier(b)) {
+            let first = &group[0].0;
+            ensure_snapshot(first.access.as_ref(), first.source, first.snapshot)?;
+            let mut matches = Vec::with_capacity(group.len());
+            for (payload, _) in group {
+                matches.push(payload.hash_in(&self.options, &mut buffer)? == payload.header.hash);
+            }
+            ensure_snapshot(first.access.as_ref(), first.source, first.snapshot)?;
+            for ((payload, hash), matched) in group.iter().zip(matches) {
+                if matched {
+                    let packet = self.packets.get_mut(hash).expect("unchecked packet");
+                    if let IngestedContents::Payload(payload) = &mut packet.contents {
+                        Arc::make_mut(payload).checked = true;
+                    }
+                    self.drop_alternates(hash);
+                } else {
+                    let packet = self.packets.remove(hash).expect("unchecked packet");
+                    self.retained -= packet.retained_bytes();
+                    self.failed_hash_bytes
+                        .fetch_add(payload.packet_length(), Ordering::Relaxed);
+                    self.note_rejected();
+                    dropped += 1;
+                    if let Some(next) = self.next_alternate(hash) {
+                        self.packets.insert(*hash, next);
+                        promoted = true;
+                    }
+                }
+            }
+        }
+        Ok((dropped, promoted))
+    }
+
+    /// Take the oldest unchecked copy kept beside `hash`, still charged to
+    /// `retained`.
+    fn next_alternate(&mut self, hash: &Fingerprint) -> Option<IngestedPacket> {
+        let copies = self.alternates.get_mut(hash)?;
+        let next = copies.remove(0);
+        if copies.is_empty() {
+            self.alternates.remove(hash);
+        }
+        Some(next)
+    }
+
     /// Forget lazy payloads whose published source generation disappeared or
     /// changed. Authenticated metadata is self-contained and remains usable.
     /// This checks source snapshots without reading carrier or protected bytes:
@@ -1647,9 +2022,9 @@ impl IncrementalSet {
         // the same instantaneous check as asking once per payload.
         let mut seen: std::collections::HashMap<(*const (), SourceId), Option<SourceSnapshot>> =
             std::collections::HashMap::new();
-        self.packets.retain(|_, packet| {
+        let mut stale = |packet: &IngestedPacket| {
             let Some(payload) = packet.payload() else {
-                return true;
+                return false;
             };
             let key = (Arc::as_ptr(&payload.access).cast::<()>(), payload.source);
             let current = match seen.get(&key) {
@@ -1659,20 +2034,47 @@ impl IncrementalSet {
                 }),
             };
             match current {
-                Ok(snapshot) if snapshot != Some(payload.snapshot) => {
-                    self.retained -= packet.retained_bytes();
-                    removed += 1;
-                    false
-                }
+                Ok(snapshot) => snapshot != Some(payload.snapshot),
                 Err(error) => {
                     failure = Some(error);
+                    false
+                }
+            }
+        };
+        self.packets.retain(|_, packet| {
+            if stale(packet) {
+                self.retained -= packet.retained_bytes();
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        // Unchecked copies kept beside a payload go the same way, and the
+        // oldest one left replaces a payload that went.
+        self.alternates.retain(|_, copies| {
+            copies.retain(|packet| {
+                if stale(packet) {
+                    self.retained -= packet.retained_bytes();
+                    false
+                } else {
                     true
                 }
-                _ => true,
-            }
+            });
+            !copies.is_empty()
         });
         if let Some(error) = failure {
             return Err(error.into());
+        }
+        let orphaned: Vec<Fingerprint> = self
+            .alternates
+            .keys()
+            .copied()
+            .filter(|hash| !self.packets.contains_key(hash))
+            .collect();
+        for hash in orphaned {
+            let next = self.next_alternate(&hash).expect("kept copies");
+            self.packets.insert(hash, next);
         }
         Ok(removed)
     }
@@ -1843,9 +2245,21 @@ impl IncrementalSet {
         self.packets.values().filter_map(IngestedPacket::payload)
     }
 
-    /// All authenticated packets, for carrier reconstruction or inspection.
+    /// All authenticated packets, one copy of each, for carrier
+    /// reconstruction or inspection. See [`Self::copies`] for every copy kept.
     pub fn packets(&self) -> impl Iterator<Item = &IngestedPacket> {
         self.packets.values()
+    }
+
+    /// Every copy kept: [`Self::packets`], then the further unchecked copies
+    /// of a payload kept from other places for [`Self::check_payloads`] to
+    /// fall back to, each in arrival order. Merging them in this order into
+    /// another set or a [`Par3RepairSession`](crate::session::Par3RepairSession)
+    /// keeps the same fallbacks there.
+    pub fn copies(&self) -> impl Iterator<Item = &IngestedPacket> {
+        self.packets
+            .values()
+            .chain(self.alternates.values().flatten())
     }
 
     /// Conservatively accounted retained bytes.
@@ -2467,6 +2881,224 @@ mod admission_tests {
             seen, remaining,
             "the contended scan lost or repeated a packet"
         );
+    }
+
+    /// Every packet of `archive`, scanned with or without deferred recovery
+    /// payloads, and the bytes the scan read.
+    fn packets(archive: &[u8], defer: bool) -> (Vec<super::IngestedPacket>, u64) {
+        // A narrow stripe keeps the read-ahead from covering a small carrier
+        // in one fill.
+        let options = ExecutionOptions {
+            stripe_bytes: 64,
+            ..ExecutionOptions::default()
+        };
+        let mut scanner = scanner_over(archive, &options);
+        if defer {
+            scanner = scanner.defer_recovery_payloads();
+        }
+        let mut seen = Vec::new();
+        loop {
+            match scanner.poll().expect("an ample budget scans the archive") {
+                ScanEvent::Packet(packet) => seen.push(packet),
+                ScanEvent::End => break,
+                other => panic!("the whole archive is present: {other:?}"),
+            }
+        }
+        (seen, options.diagnostics.source_io().read_bytes)
+    }
+
+    /// The first recovery volume of two Cauchy sets this crate creates from
+    /// regenerated inputs: 20 blocks, over GF(2^8), and 300 blocks, which
+    /// with their recovery need GF(2^16). Each volume holds four recovery
+    /// packets. Damage cases flip bytes of these in memory; the reference
+    /// carriers are never edited.
+    fn regenerated_volumes() -> Vec<Vec<u8>> {
+        use crate::creation::{
+            CreationCodec, CreationOptions, CreationPlan, CreationSource, VolumeLayout,
+        };
+        [(20_000usize, 1000u64), (30_000, 100)]
+            .into_iter()
+            .map(|(len, block_size)| {
+                let tree = crate::test_reference::TempTree::new("ingest-regenerated");
+                let mut bytes = vec![0; len];
+                blake3::Hasher::new()
+                    .update(b"PAR3 deferred scan")
+                    .finalize_xof()
+                    .fill(&mut bytes);
+                let mut access = MemorySourceAccess::default();
+                access.insert(SourceId(1), 1, bytes.into());
+                let options = CreationOptions {
+                    block_size,
+                    recovery_count: 4,
+                    volumes: VolumeLayout::Uniform(4),
+                    codec: CreationCodec::Cauchy,
+                    ..CreationOptions::default()
+                };
+                let sources = [CreationSource {
+                    name: "input.bin".to_owned(),
+                    source: SourceId(1),
+                }];
+                let plan = CreationPlan::build(Arc::new(access), &sources, options).unwrap();
+                let paths = plan.execute(&tree.path().join("set"), tree.path()).unwrap();
+                paths
+                    .iter()
+                    .map(|path| std::fs::read(path).unwrap())
+                    .find(|bytes| recovery(&packets(bytes, false).0).len() > 1)
+                    .expect("a volume of several recovery packets")
+            })
+            .collect()
+    }
+
+    fn recovery(packets: &[super::IngestedPacket]) -> Vec<&super::IngestedPacket> {
+        packets
+            .iter()
+            .filter(|packet| {
+                packet.payload().is_some_and(|payload| {
+                    matches!(payload.kind(), super::PayloadKind::Recovery { .. })
+                })
+            })
+            .collect()
+    }
+
+    /// A deferring scan yields the packets a hashing scan does, from fewer
+    /// bytes, with every recovery payload unchecked. Damage to recovery data
+    /// is refused by the hashing scan, admitted unchecked by the deferring
+    /// one, and dropped by the check that a damaged verification runs.
+    #[test]
+    fn a_deferring_scan_steps_over_recovery_data_and_a_check_drops_damage() {
+        for archive in regenerated_volumes() {
+            let (hashed, hashed_bytes) = packets(&archive, false);
+            let (deferred, deferred_bytes) = packets(&archive, true);
+            let origins = |packets: &[super::IngestedPacket]| {
+                packets
+                    .iter()
+                    .map(|packet| (packet.origin.offset, packet.origin.length, packet.hash()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(origins(&hashed), origins(&deferred));
+            let rows = recovery(&hashed).len();
+            assert!(rows > 0);
+            assert!(
+                recovery(&hashed)
+                    .iter()
+                    .all(|p| p.payload().unwrap().is_checked())
+            );
+            assert!(
+                recovery(&deferred)
+                    .iter()
+                    .all(|p| !p.payload().unwrap().is_checked())
+            );
+            assert!(
+                deferred_bytes < hashed_bytes,
+                "{deferred_bytes} bytes deferred against {hashed_bytes} hashed"
+            );
+
+            let first = recovery(&hashed)[0].origin.offset as usize;
+            let mut damaged = archive.clone();
+            damaged[first + crate::packet::HEADER_SIZE + 41] ^= 0x01;
+            let (refused, _) = packets(&damaged, false);
+            assert_eq!(recovery(&refused).len(), rows - 1);
+            let (admitted, _) = packets(&damaged, true);
+            assert_eq!(recovery(&admitted).len(), rows);
+
+            let id = admitted[0].input_set_id();
+            let mut set = super::IncrementalSet::new(id, ExecutionOptions::default()).unwrap();
+            for packet in admitted {
+                set.merge(packet).unwrap();
+            }
+            assert_eq!(set.unchecked_payloads(), rows);
+            assert_eq!(set.check_payloads().unwrap(), 1);
+            assert_eq!(set.unchecked_payloads(), 0);
+            assert_eq!(set.rejected_packets(), 1);
+            assert_eq!(set.payloads().count(), rows - 1);
+            assert!(set.failed_hash_bytes() > 0);
+        }
+    }
+
+    /// The payloads a set keeps from `packets` once their payloads are
+    /// checked.
+    fn checked_payloads(packets: Vec<super::IngestedPacket>) -> usize {
+        let id = packets[0].input_set_id();
+        let mut set = super::IncrementalSet::new(id, ExecutionOptions::default()).unwrap();
+        for packet in packets {
+            set.merge(packet).unwrap();
+        }
+        set.check_payloads().unwrap();
+        assert_eq!(set.unchecked_payloads(), 0);
+        set.payloads().count()
+    }
+
+    /// Two copies of one carrier, the first damaged in a recovery payload:
+    /// the hashing scan refuses the damaged copy and keeps the sound one. A
+    /// deferring scan admits both unchecked, and the check must keep the
+    /// sound copy when it drops the damaged one.
+    #[test]
+    fn a_sound_unchecked_copy_survives_a_damaged_first_copy() {
+        for archive in regenerated_volumes() {
+            let (clean, _) = packets(&archive, false);
+            let rows = recovery(&clean).len();
+            let first = recovery(&clean)[0].origin.offset as usize;
+            let mut damaged = archive.clone();
+            damaged[first + crate::packet::HEADER_SIZE + 41] ^= 0x01;
+            let both = |defer: bool| {
+                let mut all = packets(&damaged, defer).0;
+                all.extend(packets(&archive, defer).0);
+                all
+            };
+            let hashed = checked_payloads(both(false));
+            assert_eq!(hashed, rows);
+            assert_eq!(checked_payloads(both(true)), hashed);
+
+            // The sound copy first: the damaged one is never needed.
+            let id = clean[0].input_set_id();
+            let mut set = super::IncrementalSet::new(id, ExecutionOptions::default()).unwrap();
+            for packet in packets(&archive, true).0 {
+                set.merge(packet).unwrap();
+            }
+            for packet in packets(&damaged, true).0 {
+                set.merge(packet).unwrap();
+            }
+            assert_eq!(set.check_payloads().unwrap(), 0);
+            assert_eq!(set.payloads().count(), rows);
+        }
+    }
+
+    /// A recovery packet whose header survived but whose body lost or gained
+    /// a byte does not end where its header says. A deferring scan that
+    /// stepped over it anyway would land inside the next packet and lose it;
+    /// it must keep every packet a hashing scan keeps.
+    #[test]
+    fn a_deferring_scan_keeps_the_neighbour_of_a_resized_recovery_packet() {
+        for archive in regenerated_volumes() {
+            let (clean, _) = packets(&archive, false);
+            let first = recovery(&clean)[0].origin.offset as usize;
+            let inside = first + crate::packet::HEADER_SIZE + 41;
+            let mut removed = archive.clone();
+            removed.remove(inside);
+            let mut inserted = archive.clone();
+            inserted.insert(inside, 0x5a);
+            for (name, damaged) in [("removed", removed), ("inserted", inserted)] {
+                let (hashed, _) = packets(&damaged, false);
+                let (deferred, _) = packets(&damaged, true);
+                let origins = |packets: &[super::IngestedPacket]| {
+                    packets
+                        .iter()
+                        .filter(|packet| packet.origin.offset as usize != first)
+                        .map(|packet| (packet.origin.offset, packet.origin.length, packet.hash()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    origins(&hashed),
+                    origins(&deferred),
+                    "a byte {name} inside the first recovery packet"
+                );
+                assert_eq!(
+                    checked_payloads(hashed),
+                    checked_payloads(deferred),
+                    "a byte {name} inside the first recovery packet"
+                );
+            }
+        }
     }
 }
 

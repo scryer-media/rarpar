@@ -1,0 +1,14 @@
+[package]
+name = "hostmem-scryer-media"
+description = "Internal crate of the scryer-media archive crates (par2-rs, par3-rs): the memory a host gives the process. No API stability or outside support."
+readme = "README.md"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.94"
+license = "Apache-2.0"
+repository.workspace = true
+keywords = ["memory", "cgroup", "container", "limits"]
+categories = ["os", "memory-management"]
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

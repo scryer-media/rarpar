@@ -2,8 +2,8 @@
 
 The memory-safety lanes in `.github/workflows/ci.yml` (`unsafe-valgrind`,
 `unsafe-sanitizer`, `unsafe-miri-plan`/`unsafe-miri`, joined by
-`unsafe-complete`) cover the unsafe-bearing code of the four library crates:
-`reedsolomon-rs`, `unrar-rs`, `par2-rs` and `par3-rs`. The `rarpar` CLI holds
+`unsafe-complete`) cover the unsafe-bearing code of the five library crates:
+`reedsolomon-rs`, `unrar-rs`, `par2-rs`, `par3-rs` and `blake3-scryer-media`. The `rarpar` CLI holds
 unsafe code of its own but is not in these lanes (see
 [Not instrumented](#not-instrumented)); `xtask`'s only unsafe code is
 `std::env::set_var`/`remove_var` in its tests.
@@ -22,8 +22,9 @@ crate.
 | --- | --- |
 | `reedsolomon-rs` | GF(2^8)/GF(2^16) SIMD kernels (`gf_simd`, `gf8`, `gf_pmul`, `sve2`: SSSE3/AVX2/AVX-512/GFNI, NEON, SVE2); the FFT's shared row banks and raw row views (`fft`); the tiled inversion's byte views (`matrix_tiled`); the x86-64 XOR JIT (`xor_jit`: W^X mappings and an `asm!` trampoline); the Metal and wgpu backends (opt-in features) |
 | `unrar-rs` | The LZ window and bit readers' unaligned loads and stores (`decompress::lz::window`, `block_reader`); the parallel RAR5 decoder's fast symbol path (`decompress::lz::parallel`); BLAKE2sp and AES SIMD (`crypto::`); the AWS-LC backend's FFI; member metadata FFI (`archive::member`: umask, owners, extended attributes, Windows security); `mktime` in `rar4` |
-| `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_avx512_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the AArch64 NEON BLAKE3 kernel and its tests' guard-page mapping (`blake3_extension::wide`); the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
-| `par3-rs` | Only OS FFI: `statfs`/`GetVolumePathNameW` (`mount`), `fclonefileat`/`FICLONE`/`copy_file_range` (`repair_tree_clone`), Windows file identity (`repair_tree_windows`). Its threading (hash, FFT, repair and creation pools) has no unsafe code but is where a race would come from |
+| `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_avx512_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
+| `blake3-scryer-media` | The AArch64 NEON BLAKE3 kernel, its SVE2 build, and its tests' guard-page mapping |
+| `par3-rs` | Only OS FFI: `statfs`/`GetVolumePathNameW` (`mount`), `fclonefileat`/`FICLONE`/`copy_file_range` (`repair_tree_clone`), Windows file identity (`repair_tree_windows`), `posix_fadvise` on Linux and `F_RDADVISE` on macOS for read-ahead advice (`runtime_handles`). Its threading (hash, FFT, repair and creation pools) has no unsafe code but is where a race would come from |
 
 The `md5_simd` multi-buffer kernels (SSE2, AVX2, the 8-lane AVX-512VL and
 16- and 32-lane AVX-512F kernels, the AArch64 scalar-chain, two-set NEON and
@@ -53,19 +54,20 @@ reference digest under a WebAssembly engine.
 
 ## Lanes per crate
 
-| Lane | `reedsolomon-rs` | `unrar-rs` | `par2-rs` | `par3-rs` |
-| --- | --- | --- | --- | --- |
-| `unsafe-valgrind` (Memcheck, Linux x86-64 and ARM64, default features) | `gf_simd`, `gf8`, `gf_pmul`, `fft`, `matrix_tiled`, `sve2`, `decode_apply`, `threading`, `xor_jit` | `decompress::`, `crypto::`, `hash_pipeline`, `archive::member`, `rar4` (AWS-LC) | `repair`, `md5_simd`, `repair_transform`, `matrix`, `disk`, `checksum`, `create::encode`, `create::output`, `blake3_extension::wide`, the `repairer` tests that map a file or copy from a 64 MiB source, the latter reaching `file_cache`'s `posix_fadvise`; the strict single-read dispatch, verdict-differential and one-read tests in `verify` (assembly MD5) | `mount`, `repair_tree`, `session_repair`, `hash`, `fft`, `runtime`, `gf` |
-| `unsafe-sanitizer` AddressSanitizer (Linux x86-64 and ARM64, `-Zbuild-std`) | as Memcheck | as Memcheck, RustCrypto | as Memcheck, RustCrypto with the `blake3` feature | as Memcheck |
-| `unsafe-sanitizer` ThreadSanitizer (same) | — | `decompress::lz::parallel`, `decompress::lz::tests`, `hash_pipeline`, `recovery`, RustCrypto | — | `hash`, `fft`, `runtime`, `session_repair`, `session`, `evidence`, `creation` |
-| `unsafe-miri` (one job per discovered test, `-Zmiri-strict-provenance`) | `fft::tests`: the row-bank, known-zero-step and transform round-trip tests | `decompress::lz::window::tests`, `decompress::lz::block_reader::tests` except the exhaustive `copy_matrix_matches_reference_*` sweeps, RustCrypto | `blake3_extension::wide::tests::kernel_is_sound_at_each_batch_width`, on ARM64 Linux and ARM64 macOS runners, RustCrypto with the portable `blake3` reference | — |
-| guard pages | — | — | `checksum::tests::paired_assembly_stops_at_guard_page` (Unix, native backend, also selected by Memcheck); `blake3_extension::wide::tests::kernel_stops_at_guard_page` (Unix, also selected by Memcheck and AddressSanitizer) | — |
+| Lane | `reedsolomon-rs` | `unrar-rs` | `par2-rs` | `par3-rs` | `blake3-scryer-media` |
+| --- | --- | --- | --- | --- | --- |
+| `unsafe-valgrind` (Memcheck, Linux x86-64 and ARM64, default features) | `gf_simd`, `gf8`, `gf_pmul`, `fft`, `matrix_tiled`, `sve2`, `decode_apply`, `threading`, `xor_jit` | `decompress::`, `crypto::`, `hash_pipeline`, `archive::member`, `rar4` (AWS-LC) | `repair`, `md5_simd`, `repair_transform`, `matrix`, `disk`, `checksum`, `create::encode`, `create::output`, the `repairer` tests that map a file or copy from a 64 MiB source, the latter reaching `file_cache`'s `posix_fadvise`; the strict single-read dispatch, verdict-differential and one-read tests in `verify` (assembly MD5) | `mount`, `repair_tree`, `session_repair`, `hash`, `fft`, `runtime`, `gf` | every test (`tests`) |
+| `unsafe-sanitizer` AddressSanitizer (Linux x86-64 and ARM64, `-Zbuild-std`) | as Memcheck | as Memcheck, RustCrypto | as Memcheck, RustCrypto with the `blake3` feature | as Memcheck | as Memcheck, the portable `blake3` reference |
+| `unsafe-sanitizer` ThreadSanitizer (same) | — | `decompress::lz::parallel`, `decompress::lz::tests`, `hash_pipeline`, `recovery`, RustCrypto | — | `hash`, `fft`, `runtime`, `session_repair`, `session`, `evidence`, `creation` | — |
+| `unsafe-miri` (one job per discovered test, `-Zmiri-strict-provenance`) | `fft::tests`: the row-bank, known-zero-step and transform round-trip tests | `decompress::lz::window::tests`, `decompress::lz::block_reader::tests` except the exhaustive `copy_matrix_matches_reference_*` sweeps, RustCrypto | — | — | `tests::kernel_is_sound_at_each_batch_width`, on ARM64 Linux and ARM64 macOS runners, the portable `blake3` reference |
+| guard pages | — | — | `checksum::tests::paired_assembly_stops_at_guard_page` (Unix, native backend, also selected by Memcheck) | — | `tests::kernel_stops_at_guard_page` (Unix, also selected by Memcheck and AddressSanitizer) |
 
 The sanitizer lanes run on nightly `nightly-2026-11-23` with an instrumented
 standard library. ARM64 ASan and TSan use `nightly-2026-10-01` because
 the November runtimes crash during test discovery. The lanes use the
 RustCrypto backend for `unrar-rs` and
-`par2-rs`, so that the AES, BLAKE2sp and MD5 under the code being tested are
+`par2-rs`, and the portable `blake3` reference for `blake3-scryer-media`, so that
+the AES, BLAKE2sp, MD5 and BLAKE3 under the code being tested are
 Rust the sanitizer instruments; Memcheck uses the default backends (AWS-LC
 in `unrar-rs`, the `md5_asm` assembly in `par2-rs`), because assembly is what
 Memcheck can see and the sanitizers cannot. Memcheck builds the tests with the
@@ -138,17 +140,40 @@ that the vector routine did not run; no additional hardware is provisioned.
 
 ## Fail-closed BLAKE3 kernel controls
 
-The AArch64 BLAKE3 kernel in `blake3_extension::wide` is Rust NEON
-intrinsics, so Memcheck and AddressSanitizer both see it. Its tests compare
+The AArch64 BLAKE3 kernel in `blake3-scryer-media` is Rust NEON
+intrinsics, so Memcheck and AddressSanitizer both see it. Non-Apple targets
+also build it for SVE2; `kernel_matches_blake3_on_each_path` runs the NEON
+build and, where the runner has SVE2, the SVE2 build, and requires that the
+build it asked for ran. `kernel_runs_on_a_small_stack` runs each of those
+builds on a thread with a 256 KiB stack, and `Hasher::update_rayon` on a pool
+whose threads have one, so a frame that grows in an unoptimised build fails
+there, including in the AddressSanitizer job. The crate's tests compare
 every entry point with the `blake3` crate across tree shapes, subtree offsets
 and stream piece sizes, on inputs in exactly sized heap allocations at six
 alignments and on inputs that start and end at an inaccessible page. On
 AArch64 the bounds tests also require that the kernel ran.
-`.github/scripts/ci/par2-blake3-coverage.py` checks nextest's listing in the
-`par2-rs` Memcheck and AddressSanitizer jobs on both architectures and fails
+`every_entry_point_matches_blake3_at_each_boundary` runs every entry point
+(`hash`, `subtree`, `Hasher` whole, in parts, at an offset and through
+`update_rayon` on pools of one, two and three threads, and three `Piece`s
+joined by an `Assembler`) at every length to two chunks and a byte, and a
+byte and half a chunk either side of each chunk count to 80, each
+power-of-two subtree to 1 MiB and `update_rayon`'s 64-chunk share per
+thread, on each kernel build the CPU has.
+`every_entry_point_matches_the_official_test_vectors` checks the same entry
+points against the official BLAKE3 test vectors (`tests/test_vectors.json`,
+vendored from the BLAKE3 repository). The exhaustive sweep,
+`every_length_matches_blake3_exhaustively` (every length to 24 chunks and
+each boundary to 4 MiB, on every pool), is behind the `slow-tests` feature
+and runs in the release profile, the inlined code that ships, on the ARM64
+Linux and ARM64 macOS `platform-tests` jobs.
+`.github/scripts/ci/blake3-scryer-media-coverage.py` checks nextest's listing in the
+`blake3-scryer-media` Memcheck and AddressSanitizer jobs on both architectures and fails
 when one of those tests is missing, ignored or filtered out. On x86-64 the
 same tests run against the `blake3` crate, which every entry point calls
-there.
+there. Both jobs print the runner's `/proc/cpuinfo` feature line and each
+test's output, so the log shows whether the SVE2 build ran or was skipped.
+The ARM64 AddressSanitizer job also fuzzes the kernel for two minutes with
+`blake3_differential` ([fuzzing](fuzzing.md)).
 
 Miri interprets the kernel too. `kernel_is_sound_at_each_batch_width` hashes
 inputs of sixteen, twenty and thirty-three chunks through every entry point,
@@ -192,9 +217,12 @@ reference, since Miri cannot call its C or assembly backends.
   are from Miri on an aarch64-apple-darwin host; the x86-64 Linux selection
   was not run locally (its C build dependencies need a Linux cross
   compiler), so the first CI run is its first run.
-- **ThreadSanitizer for `reedsolomon-rs` and `par2-rs`.** Their threading is
-  rayon over disjoint slices; the shared-row FFT pool in `reedsolomon-rs` is
-  reached through `par3-rs`'s TSan selection (`fft`).
+- **ThreadSanitizer for `reedsolomon-rs`, `par2-rs` and
+  `blake3-scryer-media`.** Their threading is rayon over disjoint slices
+  (in `blake3-scryer-media`, `Hasher::update_rayon`'s subtrees and `Piece`s
+  made on any thread); the shared-row FFT pool in `reedsolomon-rs` is reached
+  through `par3-rs`'s TSan selection (`fft`), and `update_rayon` and `Piece`
+  through its `hash` and `evidence` selections.
 
 ## Not instrumented
 

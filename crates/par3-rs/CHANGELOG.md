@@ -4,6 +4,78 @@
 
 ### Changed
 
+- Verification reads a source of 8 MiB or more inside a worker pool in the
+  shape `ExecutionOptions::read_strategy` names, a new `ReadStrategy`:
+  `Positioned { readers }`, the default with every worker, where workers take
+  adjacent 1 MiB windows from a shared queue in file order, read each with a
+  positioned read and hash it; `Prefetch { readers, ahead }`, the same windows
+  with readahead advice in file order up to `ahead` bytes (64 MiB by default)
+  in front of them, for rotating disks; and `Sequential`, the single reader
+  verification used before. The engine never inspects the storage; the
+  caller picks. Every shape issues the same reads and gives the same
+  evidence. Sources that cannot take several readers (under 8 MiB, outside a
+  pool, an access without the new `SourceAccess::positioned_reads`, a budget
+  with room for fewer than two readers' window buffers and the hashes of the
+  windows queued for them, or Prefetch on an access that
+  gives no advice through the new `SourceAccess::advise`) keep the single
+  reader. `DiskSourceAccess` reports positioned reads while it caches read
+  handles and advises with `posix_fadvise(WILLNEED)` on Linux and
+  `fcntl(F_RDADVISE)` on macOS, and opens nothing for advice on other
+  targets, so Prefetch there reads as `Sequential` does, with the same
+  opens. A source whose first advice fails with an error is read
+  sequentially too, rather than failing verification or creation. The
+  single reader's list of the blocks a read holds whole, which the pool
+  hashes side by side, is charged to the memory budget too; when it does not
+  fit, that read is hashed serially.
+  `ExecutionDiagnostics::source_advice` counts the advice given, one system
+  call per window per pass. A source pinned on
+  Windows reads at offsets without a lock and keeps the registry's read
+  shape, the PAR-inside archive and host views read as the file under them
+  does, and `MemorySourceAccess` reports positioned reads. The crate now
+  denies `unsafe_code` on every target instead of forbidding it outside
+  Windows, macOS and Linux, so the read-advice call can carry a scoped
+  `allow`.
+- `CreationPlan`'s hash pass reads in the same shape, through
+  `CreationOptions::execution.read_strategy`, for the sources it hashes on a
+  pool (8 MiB or more, outside sliding deduplication). Under `Positioned` and
+  `Prefetch`, up to `readers` pool workers issue the sequential reader's reads,
+  at the same offsets and sizes and in file order, at their offsets straight
+  into the hash pass's buffers, while the pool hashes the previous buffer;
+  `Prefetch` gives one advice per read in file order. No buffer is added, and
+  no forward reader is opened: the reads go through the provider's cached
+  handle, which execution reuses. Created sets are byte-identical under every
+  shape, and a source that changes during the pass is still reported. The
+  same fallbacks as verification keep the single reader, as does a budget
+  with no room for the list of a buffer's reads, which takes one entry per
+  read and is charged to the memory budget. PAR-inside and
+  embedded insertion plans read the same way. `create::create` is unchanged.
+  The `engine_perf` example takes the shape from `PAR3_BENCH_READ_STRATEGY`,
+  records advice calls, and its counting provider now forwards
+  `positioned_reads` and `advise`, which it had left at their defaults.
+
+- Block fingerprints are hashed with the new `blake3-scryer-media` crate, which
+  `par2-rs` shares: on AArch64 a block of 16 KiB or more uses its wide NEON
+  kernel when hashed on one thread. Fingerprints are unchanged.
+- Parallel BLAKE3 hashing uses every worker the caller allows, where it was
+  capped at four, and runs on the `blake3-scryer-media` kernel: an update of
+  1 MiB or more is cut into aligned subtrees, an even share per pool thread,
+  hashed side by side and merged. Verification and creation read into a pair
+  of 8 MiB buffers when the memory budget has room to spare, still issuing
+  1 MiB reads, so read counts are unchanged. On an 18-core Apple silicon host
+  a dry-run creation of a 20 GiB file used about 10% less CPU and a creation
+  about 8% less; peak memory rises by up to 16 MiB. Fingerprints and created
+  sets are unchanged.
+- The default memory budget is sized from the host instead of a fixed
+  256 MiB, the way `par2-rs` sizes its own: `ExecutionOptions::default`
+  takes an eighth of the memory the host gives the process (its cgroup limit
+  when that is smaller), between 128 MiB and 512 MiB, and
+  `CreationOptions::default` takes `ExecutionOptions::for_creation`, an
+  eighth of it and at least 256 MiB, at most 1 GiB on 32-bit targets (a
+  32-bit target on a host with more than 32 GiB gets that 1 GiB, not the
+  floor). A host
+  with 4 GiB or more verifies and repairs within 512 MiB; one whose memory
+  cannot be read gets 128 MiB and 256 MiB. Host memory comes from the new
+  `hostmem-scryer-media` crate.
 - FFT repair selects its decoder per cohort. The direct matrix handles up to
   24 losses. Where the matrix cannot retain its multiplication maps and
   full-width FFT scratch fits, a cohort switches to full FFT earlier: from 16
@@ -16,6 +88,33 @@
   of stopping with `EngineError::ResourceLimit`. The matrix decoder builds and
   charges no multiplication maps for supplied recovery rows beyond the loss
   count; it reads them after the surviving inputs.
+- Verifying a large source in a worker pool reads the next span while the
+  current one is hashed, and the per-block pass that follows a whole-file
+  mismatch hashes the blocks of each span side by side instead of on one
+  thread. The second read buffer, up to four blocks or 8 MiB wide, is taken
+  only from spare memory budget; without it verification reads one 1 MiB
+  span at a time as before. Read sizes, counts and offsets are unchanged.
+- FFT creation reads the input stripes of each chunk side by side on the
+  codec's workers instead of one after another on the calling thread, so the
+  latency of the strided source reads overlaps. The reads, their sizes and
+  offsets are unchanged. Positioned disk reads that miss the handle cache at
+  the same moment now open the source once instead of once per reader.
+- The creation hash pass reads each source in 1 MiB sequential reads that
+  run across block boundaries, the read size verification uses, instead of
+  one 64 KiB read at a time within each block. A 20 GiB source at 716,800-byte
+  blocks takes 20,480 reads instead of 329,553. Fingerprints, carriers and
+  the order of reads are unchanged, with or without a worker pool; a budget
+  without room for the larger buffer keeps 64 KiB reads.
+- `PacketScanner` checks its carrier's generation when it is created,
+  before it returns `NeedData` or `End`, and before it offers again a packet
+  a budget refused: about two checks per carrier on a whole scan, where it
+  checked after every read-ahead refill. Packets are returned between checks,
+  each authenticated by its own hash or, deferred, marked unchecked; a
+  carrier that changes during the scan still ends it in
+  `EngineError::SourceChanged` instead of `End`, and every payload is checked
+  against the generation again before it is read. The generation itself is
+  unchanged. A scan stopped by failed hashing work reports a changed carrier
+  as `SourceChanged`.
 
 ### Fixed
 
@@ -40,6 +139,65 @@
 
 ### Added
 
+- `StreamingVerifier::set_pool_hashing` and `pool_hashing`: off by default;
+  on, `feed` hashes on the Rayon pool the calling thread is in. A piece of at
+  least `POOL_HASH_BYTES` (1 MiB, newly public) that holds whole blocks hashes
+  the whole-file hash beside those blocks; a piece of at least
+  `POOL_HASH_BYTES` per pool thread is also split across the pool; smaller
+  pieces stay on the calling thread. The list of whole blocks a piece holds is
+  charged to the budget as `SourceScratch`, and a piece whose list the budget
+  refuses is hashed on the calling thread. Evidence is identical either way.
+- A `read_pattern` example, a storage probe for Linux and macOS: it reads one
+  file once in 1 MiB reads from one reader, from several readers taking
+  adjacent windows in order, from several readers at far-apart positions, or
+  from readers behind a readahead hint, optionally hashing with BLAKE3, and
+  reports wall and CPU time, read calls, hint calls, page-cache residency
+  before the read and, on Linux, per-device `/proc/diskstats` deltas.
+- Column repair for damage the caller can name by byte range.
+  `Par3RepairSession::column_repair_need` reports, per cohort, the recovery
+  blocks a `session::DamageMap` needs: the most blocks damaged at any one
+  column, which can be fewer than the damaged blocks.
+  `plan_column_repair` picks the matrix, the recovery rows and the column
+  windows, and `ColumnRepairPlan::cost_estimate` prices the repair against
+  ordinary repair (bytes read, read calls, field multiplications).
+  `execute_column_repair` decodes only the damaged columns, Cauchy or FFT,
+  GF(2⁸) or GF(2¹⁶), checks every extent the map names against its
+  fingerprint, or an inline extent against the bytes the metadata carries,
+  as the writes will leave it, and only then hands each damaged range to a
+  writer callback once. Damage the map misses inside a named extent, even
+  where the decode rebuilt it (a merged window, a field symbol, a Data
+  packet) or in an inline extent, or in a column a named
+  extent is rebuilt from, returns the new `EngineError::DamageNotCovered`
+  with nothing written; extents the map does not name are not examined, so
+  success does not mean the set is intact. A source shorter than recorded
+  is damaged from its end on; one longer is not truncated. A writer error
+  leaves the ranges already handed over written. A plan made before a file
+  was bound or rebound is refused with `EngineError::InvalidState`. The repair is charged to
+  the session's memory budget: the rebuilt bytes, the extent buffer, each
+  window's decode buffers and, for a Cauchy window, the coefficient inverse
+  and its bookkeeping as ordinary repair charges them, so a budget too tight
+  for them refuses the repair. The `engine_perf` example gains a `column` operation
+  reading `PAR3_BENCH_DAMAGE`.
+- `runtime::default_memory_bytes` and `runtime::default_creation_memory_bytes`,
+  the host-derived default budgets, their bounds as `runtime::DEFAULT_*`
+  constants, and `ExecutionOptions::for_creation`.
+- `PacketScanner::defer_recovery_payloads` steps over the data of each
+  Recovery Data packet whose header length is exactly the one its set's block
+  size implies, once the scan has authenticated that set's Start packet and
+  when the packet is followed by the carrier's end or another packet's magic,
+  instead of reading and hashing it. Such a payload is admitted unchecked:
+  `PayloadRef::is_checked` reports it, repair still authenticates it before
+  use (a damaged one it picks refuses the repair rather than falling back to
+  another row), and `IncrementalSet::check_payloads` and
+  `Par3RepairSession::check_payloads` hash every unchecked payload and drop
+  the ones that fail, as a scan without deferral would have refused them.
+  An unchecked payload that arrives again from another carrier or offset is
+  kept beside the first copy, and the check falls back to it when the first
+  copy fails. `IncrementalSet::packets` yields one copy of each packet; the
+  new `IncrementalSet::copies` yields the kept copies as well, so a set
+  carried into a `Par3RepairSession` keeps its fallbacks.
+  `unchecked_payloads` counts the payloads still unchecked. Other packets are
+  hashed as before.
 - `ExecutionOptions::fft_decoder` and `fft::FftDecoder`: `Auto`, the
   default, keeps the per-cohort selection; `Matrix` or `Full` forces one FFT
   repair decoder at every loss count. A forced matrix decoder whose budget is

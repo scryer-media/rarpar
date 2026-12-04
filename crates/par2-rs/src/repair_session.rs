@@ -159,6 +159,16 @@ pub struct Par2RepairSessionOptions {
     /// from the filesystem under `base_dir`. When present, every source read
     /// goes through the handle and no source is ever opened by path.
     pub source_access: Option<Arc<dyn FileAccess + Send + Sync>>,
+    /// How the scan and the read-back of staged files read one file;
+    /// forwarded to [`Par2RepairerOptions::read_strategy`].
+    ///
+    /// [`Par2RepairerOptions::read_strategy`]: crate::Par2RepairerOptions::read_strategy
+    pub read_strategy: crate::ReadStrategy,
+    /// Counts what the reads did; forwarded to
+    /// [`Par2RepairerOptions::read_diagnostics`]. Clones share the counters.
+    ///
+    /// [`Par2RepairerOptions::read_diagnostics`]: crate::Par2RepairerOptions::read_diagnostics
+    pub read_diagnostics: crate::ReadDiagnostics,
 }
 
 impl Par2RepairSessionOptions {
@@ -261,6 +271,8 @@ impl Default for Par2RepairSessionOptions {
             cancel: None,
             progress: None,
             source_access: None,
+            read_strategy: crate::ReadStrategy::default(),
+            read_diagnostics: crate::ReadDiagnostics::default(),
         }
     }
 }
@@ -1100,6 +1112,7 @@ impl Par2RepairSession {
             &self.state.files,
             self.options.source_access.clone(),
             &verification,
+            crate::verify::Reads::new(options.read_strategy, &options.read_diagnostics),
         ) {
             Ok(post) => post,
             Err(error) => {
@@ -1293,6 +1306,8 @@ fn repairer_options(options: &Par2RepairSessionOptions, repair: bool) -> Par2Rep
     out.scan_skip_leeway = options.scan_skip_leeway;
     out.cancel = options.cancel.clone();
     out.progress = options.progress.clone();
+    out.read_strategy = options.read_strategy;
+    out.read_diagnostics = options.read_diagnostics.clone();
     out
 }
 
@@ -1424,6 +1439,7 @@ mod tests {
                 recovery_slices: BTreeMap::new(),
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         )
     }
@@ -1462,6 +1478,7 @@ mod tests {
             recovery_slices: BTreeMap::new(),
             creator: None,
             unicode_names: Default::default(),
+            extension: Default::default(),
         }
     }
 
@@ -1973,6 +1990,7 @@ mod tests {
                 recovery_slices: BTreeMap::new(),
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         );
         let evidence =
@@ -2061,6 +2079,7 @@ mod tests {
                 recovery_slices,
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         );
 
@@ -2112,6 +2131,7 @@ mod tests {
                 recovery_slices: BTreeMap::new(),
                 creator: None,
                 unicode_names: Default::default(),
+                extension: Default::default(),
             },
         );
         let ambiguous = CommittedFileEvidence::from_full_md5_path(
@@ -2290,6 +2310,7 @@ mod tests {
             recovery_slices: BTreeMap::new(),
             creator: None,
             unicode_names: Default::default(),
+            extension: Default::default(),
         };
 
         let preflight = RepairState::estimated_retained_bytes_from_set(Path::new("."), &set);

@@ -197,13 +197,12 @@ fn carrier_read_ahead_reads_each_byte_once_and_rejects_changed_generations() {
     scanner.seek(0).unwrap();
     assert!(matches!(scanner.poll().unwrap(), ScanEvent::Packet(_)));
     source.generation.store(2, Ordering::Relaxed);
-    // Packets parsed from read-ahead bytes confirmed before the change may
-    // still be returned; nothing read after it is, and the scan ends in the
-    // change rather than in a clean end.
-    let reads = source.reads.load(Ordering::Relaxed);
+    // Packets are returned without a generation check, each authenticated
+    // by its own hash, but the scan ends in the change rather than in a
+    // clean end.
     loop {
         match scanner.poll() {
-            Ok(ScanEvent::Packet(_)) => assert_eq!(source.reads.load(Ordering::Relaxed), reads),
+            Ok(ScanEvent::Packet(_)) => {}
             Err(EngineError::SourceChanged(SourceId(1))) => break,
             other => panic!("changed generation was not reported: {other:?}"),
         }
@@ -269,7 +268,7 @@ fn a_carrier_is_scanned_in_mebibyte_reads_and_an_empty_poll_costs_one_stripe() {
 }
 
 #[test]
-fn packets_from_one_read_ahead_stripe_share_one_generation_check() {
+fn a_whole_scan_checks_the_generation_at_open_and_at_the_end() {
     // Counts snapshot calls; a disk provider pays one `stat` for each.
     struct Counted {
         inner: ArrivingSource,
@@ -302,24 +301,30 @@ fn packets_from_one_read_ahead_stripe_share_one_generation_check() {
         },
         snapshots: AtomicUsize::new(0),
     });
-    let options = ExecutionOptions::default();
-    let mut scanner = PacketScanner::new(
-        source.clone(),
-        SourceId(1),
-        options.clone(),
-        ScanLimits::default(),
-    )
-    .unwrap();
-    let mut seen = 0;
-    while let ScanEvent::Packet(_) = scanner.poll().unwrap() {
-        seen += 1;
+    for stripe_bytes in [64 << 10, 64] {
+        source.snapshots.store(0, Ordering::Relaxed);
+        source.inner.reads.store(0, Ordering::Relaxed);
+        let mut options = ExecutionOptions::default();
+        options.stripe_bytes = stripe_bytes;
+        let mut scanner = PacketScanner::new(
+            source.clone(),
+            SourceId(1),
+            options.clone(),
+            ScanLimits::default(),
+        )
+        .unwrap();
+        let mut seen = 0;
+        while let ScanEvent::Packet(_) = scanner.poll().unwrap() {
+            seen += 1;
+        }
+        assert_eq!(seen, packets);
+        assert!(packets > 2);
+        // One snapshot to open and one at the end, however many reads the
+        // scan took; it used to be one per read-ahead refill.
+        let reads = source.inner.reads.load(Ordering::Relaxed);
+        assert!(stripe_bytes > 64 || reads > 2, "{reads} reads");
+        assert_eq!(source.snapshots.load(Ordering::Relaxed), 2);
     }
-    assert_eq!(seen, packets);
-    assert!(packets > 2);
-    // One snapshot to open, one after the only read-ahead refill, one at the
-    // end; it used to be two per packet.
-    assert_eq!(source.inner.reads.load(Ordering::Relaxed), 1);
-    assert_eq!(source.snapshots.load(Ordering::Relaxed), 3);
 }
 
 #[test]

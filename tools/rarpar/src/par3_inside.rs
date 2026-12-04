@@ -44,7 +44,13 @@ pub fn run(cli: &Cli, command: Par3InsideCommand) -> Result<u8, RarparError> {
         safe_eprintln!("{EXPERIMENTAL_NOTICE}");
     }
     let (success, mut report) = match command {
-        Par3InsideCommand::Insert(args) => insert(cli, &args)?,
+        Par3InsideCommand::Insert(args) => {
+            let (success, mut report) = insert(cli, &args)?;
+            if let Some(resolution) = crate::medium::resolved() {
+                report["read_strategy"] = resolution.json();
+            }
+            (success, report)
+        }
         Par3InsideCommand::Verify(args) => verify(cli, &args)?,
         Par3InsideCommand::Repair(args) => repair(cli, &args)?,
         Par3InsideCommand::Remove(args) => remove(cli, &args)?,
@@ -228,7 +234,7 @@ fn status_name(status: RepairStatus) -> &'static str {
 
 fn insert(cli: &Cli, args: &Par3InsideInsertArgs) -> Result<(bool, Value), RarparError> {
     let execution = crate::par3::execution_options(
-        cli.par3_memory_mib,
+        cli.par3_create_memory_mib(),
         cli.par3_workers,
         cli.par3_max_lost_blocks,
     )?;
@@ -436,7 +442,7 @@ fn set_report(set: &InsideSet) -> Value {
 /// Every set in the given archives, and the passwords that opened them.
 fn open(cli: &Cli, args: &Par3InsideArgs) -> Result<(Vec<InsideSet>, Passwords), RarparError> {
     let execution = crate::par3::execution_options(
-        cli.par3_memory_mib,
+        cli.par3_memory_mib(),
         cli.par3_workers,
         cli.par3_max_lost_blocks,
     )?;

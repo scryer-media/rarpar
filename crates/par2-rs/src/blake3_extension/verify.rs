@@ -75,7 +75,7 @@ pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Re
 /// written wrong by its creator disagrees with the standard checksums on
 /// every slice it got wrong, so the first failed slices already show it; a
 /// heavily damaged set does not pay a standard hash for every damaged slice.
-const CROSS_CHECK_CONFIRMATIONS: usize = 4;
+pub(super) const CROSS_CHECK_CONFIRMATIONS: usize = 4;
 
 /// Checks slices that failed their BLAKE3 digest against the set's IFSC
 /// entries, until [`CROSS_CHECK_CONFIRMATIONS`] of them fail both.
@@ -218,6 +218,7 @@ impl Blake3Verifier {
                     slice_size as usize,
                     batch,
                     options.cancel.as_ref(),
+                    crate::verify::Reads::of(options),
                 )?;
                 for (&index, actual) in batch.iter().zip(&actual) {
                     let start = index as u64 * slice_size;
@@ -409,8 +410,12 @@ impl Blake3Verifier {
                     .then_some(source.described <= set.slice_size),
             })
             .collect();
-        let computed =
-            hashing::hash_files(&inputs, set.slice_size as usize, options.cancel.as_ref())?;
+        let computed = hashing::hash_files(
+            &inputs,
+            set.slice_size as usize,
+            options.cancel.as_ref(),
+            crate::verify::Reads::of(options),
+        )?;
         let mut actuals = computed.iter();
         let mut files = opened.iter();
         let mut cross_check = CrossCheck::new(set);
@@ -749,6 +754,7 @@ pub(super) fn file_digest(
         }],
         slice_size as usize,
         options.cancel.as_ref(),
+        crate::verify::Reads::of(options),
     )?;
     Ok(super::list_digest(&slices))
 }
@@ -775,6 +781,7 @@ pub(super) fn whole_file_digest(
             }],
             size,
             options.cancel.as_ref(),
+            crate::verify::Reads::of(options),
         )?[0]);
     }
     use std::io::{Seek, SeekFrom};
@@ -785,7 +792,7 @@ pub(super) fn whole_file_digest(
 /// Canonical BLAKE3 of up to `len` bytes read from `reader`, hashed as a
 /// stream on the calling thread with the crate's own kernels.
 pub(super) fn stream_digest(reader: &mut impl std::io::Read, len: u64) -> std::io::Result<Digest> {
-    let mut hash = super::wide::Stream::new();
+    let mut hash = blake3_scryer_media::Hasher::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut left = len;
     while left != 0 {
@@ -802,7 +809,7 @@ pub(super) fn stream_digest(reader: &mut impl std::io::Read, len: u64) -> std::i
             Err(error) => return Err(error),
         }
     }
-    Ok(hash.finalize())
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// A source whose on-disk length differs from its description is never

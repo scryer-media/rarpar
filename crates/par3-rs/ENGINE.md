@@ -32,6 +32,12 @@ providers cannot establish an exact carrier manifest.
    an unavailable byte. Preserve the scanner to resume its hash frontier, or
    explicitly seek beyond the hole and retain another scanner for that frontier.
    The same carrier may contain more than one set.
+   `defer_recovery_payloads` steps over recovery data instead of hashing it;
+   call `check_payloads` before trusting the recovery count, as rarpar does
+   when verification finds damage or runs strict. Repair authenticates every
+   payload it reads either way, but a damaged unchecked payload it picks
+   refuses the repair rather than falling back to another row: check before
+   repairing.
 3. Call `merge` and `assess`. `IncompleteMetadata` means referenced descriptions
    have not all arrived. Recovery and Data packets can arrive before metadata.
 4. Retain the session while downloading. `RecoveryRequirement` reports the
@@ -45,6 +51,36 @@ providers cannot establish an exact carrier manifest.
 6. When ready, call `repair` with an explicit output root and backup policy.
    Inspect each installed file in the report. A `RepairInterrupted` error carries
    already installed outputs, retained temporary paths, and the underlying cause.
+
+When the host knows which bytes are bad, for example the ranges of articles
+that failed to download, column repair is the alternative to step 6. Build a
+`session::DamageMap` of file-coordinate ranges per bound source. A bound
+source with no snapshot counts as damaged whole, and a short one as damaged
+from its end on; a source longer than recorded is not truncated. Then:
+
+- `column_repair_need` reports per cohort the recovery blocks needed: the
+  most blocks of that cohort damaged at any one column. Use it to decide
+  how many recovery blocks to fetch.
+- `plan_column_repair` chooses the matrix, rows and column windows. It is
+  tied to the layout and the source snapshots it saw.
+- `ColumnRepairPlan::cost_estimate` prices the plan against ordinary repair.
+  Many small scattered windows make ordinary repair cheaper; the host
+  chooses.
+- `execute_column_repair` reads only the damaged columns of each surviving
+  block and of the chosen recovery rows. It decodes each window, then checks
+  every extent the map names against its fingerprint, reading that extent's
+  intact bytes. Only after every check passes does it hand each damaged range
+  to the host's writer callback, once. It writes no path itself and
+  synchronises nothing; durability is the host's. A writer error stops the
+  repair with the ranges already handed over written, each one verified.
+- The rebuilt bytes and the extent buffer are charged to the memory budget;
+  the map and the plan's per-range bookkeeping are not.
+- An under-reported map makes a named extent fail its check when the missed
+  damage lies inside it or in a column it is rebuilt from:
+  `EngineError::DamageNotCovered` names it and nothing is written. Extents
+  the map does not name are not examined, so `Ok` means the named ranges
+  were rebuilt and their extents verified, not that the set is intact;
+  verify afterwards when that matters.
 
 Unchanged reassessment reads snapshots only. Recovery-only merges preserve
 source evidence and Data admissions. Identical packet replay does not increase
@@ -62,6 +98,21 @@ constructed from caller-supplied verdict bits.
 
 Out-of-order buffering is bounded. Exhaustion drops incomplete hashing work and
 leaves its extent unknown for later reading. CRC64 supports localization only.
+
+`feed` hashes each byte twice while its extent is undecided, once into the
+whole-file hash and once into its extent's, and by default both on the calling
+thread. `StreamingVerifier::set_pool_hashing(true)` lets it hash on the Rayon
+pool the calling thread is in. A piece of at least `POOL_HASH_BYTES` (1 MiB)
+that holds whole blocks hashes the whole-file hash beside those blocks, two
+tasks; a piece of at least `POOL_HASH_BYTES` per pool thread is also split
+across the whole pool; smaller pieces stay on the calling thread. Each fork
+wakes the pool's idle workers, so the CPU a split costs grows with the pool's
+width, and the floors keep that cost small next to the hashing. The fork goes
+to whatever pool `feed` is called from, so call it from inside the pool that
+should do the work. The list of whole blocks is charged to the budget as
+`SourceScratch`; a piece whose list does not fit is hashed on the calling
+thread. Evidence is the same either way. The crate's own pooled verification
+sizes its reads itself and is not held to these floors.
 yEnc CRC32, archive-member CRCs, and independently finalized fragment digests do
 not replace PAR3 BLAKE3 fingerprints.
 
@@ -114,8 +165,11 @@ Missing essential metadata remains an error; filenames cannot supply it.
 
 ## Resources and operational outcomes
 
-The default shared allocation budget is 256 MiB, with a per-session retained
-ceiling of 64 MiB. Reservations are conservative engine accounting, not measured
+The default shared allocation budget is an eighth of the host's memory (its
+cgroup limit when that is smaller): `runtime::default_memory_bytes`, between
+128 and 512 MiB, for `ExecutionOptions::default`, and
+`runtime::default_creation_memory_bytes`, at least 256 MiB, for
+`ExecutionOptions::for_creation`. The per-session retained ceiling is 64 MiB. Reservations are conservative engine accounting, not measured
 process RSS; provider storage and allocator bookkeeping are outside that count.
 `retained_bytes`, `reserved_bytes`, and the memory budget's peak support eviction
 and measurement. Set explicit worker limits when Weaver schedules concurrent
@@ -329,6 +383,13 @@ same-length replacements with preserved timestamps, at the cost of snapshot
 reads. Weaver's virtual sources should supply their own immutable generations
 through `SourceAccess` to retain read-free reassessment.
 
+A scanner checks its carrier's snapshot when it is created, before it returns
+`NeedData` or `End`, and before it offers again a packet a budget refused:
+about two snapshots per carrier on a whole scan. Packets are returned between
+checks, each authenticated by its own hash, and a carrier that changes during
+the scan ends it in `SourceChanged` instead of `End`. A streaming consumer
+that acted on such packets drops them with `discard_changed_payloads`.
+
 Windows scanners instead use `SourceAccess::pin`: a read-only sharing lock
 prevents writes and deletion. Acquisition hashes content once; subsequent
 generation checks need no content reads. Each
@@ -452,24 +513,81 @@ pool, and every gate is a number in the code rather than a heuristic:
   runs first so a set of small archive blocks is still hashed in long updates;
 * at least 8 MiB of source before a private pool is started for it
   (`hash::PARALLEL_SOURCE_BYTES`);
-* at most four workers in that pool (`hash::PARALLEL_HASH_WORKERS`), because
-  wider pools cost CPU out of proportion to the wall time they save;
-* the verification buffer grows from 64 KiB to 1 MiB only when the shared budget
-  admits it, charged to `SourceScratch`, and falls back to 64 KiB when it does
-  not. Session verification reuses the pool it was already admitted; under
-  pressure it falls back to serial hashing without reacquiring workers.
+* as many workers in that pool as the caller's worker limit and the budget
+  admit; there is no separate cap for hashing;
+* a parallel update cuts its bytes into complete, aligned BLAKE3 subtrees of at
+  most an even share per pool thread (at least 64 KiB), hashes them side by side
+  with the `blake3-scryer-media` kernel and merges them in order
+  (`blake3_scryer_media::Hasher::update_rayon`), so the whole-file hash and the
+  blocks that straddle a buffer edge use the same kernel as single blocks;
+* the verification buffer grows from 64 KiB to 1 MiB when the shared budget
+  admits it, charged to `SourceScratch`; a parallel pass then takes a pair of
+  8 MiB buffers (`evidence::WIDE_VERIFY_BYTES`, at most the source length) when
+  the budget has that much to spare, else a pair of 1 MiB buffers, else keeps
+  the one buffer. Reads are still issued 1 MiB at a time,
+  so the number of read calls does not change with the buffer width. Creation
+  sizes its read-ahead pair the same way. Session verification reuses the pool
+  it was already admitted; under pressure it falls back to serial hashing
+  without reacquiring workers.
 
-Measured on this host (Apple silicon, 18 cores, release profile, 64 KiB blocks,
-`tests/verification_timing.rs`), verifying one 512 MiB source against the serial
-path: two workers 1.31x wall, four workers 1.51x wall for 1.09x the CPU, eight
-1.57x for 1.33x, and all eighteen 1.23x for 4.0x. Four is what is in the code.
-End to end with that setting, and with every core configured so the cap is what
-bounds the pool: 64 MiB in one file 1.49x, 512 MiB in one file 1.49x, 512 MiB
-across 64 files 1.43x, and two sessions sharing one budget 1.21x to 1.53x, all
-at about 1.06x the CPU of the serial run. A 64 MiB set spread over 64 files is
-1 MiB a file, below the 8 MiB gate, so no pool is started for it and the numbers
-are the serial ones (1.00x). These are measurements on one host, not a promise
-about any other.
+Measured on Apple silicon with 18 cores (release build, one 20 GiB sparse file,
+716,800-byte blocks, two interleaved rounds on a host with a load average of
+25 to 45, so wall times are noisy): against a pool capped at four workers with
+BLAKE3's own Rayon path, a clean verify took 8.9 to 9.0 s of user CPU instead of
+9.8 to 10.4 s, a dry-run creation 17.6 s instead of 19.2 to 20.1 s (wall 6.3 to
+6.8 s instead of 9.9 to 17.2 s), and a creation 30.3 s instead of 32.3 to
+34.3 s (wall 12.6 to 13.2 s instead of 17.3 to 22.5 s). System time rose by
+0.5 to 2 s; peak memory rose by the 8 MiB buffer pair, 11 to 16 MiB. Read,
+open and metadata call counts were identical, and the created sets were
+byte-identical. With every hash on the wide kernel, the pool workers are
+mostly idle and the single reader bounds a clean verify. These are
+measurements on one host, not a promise about any other.
+
+### How verification reads a source
+
+`ExecutionOptions::read_strategy` picks how verification reads one source of
+8 MiB or more inside a worker pool. The engine never inspects the storage; the
+host, which knows what its files sit on, picks the shape. Every shape issues
+the same reads at the same offsets and sizes and gives the same evidence:
+
+* `ReadStrategy::Positioned { readers }`, the default with every worker: the
+  file is cut into windows of the sequential read size (1 MiB unless the stripe
+  is narrowed), and up to `readers` workers take adjacent windows from a shared
+  queue in file order, read each with a positioned read and hash it where it
+  landed: a piece of the whole-file hash, the fingerprints of the extents inside
+  it, and pieces of the extents that cross its edges, joined in file order
+  (`blake3_scryer_media::Piece` and `Assembler`). Suited to flash storage and to
+  files in the page cache.
+* `ReadStrategy::Prefetch { readers, ahead }`: the same windows, with
+  readahead advice (`SourceAccess::advise`: `posix_fadvise(WILLNEED)` on Linux,
+  `fcntl(F_RDADVISE)` on macOS) given in file order, one window at a time, up to
+  `ahead` bytes (64 MiB by default) in front of the windows being read, so a
+  rotating disk sees one ordered stream and the readers copy from the page
+  cache. Each advice is one extra system call per window per pass, counted by
+  `ExecutionDiagnostics::source_advice` and not by `source_io`. On macOS
+  advised pages enter the page cache even for a handle opened with
+  `F_NOCACHE`.
+* `ReadStrategy::Sequential`: one reader in file order, hashing on every
+  worker, as described above.
+
+`rarpar` picks the shape with `--read-strategy`; its default, `auto`, gives
+Prefetch when the input sits on rotating disks (on Linux, from sysfs, through
+md, dm and cache layers to their members) and Positioned otherwise, and gives
+`par2-rs` the same choice. `readers` is capped by the worker count, so
+`--par3-workers` in `rarpar` bounds the reads of one file in flight at once, and by what the budget admits
+for one window buffer per reader, charged to `SourceScratch`. A source falls
+back to the one reader when it is under 8 MiB, outside a pool, when its length
+differs from the layout's or the file has unprotected extents, when its access
+does not report `SourceAccess::positioned_reads` (streams and other providers,
+and `DiskSourceAccess` with read-handle caching off), when the budget admits
+fewer than two window buffers, and, under Prefetch, when the access gives no
+advice. A read that comes up short while the source's snapshot still holds
+discards the windows' work and verifies the source again with the one reader;
+a changed snapshot is `SourceChanged`, as before. Of several failing windows,
+the lowest one's error is returned. Against the one reader, `DiskSourceAccess`
+opens the file once per verification instead of once per pass (its cached
+read handle serves every window), takes the same snapshots, and reads the same
+bytes in the same number of calls.
 
 FFT repair handles a single-input cohort by copying and a capacity-one cohort
 by XOR. For other geometries it chooses a decoder independently for each

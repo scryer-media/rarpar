@@ -304,7 +304,7 @@ On Zen 4 at eight threads it took 1.12 s against 0.81 s at 1 MiB and 1.66 s agai
 
 ### One AArch64 BLAKE3 kernel shape for Apple and Neoverse cores
 
-- **Tried:** a single shape for the NEON BLAKE3 kernel of `blake3_extension::wide` on every AArch64 core: first four interleaved four-lane states (sixteen chunks a pass), then two; and separately one looped round body against seven unrolled rounds with constant message words.
+- **Tried:** a single shape for the NEON BLAKE3 kernel (then `par2-rs`'s `blake3_extension::wide`, now `blake3-scryer-media`) on every AArch64 core: first four interleaved four-lane states (sixteen chunks a pass), then two; and separately one looped round body against seven unrolled rounds with constant message words.
 - **Measured:** one core, whole chunks of a 716,800-byte buffer, GB/s. State counts, with looped rounds:
 
 | Core | 1 state | 2 states | 3 states | 4 states |
@@ -327,6 +327,53 @@ Round forms, at two states:
 - **Why it lost:** every choice that helps one family costs the other. Four states hold 64 state vectors against 32 registers, so the compiler spills them: Apple's cores absorb the spills and gain 5% over two states, the Neoverse cores lose 5 to 11%. Unrolled rounds gain 6 to 9% on Neoverse and lose 12 to 16% on Apple.
 - **Shipped instead:** the shape is picked per target at compile time. Apple targets run four states with looped rounds; other AArch64 targets run two states with unrolled rounds.
 - **Try again if:** a wider form is written that does not spill.
+
+### SVE2 `XAR` for the BLAKE3 rotate by 16 on Neoverse V2
+
+- **Tried:** in the SVE2 build of the AArch64 BLAKE3 kernel, one `XAR #16` for the xor and rotate by 16, emitted with `asm!`, in place of the `EOR` and `REV32` the compiler picks there. The rotates by 12, 8 and 7 are `XAR` in both forms.
+- **Measured:** Neoverse V2 (8 cores), GB/s, median of 7 interleaved runs, two interleaved states:
+
+| Shape | NEON | SVE2, `EOR`+`REV32` for 16 | SVE2, `XAR` for 16 |
+|---|---|---|---|
+| hash 716,800 B, 1 thread | 2.09 | 2.68 | 2.43 |
+| hash 64 MiB, 1 thread | 2.09 | 2.66 | 2.38 |
+| 716,800 B buffers, 8 threads | 13.7 | 18.1 | 18.7 |
+| `update_rayon` 256 MiB, 8 threads | 11.7 | 15.6 | 15.6 |
+
+- **Why it lost:** 9 to 10% slower on one thread for 3% at eight. The `EOR` and `REV32` pair is already short, and an `asm!` block is opaque to the compiler's scheduling.
+- **Try again if:** Rust gains SVE intrinsics the compiler can schedule, or a core issues `XAR` faster than `REV32`.
+
+### Interleaved-state BLAKE3 kernels for x86-64
+
+- **Tried:** the AArch64 kernel's shape on x86-64, as Rust intrinsics: one, two, three or four interleaved states per call of eight-lane AVX2 or sixteen-lane AVX-512 vectors (8 to 64 chunks a pass), with unrolled rounds, against the `blake3` crate's assembly.
+- **Measured:** GB/s, median of 7 interleaved runs. Zen 4 (8 cores) and Sapphire Rapids (4 cores, 8 threads). Whole chunks hashed by `hash` or `subtree`; "8 threads" hashes separate 716,800-byte buffers side by side, and `update_rayon` is each crate's own.
+
+Zen 4:
+
+| Shape | `blake3` | AVX-512, 1 state | AVX-512, 2 states | AVX2, 2 states |
+|---|---|---|---|---|
+| hash 716,800 B, 1 thread | 6.59 | 6.10 | 6.06 | 3.87 |
+| hash 1 MiB, 1 thread | 6.57 | 6.22 | 6.19 | 3.91 |
+| hash 64 MiB, 1 thread | 5.30 | 3.62 | 4.23 | 3.20 |
+| subtree 16 MiB, 1 thread | 6.43 | 5.75 | 5.75 | 3.75 |
+| 716,800 B buffers, 8 threads | 49.5 | 44.3 | 44.5 | 29.7 |
+| `update_rayon` 256 MiB, 8 threads | 36.6 | 21.9 | 24.6 | 19.9 |
+
+Sapphire Rapids:
+
+| Shape | `blake3` | AVX-512, 1 state | AVX-512, 2 states | AVX2, 2 states |
+|---|---|---|---|---|
+| hash 716,800 B, 1 thread | 7.11 | 6.28 | 6.64 | 3.50 |
+| hash 1 MiB, 1 thread | 7.20 | 6.54 | 6.97 | 3.54 |
+| hash 64 MiB, 1 thread | 6.07 | 5.09 | 5.14 | 3.02 |
+| subtree 16 MiB, 1 thread | 6.60 | 5.90 | 6.12 | 3.33 |
+| 716,800 B buffers, 8 threads | 25.6 | 23.3 | 23.7 | 13.4 |
+| `update_rayon` 256 MiB, 8 threads | 24.2 | 17.7 | 17.8 | 10.5 |
+
+Against the `blake3` crate built without AVX-512 (its AVX2 assembly), hash 716,800 B on one thread: Zen 4 4.46 against 3.84, 3.86 and 3.58 for one, two and three AVX2 states; Sapphire Rapids 3.89 against 3.30, 3.48 and 3.22. Three and four AVX-512 states were slower than two on both cores (Zen 4: 5.82 and 5.49).
+
+- **Why it lost:** an x86 vector already holds eight or sixteen chunks, so a second state gains at most 6% (Sapphire Rapids) and nothing on Zen 4 at 716,800 B, where a second four-lane state gains 40 to 60% on Neoverse V2 and Apple cores. The `blake3` crate's assembly stays ahead of the best width on every row, by 3 to 25% on one thread and more under `update_rayon`.
+- **Try again if:** a core gains vector units that a single sixteen-lane chain cannot fill, measured as one AVX-512 state falling behind two by more than upstream's lead.
 
 ### Asking Apple's allocator to give back verification's buffers before a repair
 
@@ -364,3 +411,23 @@ Round forms, at two states:
 - **Why it lost:** larger tiles help a solve over many rows and cost the missing-file case, so no single tile wins every row. The runs went in a fixed order, so the later tiles may carry some drift.
 - **Shipped instead:** 4 KiB.
 - **Try again if:** the tile is chosen from the class's row count.
+
+## PAR3 creation reads
+
+### The hashing thread as one of the creation hash pass's positioned readers
+
+- **Tried:** under `Positioned` and `Prefetch`, the thread that drives the creation hash pass took reads from the same queue as the pool readers, one fewer pool reader was started, and the thread joined the reads before its CRCs, as it reads alone under `Sequential`. Same reads, offsets and sizes; byte-identical output.
+- **Measured:** Apple M5 Max, `engine_perf create`, one page-cached 8 GiB file, 716,800-byte blocks, 600 FFT recovery blocks, 18 workers, five interleaved rounds under a load average of 9 to 12. Hash pass seconds, sequential / positioned / prefetch: 0.81 to 0.94 / 0.85 to 1.04 / 0.85 to 0.96, the same 4 to 5% gap to sequential as with pool readers only.
+- **Why it lost:** no measurable change. On page-cached input the hash pass is bound by hashing, not by reading, so where the reads run does not move the wall time.
+- **Shipped instead:** pool workers issue every positioned read.
+- **Try again if:** a storage medium is measured where the hash pass waits on reads.
+
+## Streaming verification on a caller's pool
+
+### A minimum share per worker for a split fed piece
+
+- **Tried:** when `StreamingVerifier::feed` and `Blake3FileCheck::update` hash on the caller's pool, split a piece only into shares of at least 512 KiB or 1 MiB each (BLAKE3 subtrees capped at the share, block lists chunked to it), in place of the existing even split of a piece of 1 MiB or more across every pool thread.
+- **Measured:** Apple M5 Max (5 interleaved rounds, load average 8 to 14) and i5-1240P (3 rounds, whole machine and four P-cores pinned, load average 1.3 to 2.7). A 1 GiB file fed in pieces of 256 KiB to 16 MiB, pool widths 2 to all threads, 256 KiB PAR3 blocks. Through the PAR3 verifier at 1 MiB pieces on all threads, median wall / CPU (user + sys) against one thread: even split 4.35x / 2.63x and 512 KiB share 2.54x / 2.81x on the M5 Max; 2.81x / 3.47x and 1.70x / 3.61x on the i5-1240P.
+- **Why it lost:** the extra CPU of a split comes from the pool's idle workers waking on each fork, so it follows the pool's width, not the number of tasks. Capping the share removed tasks but not wake-ups: wall rose and CPU stayed where it was or grew.
+- **Shipped instead:** a floor per pool thread. A piece is split across the pool only when it holds at least 1 MiB per pool thread; between 1 MiB and that, the whole-file hash runs beside the piece's whole blocks as two tasks.
+- **Try again if:** the pool stops waking every idle worker on a fork, so that the cost of a split follows its task count.

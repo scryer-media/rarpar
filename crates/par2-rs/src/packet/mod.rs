@@ -224,7 +224,7 @@ fn parse_packet_internal(
             debug!("parsed Unknown packet type at offset {offset}");
             Packet::Unknown {
                 packet_type: sig,
-                body: if keep_unknown_body {
+                body: if keep_unknown_body || keeps_unknown_body(&sig, body.len()) {
                     body.to_vec()
                 } else {
                     Vec::new()
@@ -332,7 +332,7 @@ fn scan_packets_internal(
                 // streaming path does rather than handing a sink something it
                 // would only throw away.
                 match packet {
-                    Packet::Unknown { packet_type, .. } => {
+                    Packet::Unknown { packet_type, body } if body.is_empty() => {
                         debug!(
                             "ignoring unknown packet type {packet_type:02x?} at offset {offset}"
                         );
@@ -498,8 +498,28 @@ fn read_exact_cancellable(
     Ok(())
 }
 
+/// Whether a scan keeps the body of an unknown packet of this type: only the
+/// BLAKE3 extension's, up to its size limit, which a loading set
+/// authenticates (feature `blake3`).
+fn keeps_unknown_body(packet_type: &[u8; 16], body_len: usize) -> bool {
+    #[cfg(feature = "blake3")]
+    {
+        crate::blake3_extension::is_extension_type(packet_type)
+            && body_len <= crate::blake3_extension::MAX_EXTENSION_BODY
+    }
+    #[cfg(not(feature = "blake3"))]
+    {
+        let _ = (packet_type, body_len);
+        false
+    }
+}
+
 fn max_buffered_non_recovery_body_len(packet_type: PacketType) -> Option<usize> {
     match packet_type {
+        #[cfg(feature = "blake3")]
+        PacketType::Unknown(sig) if keeps_unknown_body(&sig, 0) => {
+            Some(crate::blake3_extension::MAX_EXTENSION_BODY)
+        }
         PacketType::Main => Some(MAX_MAIN_BODY_BYTES),
         PacketType::FileDescription => Some(MAX_FILE_DESC_BODY_BYTES),
         PacketType::InputFileSliceChecksum => Some(MAX_IFSC_BODY_BYTES),

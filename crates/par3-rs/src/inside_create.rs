@@ -368,6 +368,39 @@ impl SourceAccess for ArchiveViews {
                 (start < end).then_some(start - range.start..end - range.start)
             }))
     }
+    /// A view is a window onto the archive, so it reads as the archive does.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.range(source).is_ok() && self.access.positioned_reads(self.source)
+    }
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+        let range = self.range(source)?;
+        let take = (range.end - range.start).saturating_sub(offset).min(len);
+        if take == 0 {
+            return Ok(false);
+        }
+        self.access.advise(self.source, range.start + offset, take)
+    }
+    /// A pin of the archive would drop the window.
+    fn pin(
+        &self,
+        _source: SourceId,
+        _options: &crate::runtime::ExecutionOptions,
+    ) -> io::Result<Option<Arc<dyn SourceAccess>>> {
+        Ok(None)
+    }
+    fn open_sequential(&self, _source: SourceId) -> io::Result<Option<Box<dyn io::Read + Send>>> {
+        Ok(None)
+    }
+    /// A view is not the archive's file, so it is no clone source.
+    fn open_file(&self, _source: SourceId) -> io::Result<Option<crate::source::SourceFile>> {
+        Ok(None)
+    }
+    fn mount_kind(&self, source: SourceId) -> crate::mount::MountKind {
+        match self.range(source) {
+            Ok(_) => self.access.mount_kind(self.source),
+            Err(_) => crate::mount::MountKind::Unknown,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -734,5 +767,76 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    /// A host that reads at offsets and records the advice it is given.
+    #[derive(Default)]
+    struct Advised(std::sync::Mutex<Vec<(SourceId, u64, u64)>>);
+
+    impl SourceAccess for Advised {
+        fn snapshot(&self, _source: SourceId) -> io::Result<Option<SourceSnapshot>> {
+            Ok(Some(SourceSnapshot {
+                len: 100,
+                generation: 1,
+            }))
+        }
+        fn read_at(&self, _source: SourceId, _offset: u64, out: &mut [u8]) -> io::Result<usize> {
+            out.fill(0);
+            Ok(out.len())
+        }
+        fn next_available(&self, _source: SourceId, offset: u64) -> io::Result<Option<Range<u64>>> {
+            Ok((offset < 100).then_some(offset..100))
+        }
+        fn positioned_reads(&self, source: SourceId) -> bool {
+            source == SourceId(5)
+        }
+        fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+            self.0.lock().unwrap().push((source, offset, len));
+            Ok(true)
+        }
+    }
+
+    /// Archive and host views read as their host does, and advise only the
+    /// host bytes inside the view.
+    #[test]
+    fn views_offer_their_hosts_read_shape() {
+        let snapshot = SourceSnapshot {
+            len: 100,
+            generation: 1,
+        };
+        let host = Arc::new(Advised::default());
+        let archive = ArchiveViews {
+            access: host.clone(),
+            source: SourceId(5),
+            snapshot,
+            split: 40,
+        };
+        let embedded = crate::embedded::HostViews {
+            access: host.clone(),
+            views: [
+                (SourceId(0), (SourceId(5), snapshot, 0..40)),
+                (SourceId(1), (SourceId(5), snapshot, 40..100)),
+            ]
+            .into(),
+        };
+        let views: [&dyn SourceAccess; 2] = [&archive, &embedded];
+        for view in views {
+            assert!(view.positioned_reads(SourceId(0)));
+            assert!(view.positioned_reads(SourceId(1)));
+            assert!(!view.positioned_reads(SourceId(2)));
+            assert!(view.advise(SourceId(1), 10, 100).unwrap());
+            assert!(view.advise(SourceId(0), 30, 5).unwrap());
+            assert!(!view.advise(SourceId(0), 40, 5).unwrap());
+            assert!(view.open_file(SourceId(0)).unwrap().is_none());
+        }
+        let expected = [(SourceId(5), 50, 50), (SourceId(5), 30, 5)];
+        assert_eq!(*host.0.lock().unwrap(), [expected, expected].concat());
+        let elsewhere = ArchiveViews {
+            access: host.clone(),
+            source: SourceId(6),
+            snapshot,
+            split: 40,
+        };
+        assert!(!elsewhere.positioned_reads(SourceId(0)));
     }
 }

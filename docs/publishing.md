@@ -3,12 +3,15 @@
 Publish order:
 
 1. `reedsolomon-rs`
-2. `unrar-rs`
-3. `par2-rs`
-4. `par3-rs`
+2. `hostmem-scryer-media`
+3. `blake3-scryer-media`
+4. `unrar-rs`
+5. `par2-rs`
+6. `par3-rs`
 
 `par3-rs` depends on `reedsolomon-rs`; its required arithmetic version must be
-available before publishing PAR3. The other libraries also consume the shared
+available before publishing PAR3. `par2-rs` and `par3-rs` both depend on
+`hostmem-scryer-media` and `blake3-scryer-media`. The other libraries also consume the shared
 arithmetic, but their existing compatible requirements need not change when
 they do not use newly added APIs.
 
@@ -112,7 +115,7 @@ Verify repository metadata before the first publish.
 - `rust-toolchain.toml` pins the repo to Rust `1.100.1`; workflows specify the
   same toolchain explicitly for action compatibility.
 - The library crates declare their own minimum Rust version, lower than the
-  pinned toolchain: `1.94` for `reedsolomon-rs`, `par2-rs` and `par3-rs`, and `1.97.1`
+  pinned toolchain: `1.94` for `reedsolomon-rs`, `hostmem-scryer-media`, `blake3-scryer-media`, `par2-rs` and `par3-rs`, and `1.97.1`
   for `unrar-rs`, which its `ppmd-turbo` dependency sets. The `msrv` CI job
   checks each crate's library build on its declared version.
 - `.github/workflows/ci.yml` runs formatting, clippy, workspace tests, and
@@ -215,7 +218,7 @@ and `build-windows` jobs:
 Required repository configuration:
 
 - crates.io Trusted Publishing: every publishable crate (`reedsolomon-rs`,
-  `unrar-rs`, `par2-rs`, `par3-rs`) lists this repository,
+  `hostmem-scryer-media`, `blake3-scryer-media`, `unrar-rs`, `par2-rs`, `par3-rs`) lists this repository,
   `publish-crates.yml` and the `crates-io` environment as a Trusted
   Publisher. A new crate cannot be configured this way until it exists on
   crates.io, so its first release has to be published by hand; add the

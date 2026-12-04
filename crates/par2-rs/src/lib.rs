@@ -178,6 +178,7 @@ pub mod packet;
 pub mod par2_set;
 pub mod path;
 pub mod placement;
+pub mod read_strategy;
 mod rebuilt_check;
 pub mod rename;
 pub mod repair;
@@ -192,8 +193,8 @@ pub mod verify;
 #[cfg(feature = "blake3")]
 pub use blake3_extension::{
     Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3IndexStream,
-    Blake3Pin, Blake3RecoveryCheck, Blake3Verifier, PacketOffer, RepairedFileCheck,
-    VerifiedRecovery, VerifiedRecoveryAccess,
+    Blake3Pin, Blake3RecoveryCheck, Blake3Verifier, POOL_HASH_BYTES, PacketOffer,
+    RepairedFileCheck, VerifiedRecovery, VerifiedRecoveryAccess,
 };
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use column_repair::{
@@ -229,10 +230,11 @@ pub use packet::{
 };
 pub use par2_set::{
     FileDescription, MergeResult, Par2Diagnostic, Par2FileSet, Par2ParseResult, RecoverySlice,
-    UnicodeNames,
+    SetExtension, UnicodeNames,
 };
 pub use path::{translate_par2_name_to_local_path, translate_par2_name_to_relative};
 pub use placement::{PlacementEntry, PlacementPlan, apply_placement_plan, scan_placement};
+pub use read_strategy::{ReadDiagnostics, ReadStrategy};
 pub use reedsolomon_rs::{gf, gf_pmul, gf_simd, matrix_tiled};
 pub use rename::{
     MatchType, RenameSuggestion, SplitFileGroup, detect_split_files, identify_par2_files,
@@ -268,8 +270,8 @@ pub use types::{
 pub use types::{FileId, RecoveryExponent, RecoverySetId, SliceChecksum, SliceIndex};
 pub use verify::{
     FileAccess, FileChecksumStream, FileChecksumVerdict, FileStatus, FileVerification,
-    MemoryFileAccess, Repairability, VerificationResult, VerifyOptions, check_slices,
-    check_slices_into, quick_check_16k, verify_all, verify_all_with_options, verify_full_hash,
-    verify_selected_file_ids, verify_selected_file_ids_with_options, verify_slices,
-    verify_slices_from_crcs,
+    MemoryFileAccess, RecoveryBlockCheck, Repairability, VerificationResult, VerifyOptions,
+    check_slices, check_slices_into, quick_check_16k, verify_all, verify_all_with_options,
+    verify_full_hash, verify_selected_file_ids, verify_selected_file_ids_with_options,
+    verify_slices, verify_slices_from_crcs,
 };

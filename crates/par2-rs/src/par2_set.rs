@@ -188,6 +188,40 @@ pub struct Par2FileSet {
     pub creator: Option<String>,
     /// Unicode Filename agreement carried across merges.
     pub unicode_names: UnicodeNames,
+    /// The authenticated digest index the set was loaded with, if any. A set
+    /// built field by field takes `SetExtension::default()`, which holds
+    /// none, and is checked with the standard checksums.
+    pub extension: SetExtension,
+}
+
+/// The authenticated BLAKE3 index a loaded set carries (feature `blake3`),
+/// opaque to callers.
+///
+/// A loader ([`Par2FileSet::from_files`], [`Par2FileSet::from_paths`],
+/// [`Par2FileSet::from_packets`], [`Par2FileSetScanner`] and the repairer's
+/// inventory) fills it when the packets it met include a BLAKE3 extension
+/// copy that authenticates against the set's own Main, File Description and
+/// IFSC packets. The checks that take bytes ([`crate::FileChecksumStream`],
+/// [`crate::RecoveryBlockCheck`]) and the path-based BLAKE3 open use it when
+/// it still describes the set, and the standard checksums otherwise. The
+/// type exists in every build, so a set is built the same way with or
+/// without the feature; the default holds no index.
+#[derive(Clone, Default)]
+pub struct SetExtension {
+    #[cfg(feature = "blake3")]
+    pub(crate) index: Option<std::sync::Arc<crate::Blake3Index>>,
+}
+
+impl std::fmt::Debug for SetExtension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(feature = "blake3")]
+        let present = self.index.is_some();
+        #[cfg(not(feature = "blake3"))]
+        let present = false;
+        f.debug_struct("SetExtension")
+            .field("index", &present)
+            .finish()
+    }
 }
 
 /// Incremental disk scan of one recovery set, with a shared packet budget.
@@ -220,6 +254,11 @@ struct ScannerSink<'a> {
 
 impl PacketSink for ScannerSink<'_> {
     fn accept(&mut self, packet: Packet, offset: u64, set_id: RecoverySetId) -> Result<()> {
+        // The scan hands over an extension copy's body instead of noting it;
+        // it passed its MD5 check either way.
+        if let Packet::Unknown { packet_type, .. } = &packet {
+            self.note_unknown(*packet_type, offset, set_id, true);
+        }
         self.builder
             .add_packet_budgeted(packet, offset, Some(set_id), self.budget)?;
         Ok(())
@@ -719,6 +758,14 @@ pub(crate) struct Par2FileSetBuilder {
     recovery_slices: BTreeMap<RecoveryExponent, RecoverySlice>,
     creator: Option<String>,
     unicode_names: UnicodeNames,
+    /// Each retained File Description's name bytes as the packet carried
+    /// them, which re-encoding the packet for the BLAKE3 index needs.
+    #[cfg(feature = "blake3")]
+    name_bytes: HashMap<FileId, Vec<u8>>,
+    /// Distinct BLAKE3 extension packet bodies met, at most
+    /// [`crate::blake3_extension::MAX_LOADED_COPIES`].
+    #[cfg(feature = "blake3")]
+    extension_copies: Vec<Vec<u8>>,
 }
 
 impl Par2FileSetBuilder {
@@ -730,7 +777,21 @@ impl Par2FileSetBuilder {
             recovery_slices: BTreeMap::new(),
             creator: None,
             unicode_names: UnicodeNames::default(),
+            #[cfg(feature = "blake3")]
+            name_bytes: HashMap::new(),
+            #[cfg(feature = "blake3")]
+            extension_copies: Vec::new(),
         }
+    }
+
+    /// Whether an unknown packet is a BLAKE3 extension copy the builder
+    /// would keep.
+    #[cfg(feature = "blake3")]
+    fn wants_extension(&self, packet_type: &[u8; 16], body: &[u8]) -> bool {
+        crate::blake3_extension::is_extension_type(packet_type)
+            && !body.is_empty()
+            && self.extension_copies.len() < crate::blake3_extension::MAX_LOADED_COPIES
+            && !self.extension_copies.iter().any(|copy| copy == body)
     }
 
     /// Whether a packet with this key is already held.
@@ -774,6 +835,9 @@ impl Par2FileSetBuilder {
             }
             Packet::Creator(_) => self.creator.is_none(),
             Packet::UnicodeFilename(name) => self.unicode_names.would_retain(name),
+            #[cfg(feature = "blake3")]
+            Packet::Unknown { packet_type, body } => self.wants_extension(packet_type, body),
+            #[cfg(not(feature = "blake3"))]
             Packet::Unknown { .. } => false,
         }
     }
@@ -842,6 +906,8 @@ impl Par2FileSetBuilder {
                     );
                     PacketAdmission::Rejected
                 } else {
+                    #[cfg(feature = "blake3")]
+                    self.name_bytes.insert(file_id, fd.par2_name_bytes);
                     self.files.insert(
                         file_id,
                         FileDescription {
@@ -902,6 +968,18 @@ impl Par2FileSetBuilder {
                 }
             }
             Packet::UnicodeFilename(name) => self.unicode_names.add(name),
+            #[cfg(feature = "blake3")]
+            Packet::Unknown { packet_type, body } if self.wants_extension(&packet_type, &body) => {
+                self.extension_copies.push(body);
+                PacketAdmission::Retained
+            }
+            #[cfg(feature = "blake3")]
+            Packet::Unknown { packet_type, body }
+                if crate::blake3_extension::is_extension_type(&packet_type) && !body.is_empty() =>
+            {
+                debug!("BLAKE3 extension copy already held or over the copy limit");
+                PacketAdmission::Duplicate
+            }
             Packet::Unknown { packet_type, .. } => {
                 warn!("ignoring unknown packet type: {packet_type:02x?}");
                 PacketAdmission::Rejected
@@ -953,7 +1031,8 @@ impl Par2FileSetBuilder {
             true
         });
 
-        Ok(Par2FileSet {
+        #[cfg_attr(not(feature = "blake3"), allow(unused_mut))]
+        let mut set = Par2FileSet {
             recovery_set_id: main.recovery_set_id,
             slice_size,
             recovery_file_ids: main.recovery_file_ids,
@@ -963,7 +1042,17 @@ impl Par2FileSetBuilder {
             recovery_slices,
             creator: self.creator,
             unicode_names: self.unicode_names,
-        })
+            extension: SetExtension::default(),
+        };
+        #[cfg(feature = "blake3")]
+        {
+            set.extension.index = crate::blake3_extension::authenticate_loaded(
+                &set,
+                &self.name_bytes,
+                &self.extension_copies,
+            );
+        }
+        Ok(set)
     }
 }
 
@@ -1066,6 +1155,7 @@ mod tests {
             recovery_slices: std::collections::BTreeMap::new(),
             creator: None,
             unicode_names: Default::default(),
+            extension: Default::default(),
         };
         (set, file_id)
     }

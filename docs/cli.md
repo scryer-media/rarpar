@@ -370,7 +370,8 @@ curl -s "$URL" | rarpar par verify release.par2 --name part01.rar
 ```
 
 The stream is hashed one slice at a time in memory that does not depend on its
-length. That slice must fit `--par3-memory-mib` (default 256 MiB) and the file
+length. That slice must fit `--par3-memory-mib` (by default an eighth of the host's
+memory, 128 to 512 MiB) and the file
 may have at most 32768 slices; a set that declares more exits 1 before any
 slice is allocated. The report names the damaged slices, how many are missing from a short
 stream or trail a long one, and whether the set's recovery blocks could repair
@@ -458,6 +459,11 @@ volume layouts.
 Verification and repair accept a carrier or directory, matching sibling `.par3`
 files and magic-detected renamed carriers by authenticated set identity.
 `--set-id` selects among multiple sets.
+A clean verify counts recovery packets from their headers without hashing
+their data and reports them as unchecked (`recovery_checked: false` and
+`unchecked_recovery_packets` in JSON). When verification finds damage, or with
+`--strict`, every recovery packet is hashed and a damaged one is not counted.
+Repair hashes every recovery packet it uses.
 `-C DIR` chooses the protected-data working directory, defaulting to the selected
 carrier's directory; `--output` controls RAR extraction only. Repair replaces
 a damaged file without keeping it unless `--backup` is given, which keeps it
@@ -481,11 +487,14 @@ the same `-C` data root as repair. Auto mode retains discovery packets and tries
 available PAR2 recovery before returning a deferred PAR3 deficit.
 
 PAR3 commands use the bounded session engine, including FFT and Data-only
-recovery. Global `--par3-memory-mib` (default 256), `--par3-workers`, and
+recovery. Global `--par3-memory-mib` (by default an eighth of the host's memory or
+cgroup limit: 128 to 512 MiB for verify and repair, at least 256 MiB for
+creation), `--par3-workers`, and
 `--par3-max-lost-blocks` (default 4096 for Cauchy) control resources. The memory
 budget covers engine allocations; CLI path/report storage is bounded separately
-by `--max-files` and metadata limits. `auto` repairs before rediscovering and
-extracting RAR inputs.
+by `--max-files` and metadata limits. `--read-strategy` sets how verification
+and creation read each file ([Read strategy](#read-strategy)). `auto` repairs before
+rediscovering and extracting RAR inputs.
 
 `par3 inside` (EXPERIMENTAL: the on-disk layout may change before it is
 stable, and output from this version may not verify with a later one) embeds
@@ -624,6 +633,57 @@ rarpar --max-depth 4 --max-files 5000 ./downloads
 
 Directory inputs recurse by default with a maximum depth of 8 and a maximum of
 20,000 files. Symlink directories are not traversed.
+
+## Read strategy
+
+Global `--read-strategy auto|sequential|positioned|prefetch` sets how PAR2 and
+PAR3 read one file from several threads: PAR2 and PAR3 verification, the PAR2
+repair scan of a damaged file, the hashing read beside a PAR2 creation, and the hashing pass of `par3 create`
+and `par3 inside insert`.
+Every shape reads the same bytes and gives the same results.
+
+- `sequential`: one reader per file, in file order.
+- `positioned`: several positioned reads of one file in flight at once.
+- `prefetch`: positioned reads behind readahead advice given in file order,
+  so the disk sees one ordered stream.
+
+`auto`, the default, picks once per run from the storage under the input
+(the first path, the PAR2 or PAR3 file, the first file to protect, or the
+first archive for `par3 inside insert`; nothing when PAR3 creation reads
+standard input):
+`prefetch` on rotating disks and `positioned` everywhere else. On Linux the
+input's block device is followed through sysfs: a partition to its disk, and a
+device built on others (md, dm, bcache, flashcache) to every member. Any
+rotating member makes the input rotating, so an SSD cache in front of spinning
+disks counts as spinning. A btrfs file system, whose device numbers name no
+block device, is followed through the member devices its `/sys/fs/btrfs`
+directory lists. Detection reads no file data. It stops at the first spinning
+member. It makes 8 system calls for a file on an md array of disk partitions
+and 35 for a btrfs volume on an SSD-cached dm and md stack. On a low-power
+Atom NAS those take about 45 and 185 microseconds.
+
+When the storage cannot be told quickly, `auto` reads `positioned`. That
+covers macOS and Windows; network, memory, overlay and other file systems
+without a block device; an error or a layout detection does not know; and a
+walk that would pass 40 system calls, 2 ms or four layers below the input's
+device. A spinning disk `auto` could not tell gets the disk-ordered reads
+with `--read-strategy prefetch`. Naming a shape skips detection.
+
+The `--json` reports of `auto`, `inspect`, `cleanup`, `par verify`,
+`par repair`, `par3 create`, `par3 verify`, `par3 repair` and
+`par3 inside insert` carry the choice as
+`read_strategy`. Its fields are:
+
+- what was requested;
+- the medium found (`rotational`, `non_rotational`, `unknown`, or `null`
+  when a shape was named);
+- `unknown_reason` (`unsupported`, `error` or `budget`) when the medium is
+  `unknown`;
+- the shape used;
+- `detection_syscalls` and `detection_us`.
+
+The `par3` command-line facade takes no such option and always picks as
+`auto` does.
 
 ## Passwords
 

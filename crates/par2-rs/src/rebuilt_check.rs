@@ -622,6 +622,14 @@ impl FileAccess for CheckingAccess<'_> {
         self.inner.open_range_reader(file_id)
     }
 
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        self.inner.positioned_reads(file_id)
+    }
+
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        self.inner.advise(file_id, offset, len)
+    }
+
     fn file_exists(&self, file_id: &FileId) -> bool {
         self.inner.file_exists(file_id)
     }

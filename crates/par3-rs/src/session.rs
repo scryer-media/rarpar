@@ -13,8 +13,14 @@ use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory
 use crate::source::{OwedChecks, SourceAccess, SourceId, ensure_snapshot, read_exact_at};
 use crate::{Fingerprint, InputSetId, Packet, Par3Set};
 
+#[path = "column_repair.rs"]
+mod column;
 #[path = "session_data.rs"]
 mod data;
+
+pub use column::{
+    CohortNeed, ColumnNeed, ColumnRepairCost, ColumnRepairOutcome, ColumnRepairPlan, DamageMap,
+};
 
 /// Readiness of one retained assessment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -271,6 +277,33 @@ impl Par3RepairSession {
             }
         }
         Ok(effect)
+    }
+
+    /// Payloads admitted without their packet hash checked, from a scan that
+    /// deferred recovery payloads; see
+    /// [`PayloadRef::is_checked`](crate::ingest::PayloadRef::is_checked). An
+    /// assessment counts them as available recovery data.
+    #[must_use]
+    pub fn unchecked_payloads(&self) -> usize {
+        self.input.unchecked_payloads()
+    }
+
+    /// Authenticate every unchecked payload in full and drop those whose hash
+    /// does not match, so that the next assessment counts only recovery data
+    /// that is sound: see [`IncrementalSet::check_payloads`]. Returns how many
+    /// were dropped. Call it before a repair when payloads are unchecked: a
+    /// repair, ordinary or column, that picks a damaged unchecked payload is
+    /// refused with its error and does not fall back to another row.
+    pub fn check_payloads(&mut self) -> EngineResult<usize> {
+        if self.input.unchecked_payloads() == 0 {
+            return Ok(0);
+        }
+        self.assessment = None;
+        let outcome = self.input.check_payloads();
+        if let Err(error) = &outcome {
+            self.options.diagnostics.note_refusal(error);
+        }
+        outcome
     }
 
     /// Bind an authenticated relative filename to a source selected by the host.
@@ -1130,19 +1163,15 @@ impl Par3RepairSession {
                                 && self.bindings.contains_key(&file.path)
                         })
                         .count();
-                    // A source large enough to hash in parallel earns workers a
-                    // narrow batch would otherwise leave idle — but only up to
-                    // the hash's own measured width, never the whole pool.
+                    // A source large enough to hash in parallel earns every
+                    // worker, which a narrow batch would otherwise leave idle:
+                    // its hash is split into an even share per pool thread.
                     let large = layout.files[index..].iter().any(|file| {
                         file.len >= crate::hash::PARALLEL_SOURCE_BYTES
                             && !self.evidence.contains_key(&file.path)
                             && self.bindings.contains_key(&file.path)
                     });
-                    let maximum = if large {
-                        remaining.max(crate::hash::PARALLEL_HASH_WORKERS)
-                    } else {
-                        remaining
-                    };
+                    let maximum = if large { usize::MAX } else { remaining };
                     match crate::runtime::WorkerPool::for_work_with_scratch(
                         &self.options,
                         maximum,

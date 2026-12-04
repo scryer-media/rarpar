@@ -89,6 +89,19 @@ pub enum EngineError {
         #[source]
         cause: Box<EngineError>,
     },
+    /// Column repair rebuilt an extent the [`crate::session::DamageMap`]
+    /// names and it still disagrees with its fingerprint, or with the bytes
+    /// the metadata carries for an inline extent: the map left out
+    /// damage inside that extent, or in a column of another block it was
+    /// rebuilt from. Nothing was written. Damage in extents the map does not
+    /// name, at other columns, is not examined and does not raise this.
+    #[error("PAR3 damage map missed damage in {source_id:?} at {range:?}")]
+    DamageNotCovered {
+        /// Source holding the extent.
+        source_id: crate::source::SourceId,
+        /// The extent's file-coordinate range.
+        range: std::ops::Range<u64>,
+    },
 }
 
 /// Why a budgeted request was refused.
@@ -726,6 +739,103 @@ impl ScanWorkBudget {
     }
 }
 
+/// How verification, and creation's hash pass
+/// ([`crate::creation::CreationPlan`]), read one source file of 8 MiB or
+/// more while a worker pool hashes it. The engine never inspects the storage:
+/// the caller, which knows what its files sit on, picks the shape. Every shape
+/// issues the same reads, at the same offsets and sizes, and gives the same
+/// evidence and the same created set; only the order and the concurrency of
+/// the reads differ.
+///
+/// The default is [`ReadStrategy::Positioned`] on every worker. Where a
+/// shape cannot run, the file is read by one reader in file order, as under
+/// [`ReadStrategy::Sequential`]: for a source under 8 MiB, outside a worker
+/// pool, under sliding deduplication in creation, for an access without
+/// [`crate::source::SourceAccess::positioned_reads`] (a stream, or disk
+/// reads with handle caching off), when the memory budget admits fewer than
+/// two window buffers (in verification, with the hashes of the windows
+/// queued for each reader) or, in creation, for the list of a buffer's
+/// reads (one entry per stripe), and, under [`ReadStrategy::Prefetch`], when the
+/// access gives no readahead advice or its first advice fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReadStrategy {
+    /// One reader in file order, hashing on every worker. Suited to storage
+    /// that serves one stream best and gives no readahead advice.
+    Sequential,
+    /// Up to `readers` workers take adjacent windows of the file (the
+    /// sequential read size, 1 MiB by default) from a shared queue in file
+    /// order, read each at its offset and hash it, so several reads of one
+    /// file are in flight at once. Suited to flash storage and to files in
+    /// the page cache. The count is capped by the worker count and by what
+    /// the memory budget admits for one window buffer per reader.
+    Positioned {
+        /// Most reads of one file in flight at once.
+        readers: usize,
+    },
+    /// [`ReadStrategy::Positioned`], with readahead advice
+    /// ([`crate::source::SourceAccess::advise`]) given in file order, one
+    /// window at a time, up to `ahead` bytes in front of the windows being
+    /// read, so the storage sees one ordered stream and the readers copy
+    /// from the page cache. Suited to rotating disks. Each advice is one
+    /// extra system call per window, counted by
+    /// [`crate::runtime::ExecutionDiagnostics::source_advice`]. On macOS the
+    /// advised pages enter the page cache even for handles opened to bypass
+    /// it.
+    Prefetch {
+        /// Most workers copying and hashing windows at once.
+        readers: usize,
+        /// Bytes the advice runs ahead of the windows being read.
+        ahead: u64,
+    },
+}
+
+impl Default for ReadStrategy {
+    fn default() -> Self {
+        Self::positioned()
+    }
+}
+
+impl ReadStrategy {
+    /// [`ReadStrategy::Prefetch`]'s distance ahead unless a caller picks one.
+    pub const DEFAULT_PREFETCH_AHEAD: u64 = 64 << 20;
+
+    /// Positioned reads on every worker.
+    #[must_use]
+    pub fn positioned() -> Self {
+        Self::Positioned {
+            readers: usize::MAX,
+        }
+    }
+
+    /// Prefetch [`Self::DEFAULT_PREFETCH_AHEAD`] ahead, copying on every
+    /// worker.
+    #[must_use]
+    pub fn prefetch() -> Self {
+        Self::Prefetch {
+            readers: usize::MAX,
+            ahead: Self::DEFAULT_PREFETCH_AHEAD,
+        }
+    }
+
+    /// Readers this shape allows, before the worker and budget caps:
+    /// `None` for [`ReadStrategy::Sequential`].
+    pub(crate) fn readers(self) -> Option<usize> {
+        match self {
+            Self::Sequential => None,
+            Self::Positioned { readers } | Self::Prefetch { readers, .. } => Some(readers),
+        }
+    }
+
+    /// Bytes of advice ahead, for [`ReadStrategy::Prefetch`] only.
+    pub(crate) fn ahead(self) -> Option<u64> {
+        match self {
+            Self::Prefetch { ahead, .. } => Some(ahead),
+            _ => None,
+        }
+    }
+}
+
 /// Synchronous execution controls for a session.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -758,6 +868,12 @@ pub struct ExecutionOptions {
     /// both orders on the same build; the evidence is identical either way.
     #[doc(hidden)]
     pub disk_verify_whole_first: Option<bool>,
+    /// How verification and creation's hash pass read a source file. The
+    /// engine never inspects the storage: the caller, which knows what the
+    /// files sit on, picks the shape. The default is
+    /// [`ReadStrategy::Positioned`] on every worker. In creation the readers
+    /// fill the hash pass's buffers, which the pool hashes as before.
+    pub read_strategy: ReadStrategy,
     /// Maximum concurrently open engine-owned handles.
     pub open_handles: usize,
     /// Shared handle ceiling across cloned options and cooperating providers.
@@ -779,13 +895,14 @@ pub struct ExecutionOptions {
 impl Default for ExecutionOptions {
     fn default() -> Self {
         Self {
-            memory: MemoryBudget::new(256 << 20),
+            memory: MemoryBudget::new(default_memory_bytes()),
             scan_work: ScanWorkBudget::new(1 << 40),
             retained_bytes: 64 << 20,
             workers: std::thread::available_parallelism().map_or(1, usize::from),
             fft_backend: reedsolomon_rs::gf_simd::LinearBackend::Auto,
             fft_decoder: crate::fft::FftDecoder::Auto,
             disk_verify_whole_first: None,
+            read_strategy: ReadStrategy::positioned(),
             open_handles: 32,
             handles: HandleBudget::new(32),
             stripe_bytes: 64 << 10,
@@ -794,6 +911,78 @@ impl Default for ExecutionOptions {
             diagnostics: ExecutionDiagnostics::default(),
             progress: None,
         }
+    }
+}
+
+/// The smallest default verification and repair budget, and the one a host
+/// whose memory cannot be read gets.
+pub const DEFAULT_MEMORY_MIN_BYTES: usize = 128 << 20;
+/// The largest default verification and repair budget.
+pub const DEFAULT_MEMORY_MAX_BYTES: usize = 512 << 20;
+/// The smallest default creation budget, and the one a host whose memory
+/// cannot be read gets.
+pub const DEFAULT_CREATION_MEMORY_MIN_BYTES: usize = 256 << 20;
+/// The largest default creation budget on a 32-bit target.
+pub const DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES: usize = 1 << 30;
+
+/// The memory budget [`ExecutionOptions::default`] gives verification and
+/// repair: an eighth of the memory the host gives this process
+/// ([`hostmem_scryer_media::host_memory`], its cgroup limit when that is smaller), held
+/// between [`DEFAULT_MEMORY_MIN_BYTES`] and [`DEFAULT_MEMORY_MAX_BYTES`].
+/// That is 512 MiB on a host with 4 GiB or more and 128 MiB on one with
+/// 1 GiB or less, the derivation `par2-rs` repair uses. Read once per
+/// process.
+#[must_use]
+pub fn default_memory_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| memory_bytes_for(hostmem_scryer_media::host_memory()))
+}
+
+/// The memory budget [`ExecutionOptions::for_creation`] gives creation: an
+/// eighth of the memory the host gives this process, at least
+/// [`DEFAULT_CREATION_MEMORY_MIN_BYTES`], and at most
+/// [`DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES`] on a 32-bit target, the
+/// derivation `par2-rs` creation uses. Read once per process.
+#[must_use]
+pub fn default_creation_memory_bytes() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        usize::try_from(creation_memory_bytes_for(
+            hostmem_scryer_media::host_memory(),
+            usize::BITS,
+        ))
+        .unwrap_or(usize::MAX)
+    })
+}
+
+/// The largest address on a target with `address_bits`-bit pointers.
+fn address_max(address_bits: u32) -> u64 {
+    if address_bits >= 64 {
+        u64::MAX
+    } else {
+        (1 << address_bits) - 1
+    }
+}
+
+fn memory_bytes_for(host: Option<u64>) -> usize {
+    host.map(|bytes| usize::try_from(bytes / 8).unwrap_or(usize::MAX))
+        .unwrap_or(DEFAULT_MEMORY_MIN_BYTES)
+        .clamp(DEFAULT_MEMORY_MIN_BYTES, DEFAULT_MEMORY_MAX_BYTES)
+}
+
+/// The creation budget for a host with `host` bytes on a target with
+/// `address_bits`-bit pointers, computed in `u64` so that any target's
+/// arithmetic can be checked on any host.
+fn creation_memory_bytes_for(host: Option<u64>, address_bits: u32) -> u64 {
+    let floor = DEFAULT_CREATION_MEMORY_MIN_BYTES as u64;
+    let limit = host
+        .map(|bytes| (bytes / 8).min(address_max(address_bits)))
+        .unwrap_or(floor)
+        .max(floor);
+    if address_bits < 64 {
+        limit.min(DEFAULT_CREATION_MEMORY_32_BIT_MAX_BYTES as u64)
+    } else {
+        limit
     }
 }
 
@@ -912,8 +1101,28 @@ impl Drop for WorkerPool {
 }
 
 impl ExecutionOptions {
+    /// The defaults with the memory budget creation takes by default,
+    /// [`default_creation_memory_bytes`]; [`CreationOptions::default`] uses
+    /// them. Verification and repair take [`Self::default`].
+    ///
+    /// [`CreationOptions::default`]: crate::creation::CreationOptions
+    #[must_use]
+    pub fn for_creation() -> Self {
+        Self {
+            memory: MemoryBudget::new(default_creation_memory_bytes()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn validate(&self) -> EngineResult<()> {
-        if self.workers == 0 || self.open_handles == 0 || self.stripe_bytes == 0 {
+        if self.workers == 0
+            || self.open_handles == 0
+            || self.stripe_bytes == 0
+            || matches!(
+                self.read_strategy,
+                ReadStrategy::Positioned { readers: 0 } | ReadStrategy::Prefetch { readers: 0, .. }
+            )
+        {
             return Err(EngineError::InvalidState(
                 "execution limits must be nonzero",
             ));
@@ -925,6 +1134,45 @@ impl ExecutionOptions {
 #[cfg(test)]
 mod stripe_tests {
     use super::*;
+
+    /// On a 32-bit target the creation budget grows with the host up to its
+    /// cap and stays there: an eighth of the host that does not fit the
+    /// address space saturates instead of falling back to the floor.
+    #[test]
+    fn the_32_bit_creation_budget_is_monotonic_in_host_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(creation_memory_bytes_for(Some(4 * GIB), 32), 512 << 20);
+        assert_eq!(creation_memory_bytes_for(Some(16 * GIB), 32), 1 << 30);
+        assert_eq!(creation_memory_bytes_for(Some(64 * GIB), 32), 1 << 30);
+        let mut previous = 0;
+        for gib in 0..=256 {
+            let limit = creation_memory_bytes_for(Some(gib * GIB), 32);
+            assert!(limit >= previous, "{gib} GiB: {limit} < {previous}");
+            previous = limit;
+        }
+    }
+
+    #[test]
+    fn default_budgets_take_an_eighth_of_the_host_within_their_bounds() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_bytes_for(None), 128 << 20);
+        assert_eq!(memory_bytes_for(Some(GIB / 2)), 128 << 20);
+        assert_eq!(memory_bytes_for(Some(2 * GIB)), 256 << 20);
+        assert_eq!(memory_bytes_for(Some(4 * GIB)), 512 << 20);
+        assert_eq!(memory_bytes_for(Some(64 * GIB)), 512 << 20);
+        assert_eq!(memory_bytes_for(Some(u64::MAX)), 512 << 20);
+        assert_eq!(creation_memory_bytes_for(None, 64), 256 << 20);
+        assert_eq!(creation_memory_bytes_for(Some(GIB), 64), 256 << 20);
+        assert_eq!(creation_memory_bytes_for(Some(16 * GIB), 64), 2 << 30);
+        assert_eq!(creation_memory_bytes_for(Some(64 * GIB), 64), 8 << 30);
+        assert_eq!(creation_memory_bytes_for(Some(u64::MAX), 32), 1 << 30);
+        let creation = ExecutionOptions::for_creation();
+        assert_eq!(creation.memory.limit(), default_creation_memory_bytes());
+        assert_eq!(
+            ExecutionOptions::default().memory.limit(),
+            default_memory_bytes()
+        );
+    }
 
     /// PR #73 round 2, finding 6. `cause` filed every refusal with a zero
     /// ceiling as `Unmeasured`, so a budget of zero — which refuses everything

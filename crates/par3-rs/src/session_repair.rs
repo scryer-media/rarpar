@@ -821,7 +821,7 @@ struct HeldPayloads {
     reservations: Vec<crate::runtime::Reservation>,
 }
 
-struct PayloadChecks<'a> {
+pub(crate) struct PayloadChecks<'a> {
     session: &'a Par3RepairSession,
     /// Payloads already authenticated: `(is data, block or recovery index)`.
     done: Mutex<std::collections::BTreeSet<(bool, u64)>>,
@@ -834,7 +834,7 @@ struct PayloadChecks<'a> {
 }
 
 impl<'a> PayloadChecks<'a> {
-    fn new(session: &'a Par3RepairSession) -> Self {
+    pub(crate) fn new(session: &'a Par3RepairSession) -> Self {
         Self {
             session,
             done: Mutex::new(std::collections::BTreeSet::new()),
@@ -878,7 +878,7 @@ impl<'a> PayloadChecks<'a> {
 
     /// Read `payload` from `offset` into `out`, zero past its end, once the
     /// packet is known to match its hash.
-    fn read(
+    pub(crate) fn read(
         &self,
         payload: &crate::ingest::PayloadRef,
         offset: u64,
@@ -1146,7 +1146,7 @@ enum StagedWork {
 /// while it computes it, holds four vectors of `n` symbols — the two node sets
 /// and their weight vectors. The per-row allowance also covers the recovery row
 /// bookkeeping the solve is driven from.
-fn cauchy_coefficient_bytes<F: Field>(n: usize) -> Option<usize> {
+pub(crate) fn cauchy_coefficient_bytes<F: Field>(n: usize) -> Option<usize> {
     n.checked_mul(n)?
         .checked_mul(F::SYMBOL_BYTES)?
         .checked_add(n.checked_mul(64)?)
@@ -2591,14 +2591,14 @@ fn verify_staged(
     tree: Option<&RepairTree>,
     target: &StagedFile,
 ) -> EngineResult<()> {
-    // A large output is hashed in mebibyte reads split across a small
-    // admitted pool, as disk verification hashes a large source; the
+    // A large output is hashed in mebibyte reads split across an admitted
+    // pool of every worker, as disk verification hashes a large source; the
     // fingerprint is the same either way.
     let large = layout.files[target.index].len >= crate::hash::PARALLEL_SOURCE_BYTES;
     let pool = if large {
         match crate::runtime::WorkerPool::for_work(
             &session.options,
-            crate::hash::PARALLEL_HASH_WORKERS,
+            usize::MAX,
             crate::hash::PARALLEL_HASH_BYTES + (128 << 10),
         ) {
             Ok(pool) => pool,

@@ -147,6 +147,13 @@ Pipes work without temporary files: `par verify --name` checks a file as it
 streams in, `par3 create - --codec cauchy` and `xz compress --sidecar` make a recovery set
 from a stream, and `xz` reads and writes standard input and output.
 
+PAR2 and PAR3 read each file with several positioned reads at once on flash.
+On Linux, `rarpar` switches to readahead-ordered reads when it finds a
+spinning disk under the input. If it cannot tell what the storage is, or
+cannot tell within its small time and call limits, it uses the flash reads.
+`--json` reports give the reason as `read_strategy.unknown_reason`.
+`--read-strategy prefetch` asks for the disk-ordered reads by name.
+
 The [command reference](docs/cli.md) covers every command, including PAR3
 options, recovery sets written alongside an archive, file placement, and
 folder scanning limits.
@@ -189,6 +196,10 @@ each volume while a set is still downloading. See
 - [`par2-rs`](crates/par2-rs): creates, verifies and repairs PAR2 sets.
 - [`par3-rs`](crates/par3-rs): creates, verifies and repairs PAR3 sets.
 - [`reedsolomon-rs`](crates/reedsolomon-rs): the recovery math they share.
+- [`hostmem-scryer-media`](crates/hostmem-scryer-media): the host memory their default budgets
+  are sized from.
+- [`blake3-scryer-media`](crates/blake3-scryer-media): the BLAKE3 hashing they share,
+  with a wide NEON tree kernel on AArch64.
 - [`tools/rarpar`](tools/rarpar): this command.
 
 ## Development
@@ -224,8 +235,8 @@ More in `docs/`: [publishing](docs/publishing.md),
 - `unrar-rs` is Apache-2.0 plus the UnRAR licence restriction, from 0.11.0 on.
   Its RAR engine was developed from RARLAB's UnRAR source, and the restriction
   still governs that code ([LICENSE](crates/unrar-rs/LICENSE)).
-- `par2-rs` (from 0.10.11), `par3-rs` (from 0.5.1) and `reedsolomon-rs`
-  (from 0.4.10) are Apache-2.0. The par2-rs tests adapted from par2cmdline's
+- `par2-rs` (from 0.10.11), `par3-rs` (from 0.5.1), `reedsolomon-rs`
+  (from 0.4.10), `hostmem-scryer-media` and `blake3-scryer-media` are Apache-2.0. The par2-rs tests adapted from par2cmdline's
   GPL-2.0-or-later suite stay GPL-3.0-or-later and are not published with
   the crate. `reedsolomon-rs` includes GF(2¹⁶) kernels ported from
   [ParPar](https://github.com/animetosho/ParPar), which its author released as

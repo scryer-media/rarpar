@@ -79,6 +79,7 @@ pub fn execution_options(
         options.workers = workers;
     }
     options.max_cauchy_lost_blocks = max_lost;
+    options.read_strategy = crate::medium::shape().par3();
     if bytes == 0 {
         return Err(RarparError::Resource(
             "PAR3 allocation budget is zero".into(),
@@ -89,7 +90,15 @@ pub fn execution_options(
 
 fn options(cli: &Cli) -> Result<ExecutionOptions, RarparError> {
     execution_options(
-        cli.par3_memory_mib,
+        cli.par3_memory_mib(),
+        cli.par3_workers,
+        cli.par3_max_lost_blocks,
+    )
+}
+
+fn creation_options(cli: &Cli) -> Result<ExecutionOptions, RarparError> {
+    execution_options(
+        cli.par3_create_memory_mib(),
         cli.par3_workers,
         cli.par3_max_lost_blocks,
     )
@@ -125,7 +134,14 @@ fn carrier_options(
     Ok(options)
 }
 
-fn scan(paths: &[PathBuf], options: &ExecutionOptions) -> Result<Vec<LoadedSet>, RarparError> {
+/// Scan `paths` for PAR3 sets. With `defer`, recovery data is stepped over
+/// and checked only when a repair or a damaged verification needs it (see
+/// `verify_repair_loaded`); a strict verification hashes it in the scan.
+fn scan(
+    paths: &[PathBuf],
+    options: &ExecutionOptions,
+    defer: bool,
+) -> Result<Vec<LoadedSet>, RarparError> {
     let mut disk = DiskSourceAccess::with_options(options.clone());
     for (index, path) in paths.iter().enumerate() {
         reject_symlinks(path)?;
@@ -149,6 +165,9 @@ fn scan(paths: &[PathBuf], options: &ExecutionOptions) -> Result<Vec<LoadedSet>,
             options.clone(),
             ScanLimits::default(),
         )?;
+        if defer {
+            scanner = scanner.defer_recovery_payloads();
+        }
         loop {
             match scanner.poll()? {
                 ScanEvent::Packet(packet) => {
@@ -199,7 +218,7 @@ pub fn discover_sets(
     }
     // Identical sets in separate downloads still need independent repair.
     for paths in directories.into_values() {
-        for set in scan(&paths, &options)? {
+        for set in scan(&paths, &options, true)? {
             let metadata = set.packets.metadata()?;
             let layout = metadata
                 .as_ref()
@@ -404,7 +423,7 @@ fn load_selected(
         files.retain(|path| is_carrier_candidate(path));
         let paths: Vec<_> = files.into_iter().collect();
         let options = carrier_options(options, paths.len())?;
-        return select_loaded(scan(&paths, &options)?, args, &input);
+        return select_loaded(scan(&paths, &options, !cli.strict)?, args, &input);
     }
     files.insert(input.clone());
     // Siblings are candidates only; authenticated identities select the set.
@@ -435,7 +454,7 @@ fn load_selected(
     }
     let paths: Vec<_> = files.iter().cloned().collect();
     let named_options = carrier_options(options, paths.len())?;
-    let named = scan(&paths, &named_options)?;
+    let named = scan(&paths, &named_options, !cli.strict)?;
     let protected = top_level_protected_names(&named);
     let mut renamed = false;
     for (name, path) in unnamed {
@@ -460,7 +479,7 @@ fn load_selected(
     drop(named);
     let paths: Vec<_> = files.into_iter().collect();
     let options = carrier_options(options, paths.len())?;
-    select_loaded(scan(&paths, &options)?, args, &input)
+    select_loaded(scan(&paths, &options, !cli.strict)?, args, &input)
 }
 
 /// The names directly in the carriers' directory that the loaded sets protect,
@@ -647,6 +666,14 @@ fn emit(cli: &Cli, report: &Value) -> Result<(), RarparError> {
                 );
             }
         }
+        if let Some(unchecked) = report["unchecked_recovery_packets"]
+            .as_u64()
+            .filter(|count| *count != 0)
+        {
+            safe_println!(
+                "  {unchecked} recovery packet(s) counted without hashing their data (--strict hashes them)"
+            );
+        }
         if let Some(needs) = report["requirements"].as_array() {
             for need in needs {
                 safe_println!(
@@ -763,6 +790,12 @@ impl SourceAccess for PlacementSources {
     fn mount_kind(&self, id: SourceId) -> par3_rs::mount::MountKind {
         self.registry().mount_kind(id)
     }
+    fn positioned_reads(&self, id: SourceId) -> bool {
+        self.registry().positioned_reads(id)
+    }
+    fn advise(&self, id: SourceId, offset: u64, len: u64) -> std::io::Result<bool> {
+        self.registry().advise(id, offset, len)
+    }
     fn pin(
         &self,
         id: SourceId,
@@ -825,12 +858,22 @@ fn verify_repair_loaded(
     drop(metadata);
     let access = Arc::new(PlacementSources(disk.into()));
     let mut session = Par3RepairSession::new(loaded.id, access.clone(), options.clone())?;
-    for packet in loaded.packets.packets() {
+    // Every copy, so a damaged recovery packet falls back to a sound copy
+    // in another carrier when the payloads are checked.
+    for packet in loaded.packets.copies() {
         session.merge(packet.clone())?;
     }
     for (name, id) in bindings {
         session.bind_file(&name, id)?;
     }
+    // Unless strict, the scan stepped over recovery data. Damage, which makes
+    // the recovery count matter, checks all of it, as PAR2 verification does;
+    // a strict scan hashed it already. Packets that fail are dropped before
+    // the count is reported or a repair planned.
+    if cli.strict || session.assess()?.status != RepairStatus::Complete {
+        session.check_payloads()?;
+    }
+    let unchecked_recovery = session.unchecked_payloads();
     let mut assessment = session.assess()?;
     if cli.par_placement == ParPlacement::Smart
         && matches!(
@@ -903,8 +946,12 @@ fn verify_repair_loaded(
         "files":assessment.files.iter().map(|file| json!({"path":file.path,"complete":file.complete,"verified_prefix":file.verified_prefix,"unresolved":file.unresolved})).collect::<Vec<_>>(),
         "lost_blocks":assessment.lost_blocks,
         "requirements":assessment.requirements.iter().map(|need| json!({"matrix":need.matrix.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),"cohort":need.cohort,"cohorts":need.cohorts,"recovery_indices":need.recovery_indices,"available":need.available,"additional":need.additional})).collect::<Vec<_>>(),
-        "installed":[], "reconstructed_blocks":0
+        "installed":[], "reconstructed_blocks":0,
+        "recovery_checked": unchecked_recovery == 0, "unchecked_recovery_packets": unchecked_recovery
     });
+    if let Some(resolution) = crate::medium::resolved() {
+        report["read_strategy"] = resolution.json();
+    }
     if repair {
         report["fsync"] = json!(fsync);
     }
@@ -1011,7 +1058,7 @@ fn reject_obsolete_carriers(
         })
         .collect::<Result<_, _>>()?;
     let options = carrier_options(options, candidates.len())?;
-    for set in scan(&candidates, &options)? {
+    for set in scan(&candidates, &options, true)? {
         // Names select overwrite candidates only. Membership comes exclusively
         // from authenticated packets, including renamed copies of the old set.
         let selected = set.paths.iter().any(|path| {
@@ -1061,7 +1108,7 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
             "--name names a file read from standard input; give `-` as the input".into(),
         ));
     }
-    let execution = options(cli)?;
+    let execution = creation_options(cli)?;
     if args.files.len() > cli.max_files {
         return Err(RarparError::Resource(
             "creation exceeded --max-files".into(),
@@ -1220,7 +1267,10 @@ fn create(cli: &Cli, args: &Par3CreateArgs) -> Result<(bool, Value), RarparError
         }
     }
     let requirements = plan.requirements();
-    let report = json!({"operation":"par3_create", "success":true,"dry_run":cli.dry_run,"set_id":plan.input_set_id().to_string(),"outputs":outputs,"output_sizes":requirements.output_sizes,"blocks":requirements.blocks,"source_bytes":requirements.source_bytes,"reused_blocks":requirements.reused_blocks,"scratch_bytes":requirements.scratch_bytes,"metadata_bytes":requirements.metadata_bytes,"cohorts":requirements.cohorts,"field_bytes":requirements.field.size,"codec":codec,"capacity_log2":capacity_log2,"interleave":interleave,"recovery_blocks":requirements.recovery_count,"fsync":args.fsync});
+    let mut report = json!({"operation":"par3_create", "success":true,"dry_run":cli.dry_run,"set_id":plan.input_set_id().to_string(),"outputs":outputs,"output_sizes":requirements.output_sizes,"blocks":requirements.blocks,"source_bytes":requirements.source_bytes,"reused_blocks":requirements.reused_blocks,"scratch_bytes":requirements.scratch_bytes,"metadata_bytes":requirements.metadata_bytes,"cohorts":requirements.cohorts,"field_bytes":requirements.field.size,"codec":codec,"capacity_log2":capacity_log2,"interleave":interleave,"recovery_blocks":requirements.recovery_count,"fsync":args.fsync});
+    if let Some(resolution) = crate::medium::resolved() {
+        report["read_strategy"] = resolution.json();
+    }
     if !cli.dry_run {
         let directory = parent(&stem);
         std::fs::create_dir_all(&directory)?;
@@ -1266,6 +1316,32 @@ mod tests {
         /// The paths [`is_carrier_candidate`] read a magic from, on this thread.
         pub(super) static SNIFFED: std::cell::RefCell<Vec<PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The placement wrapper passes on what the read strategies need: without
+    /// it every `par3 verify` and `par3 repair` read one reader per file
+    /// whatever `--read-strategy` said.
+    #[test]
+    fn placement_sources_offer_positioned_reads_and_advice() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("data.bin");
+        std::fs::write(&path, vec![7u8; 64 << 10]).unwrap();
+        let disk = || {
+            let mut disk = DiskSourceAccess::with_options(ExecutionOptions::default());
+            disk.insert(SourceId(0), path.clone());
+            disk
+        };
+        let placed = PlacementSources(disk().into());
+        assert_eq!(
+            placed.positioned_reads(SourceId(0)),
+            disk().positioned_reads(SourceId(0))
+        );
+        #[cfg(unix)]
+        assert!(placed.positioned_reads(SourceId(0)));
+        assert_eq!(
+            placed.advise(SourceId(0), 0, 64 << 10).unwrap(),
+            disk().advise(SourceId(0), 0, 64 << 10).unwrap()
+        );
     }
 
     /// Selecting the set of a named carrier sniffed the magic of every sibling

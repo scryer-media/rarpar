@@ -73,6 +73,26 @@ pub trait SourceAccess: Send + Sync {
         Ok(None)
     }
 
+    /// Whether every byte below the snapshot length of `source` can be read
+    /// with [`Self::read_at`] from several threads at once, without an open
+    /// per call and without asking [`Self::next_available`] first. Only then
+    /// do [`crate::runtime::ReadStrategy::Positioned`] and
+    /// [`crate::runtime::ReadStrategy::Prefetch`] apply to it; otherwise it
+    /// is read sequentially. An access that wraps another forwards this and
+    /// [`Self::advise`]; the default reads every source sequentially.
+    fn positioned_reads(&self, _source: SourceId) -> bool {
+        false
+    }
+
+    /// Ask the storage behind `source` to start reading `len` bytes at
+    /// `offset` into the page cache, without waiting for them. Returns
+    /// whether the advice was given; `false` means this access or platform
+    /// has no such advice, and [`crate::runtime::ReadStrategy::Prefetch`]
+    /// then reads the source sequentially.
+    fn advise(&self, _source: SourceId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
     /// Optionally the open local file behind `source`, so that an output
     /// which begins with the source's bytes can be staged as a clone of it
     /// where the filesystem shares extents. The engine uses the file only
@@ -125,6 +145,9 @@ pub struct DiskSourceAccess {
     paths: BTreeMap<SourceId, PathBuf>,
     options: ExecutionOptions,
     handles: Arc<ReadHandles>,
+    /// Held while a positioned read opens a handle to cache, so readers
+    /// missing the cache at once open the file once rather than each.
+    opening: Mutex<()>,
     /// Mount kinds by source directory, each probed once.
     mounts: Mutex<HashMap<PathBuf, MountKind>>,
 }
@@ -136,6 +159,7 @@ impl DiskSourceAccess {
             paths: BTreeMap::new(),
             options,
             handles: Arc::default(),
+            opening: Mutex::default(),
             mounts: Mutex::default(),
         }
     }
@@ -508,7 +532,7 @@ impl SourceAccess for DiskSourceAccess {
                 len: metadata.len(),
                 generation,
             },
-            file: std::sync::Mutex::new(file),
+            file,
             _reservation: reservation,
         })))
     }
@@ -571,6 +595,21 @@ impl SourceAccess for DiskSourceAccess {
             },
             Err(epoch) => epoch,
         };
+        let _opening = self
+            .opening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another reader may have cached a handle while this one waited.
+        let epoch = match self.handles.lookup(source) {
+            Ok(file) => match file.read_at(offset, out) {
+                Ok(read) => return Ok(read),
+                Err(_) => {
+                    self.handles.forget(source, &file);
+                    self.handles.lookup(source).err().unwrap_or(epoch)
+                }
+            },
+            Err(latest) => latest,
+        };
         let file = Arc::new(File::open(path, &self.options).map_err(EngineError::into_io)?);
         self.handles
             .offer(source, epoch, &file, capacity, &self.options.handles);
@@ -608,6 +647,27 @@ impl SourceAccess for DiskSourceAccess {
         self.handles
             .offer(source, epoch, &file, capacity, &self.options.handles);
         Ok(Some(SourceFile(file)))
+    }
+
+    /// A registered source read through cached handles. With handle caching
+    /// off (fewer than four open handles allowed), every positioned read
+    /// would open the file, so the source reads sequentially instead.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.paths.contains_key(&source) && self.cached_handles() != 0
+    }
+
+    /// Advice through the cached read handle, opening and caching it as a
+    /// positioned read would when there is none yet. On a target with no
+    /// read-ahead advice this opens nothing: a caller that falls back to the
+    /// sequential reader then opens the file once, as that reader does.
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+        if self.cached_handles() == 0 || !File::ADVISES {
+            return Ok(false);
+        }
+        match self.open_file(source)? {
+            Some(file) => file.0.advise(offset, len),
+            None => Ok(false),
+        }
     }
 
     /// Probed once per directory, never per file: sources of one set share a
@@ -749,7 +809,7 @@ fn hash_open_disk_contents(
 struct PinnedDiskSource {
     source: SourceId,
     snapshot: SourceSnapshot,
-    file: std::sync::Mutex<File>,
+    file: File,
     _reservation: crate::runtime::Reservation,
 }
 
@@ -766,19 +826,49 @@ impl SourceAccess for PinnedDiskSource {
                 "unregistered PAR3 source",
             ));
         }
-        use std::io::{Seek, SeekFrom};
-        let mut file = self
-            .file
-            .lock()
-            .map_err(|_| io::Error::other("poisoned PAR3 source lock"))?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read(out)
+        self.file.read_at(offset, out)
     }
 
     fn next_available(&self, source: SourceId, offset: u64) -> io::Result<Option<Range<u64>>> {
         Ok(self
             .snapshot(source)?
             .and_then(|value| (offset < value.len).then_some(offset..value.len)))
+    }
+
+    /// The pinned handle reads at an offset without a shared file position,
+    /// so several threads read it at once.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        source == self.source
+    }
+
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+        if source != self.source {
+            return Ok(false);
+        }
+        self.file.advise(offset, len)
+    }
+
+    /// Already the pinned view.
+    fn pin(
+        &self,
+        _source: SourceId,
+        _options: &ExecutionOptions,
+    ) -> io::Result<Option<Arc<dyn SourceAccess>>> {
+        Ok(None)
+    }
+
+    fn open_sequential(&self, _source: SourceId) -> io::Result<Option<Box<dyn Read + Send>>> {
+        Ok(None)
+    }
+
+    /// Staging clones through the unpinned registry; the pinned view offers
+    /// no file.
+    fn open_file(&self, _source: SourceId) -> io::Result<Option<SourceFile>> {
+        Ok(None)
+    }
+
+    fn mount_kind(&self, _source: SourceId) -> MountKind {
+        MountKind::Unknown
     }
 }
 
@@ -830,6 +920,33 @@ impl SourceAccess for MemorySourceAccess {
             .sources
             .get(&source)
             .map(|(_, data)| Box::new(io::Cursor::new(Arc::clone(data))) as Box<dyn Read + Send>))
+    }
+
+    /// Registered bytes never change, so they are their own pinned view.
+    fn pin(
+        &self,
+        _source: SourceId,
+        _options: &ExecutionOptions,
+    ) -> io::Result<Option<Arc<dyn SourceAccess>>> {
+        Ok(None)
+    }
+
+    /// Bytes in memory read from several threads at once.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.sources.contains_key(&source)
+    }
+
+    /// Bytes in memory have no storage to read ahead from.
+    fn advise(&self, _source: SourceId, _offset: u64, _len: u64) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn open_file(&self, _source: SourceId) -> io::Result<Option<SourceFile>> {
+        Ok(None)
+    }
+
+    fn mount_kind(&self, _source: SourceId) -> MountKind {
+        MountKind::Unknown
     }
 }
 
@@ -1049,6 +1166,47 @@ mod tests {
         assert_eq!(options.handles.used(), 0);
     }
 
+    /// A pinned carrier keeps the registry's read shape: it reads at offsets
+    /// from several threads and gives the same advice the registry gives.
+    #[cfg(windows)]
+    #[test]
+    fn a_pinned_source_offers_positioned_reads_and_advice() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("carrier");
+        let bytes: Vec<u8> = (0..64 << 10).map(|at| at as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ExecutionOptions::default();
+        let mut access = DiskSourceAccess::with_options(options.clone());
+        access.insert(SourceId(1), path.clone());
+        let pinned = access.pin(SourceId(1), &options).unwrap().unwrap();
+        assert_eq!(
+            pinned.positioned_reads(SourceId(1)),
+            access.positioned_reads(SourceId(1))
+        );
+        assert!(pinned.positioned_reads(SourceId(1)));
+        assert!(!pinned.positioned_reads(SourceId(2)));
+        assert_eq!(
+            pinned.advise(SourceId(1), 0, 4096).unwrap(),
+            access.advise(SourceId(1), 0, 4096).unwrap()
+        );
+        std::thread::scope(|scope| {
+            for part in 0..4u64 {
+                let (pinned, bytes, diagnostics) = (&pinned, &bytes, &options.diagnostics);
+                scope.spawn(move || {
+                    let mut out = vec![0; 16 << 10];
+                    for _ in 0..64 {
+                        let at = part * (16 << 10);
+                        read_exact_at(diagnostics, pinned.as_ref(), SourceId(1), at, &mut out)
+                            .unwrap();
+                        assert_eq!(out, bytes[at as usize..][..out.len()]);
+                    }
+                });
+            }
+        });
+        drop((pinned, access));
+        assert_eq!(options.handles.used(), 0);
+    }
+
     #[test]
     fn fallback_generation_hashes_are_charged_before_reading() {
         let directory = TestDirectory::new();
@@ -1185,6 +1343,33 @@ mod tests {
         // Nor does it keep the file from being deleted.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(access.snapshot(SourceId(1)).unwrap(), None);
+        assert_eq!(options.handles.used(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_positioned_reads_of_a_cold_source_open_it_once() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("source");
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ExecutionOptions::default();
+        let mut access = DiskSourceAccess::with_options(options.clone());
+        access.insert(SourceId(1), path);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for at in 0..8u64 {
+                let (access, start, bytes) = (&access, &start, &bytes);
+                scope.spawn(move || {
+                    let mut out = [0; 8];
+                    start.wait();
+                    assert_eq!(access.read_at(SourceId(1), at * 8, &mut out).unwrap(), 8);
+                    assert_eq!(&out[..], &bytes[at as usize * 8..][..8]);
+                });
+            }
+        });
+        assert_eq!(options.diagnostics.file_opens(), 1);
+        drop(access);
         assert_eq!(options.handles.used(), 0);
     }
 }

@@ -27,21 +27,23 @@ pub const FINGERPRINT_LEN: usize = 16;
 /// verification read buffer.
 ///
 /// A parallel BLAKE3 update pays a fork and a join; below a mebibyte the
-/// serial SIMD path finishes first at every core count measured on this host.
+/// serial SIMD path finishes first at every core count measured.
 pub(crate) const PARALLEL_HASH_BYTES: usize = 1 << 20;
+
+/// Pool hashing floor for
+/// [`StreamingVerifier::set_pool_hashing`](crate::StreamingVerifier::set_pool_hashing).
+///
+/// A fed piece of at least this many bytes that holds whole blocks hashes
+/// the whole-file hash beside those blocks, two tasks side by side. A
+/// single hash, or the blocks among themselves, are split across the pool
+/// only when the piece holds at least this many bytes per pool thread.
+/// Every fork wakes the pool's idle workers, whose CPU cost grows with the
+/// pool's width; this floor keeps that cost small next to the hashing.
+pub const POOL_HASH_BYTES: usize = 1 << 20;
 
 /// Smallest single source that justifies starting a private pool solely to
 /// hash it. Below this the pool's own startup dominates the hash.
 pub(crate) const PARALLEL_SOURCE_BYTES: u64 = 8 << 20;
-
-/// Widest pool a single file's hash is split across.
-///
-/// Measured on this host (`tests/verification_timing.rs`): against the serial
-/// path, four workers verify a large source at 1.51x the wall time for 1.09x
-/// the CPU, eight reach 1.57x for 1.33x, and all eighteen fall back to 1.23x
-/// for 4.0x — the recursive split gets finer than the serial SIMD path it is
-/// racing. Four is the point where the extra wall time is nearly free.
-pub(crate) const PARALLEL_HASH_WORKERS: usize = 4;
 
 /// A 16-byte BLAKE3 fingerprint, the checksum PAR3 uses everywhere.
 pub type Fingerprint = [u8; FINGERPRINT_LEN];
@@ -62,11 +64,14 @@ pub const TAIL_HASH_LEN: usize = 40;
 ///
 /// For a file whose data is entirely protected, this equals the first 16 bytes
 /// of what `b3sum` reports for the same file.
+///
+/// It hashes on the calling thread; on little-endian AArch64 an input of 16 KiB
+/// or more runs on the wide NEON kernel of `blake3-scryer-media`.
 #[must_use]
 pub fn fingerprint(data: &[u8]) -> Fingerprint {
-    let mut hasher = FingerprintHasher::new();
-    hasher.update(data);
-    hasher.finalize()
+    let mut out = [0u8; FINGERPRINT_LEN];
+    out.copy_from_slice(&blake3_scryer_media::hash(data).as_bytes()[..FINGERPRINT_LEN]);
+    out
 }
 
 /// Incremental form of [`fingerprint`].
@@ -81,7 +86,7 @@ pub fn fingerprint(data: &[u8]) -> Fingerprint {
 /// ```
 #[derive(Clone, Default)]
 pub struct FingerprintHasher {
-    inner: blake3::Hasher,
+    inner: blake3_scryer_media::Hasher,
 }
 
 impl FingerprintHasher {
@@ -97,9 +102,11 @@ impl FingerprintHasher {
     }
 
     /// Feed more bytes, splitting the work across the caller's admitted worker
-    /// pool when the update is large enough to pay for the fork.
+    /// pool when the update is large enough to pay for the fork: the update is
+    /// cut into aligned BLAKE3 subtrees, an even share per pool thread, hashed
+    /// side by side and merged in order.
     ///
-    /// Call this only from inside a pool the ledger already admitted: BLAKE3
+    /// Call this only from inside a pool the ledger already admitted: the hash
     /// forks onto whatever Rayon pool is installed, so a call made outside one
     /// would silently borrow the global pool and its unaccounted stacks. Small
     /// updates keep the serial SIMD path; owning a pool is not by itself a

@@ -564,6 +564,47 @@ fn cauchy_create_verify_repair_preserves_clean_files_and_backups() {
     run(root, &["par3", "verify", "set.par3"], 0);
 }
 
+/// Every `--read-strategy` shape reaches the same verdict on a source large
+/// enough to be read from several threads, and reports the named shape
+/// without detecting anything.
+#[test]
+fn read_strategies_agree() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let original: Vec<u8> = (0..9_500_000u32)
+        .map(|index| ((index * 31 + index / 256) % 251) as u8)
+        .collect();
+    std::fs::write(root.join("data.bin"), &original).unwrap();
+    run(
+        root,
+        &[
+            "par3", "create", "set.par3", "data.bin", "-s", "65536", "-c", "4",
+        ],
+        0,
+    );
+    for damaged in [false, true] {
+        let mut bytes = original.clone();
+        if damaged {
+            bytes[5_000_000] ^= 1;
+        }
+        std::fs::write(root.join("data.bin"), &bytes).unwrap();
+        let mut verdicts = Vec::new();
+        for shape in ["sequential", "positioned", "prefetch"] {
+            let mut report = run(
+                root,
+                &["--read-strategy", shape, "par3", "verify", "set.par3"],
+                i32::from(damaged),
+            );
+            assert_eq!(report["read_strategy"]["shape"], shape);
+            assert!(report["read_strategy"]["medium"].is_null());
+            assert_eq!(report["read_strategy"]["detection_syscalls"], 0);
+            report.as_object_mut().unwrap().remove("read_strategy");
+            verdicts.push(report);
+        }
+        assert!(verdicts.iter().all(|verdict| *verdict == verdicts[0]));
+    }
+}
+
 /// Which matrix packets the carriers of `stem` hold: (Cauchy, FFT).
 fn matrix_packets(root: &Path, stem: &str) -> (usize, usize) {
     let (mut cauchy, mut fft) = (0, 0);
@@ -1252,4 +1293,167 @@ fn directory_selection_uses_the_selected_carriers_directory() {
     run(root, &["par3", "repair", "."], 0);
     assert_eq!(std::fs::read(root.join("nested/data.bin")).unwrap(), bytes);
     assert!(!root.join("data.bin").exists());
+}
+
+/// Overwrite the recovery data of every Recovery Data packet in `path` whose
+/// recovery block index `select`s, leaving its identity fields readable.
+fn damage_recovery_data(path: &Path, select: impl Fn(u64) -> bool) -> usize {
+    let mut bytes = std::fs::read(path).unwrap();
+    let mut damaged = 0;
+    for (offset, packet) in par3_rs::scan_packets_from_path(path).unwrap() {
+        let par3_rs::PacketBody::RecoveryData(recovery) = packet.body() else {
+            continue;
+        };
+        if !select(recovery.recovery_block_index) {
+            continue;
+        }
+        let start = offset as usize + par3_rs::HEADER_SIZE + 40;
+        let end = offset as usize + packet.len() as usize;
+        for byte in &mut bytes[start..end] {
+            *byte ^= 0x5a;
+        }
+        damaged += 1;
+    }
+    std::fs::write(path, bytes).unwrap();
+    damaged
+}
+
+#[test]
+fn clean_verify_counts_recovery_unchecked_and_damage_refuses_a_bad_packet() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bytes = input(root, "data.bin");
+    run(
+        root,
+        &[
+            "par3",
+            "create",
+            "set",
+            "data.bin",
+            "-s",
+            "256",
+            "-c",
+            "4",
+            "--volume-blocks",
+            "1",
+        ],
+        0,
+    );
+    let mut damaged = 0;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "par3")
+        {
+            damaged += damage_recovery_data(&path, |index| index == 0);
+        }
+    }
+    assert_eq!(damaged, 1);
+
+    // A clean verify steps over recovery data and says so.
+    let clean = run(root, &["par3", "verify", "set.par3"], 0);
+    assert_eq!(clean["status"], "Complete");
+    assert_eq!(clean["recovery_checked"], false);
+    assert_eq!(clean["unchecked_recovery_packets"], 4);
+    // A strict one hashes it all and drops the damaged packet.
+    let strict = run(root, &["--strict", "par3", "verify", "set.par3"], 0);
+    assert_eq!(strict["status"], "Complete");
+    assert_eq!(strict["recovery_checked"], true);
+    assert_eq!(strict["unchecked_recovery_packets"], 0);
+
+    // Four lost blocks need all four recovery packets: the damaged one is
+    // refused, so the verify and the repair both come up one short.
+    let mut lost = bytes.clone();
+    for block in 0..4 {
+        lost[block * 256] ^= 0xff;
+    }
+    std::fs::write(root.join("data.bin"), &lost).unwrap();
+    let verify = run(root, &["par3", "verify", "set.par3"], 1);
+    assert_eq!(verify["status"], "NeedRecovery");
+    assert_eq!(verify["recovery_checked"], true);
+    assert_eq!(
+        verify["requirements"][0]["available"],
+        serde_json::json!([1, 2, 3])
+    );
+    assert_eq!(verify["requirements"][0]["additional"], 1);
+    let repair = run(root, &["par3", "repair", "set.par3"], 1);
+    assert_eq!(repair["status"], "NeedRecovery");
+    assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), lost);
+
+    // Three lost blocks repair from the three sound packets.
+    let mut three = bytes.clone();
+    for block in 0..3 {
+        three[block * 256] ^= 0xff;
+    }
+    std::fs::write(root.join("data.bin"), &three).unwrap();
+    let repaired = run(root, &["par3", "repair", "set.par3"], 0);
+    assert_eq!(repaired["status"], "Repaired");
+    assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
+}
+
+#[test]
+fn a_damaged_recovery_packet_falls_back_to_a_sound_copy_in_another_carrier() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let bytes = input(root, "data.bin");
+    run(
+        root,
+        &[
+            "par3",
+            "create",
+            "set",
+            "data.bin",
+            "-s",
+            "256",
+            "-c",
+            "4",
+            "--volume-blocks",
+            "1",
+        ],
+        0,
+    );
+    // The volume carrying recovery block 0, and a second carrier holding a
+    // copy of it.
+    let volume = std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "par3")
+                && par3_rs::scan_packets_from_path(path)
+                    .unwrap()
+                    .iter()
+                    .any(|(_, packet)| {
+                        matches!(
+                            packet.body(),
+                            par3_rs::PacketBody::RecoveryData(recovery)
+                                if recovery.recovery_block_index == 0
+                        )
+                    })
+        })
+        .expect("a volume with recovery block 0");
+    let copy = root.join("set.copy.par3");
+    std::fs::copy(&volume, &copy).unwrap();
+    let sound = std::fs::read(&volume).unwrap();
+
+    // Four lost blocks need all four recovery packets. Whichever carrier is
+    // read first holds the damaged copy, so damage each in turn: the check
+    // that refuses it falls back to the sound one.
+    let mut lost = bytes.clone();
+    for block in 0..4 {
+        lost[block * 256] ^= 0xff;
+    }
+    for damaged in [&volume, &copy] {
+        std::fs::write(&volume, &sound).unwrap();
+        std::fs::write(&copy, &sound).unwrap();
+        assert_eq!(damage_recovery_data(damaged, |index| index == 0), 1);
+        std::fs::write(root.join("data.bin"), &lost).unwrap();
+        let verify = run(root, &["par3", "verify", "set.par3"], 1);
+        assert_eq!(verify["status"], "Ready", "{}", damaged.display());
+        assert_eq!(verify["requirements"][0]["additional"], 0);
+        let repaired = run(root, &["par3", "repair", "set.par3"], 0);
+        assert_eq!(repaired["status"], "Repaired", "{}", damaged.display());
+        assert_eq!(std::fs::read(root.join("data.bin")).unwrap(), bytes);
+    }
 }

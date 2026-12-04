@@ -113,6 +113,9 @@ pub(crate) struct EngineFile {
     diagnostics: super::ExecutionDiagnostics,
 }
 impl EngineFile {
+    /// Whether [`Self::advise`] can return `true` on this target.
+    pub(crate) const ADVISES: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
     pub(crate) fn open_with(
         options: &ExecutionOptions,
         open: impl FnOnce() -> io::Result<File>,
@@ -163,6 +166,63 @@ impl EngineFile {
                 (&self.file).read(out)
             }
         })
+    }
+
+    /// Ask the kernel to start reading `len` bytes at `offset` into the page
+    /// cache without waiting for them: `posix_fadvise(POSIX_FADV_WILLNEED)`
+    /// on Linux, `fcntl(F_RDADVISE)` on macOS. Returns `false` on targets
+    /// with no such advice. On macOS the advised pages land in the page
+    /// cache even when the handle was opened to bypass it.
+    #[allow(unsafe_code)]
+    pub(crate) fn advise(&self, offset: u64, len: u64) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len))
+            else {
+                return Ok(false);
+            };
+            // SAFETY: the descriptor is open for the life of `self`; the call
+            // reads no memory of ours.
+            let status = unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    offset,
+                    len,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status));
+            }
+            Ok(true)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let (Ok(offset), Ok(count)) = (
+                libc::off_t::try_from(offset),
+                libc::c_int::try_from(len.min(libc::c_int::MAX as u64)),
+            ) else {
+                return Ok(false);
+            };
+            let advice = libc::radvisory {
+                ra_offset: offset,
+                ra_count: count,
+            };
+            // SAFETY: the descriptor is open for the life of `self`, and
+            // `advice` outlives the call, which only reads it.
+            let status = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &advice) };
+            if status == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(true)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (offset, len);
+            Ok(false)
+        }
     }
 
     /// Write all of `bytes` at `offset`, with the same positioning as

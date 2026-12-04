@@ -10,6 +10,7 @@ mod compat_par3;
 mod compat_unrar;
 mod discovery;
 mod error;
+mod medium;
 mod par2;
 mod par2_stream;
 mod par3;
@@ -81,6 +82,7 @@ fn install_tracing() {
 }
 
 fn run(cli: Cli) -> Result<u8, RarparError> {
+    medium::resolve_for(&cli);
     match cli.command.clone() {
         Some(Command::Auto(args)) => run_auto(&cli, args.paths),
         Some(Command::Inspect(args)) => run_inspect(&cli, args.paths),

@@ -346,4 +346,33 @@ impl SourceAccess for Prefix<'_> {
                 (range.start < end).then_some(range.start..end)
             }))
     }
+    /// A window onto the start of the wrapped source reads as that source does.
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.access.positioned_reads(source)
+    }
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> io::Result<bool> {
+        let take = self.length.saturating_sub(offset).min(len);
+        if take == 0 {
+            return Ok(false);
+        }
+        self.access.advise(source, offset, take)
+    }
+    /// A pin of the wrapped source would drop the window.
+    fn pin(
+        &self,
+        _source: SourceId,
+        _options: &crate::runtime::ExecutionOptions,
+    ) -> io::Result<Option<std::sync::Arc<dyn SourceAccess>>> {
+        Ok(None)
+    }
+    fn open_sequential(&self, _source: SourceId) -> io::Result<Option<Box<dyn io::Read + Send>>> {
+        Ok(None)
+    }
+    /// The wrapped file is longer than the window, so it is no clone source.
+    fn open_file(&self, _source: SourceId) -> io::Result<Option<crate::source::SourceFile>> {
+        Ok(None)
+    }
+    fn mount_kind(&self, source: SourceId) -> crate::mount::MountKind {
+        self.access.mount_kind(source)
+    }
 }

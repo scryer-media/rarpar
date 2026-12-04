@@ -5,9 +5,13 @@ reads PAR2, `par3-rs` reads PAR3 — and all three are reached by ordinary users
 someone else made. That is the whole threat model, and it is why fuzzing here is
 a standing job rather than something run before a release.
 
+`blake3-scryer-media` parses nothing, but it is a hash: its output must be
+BLAKE3 for every length and every way the input is fed, so it has a
+differential target against the `blake3` crate.
+
 ## Targets
 
-Six, split by what fails rather than by crate. A parser target proves the
+Eight, split by what fails rather than by crate. A parser target proves the
 headers cannot crash the reader; it says nothing about what those headers then
 drive, which is where the arithmetic lives.
 
@@ -18,6 +22,7 @@ drive, which is where the arithmetic lives.
 | `rar_recovery_restore` | `unrar-rs` | `restore_volumes_from_paths`: reconstructing missing volumes from `.rev` parity. This is the path that aborted an embedder with a stack overflow before 0.5.3 — well-formed headers, wrong arithmetic behind them. |
 | `par2_packets` | `par2-rs` | `scan_packets_from_path`: the packet scanner. |
 | `par3_packets` | `par3-rs` | `scan_packets`: the PAR3 packet scanner — magic hunting, header and hash checks, typing File and Explicit Matrix packets by their set's Start packet, and the `ScanLimits` retention bounds. Guided by `par3.dict`; built with blake3's `pure` feature so its hashing is Rust ASan instruments. Seeded with five PAR3 files from official `par3cmdline` runs, copied byte for byte from the test corpus and never hand-assembled, so mutation starts past the header hash check. |
+| `blake3_differential` | `blake3-scryer-media` | Every public entry point against the `blake3` crate: `hash`, `subtree` at an offset, `Hasher` fed with `update` and `update_rayon` mixed in any sizes on pools of one, two and three threads (two on 256 KiB stacks), as a message and as a subtree and checked after every step, and `Piece`s cut at any bytes, made side by side on a pool and joined by an `Assembler`. Messages up to 4 MiB from a seeded stream, so no two chunks repeat. No dictionary; seeds are inputs the target itself kept, minimised with `cargo fuzz cmin`. Built with blake3's `pure` feature, which both sides then use. |
 | `par2_verify_repair` | `par2-rs` | Slice verification against real files plus repair *planning* — exponents, slice counts and memory reservations computed from attacker-controlled numbers. Repair is not executed: its cost is set by those same numbers, so a fuzzer would spend the run reconstructing one input. |
 
 `rar_recovery_restore` and `par2_verify_repair` need a *set* of files rather
@@ -50,7 +55,7 @@ whole budget failing the first check. Every target therefore ships:
 
 | Workflow | Trigger | Budget | Sanitizer |
 | --- | --- | --- | --- |
-| `cflite-pr.yml` | pull requests touching either crate or the fuzz config | 600 s, `code-change` | address |
+| `cflite-pr.yml` | pull requests touching a fuzzed crate or the fuzz config | 600 s, `code-change` | address |
 | `cflite-batch.yml` → `batch (address)` | nightly 02:41 UTC, or dispatch | 7200 s, `batch` | address |
 | `cflite-batch.yml` → `coverage` | after the batch jobs | 600 s | coverage |
 | `cflite-batch.yml` → `prune` | after coverage | 600 s | — |
@@ -58,8 +63,15 @@ whole budget failing the first check. Every target therefore ships:
 The pull-request lane is a regression check on the change itself. The deep
 search is the nightly job.
 
+ClusterFuzzLite runs on x86-64, where `blake3-scryer-media` is the `blake3`
+crate plus its piece assembler: its NEON and SVE2 kernels and its streaming
+tree exist only on AArch64. So `ci.yml`'s `unsafe-address-linux-aarch64-blake3-scryer-media`
+job also runs `blake3_differential` for 120 s under AddressSanitizer from the
+committed seeds, built the same way (`cargo fuzz run -O -a`), whenever the
+crate is affected.
+
 **Why one sanitizer.** The fuzzed crates are pure Rust — no C, no assembly;
-`par3_packets` turns on blake3's `pure` feature to keep it that way — and Rust has no `-Zsanitizer=undefined`, so a UBSan lane would
+`par3_packets` and `blake3_differential` turn on blake3's `pure` feature to keep it that way — and Rust has no `-Zsanitizer=undefined`, so a UBSan lane would
 instrument nothing in this link while looking like coverage; its first run
 proved the point mechanically (cargo-fuzz builds ASan regardless, and the
 bad-build check rejected every target). The arithmetic class UBSan covers in
@@ -111,6 +123,6 @@ cargo +nightly fuzz run rar_extract fuzz/artifacts/rar_extract/crash-<hash>
 cargo +nightly fuzz tmin rar_extract fuzz/artifacts/rar_extract/crash-<hash>
 ```
 
-Run from the crate directory (`crates/unrar-rs`, `crates/par2-rs` or
-`crates/par3-rs`), not the
+Run from the crate directory (`crates/unrar-rs`, `crates/par2-rs`,
+`crates/par3-rs` or `crates/blake3-scryer-media`), not the
 workspace root — each crate's `fuzz/` is its own workspace.

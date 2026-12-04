@@ -169,6 +169,20 @@ always writes real files.
 files from disk; your own implementation can verify bytes that are still
 arriving over the network, or that never exist as files.
 
+`ReadStrategy` says how one file is read while the worker pool hashes it,
+in verification, the read-back after repair and the repairer's scan of a
+damaged file. `Positioned`, the default, has several workers read adjacent
+pieces at once, which suits flash storage and the page cache. `Prefetch`
+adds readahead advice in file order ahead of the reads, for rotating disks;
+each advice is one system call, counted by `ReadDiagnostics::source_advice`.
+`Sequential` keeps one read in flight. The crate never inspects the
+storage: pass the strategy in `VerifyOptions`, `Par2RepairerOptions` or
+`Par2RepairSessionOptions`. A custom `FileAccess` gets several readers per
+file by returning `true` from `positioned_reads`, and gives advice through
+`advise`. Ordinary and column repair read each file with one reader.
+Creation takes `Par2CreatorOptions::read_strategy`: under `Sequential` the
+hashing read runs before a multi-stripe encode instead of beside it.
+
 For staged volume discovery, `par2_rs::par2_set::Par2FileSetScanner` keeps an
 unfinished, budgeted scan. Call `scan_path` for the seed, inspect
 `recovery_set_id` and `file_descriptions`, append other volumes, then `finish`.
@@ -182,17 +196,50 @@ volumes themselves and feed them as they arrive. None of them opens, reads,
 seeks or syncs anything.
 
 - `FileChecksumStream::new(&set, &file_id)` checks one file in a single pass.
-  Feed its bytes in order with `update`, in pieces of any size. Each slice's
-  CRC32 and MD5 are judged as soon as the slice is complete (the last slice
-  zero-padded). `finish` judges the 16 KiB and whole-file MD5. Where the
-  native MD5 backend is built and the slice size is a multiple of 64 bytes,
-  the slice and file MD5s run together in the paired kernel. Otherwise whole
+  Feed its bytes in order with `update`, in pieces of any size. Each slice is
+  judged as soon as it is complete, and `finish` judges the first 16 KiB and
+  the whole file. The verdict does not say which hash judged it. With the
+  `blake3` feature, a set loaded with a BLAKE3 index that authenticates is
+  checked by that index, under the trust checks of `Blake3Verifier::verify`:
+  an index whose full-file digest contradicts its slice digests is not
+  used, a slice the index rejects is checked against its IFSC entry until
+  four damaged slices are confirmed, and once the IFSC accepts a slice the
+  index rejected, that slice and every later one are judged by the IFSC
+  alone. Otherwise each slice's CRC32 and MD5 are checked (the last slice
+  zero-padded) together with the 16 KiB and whole-file MD5. Where the native
+  MD5 backend is built and the slice size is a multiple of 64 bytes, the
+  slice and file MD5s run together in the paired kernel. Otherwise whole
   slices are hashed in multi-buffer lanes next to the file hash. After the
   first bad slice the whole-file hash is skipped, since the file cannot match.
+  `set_pool_hashing(true)` lets BLAKE3 hashing use the Rayon pool the caller
+  is in: a piece of at least `POOL_HASH_BYTES` (1 MiB) per pool thread is
+  split across the pool, whole slices side by side. It changes nothing on
+  MD5, since an MD5 chain cannot be split.
+- `RecoveryBlockCheck::new(&set, exponent, packet_hash)` checks a recovery
+  block's payload, fed in pieces of any size, so the block never has to be
+  held whole. A set loaded with a BLAKE3 index checks it against the index,
+  and a block the index does not cover, or whose header carries another
+  packet hash than the index records, does not match. Otherwise it is
+  checked against the packet hash from its header.
 - `check_slices(&slices, &expected, slice_size)` checks a batch of slices
   from anywhere in the set against their IFSC checksums. MD5 runs in
   multi-buffer lanes and CRC32 comes from `crc-turbo`. A short last slice is
   zero-padded without the padding being copied.
+
+The set's loaders (`Par2FileSet::from_paths`, `from_files`, `from_packets`
+and `Par2FileSetScanner`) keep the BLAKE3 extension packet they meet and
+authenticate it against the set's Main, File Description and IFSC packets,
+re-encoded from their parsed fields, as `Blake3IndexBuilder` does. A set
+whose index does not authenticate, or whose packets were not encoded as the
+specification lays them out, carries none and is checked with the standard
+checksums. The index lives in the opaque `Par2FileSet::extension` field; a
+set built field by field takes `SetExtension::default()`. Loading reads,
+opens and stats nothing more, and a set without the extension pays nothing.
+A set with it holds about 52 bytes per slice, 64 bytes and a copy of the
+description per file, and about 48 bytes per recovery block. `Par2FileSet::merge_packets` does not add an index.
+`Blake3Verifier::open` and `open_unpinned` reuse the set's index when it
+still describes the set (and matches the pin), instead of authenticating
+the parity files again.
 
 With the `blake3` feature, `Blake3IndexBuilder` builds a `Blake3Index`
 without parity paths. Offer it every complete packet you meet: the index
@@ -207,11 +254,15 @@ each, and the decoded index. It ignores recovery packets and copies nothing
 from them.
 
 `Blake3Index` has `file_hashes`, `file_digests` and `slice_matches`, like the
-verifier, plus three more:
+verifier, plus three more. `file_check` and `recovery_check` judge by the
+index alone, with no fallback to the standard checksums; they are for a
+caller that wants BLAKE3 verdicts only. Other callers use
+`FileChecksumStream` and `RecoveryBlockCheck`.
 
 - `file_check` takes a file's bytes in order and returns per-slice verdicts,
   then the 16 KiB and full-file verdicts. Each byte is hashed once, for
-  either digest layout.
+  either digest layout, on the calling thread unless `set_pool_hashing`
+  lets it use the Rayon pool the caller is in, as above.
 - `recovery_check` checks a recovery block's payload, fed in pieces of any
   size. The digest covers the set ID, the packet type, the exponent and the
   payload, so the block never has to be held whole.
@@ -331,9 +382,10 @@ Dense creation encodes each slice in stripes. By default
 staged sources fit about two thirds of the processor's last-level cache, as
 the host reports it (8 MiB when it does not), and at most 8 MiB per worker
 thread. This uses the least processor time and memory. The sources are read
-once in file order to hash them, on a thread of its own beside the encode,
-and once more in pieces: each stripe reads its part of every slice with a
-short positioned read. Worker threads split a stripe's recovery rows between
+once in file order to hash them, on a thread of its own beside the encode
+(before it under `ReadStrategy::Sequential`, so one read is in flight at a
+time), and once more in pieces: each stripe reads its part of every slice
+with a short positioned read. Worker threads split a stripe's recovery rows between
 them, except with the folded kernels on x86-64, which divide the stripe by
 byte range whenever it holds at least one kernel tile per worker, so each
 keeps a small part of every row in its own core's cache. On x86-64 processors

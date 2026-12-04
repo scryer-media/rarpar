@@ -1,0 +1,26 @@
+[package]
+name = "blake3-scryer-media"
+description = "Internal crate of the scryer-media archive crates (par2-rs, par3-rs): BLAKE3 hashing with a wide AArch64 NEON kernel. No API stability or outside support; use the blake3 crate."
+readme = "README.md"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.94"
+license = "Apache-2.0"
+repository.workspace = true
+keywords = ["blake3", "hash", "neon", "simd"]
+categories = ["cryptography", "algorithms"]
+exclude = ["fuzz/**"]
+
+[lib]
+name = "blake3_scryer_media"
+
+[features]
+# The exhaustive boundary sweep: minutes unoptimised.
+slow-tests = []
+
+[dependencies]
+blake3 = { workspace = true, features = ["rayon"] }
+rayon = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }

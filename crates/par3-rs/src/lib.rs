@@ -78,6 +78,12 @@
 //!   the full-width transform fits: from 16 losses when the maps exceed 8 MiB,
 //!   and at any loss count for GF16 stripes wider than 64 KiB.
 //!   [`runtime::ExecutionOptions::fft_decoder`] forces either decoder.
+//! - Column repair of known damaged byte ranges
+//!   ([`Par3RepairSession::plan_column_repair`], [`session::DamageMap`]): per
+//!   cohort it needs as many recovery blocks as the most blocks damaged at one
+//!   column, decodes only the damaged columns, checks each extent the damage
+//!   names against its fingerprint before writing (other extents are not
+//!   examined), and writes through a caller callback. [`session::ColumnRepairCost`] compares it with ordinary repair.
 //! - FFT by default, with the smallest geometry that holds the requested
 //!   recovery, plus aligned/sliding deduplication, Data packets, and
 //!   configurable volume layouts during advanced creation ([`creation`]);
@@ -229,9 +235,11 @@
 //! [`scan_packets_from_path`] reads an entire carrier before applying packet
 //! limits; use [`ingest::PacketScanner`] when that allocation must be bounded.
 //!
-//! Unsafe Rust is confined to the native Windows filesystem-security and
-//! file-identity wrapper, the macOS and Linux file-clone calls staging makes,
-//! and the Linux in-kernel copy staging makes; other targets forbid it.
+//! Unsafe Rust is confined to OS calls: the native Windows filesystem-security
+//! and file-identity wrapper, the macOS and Linux file-clone calls and the
+//! Linux in-kernel copy staging makes, the mount-type probe, and read-ahead
+//! advice (`posix_fadvise` on Linux, `F_RDADVISE` on macOS). Each sits behind
+//! a scoped `allow` under a crate-wide `deny(unsafe_code)`.
 //! Shared arithmetic uses CPU-specific kernels.
 //! Set construction bounds directory expansion and rejects cycles. Parsed path
 //! components reject traversal names and separators. These are lexical checks,
@@ -239,10 +247,6 @@
 //! to the tree during verification or repair.
 
 #![deny(unsafe_code)]
-#![cfg_attr(
-    not(any(windows, target_os = "macos", target_os = "linux")),
-    forbid(unsafe_code)
-)]
 #![warn(missing_docs)]
 
 // A wasm artifact built with `+simd128` must reach blake3's wasm SIMD kernels.
@@ -310,8 +314,8 @@ pub use create::{
 pub use error::{Par3Error, Result};
 pub use gf::{AnyField, Field, Gf8, Gf16};
 pub use hash::{
-    FINGERPRINT_LEN, Fingerprint, FingerprintHasher, QUICK_HASH_LEN, RollingHasher, TAIL_HASH_LEN,
-    fingerprint, quick_rolling_hash, rolling_hash,
+    FINGERPRINT_LEN, Fingerprint, FingerprintHasher, POOL_HASH_BYTES, QUICK_HASH_LEN,
+    RollingHasher, TAIL_HASH_LEN, fingerprint, quick_rolling_hash, rolling_hash,
 };
 pub use packet::{
     BlockChecksum, ChunkDescription, ChunkTail, CommentPacket, CreatorPacket, DataPacket,

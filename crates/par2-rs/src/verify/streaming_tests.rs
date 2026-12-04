@@ -107,6 +107,27 @@ fn stream(set: &Par2FileSet, id: &FileId, data: &[u8], piece: usize) -> FileChec
     stream.finish()
 }
 
+/// The pool-hashing switch is off by default, reads back what it was given,
+/// and leaves the MD5 verdicts as they are.
+#[test]
+fn file_checksum_stream_takes_the_pool_hashing_switch_and_judges_the_same() {
+    let slice = 4096usize;
+    let directory = tempfile::tempdir().unwrap();
+    let (set, files) = make_set(directory.path(), slice as u64, &files(slice));
+    for (id, data) in &files {
+        let mut plain = FileChecksumStream::new(&set, id).unwrap();
+        let mut switched = FileChecksumStream::new(&set, id).unwrap();
+        assert!(!switched.pool_hashing());
+        switched.set_pool_hashing(true);
+        assert!(switched.pool_hashing());
+        for piece in data.chunks(700_000) {
+            plain.update(piece);
+            switched.update(piece);
+        }
+        assert_eq!(plain.finish(), switched.finish());
+    }
+}
+
 #[test]
 fn file_checksum_stream_matches_path_and_single_stream_verdicts() {
     for slice in [4096usize, 768_000, 1024 * 1024] {
@@ -131,9 +152,7 @@ fn file_checksum_stream_matches_path_and_single_stream_verdicts() {
                     "slice {slice} piece {piece}"
                 );
                 assert!(verdict.complete, "slice {slice} piece {piece}");
-                let desc = set.file_description(id).unwrap();
-                assert_eq!(verdict.hash_full, Some(desc.hash_full));
-                assert_eq!(verdict.hash_16k, Some(desc.hash_16k));
+                assert!(verdict.full_matches && verdict.prefix_matches);
             }
         }
     }
@@ -161,10 +180,7 @@ fn file_checksum_stream_finds_a_flipped_byte_in_each_slice() {
                     "slice {slice} piece {piece}"
                 );
                 assert!(!verdict.complete);
-                assert_eq!(
-                    verdict.hash_full, None,
-                    "the file chain stops at a bad slice"
-                );
+                assert!(!verdict.full_matches);
             }
         }
     }
@@ -184,7 +200,7 @@ fn file_checksum_stream_judges_short_and_long_input() {
     let long = stream(&set, id, &long, 4096);
     assert_eq!(long.valid_slices, vec![true; 4]);
     assert!(!long.complete);
-    assert_eq!(long.hash_full, None);
+    assert!(!long.full_matches);
 }
 
 #[test]
@@ -284,7 +300,7 @@ fn file_checksum_stream_handles_an_empty_description_and_empty_pieces() {
     stream_.update(&[]);
     let verdict = stream_.finish();
     assert_eq!(verdict.valid_slices, Vec::<bool>::new());
-    assert_eq!(verdict.hash_full, Some(empty));
+    assert!(verdict.full_matches);
     assert!(verdict.complete);
 }
 

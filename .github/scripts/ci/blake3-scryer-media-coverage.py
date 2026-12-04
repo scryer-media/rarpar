@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail closed when the PAR2 BLAKE3 kernel loses its safety coverage."""
+"""Fail closed when the wide BLAKE3 kernel loses its safety coverage."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import unittest
 
-PREFIX = "blake3_extension::wide::tests::"
+PREFIX = "tests::"
 REQUIRED = {
     PREFIX + name
     for name in (
@@ -19,7 +19,12 @@ REQUIRED = {
         "stream_matches_blake3_as_a_subtree",
         "kernel_respects_exact_allocations",
         "kernel_is_sound_at_each_batch_width",
+        "kernel_matches_blake3_on_each_path",
+        "kernel_runs_on_a_small_stack",
         "kernel_stops_at_guard_page",
+        "update_rayon_matches_blake3_at_any_pool_width",
+        "every_entry_point_matches_blake3_at_each_boundary",
+        "every_entry_point_matches_the_official_test_vectors",
     )
 }
 
@@ -27,10 +32,10 @@ REQUIRED = {
 def validate_listing(listing):
     suites = [
         suite for suite in listing["rust-suites"].values()
-        if suite["package-name"] == "par2-rs" and suite["kind"] == "lib"
+        if suite["package-name"] == "blake3-scryer-media" and suite["kind"] == "lib"
     ]
     if len(suites) != 1 or suites[0]["status"] != "listed":
-        raise ValueError("expected one listed par2-rs lib test binary")
+        raise ValueError("expected one listed blake3-scryer-media lib test binary")
     cases = suites[0]["testcases"]
     for name in sorted(REQUIRED):
         case = cases.get(name)
@@ -49,8 +54,8 @@ def normalized_arch(value):
 class CoverageChecks(unittest.TestCase):
     @staticmethod
     def listing(names=REQUIRED):
-        return {"rust-suites": {"par2-rs": {
-            "package-name": "par2-rs", "kind": "lib", "status": "listed",
+        return {"rust-suites": {"blake3-scryer-media": {
+            "package-name": "blake3-scryer-media", "kind": "lib", "status": "listed",
             "testcases": {name: {
                 "kind": "test", "ignored": False, "filter-match": {"status": "matches"},
             } for name in names},
@@ -65,13 +70,13 @@ class CoverageChecks(unittest.TestCase):
             validate_listing(self.listing(REQUIRED - {name}))
         for field, value in (("ignored", True), ("filter-match", {"status": "mismatch"})):
             listing = self.listing()
-            listing["rust-suites"]["par2-rs"]["testcases"][name][field] = value
+            listing["rust-suites"]["blake3-scryer-media"]["testcases"][name][field] = value
             with self.assertRaises(ValueError):
                 validate_listing(listing)
 
     def test_skipped_binary_is_an_error(self):
         listing = self.listing()
-        listing["rust-suites"]["par2-rs"]["status"] = "skipped"
+        listing["rust-suites"]["blake3-scryer-media"]["status"] = "skipped"
         with self.assertRaises(ValueError):
             validate_listing(listing)
 

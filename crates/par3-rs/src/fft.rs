@@ -161,6 +161,27 @@ fn butterflies(rows: usize) -> u64 {
     (rows as u64 / 2) * u64::from(rows.trailing_zeros())
 }
 
+/// A stripe input callback: row index, stripe offset, bytes to fill.
+type ReadStripe<'a> = dyn FnMut(usize, u64, &mut [u8]) -> EngineResult<()> + 'a;
+/// [`ReadStripe`] callable from several workers at once.
+type ReadStripeShared<'a> = dyn Fn(usize, u64, &mut [u8]) -> EngineResult<()> + Sync + 'a;
+
+/// The encoder's input callback: called in row order on the calling
+/// thread, or shared so the rows of a chunk can be read side by side.
+enum StripeRead<'a> {
+    Serial(&'a mut ReadStripe<'a>),
+    Shared(&'a ReadStripeShared<'a>),
+}
+
+impl StripeRead<'_> {
+    fn call(&mut self, index: usize, offset: u64, out: &mut [u8]) -> EngineResult<()> {
+        match self {
+            Self::Serial(read) => read(index, offset, out),
+            Self::Shared(read) => read(index, offset, out),
+        }
+    }
+}
+
 /// Symbol storage for a cohort's transform rows.
 ///
 /// GF(2^8) rows are `u8`: a row is the stripe's own bytes, read into and
@@ -521,7 +542,39 @@ impl FftCodec {
         block_size: u64,
         first: usize,
         count: usize,
-        read: impl FnMut(usize, u64, &mut [u8]) -> EngineResult<()>,
+        mut read: impl FnMut(usize, u64, &mut [u8]) -> EngineResult<()>,
+        write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
+    ) -> EngineResult<()> {
+        self.encode_from(
+            block_size,
+            first,
+            count,
+            StripeRead::Serial(&mut read),
+            write,
+        )
+    }
+
+    /// [`Self::encode`] with a shared input callback: with workers, the
+    /// stripes of a chunk's rows are read side by side on them, in no
+    /// particular order, so a source's read latency overlaps across rows.
+    /// The callback still fills every byte of the stripe it is handed.
+    pub(crate) fn encode_shared(
+        &self,
+        block_size: u64,
+        first: usize,
+        count: usize,
+        read: impl Fn(usize, u64, &mut [u8]) -> EngineResult<()> + Sync,
+        write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
+    ) -> EngineResult<()> {
+        self.encode_from(block_size, first, count, StripeRead::Shared(&read), write)
+    }
+
+    fn encode_from(
+        &self,
+        block_size: u64,
+        first: usize,
+        count: usize,
+        mut read: StripeRead<'_>,
         mut write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
     ) -> EngineResult<()> {
         let mut progress = self.options.stage(crate::runtime::Stage::Encode)?;
@@ -537,7 +590,13 @@ impl FftCodec {
             ));
         }
         if g.is_trivial() {
-            return self.encode_trivial(block_size, first, count, read, write);
+            return self.encode_trivial(
+                block_size,
+                first,
+                count,
+                |index, offset, out| read.call(index, offset, out),
+                write,
+            );
         }
         if g.bits == 8 {
             self.encode_rows::<u8>(block_size, first, count, read, write)
@@ -551,7 +610,7 @@ impl FftCodec {
         block_size: u64,
         first: usize,
         count: usize,
-        mut read: impl FnMut(usize, u64, &mut [u8]) -> EngineResult<()>,
+        mut read: StripeRead<'_>,
         mut write: impl FnMut(usize, u64, &[u8]) -> EngineResult<()>,
     ) -> EngineResult<()> {
         let g = self.geometry;
@@ -587,7 +646,35 @@ impl FftCodec {
                 // The first chunk is transformed in the sum rows themselves,
                 // which therefore need no clearing and no addition.
                 let rows = if base == 0 { &mut sum } else { &mut work };
-                for (at, row) in rows.iter_mut().enumerate() {
+                let side_by_side = match (&read, &self.workers) {
+                    (StripeRead::Shared(shared), Some(workers)) if L::is_direct(unit) => {
+                        Some((*shared, workers.pool()))
+                    }
+                    _ => None,
+                };
+                if let Some((shared, pool)) = side_by_side {
+                    use rayon::prelude::*;
+                    pool.install(|| {
+                        rows.par_iter_mut().enumerate().try_for_each(|(at, row)| {
+                            let row: &mut [L] = row;
+                            self.options.cancel.check()?;
+                            if base + at >= g.inputs {
+                                row.fill(L::default());
+                                return Ok(());
+                            }
+                            let image = L::direct(unit, row).expect("direct lane");
+                            shared(base + at, offset, &mut image[..take])?;
+                            row[used..].fill(L::default());
+                            Ok::<(), EngineError>(())
+                        })
+                    })?;
+                }
+                let serial = if side_by_side.is_some() {
+                    &mut [][..]
+                } else {
+                    &mut rows[..]
+                };
+                for (at, row) in serial.iter_mut().enumerate() {
                     let row: &mut [L] = row;
                     self.options.cancel.check()?;
                     if base + at >= g.inputs {
@@ -595,9 +682,9 @@ impl FftCodec {
                         continue;
                     }
                     if let Some(row) = L::direct(unit, row) {
-                        read(base + at, offset, &mut row[..take])?;
+                        read.call(base + at, offset, &mut row[..take])?;
                     } else {
-                        read(base + at, offset, &mut bytes[..take])?;
+                        read.call(base + at, offset, &mut bytes[..take])?;
                         bytes[take..used * unit].fill(0);
                         L::unpack(unit, &bytes[..used * unit], &mut row[..used]);
                     }
@@ -1563,13 +1650,81 @@ mod lane_tests {
             })
             .unwrap();
         codec
-            .encode_rows::<u16>(block as u64, 0, capacity, read, |index, offset, bytes| {
-                let offset = offset as usize;
-                reference[index][offset..offset + bytes.len()].copy_from_slice(bytes);
-                Ok(())
-            })
+            .encode_rows::<u16>(
+                block as u64,
+                0,
+                capacity,
+                StripeRead::Shared(&read),
+                |index, offset, bytes| {
+                    let offset = offset as usize;
+                    reference[index][offset..offset + bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                },
+            )
             .unwrap();
         (lane, reference)
+    }
+
+    #[test]
+    fn rows_read_side_by_side_encode_the_bytes_a_serial_read_does() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // GF(2^8) and GF(2^16), several chunks with a short last one, and
+        // a block that ends inside a stripe.
+        for (inputs, block) in [(100u64, 1_000usize), (1_000, 998)] {
+            let geometry = FftGeometry::new(inputs, 4).unwrap();
+            let capacity = geometry.capacity();
+            let data: Vec<Vec<u8>> = (0..inputs).map(|i| bytes(block, i + 1)).collect();
+            let encode = |workers: usize, shared: bool| {
+                let codec = codec(geometry, 64, workers, false);
+                let reads = AtomicUsize::new(0);
+                let read = |index: usize, offset: u64, out: &mut [u8]| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    let offset = offset as usize;
+                    out.copy_from_slice(&data[index][offset..offset + out.len()]);
+                    Ok(())
+                };
+                let mut rows = vec![vec![0u8; block]; capacity];
+                let write = |index: usize, offset: u64, bytes: &[u8]| {
+                    let offset = offset as usize;
+                    rows[index][offset..offset + bytes.len()].copy_from_slice(bytes);
+                    Ok(())
+                };
+                if shared {
+                    codec.encode_shared(block as u64, 0, capacity, read, write)
+                } else {
+                    codec.encode(block as u64, 0, capacity, read, write)
+                }
+                .unwrap();
+                (rows, reads.into_inner())
+            };
+            let serial = encode(1, false);
+            assert_eq!(encode(4, true), serial, "{inputs} inputs");
+            assert_eq!(encode(4, false), serial, "{inputs} inputs");
+            assert_eq!(encode(1, true), serial, "{inputs} inputs");
+        }
+    }
+
+    #[test]
+    fn a_failed_side_by_side_read_ends_the_encode_with_its_error() {
+        let geometry = FftGeometry::new(1_000, 4).unwrap();
+        let codec = codec(geometry, 64, 4, false);
+        let error = codec
+            .encode_shared(
+                256,
+                0,
+                1,
+                |index, _, out| {
+                    out.fill(0);
+                    if index == 517 {
+                        Err(EngineError::InvalidState("read refused"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_, _, _| panic!("no recovery is written after a failed read"),
+            )
+            .unwrap_err();
+        assert!(matches!(error, EngineError::InvalidState("read refused")));
     }
 
     fn decode_with(

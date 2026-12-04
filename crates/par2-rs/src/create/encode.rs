@@ -6121,6 +6121,92 @@ mod tests {
         }
     }
 
+    /// Under `ReadStrategy::Sequential` the file-order hashing read runs
+    /// before a multi-stripe encode instead of beside it, with byte-identical
+    /// output.
+    #[test]
+    fn sequential_reads_hash_before_the_encode_with_identical_output() {
+        use crate::create::{BlockSizing, Par2Creator, Par2CreatorOptions, RecoveryAmount};
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = (0..2usize)
+            .map(|file| {
+                let path = directory.path().join(format!("source{file}.bin"));
+                let len = (3 << 20) + file * 300_007;
+                let bytes = (0..len)
+                    .map(|index| (index.wrapping_mul(31) ^ (index >> 11) ^ (file * 77)) as u8)
+                    .collect::<Vec<_>>();
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let slice_size = 1u64 << 20;
+        let recovery = 12u32;
+        let mut checked = 0;
+        for limit in [6usize << 20, 3 << 20, 1536 << 10] {
+            let create = |strategy, name: &str| {
+                let output = directory.path().join(format!("{name}-{limit}"));
+                std::fs::create_dir(&output).unwrap();
+                let mut options =
+                    Par2CreatorOptions::new(Some(directory.path().to_path_buf()), inputs.clone());
+                options.output = Some(output.join("set.par2"));
+                options.block_sizing = BlockSizing::Bytes(slice_size);
+                options.recovery_amount = RecoveryAmount::Count(recovery);
+                options.memory_limit = Some(limit);
+                options.read_strategy = strategy;
+                let creator = Par2Creator::new(options);
+                let plan =
+                    transform::test_policy::with(TransformPolicy::Never, || creator.plan()).ok()?;
+                let feed = plan_creation_feed(
+                    plan.slice_size,
+                    plan.source_slice_count as usize,
+                    &plan.recovery_exponents,
+                    plan.sources.len(),
+                    limit,
+                    true,
+                    ForwardKernel::Auto,
+                    StripePolicy::CacheSized,
+                    TransformPolicy::Never,
+                )
+                .unwrap();
+                feed.beside?;
+                let ((), _, hydrates) = crate::create::source::test_probe::counted(|| {
+                    transform::test_policy::with(TransformPolicy::Never, || {
+                        creator.create(&plan).unwrap();
+                    });
+                });
+                let mut files = std::fs::read_dir(&output)
+                    .unwrap()
+                    .map(|entry| {
+                        let path = entry.unwrap().path();
+                        (
+                            path.file_name().unwrap().to_owned(),
+                            std::fs::read(&path).unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                files.sort();
+                Some((files, hydrates))
+            };
+            let Some((beside, beside_hydrates)) = create(crate::ReadStrategy::default(), "beside")
+            else {
+                continue;
+            };
+            let (sequential, sequential_hydrates) =
+                create(crate::ReadStrategy::Sequential, "sequential").unwrap();
+            assert_eq!(beside, sequential, "limit {limit}");
+            assert_eq!(
+                (beside_hydrates, sequential_hydrates),
+                (0, 1),
+                "limit {limit}"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "no limit ran the hashing read beside the encode"
+        );
+    }
+
     /// Environment variable that turns [`phase_memory_child`] on.
     const PHASE_MEMORY_ENV: &str = "PAR2_RS_TEST_PHASE_MEMORY";
 

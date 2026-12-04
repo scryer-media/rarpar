@@ -42,7 +42,7 @@ native-crypto = ["crypto-aws-lc", "crypto-native"]
 slow-tests = []
 # Experimental PAR2 BLAKE3 digest extension. On by default; a consumer that
 # sets `default-features = false` gets it only by naming this feature.
-blake3 = ["dep:blake3", "blake3/rayon"]
+blake3 = ["dep:blake3", "dep:blake3-scryer-media", "blake3/rayon"]
 # Opt-in Apple-GPU (Metal) acceleration for repair and creation. Off by
 # default: repair may fall back to CPU, while creation follows its explicit
 # backend policy and admits Metal only when this feature is enabled on Apple
@@ -65,6 +65,8 @@ crc-turbo = { workspace = true }
 blake3 = { workspace = true, optional = true }
 rayon = { workspace = true, default-features = false }
 libc = { workspace = true }
+hostmem-scryer-media = { path = "../hostmem-scryer-media", version = "0.1.0" }
+blake3-scryer-media = { path = "../blake3-scryer-media", version = "0.1.0", optional = true }
 
 # Native-only dependencies.
 #

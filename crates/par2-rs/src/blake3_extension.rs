@@ -17,17 +17,23 @@ mod hashing;
 mod index;
 #[cfg(test)]
 mod index_tests;
+mod loaded;
+#[cfg(test)]
+mod loaded_tests;
 mod placement;
 mod scan;
 mod stream;
 #[cfg(test)]
 mod tests;
 mod verify;
-mod wide;
 pub(crate) use capture::Capture;
 pub use index::{
     Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3RecoveryCheck,
     PacketOffer,
+};
+pub(crate) use loaded::{
+    IndexedFileStream, MAX_EXTENSION_BODY, MAX_LOADED_COPIES, authenticate_loaded,
+    is_extension_type,
 };
 pub use stream::Blake3IndexStream;
 pub use verify::RepairedFileCheck;
@@ -139,6 +145,7 @@ struct FileDigests {
     prefix: Digest,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct Index {
     files: Vec<FileDigests>,
     metadata: Digest,
@@ -160,15 +167,23 @@ pub(crate) fn tree_layout(slice_size: u64) -> bool {
 /// otherwise it is the BLAKE3 of the slice alone.
 fn slice_value(file_length: u64, slice_size: u64, start: u64, bytes: &[u8]) -> Digest {
     if !tree_layout(slice_size) || file_length <= slice_size {
-        return wide::hash(bytes);
+        return *blake3_scryer_media::hash(bytes).as_bytes();
     }
-    wide::subtree(start, bytes)
+    blake3_scryer_media::subtree(start, bytes)
 }
+
+/// Pool hashing floor for
+/// [`Blake3FileCheck::set_pool_hashing`](crate::Blake3FileCheck::set_pool_hashing):
+/// a fed piece is split across the pool only when it holds at least this
+/// many bytes per pool thread. Every fork wakes the pool's idle workers,
+/// whose CPU cost grows with the pool's width; this floor keeps that cost
+/// small next to the hashing.
+pub const POOL_HASH_BYTES: usize = 1 << 20;
 
 /// [`slice_value`] fed a piece at a time, for a slice that arrives in pieces.
 #[derive(Clone)]
 pub(crate) struct SliceHasher {
-    hasher: wide::Stream,
+    hasher: blake3_scryer_media::Hasher,
     root: bool,
 }
 
@@ -176,9 +191,9 @@ impl SliceHasher {
     pub(crate) fn new(file_length: u64, slice_size: u64, start: u64) -> Self {
         let root = !tree_layout(slice_size) || file_length <= slice_size;
         let hasher = if root {
-            wide::Stream::new()
+            blake3_scryer_media::Hasher::new()
         } else {
-            wide::Stream::at(start)
+            blake3_scryer_media::Hasher::with_input_offset(start)
         };
         Self { hasher, root }
     }
@@ -189,7 +204,7 @@ impl SliceHasher {
 
     pub(crate) fn finalize(&self) -> Digest {
         if self.root {
-            self.hasher.finalize()
+            *self.hasher.finalize().as_bytes()
         } else {
             self.hasher.finalize_non_root()
         }
@@ -435,6 +450,12 @@ impl Blake3Verifier {
     /// when no usable extension copy is found, when two usable copies differ,
     /// or when the clean critical packets do not match the extension's
     /// metadata digest and the loaded set.
+    ///
+    /// A set loaded with an authenticated index (see
+    /// [`Par2FileSet::extension`]) that still describes the set supplies
+    /// that index, and the parity files are not authenticated again; their
+    /// recovery packets are still scanned. The same holds for
+    /// [`Self::open`] when the loaded index matches the pin.
     pub fn open_unpinned(paths: &[PathBuf], set: &Par2FileSet) -> Result<Self> {
         Self::open_with_pin(paths, set, None)
     }
@@ -445,6 +466,12 @@ impl Blake3Verifier {
             return Err(unavailable("at most 1024 parity inputs may be opened"));
         }
         let mut budget = MAX_PACKETS;
+        // The index the set was loaded with, when it describes this set and
+        // is the copy the pin names: the scan then only locates recovery
+        // packets.
+        let loaded = set.extension.index.clone().filter(|index| {
+            same_metadata(&index.metadata, set) && pin.is_none_or(|pin| index.pin() == pin)
+        });
         // Copies are judged by the same rules as for callers that offer
         // packets as bytes.
         let mut builder = match pin {
@@ -475,6 +502,11 @@ impl Blake3Verifier {
                 let mut next = candidate.end();
                 match header.packet_type {
                     _ if header.recovery_set_id != set.recovery_set_id => {}
+                    PacketType::Main
+                    | PacketType::FileDescription
+                    | PacketType::InputFileSliceChecksum
+                    | PacketType::Unknown(PACKET_TYPE)
+                        if loaded.is_some() => {}
                     // A copy whose header names the accepted copy's packet
                     // hash cannot add anything: it is not read.
                     PacketType::Unknown(PACKET_TYPE) if builder.repeats_extension(header) => {}
@@ -535,7 +567,10 @@ impl Blake3Verifier {
             }
             volumes.push(scan.into_file());
         }
-        let core = builder.finish(set)?;
+        let core = match loaded {
+            Some(index) => index,
+            None => std::sync::Arc::new(builder.finish(set)?),
+        };
         let uncovered = rows
             .keys()
             .copied()
@@ -551,7 +586,7 @@ impl Blake3Verifier {
             !locations.is_empty()
         });
         Ok(Self {
-            core: std::sync::Arc::new(core),
+            core,
             volumes,
             rows,
             uncovered,
@@ -751,7 +786,7 @@ impl Blake3Verifier {
                     {
                         continue;
                     }
-                    let mut hash = wide::Stream::new();
+                    let mut hash = blake3_scryer_media::Hasher::new();
                     if hash.update(&prefix).update(bytes).finalize() == expected {
                         return (Some(i), i as u32);
                     }
@@ -933,6 +968,14 @@ impl<A: FileAccess + ?Sized> FileAccess for VerifiedRecoveryAccess<'_, '_, A> {
         file_id: &crate::FileId,
     ) -> std::io::Result<Option<Box<dyn crate::verify::FileRangeReader>>> {
         self.inner.open_range_reader(file_id)
+    }
+
+    fn positioned_reads(&self, file_id: &crate::FileId) -> bool {
+        self.inner.positioned_reads(file_id)
+    }
+
+    fn advise(&self, file_id: &crate::FileId, offset: u64, len: u64) -> std::io::Result<bool> {
+        self.inner.advise(file_id, offset, len)
     }
 
     fn file_exists(&self, file_id: &crate::FileId) -> bool {

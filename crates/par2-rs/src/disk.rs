@@ -81,6 +81,191 @@ pub(crate) fn read_filled<R: Read + ?Sized>(reader: &mut R, dst: &mut [u8]) -> i
     Ok(filled)
 }
 
+/// [`read_filled`] at `offset` through a positioned read, which moves no
+/// cursor another reader of the same handle depends on.
+#[cfg(any(unix, windows))]
+fn read_filled_at(file: &File, mut offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(file, &mut dst[filled..], offset);
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(file, &mut dst[filled..], offset);
+        match read {
+            Ok(0) => break,
+            Ok(read) => {
+                filled += read;
+                offset += read as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// Whether two handles have the same file open: device and inode on Unix,
+/// volume and file index on Windows; `false` when either cannot be read.
+#[cfg(unix)]
+fn same_file(a: &File, b: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.metadata(), b.metadata()) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn same_file(a: &File, b: &File) -> bool {
+    use crate::create::FileIdentity;
+    matches!(
+        (FileIdentity::from_file(a), FileIdentity::from_file(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+/// How many source files a disk access keeps open for reading at once.
+const READ_HANDLES: usize = 32;
+
+/// Read handles a disk access keeps open, so every read and every piece of
+/// advice for one file goes through one open instead of opening the file
+/// each time. The oldest handle closes when another file would exceed
+/// [`READ_HANDLES`]. Reads through a cached handle are positioned, so
+/// workers reading one file share it without sharing a cursor. A handle
+/// lasts one pass over its file: asking the file's length drops it, so a
+/// file replaced between passes is read anew. On targets
+/// without positioned reads nothing is cached and each read opens the file.
+#[derive(Default)]
+struct ReadHandles {
+    open: std::sync::Mutex<std::collections::VecDeque<(FileId, std::sync::Arc<File>)>>,
+    /// Files this access opened for reading, counted for the op-count tests.
+    #[cfg(test)]
+    opened: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadHandles {
+    /// Count one open of a source file for reading (tests only).
+    fn note_open(&self) {
+        #[cfg(test)]
+        self.opened
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Open `path` for reading, counted by [`Self::note_open`].
+    fn open_path(&self, path: &Path) -> io::Result<File> {
+        self.note_open();
+        File::open(path)
+    }
+
+    /// The cached handle for `file_id`, opening `path` and caching it when
+    /// there is none. The open happens under the lock, so workers that ask
+    /// for the same file at once open it once.
+    fn get(&self, file_id: &FileId, path: &Path) -> io::Result<std::sync::Arc<File>> {
+        let mut open = self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, file)) = open.iter().find(|(id, _)| id == file_id) {
+            return Ok(std::sync::Arc::clone(file));
+        }
+        let file = std::sync::Arc::new(self.open_path(path)?);
+        Self::keep(&mut open, file_id, &file);
+        Ok(file)
+    }
+
+    /// Cache `file` as the read handle for `file_id`, closing the oldest
+    /// handle when the cache is full.
+    fn keep(
+        open: &mut std::collections::VecDeque<(FileId, std::sync::Arc<File>)>,
+        file_id: &FileId,
+        file: &std::sync::Arc<File>,
+    ) {
+        if open.len() == READ_HANDLES {
+            open.pop_front();
+        }
+        open.push_back((*file_id, std::sync::Arc::clone(file)));
+    }
+
+    /// Close the cached handle for `file_id`, if any.
+    fn forget(&self, file_id: &FileId) {
+        self.open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, _)| id != file_id);
+    }
+
+    /// Fill `dst` from `path` at `offset` through the cached handle. A read
+    /// error goes to [`Self::reread`].
+    fn read_into(
+        &self,
+        file_id: &FileId,
+        path: &Path,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> io::Result<usize> {
+        #[cfg(any(unix, windows))]
+        {
+            let file = self.get(file_id, path)?;
+            match read_filled_at(&file, offset, dst) {
+                Ok(read) => Ok(read),
+                Err(error) => self.reread(file_id, path, &file, offset, dst, error),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file_id;
+            let mut file = self.open_path(path)?;
+            file.seek(SeekFrom::Start(offset))?;
+            read_filled(&mut file, dst)
+        }
+    }
+
+    /// After a read through the cached handle `stale` failed with `error`:
+    /// drop the handle, and read again through a fresh open of `path` only
+    /// when that open is the same file the handle had (device and inode on
+    /// Unix, volume and file index on Windows). A path that now names another
+    /// file, as when the file was replaced mid-read, or a handle whose
+    /// identity can no longer be read, returns `error`: a read never carries
+    /// on from a different file than the one it started on.
+    #[cfg(any(unix, windows))]
+    fn reread(
+        &self,
+        file_id: &FileId,
+        path: &Path,
+        stale: &File,
+        offset: u64,
+        dst: &mut [u8],
+        error: io::Error,
+    ) -> io::Result<usize> {
+        self.forget(file_id);
+        let Ok(fresh) = self.open_path(path) else {
+            return Err(error);
+        };
+        if !same_file(stale, &fresh) {
+            return Err(error);
+        }
+        let read = read_filled_at(&fresh, offset, dst)?;
+        let mut open = self
+            .open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !open.iter().any(|(id, _)| id == file_id) {
+            Self::keep(&mut open, file_id, &std::sync::Arc::new(fresh));
+        }
+        Ok(read)
+    }
+
+    /// Readahead advice through the cached handle; opens nothing on a
+    /// target with no advice.
+    fn advise(&self, file_id: &FileId, path: &Path, offset: u64, len: u64) -> io::Result<bool> {
+        if !crate::read_strategy::ADVISES {
+            return Ok(false);
+        }
+        let file = self.get(file_id, path)?;
+        crate::read_strategy::advise_file(&file, offset, len)
+    }
+}
+
 #[cfg(unix)]
 fn c_component(component: &OsStr) -> io::Result<CString> {
     CString::new(component.as_bytes()).map_err(|_| {
@@ -668,6 +853,16 @@ pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Resul
 /// Files are located by combining a base directory with the filename from the
 /// PAR2 file descriptions. The mapping from [`FileId`] to filename is built
 /// from the [`Par2FileSet`] at construction time.
+///
+/// Ranged reads and readahead advice go through one handle per file, kept
+/// open for up to 32 files at a time and read at offsets, so the workers
+/// reading one file share an open. A read under way keeps reading the file
+/// it opened even if the path is replaced; a read that fails through a kept
+/// handle is retried through the path only when the path still names that
+/// same file, and otherwise returns its error. A write to a file drops its
+/// handle. Sequential and range readers and whole-file reads open the file
+/// themselves. On targets without positioned reads every ranged read opens
+/// the file.
 pub struct DiskFileAccess {
     /// Base directory where files are located.
     base_dir: PathBuf,
@@ -676,6 +871,8 @@ pub struct DiskFileAccess {
     /// Repair outputs stay open for the accessor lifetime so a multi-slice
     /// repair does not reopen the same destination for every block.
     write_files: HashMap<FileId, File>,
+    /// Source files kept open for reading.
+    reads: ReadHandles,
 }
 
 impl DiskFileAccess {
@@ -691,6 +888,7 @@ impl DiskFileAccess {
             base_dir,
             file_map,
             write_files: HashMap::new(),
+            reads: ReadHandles::default(),
         }
     }
 
@@ -703,14 +901,24 @@ impl DiskFileAccess {
 }
 
 impl FileAccess for DiskFileAccess {
+    /// Reads of one file share one cached handle and read at offsets, so
+    /// several threads can read a file without sharing a cursor.
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        self.path_for(file_id).is_some()
+    }
+
+    /// Advice through the file's cached read handle, opening and caching it
+    /// as a read would; on a target with no advice, opens nothing.
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        match self.path_for(file_id) {
+            Some(path) => self.reads.advise(file_id, &path, offset, len),
+            None => Ok(false),
+        }
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-        let path = self
-            .path_for(file_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; len as usize];
-        let n = read_filled(&mut file, &mut buf)?;
+        let n = self.read_file_range_into(file_id, offset, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
     }
@@ -724,15 +932,14 @@ impl FileAccess for DiskFileAccess {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        read_filled(&mut file, dst)
+        self.reads.read_into(file_id, &path, offset, dst)
     }
 
     fn open_sequential_reader(&self, file_id: &FileId) -> io::Result<Option<Box<dyn Read>>> {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
+        self.reads.note_open();
         Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::open(
             &path,
         )?)))
@@ -742,7 +949,17 @@ impl FileAccess for DiskFileAccess {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
-        Ok(Some(Box::new(File::open(path)?)))
+        Ok(Some(Box::new(self.reads.open_path(&path)?)))
+    }
+
+    /// Recovery data comes from the set's volumes, never from source files.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {
@@ -751,6 +968,10 @@ impl FileAccess for DiskFileAccess {
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
         let path = self.path_for(file_id)?;
+        // A pass asks a file's length before it reads the file, so this is
+        // where a handle kept from an earlier pass is dropped: the reads
+        // that follow open the file the path names now.
+        self.reads.forget(file_id);
         fs::metadata(&path).ok().map(|m| m.len())
     }
 
@@ -758,6 +979,7 @@ impl FileAccess for DiskFileAccess {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
+        self.reads.note_open();
         crate::file_cache::read_to_vec(&path)
     }
 
@@ -769,6 +991,8 @@ impl FileAccess for DiskFileAccess {
             file
         } else {
             let file = open_repair_output(&self.base_dir, &path)?;
+            // Reads after a write go through a fresh open of the destination.
+            self.reads.forget(file_id);
             self.write_files.entry(*file_id).or_insert(file)
         };
         file.seek(SeekFrom::Start(offset))?;
@@ -780,12 +1004,14 @@ impl FileAccess for DiskFileAccess {
 /// A [`FileAccess`] that reads files through placement overrides.
 ///
 /// Verification can use this to resolve a PAR2 file ID to the file currently
-/// holding that content without mutating filenames on disk.
+/// holding that content without mutating filenames on disk. Reads keep one
+/// handle per file, as [`DiskFileAccess`] does.
 pub struct PlacementFileAccess {
     base_dir: PathBuf,
     file_map: HashMap<FileId, String>,
     overrides: HashMap<FileId, String>,
     write_files: HashMap<FileId, File>,
+    reads: ReadHandles,
 }
 
 impl PlacementFileAccess {
@@ -803,6 +1029,7 @@ impl PlacementFileAccess {
             file_map,
             overrides,
             write_files: HashMap::new(),
+            reads: ReadHandles::default(),
         }
     }
 
@@ -830,14 +1057,24 @@ impl PlacementFileAccess {
 }
 
 impl FileAccess for PlacementFileAccess {
+    /// Reads of one file share one cached handle and read at offsets, so
+    /// several threads can read a file without sharing a cursor.
+    fn positioned_reads(&self, file_id: &FileId) -> bool {
+        self.path_for(file_id).is_some()
+    }
+
+    /// Advice through the file's cached read handle, opening and caching it
+    /// as a read would; on a target with no advice, opens nothing.
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        match self.path_for(file_id) {
+            Some(path) => self.reads.advise(file_id, &path, offset, len),
+            None => Ok(false),
+        }
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-        let path = self
-            .path_for(file_id)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
         let mut buf = vec![0u8; len as usize];
-        let n = read_filled(&mut file, &mut buf)?;
+        let n = self.read_file_range_into(file_id, offset, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
     }
@@ -851,15 +1088,14 @@ impl FileAccess for PlacementFileAccess {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
-        let mut file = File::open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        read_filled(&mut file, dst)
+        self.reads.read_into(file_id, &path, offset, dst)
     }
 
     fn open_sequential_reader(&self, file_id: &FileId) -> io::Result<Option<Box<dyn Read>>> {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
+        self.reads.note_open();
         Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::open(
             &path,
         )?)))
@@ -869,7 +1105,17 @@ impl FileAccess for PlacementFileAccess {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
-        Ok(Some(Box::new(File::open(path)?)))
+        Ok(Some(Box::new(self.reads.open_path(&path)?)))
+    }
+
+    /// Recovery data comes from the set's volumes, never from source files.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {
@@ -878,6 +1124,10 @@ impl FileAccess for PlacementFileAccess {
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
         let path = self.path_for(file_id)?;
+        // A pass asks a file's length before it reads the file, so this is
+        // where a handle kept from an earlier pass is dropped: the reads
+        // that follow open the file the path names now.
+        self.reads.forget(file_id);
         fs::metadata(&path).ok().map(|m| m.len())
     }
 
@@ -885,6 +1135,7 @@ impl FileAccess for PlacementFileAccess {
         let path = self
             .path_for(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))?;
+        self.reads.note_open();
         crate::file_cache::read_to_vec(&path)
     }
 
@@ -896,6 +1147,8 @@ impl FileAccess for PlacementFileAccess {
             file
         } else {
             let file = open_repair_output(&self.base_dir, &path)?;
+            // Reads after a write go through a fresh open of the destination.
+            self.reads.forget(file_id);
             self.write_files.entry(*file_id).or_insert(file)
         };
         file.seek(SeekFrom::Start(offset))?;
@@ -909,9 +1162,18 @@ impl FileAccess for PlacementFileAccess {
 /// When reading a file, directories are searched in order: primary first, then
 /// each additional search directory. The first directory containing the file wins.
 /// Writes always go to the primary directory.
+///
+/// The directory a file is first found in serves its later reads and its
+/// length too, so the directories are searched once per file rather than on
+/// every read; a write to the file sends later reads to the primary
+/// directory. `file_exists` searches every time.
 pub struct MultiDirectoryFileAccess {
     primary: DiskFileAccess,
     search_dirs: Vec<DiskFileAccess>,
+    /// The directory each file was found in by a read or a length (0 is the
+    /// primary, `i + 1` search directory `i`), so the reads of one file look
+    /// it up once instead of checking the directories on every read.
+    found: std::sync::Mutex<HashMap<FileId, usize>>,
 }
 
 impl MultiDirectoryFileAccess {
@@ -929,6 +1191,7 @@ impl MultiDirectoryFileAccess {
         Self {
             primary,
             search_dirs: search,
+            found: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -939,11 +1202,54 @@ impl MultiDirectoryFileAccess {
         }
         self.search_dirs.iter().find(|d| d.file_exists(file_id))
     }
+
+    /// [`Self::find_reader`] for reads and lengths: the directory a file was
+    /// first found in serves its later reads and its length too, until a
+    /// write to the file, so the length and the bytes of one file come from
+    /// one directory. `file_exists` still checks every directory.
+    fn read_reader(&self, file_id: &FileId) -> Option<&DiskFileAccess> {
+        let mut found = self
+            .found
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let index = match found.get(file_id) {
+            Some(index) => *index,
+            None => {
+                let index = if self.primary.file_exists(file_id) {
+                    0
+                } else {
+                    1 + self
+                        .search_dirs
+                        .iter()
+                        .position(|d| d.file_exists(file_id))?
+                };
+                found.insert(*file_id, index);
+                index
+            }
+        };
+        Some(match index {
+            0 => &self.primary,
+            index => &self.search_dirs[index - 1],
+        })
+    }
 }
 
 impl FileAccess for MultiDirectoryFileAccess {
+    /// Reads go through the directory's [`DiskFileAccess`], which reads at
+    /// offsets through one cached handle per file.
+    fn positioned_reads(&self, _file_id: &FileId) -> bool {
+        true
+    }
+
+    fn advise(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<bool> {
+        match self.read_reader(file_id) {
+            Some(accessor) => accessor.advise(file_id, offset, len),
+            None => Ok(false),
+        }
+    }
+
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-        match self.find_reader(file_id) {
+        match self.read_reader(file_id) {
             Some(accessor) => accessor.read_file_range(file_id, offset, len),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -958,7 +1264,7 @@ impl FileAccess for MultiDirectoryFileAccess {
         offset: u64,
         dst: &mut [u8],
     ) -> io::Result<usize> {
-        match self.find_reader(file_id) {
+        match self.read_reader(file_id) {
             Some(accessor) => accessor.read_file_range_into(file_id, offset, dst),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -968,7 +1274,7 @@ impl FileAccess for MultiDirectoryFileAccess {
     }
 
     fn open_sequential_reader(&self, file_id: &FileId) -> io::Result<Option<Box<dyn Read>>> {
-        match self.find_reader(file_id) {
+        match self.read_reader(file_id) {
             Some(accessor) => accessor.open_sequential_reader(file_id),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -978,7 +1284,7 @@ impl FileAccess for MultiDirectoryFileAccess {
     }
 
     fn open_range_reader(&self, file_id: &FileId) -> io::Result<Option<Box<dyn FileRangeReader>>> {
-        match self.find_reader(file_id) {
+        match self.read_reader(file_id) {
             Some(accessor) => accessor.open_range_reader(file_id),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -987,16 +1293,26 @@ impl FileAccess for MultiDirectoryFileAccess {
         }
     }
 
+    /// Recovery data comes from the set's volumes, never from source files.
+    fn read_recovery_range_into(
+        &self,
+        exponent: u32,
+        _offset: u64,
+        _dst: &mut [u8],
+    ) -> io::Result<()> {
+        Err(crate::verify::no_recovery_data(exponent))
+    }
+
     fn file_exists(&self, file_id: &FileId) -> bool {
         self.find_reader(file_id).is_some()
     }
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
-        self.find_reader(file_id)?.file_length(file_id)
+        self.read_reader(file_id)?.file_length(file_id)
     }
 
     fn read_file(&self, file_id: &FileId) -> io::Result<Vec<u8>> {
-        match self.find_reader(file_id) {
+        match self.read_reader(file_id) {
             Some(accessor) => accessor.read_file(file_id),
             None => Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1006,6 +1322,11 @@ impl FileAccess for MultiDirectoryFileAccess {
     }
 
     fn write_file_range(&mut self, file_id: &FileId, offset: u64, data: &[u8]) -> io::Result<()> {
+        // The write lands in the primary directory, which reads then prefer.
+        self.found
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(file_id);
         self.primary.write_file_range(file_id, offset, data)
     }
 }
@@ -1225,6 +1546,219 @@ mod tests {
         assert_eq!(access.write_files.len(), 1);
         let after_write = access.read_file_range(&file_id, 7, 4).unwrap();
         assert_eq!(&after_write, b"par2");
+    }
+
+    /// Reads and advice of one file go through one cached handle: once the
+    /// first read has opened the file, later reads need no path at all, and
+    /// a write drops the handle so the next read opens the file again.
+    #[cfg(unix)]
+    #[test]
+    fn disk_access_reads_one_file_through_one_handle() {
+        let dir = TempDir::new().unwrap();
+        let file_data = b"Hello, PAR2 world!";
+        let filename = "test.dat";
+        let path = dir.path().join(filename);
+        std::fs::write(&path, file_data).unwrap();
+        let (par2_set, file_id) = setup_par2_set(file_data, 1024, filename);
+        let mut access = DiskFileAccess::new(dir.path().to_path_buf(), &par2_set);
+        let mut out = [0u8; 4];
+        assert_eq!(
+            access.read_file_range_into(&file_id, 7, &mut out).unwrap(),
+            4
+        );
+        assert_eq!(&out, b"PAR2");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"Hello");
+        access.advise(&file_id, 0, 4).unwrap();
+        assert_eq!(access.reads.open.lock().unwrap().len(), 1);
+        // The write recreates the path; the read after it sees the new file.
+        access.write_file_range(&file_id, 0, b"hello").unwrap();
+        assert!(access.reads.open.lock().unwrap().is_empty());
+        assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"hello");
+    }
+
+    /// A file replaced between two passes: the length check that opens the
+    /// second pass drops the kept handle, so its reads see the replacement.
+    #[cfg(unix)]
+    #[test]
+    fn disk_access_reads_a_replaced_file_after_a_length_check() {
+        let dir = TempDir::new().unwrap();
+        let file_data = b"Hello, PAR2 world!";
+        let filename = "test.dat";
+        let path = dir.path().join(filename);
+        std::fs::write(&path, file_data).unwrap();
+        let (par2_set, file_id) = setup_par2_set(file_data, 1024, filename);
+        let access = DiskFileAccess::new(dir.path().to_path_buf(), &par2_set);
+        assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"Hello");
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"HELLO, par2 WORLD!").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(access.file_length(&file_id), Some(file_data.len() as u64));
+        assert!(access.reads.open.lock().unwrap().is_empty());
+        assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"HELLO");
+    }
+
+    /// A file replaced while it is read: reads already under way keep reading
+    /// the file they started on, and a read error on that handle never
+    /// carries on from the replacement. The error is returned, the handle is
+    /// dropped, and only a later read opens the path afresh. When the path
+    /// still names the same file, the retry reads it and caches the new
+    /// handle.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_read_never_continues_from_a_replaced_file() {
+        let dir = TempDir::new().unwrap();
+        let filename = "test.dat";
+        let path = dir.path().join(filename);
+        std::fs::write(&path, b"original").unwrap();
+        let (par2_set, file_id) = setup_par2_set(b"original", 1024, filename);
+        let access = DiskFileAccess::new(dir.path().to_path_buf(), &par2_set);
+        assert_eq!(access.read_file_range(&file_id, 0, 4).unwrap(), b"orig");
+        let started = access.reads.get(&file_id, &path).unwrap();
+
+        // Same file: the retry reads it and caches the fresh handle.
+        let mut out = [0u8; 4];
+        let read = access
+            .reads
+            .reread(
+                &file_id,
+                &path,
+                &started,
+                4,
+                &mut out,
+                io::Error::other("x"),
+            )
+            .unwrap();
+        assert_eq!((read, &out), (4, b"inal"));
+        assert_eq!(access.reads.open.lock().unwrap().len(), 1);
+
+        // Replace the file mid-read.
+        let started = access.reads.get(&file_id, &path).unwrap();
+        let replacement = dir.path().join("replacement.dat");
+        std::fs::write(&replacement, b"REPLACED").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        // Reads under way stay on the file they started on.
+        assert_eq!(access.read_file_range(&file_id, 4, 4).unwrap(), b"inal");
+        // A failed read returns its own error instead of reading the
+        // replacement, and drops the handle.
+        let error = access
+            .reads
+            .reread(
+                &file_id,
+                &path,
+                &started,
+                4,
+                &mut out,
+                io::Error::other("stale handle"),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stale handle");
+        assert_eq!(&out, b"inal", "nothing was read from the replacement");
+        assert!(access.reads.open.lock().unwrap().is_empty());
+        // The next read opens the path, which now names the replacement.
+        assert_eq!(access.read_file_range(&file_id, 0, 4).unwrap(), b"REPL");
+    }
+
+    /// Opens per verification pass, by read shape, through `DiskFileAccess`
+    /// and through `MultiDirectoryFileAccess` over a search directory: every
+    /// read and every piece of advice for a file shares one open, so no shape
+    /// opens a file more often than the sequential reader does, Prefetch
+    /// opens exactly as often as Positioned, and a pass opens each file a
+    /// handful of times however many reads it makes.
+    #[test]
+    fn no_read_shape_opens_a_file_more_than_the_sequential_reader() {
+        use crate::read_strategy::ReadStrategy;
+        use crate::verify::{VerifyOptions, verify_selected_file_ids_parallel_with_options};
+
+        let slice_size = 64 * 1024u64;
+        let pristine: Vec<u8> = (0..slice_size as usize * 300 + 4321)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let filename = "big.dat";
+        let (par2_set, file_id) = setup_par2_set(&pristine, slice_size, filename);
+        let mut damaged = pristine.clone();
+        damaged[77 * slice_size as usize + 5] ^= 0x5a;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let shapes = [
+            ReadStrategy::Sequential,
+            ReadStrategy::positioned(),
+            ReadStrategy::prefetch(),
+        ];
+        for (label, data, complete) in [("clean", &pristine, true), ("damaged", &damaged, false)] {
+            let primary = TempDir::new().unwrap();
+            let search = TempDir::new().unwrap();
+            std::fs::write(primary.path().join(filename), data).unwrap();
+            std::fs::write(search.path().join(filename), data).unwrap();
+            let opens = |strategy, multi: bool| {
+                let options = VerifyOptions {
+                    read_strategy: strategy,
+                    ..VerifyOptions::default()
+                };
+                let empty = TempDir::new().unwrap();
+                let (result, opened) = if multi {
+                    let access = MultiDirectoryFileAccess::new(
+                        empty.path().to_path_buf(),
+                        vec![search.path().to_path_buf()],
+                        &par2_set,
+                    );
+                    let result = pool.install(|| {
+                        verify_selected_file_ids_parallel_with_options(
+                            &par2_set,
+                            &access,
+                            &[file_id],
+                            &options,
+                        )
+                    });
+                    (
+                        result,
+                        access.search_dirs[0]
+                            .reads
+                            .opened
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                } else {
+                    let access = DiskFileAccess::new(primary.path().to_path_buf(), &par2_set);
+                    let result = pool.install(|| {
+                        verify_selected_file_ids_parallel_with_options(
+                            &par2_set,
+                            &access,
+                            &[file_id],
+                            &options,
+                        )
+                    });
+                    (result, access.reads.opened.into_inner())
+                };
+                assert_eq!(
+                    matches!(result.files[0].status, FileStatus::Complete),
+                    complete,
+                    "{label} {strategy:?}"
+                );
+                // The advice ran, one call per piece, where a piece of
+                // advice used to open the file each time.
+                let advice = options.read_diagnostics.source_advice();
+                if matches!(strategy, ReadStrategy::Prefetch { .. })
+                    && crate::read_strategy::ADVISES
+                {
+                    assert!(advice > 1, "{label} {strategy:?} {advice}");
+                } else {
+                    assert_eq!(advice, 0, "{label} {strategy:?}");
+                }
+                opened
+            };
+            for multi in [false, true] {
+                let counts: Vec<usize> = shapes.iter().map(|shape| opens(*shape, multi)).collect();
+                eprintln!("{label} multi={multi}: opens (seq, pos, pre) {counts:?}");
+                let [sequential, positioned, prefetch] = counts[..] else {
+                    unreachable!()
+                };
+                assert!(positioned <= sequential, "{label} multi={multi} {counts:?}");
+                assert_eq!(prefetch, positioned, "{label} multi={multi} {counts:?}");
+                assert!(sequential <= 4, "{label} multi={multi} {counts:?}");
+            }
+        }
     }
 
     #[test]
@@ -1479,6 +2013,27 @@ mod tests {
         access.write_file_range(&file_id, 0, b"written").unwrap();
         assert!(primary.path().join(filename).exists());
         assert!(!secondary.path().join(filename).exists());
+    }
+
+    /// Reads of a file keep the directory they first found it in, and a write
+    /// to the primary directory moves later reads there.
+    #[test]
+    fn multi_dir_reads_follow_a_write_to_primary() {
+        let primary = TempDir::new().unwrap();
+        let secondary = TempDir::new().unwrap();
+        let filename = "target.dat";
+        std::fs::write(secondary.path().join(filename), b"old!").unwrap();
+        let (par2_set, file_id) = setup_par2_set(b"old!", 1024, filename);
+        let mut access = MultiDirectoryFileAccess::new(
+            primary.path().to_path_buf(),
+            vec![secondary.path().to_path_buf()],
+            &par2_set,
+        );
+        assert_eq!(access.read_file_range(&file_id, 0, 4).unwrap(), b"old!");
+        assert_eq!(access.found.lock().unwrap().get(&file_id), Some(&1));
+        access.write_file_range(&file_id, 0, b"new!").unwrap();
+        assert_eq!(access.read_file_range(&file_id, 0, 4).unwrap(), b"new!");
+        assert_eq!(access.found.lock().unwrap().get(&file_id), Some(&0));
     }
 
     #[test]

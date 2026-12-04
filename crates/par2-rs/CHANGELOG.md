@@ -2,6 +2,109 @@
 
 ## 0.15.0
 
+- Add `Blake3FileCheck::set_pool_hashing` and `pool_hashing`: off by default;
+  on, `update` hashes on the Rayon pool the calling thread is in, splitting a
+  piece of at least `POOL_HASH_BYTES` (1 MiB, new) per pool thread across the
+  pool, whole slices side by side. Smaller pieces stay on the calling thread.
+  Verdicts are identical either way. `FileChecksumStream` gains the same
+  two methods; they change nothing on a file checked by MD5, since an MD5
+  chain cannot be split.
+- `FileChecksumStream` checks a file with the BLAKE3 index the set was
+  loaded with, when it authenticates and still describes the file, and with
+  CRC32 and MD5 otherwise. It applies the trust checks of
+  `Blake3Verifier::verify`: a self-contradicting full-file digest drops the
+  index, a slice the index rejects is cross-checked against its IFSC entry
+  until four are confirmed damaged, and an IFSC entry that accepts a
+  rejected slice drops the index for that slice and every later one. A
+  wrong 16 KiB digest gives way to the 16 KiB MD5.
+- **Breaking:** `FileChecksumVerdict` reports `prefix_matches` and
+  `full_matches` instead of the `hash_16k` and `hash_full` MD5s, so the
+  verdict is the same whichever hash judged the file.
+- Add `RecoveryBlockCheck`: check a recovery block's payload, fed in pieces,
+  against the set's BLAKE3 index when it has one and against the packet
+  hash from its header otherwise.
+- **Breaking:** `Par2FileSet` gains the public field `extension` of the
+  opaque type `SetExtension`. A set built as a struct literal adds
+  `extension: SetExtension::default()` (or `Default::default()`); struct
+  update syntax keeps working.
+- `Par2FileSet::from_paths`, `from_files`, `from_packets` and
+  `Par2FileSetScanner` keep the BLAKE3 extension packet (at most four
+  distinct copies) and authenticate it against the set's Main, File
+  Description and IFSC packets, re-encoded from their fields. A set whose
+  index does not authenticate carries none. Loading performs no extra
+  reads, opens or stats. `parse_packet` and the scanners keep the body of
+  an extension packet instead of dropping it as an unknown type.
+- `Blake3Verifier::open` and `open_unpinned` reuse the set's loaded index
+  when it still describes the set and matches the pin, instead of
+  authenticating the parity files' copies again.
+- Add `ReadStrategy` and `ReadDiagnostics`, the same shapes `par3-rs` takes:
+  how one file is read while a worker pool hashes it. `Positioned { readers }`,
+  the default with every worker, has workers take adjacent pieces of the file
+  from a shared queue in file order and read each with a positioned read;
+  `Prefetch { readers, ahead }` adds readahead advice in file order up to
+  `ahead` bytes (64 MiB by default) in front of the pieces, for rotating
+  disks; `Sequential` keeps one read in flight, in file order, while every
+  worker hashes. The crate never inspects the storage; the caller picks.
+  Every shape issues the same reads and gives the same verdicts.
+  `VerifyOptions`, `Par2RepairerOptions` and `Par2RepairSessionOptions` take
+  `read_strategy` and `read_diagnostics`; `ReadDiagnostics::source_advice`
+  counts the advice given, one system call per piece. The strategy covers
+  MD5 verification spans (4 MiB and up), BLAKE3 verification (1 MiB spans),
+  the read-back of staged files after repair, and the repairer's parallel
+  scan of a damaged file (8 MiB segments). Where a shape cannot run, the file
+  is read by one reader in file order: outside a pool or on a pool of one
+  thread, for an access without the new `FileAccess::positioned_reads`, when
+  the budget admits fewer than two read buffers, under Prefetch when the file
+  gives no advice through the new `FileAccess::advise`, and for a reader
+  count of zero. Scattered slices (verification that skips proven slices, and
+  the repairer's pass over the gaps between settled slices) take no advice:
+  Prefetch reads them as Positioned. Under `Sequential` the repairer scans a
+  damaged file with its serial scanner.
+- `DiskFileAccess`, `PlacementFileAccess` and `MultiDirectoryFileAccess`
+  report positioned reads for the files they resolve and advise with
+  `posix_fadvise(WILLNEED)` on Linux and `fcntl(F_RDADVISE)` on macOS; on
+  other targets they, and the read-back of staged repair output, open no
+  file for advice. `VerifiedRecoveryAccess`
+  passes both through to the access it wraps.
+- `DiskFileAccess` and `PlacementFileAccess` (and so
+  `MultiDirectoryFileAccess`) keep up to 32 source files open for reading
+  and read them at offsets, so every ranged read and piece of advice for one
+  file shares one open instead of opening the file each time. MD5
+  verification of a 4 GiB set on macOS now makes 17 opens in every read
+  shape, where it made about 4,000 (about 4,270 under `Prefetch`, whose
+  advice opened the file too). A read under way keeps reading the file it
+  opened even if the path is replaced. A read that fails through a kept
+  handle is retried through the path only when the path still names the
+  same file (device and inode on Unix, volume and file index on Windows);
+  otherwise it returns its error, so no read continues from a replacement.
+  A write to a file drops its read handle, and so does asking its length,
+  which each pass does before it reads the file: a file replaced between
+  two passes on one access is read anew. Targets without positioned reads
+  keep opening the file per read. `MultiDirectoryFileAccess` finds a file in
+  its directories once for its reads and its length instead of checking them
+  on every read; a write to the file sends later reads to the primary
+  directory.
+- **Behaviour change:** MD5 verification spreads one file over several
+  workers only when its `FileAccess` reports `positioned_reads`, which
+  defaults to `false`; a custom access reads such a file with one reader
+  until it implements the method. The repairer's parallel scan of a damaged
+  file, and MD5 verification of one file across workers, take pieces from an
+  in-order queue instead of splitting the file into halves, so the reads in
+  flight are adjacent.
+- Add `Par2CreatorOptions::read_strategy`. Under `ReadStrategy::Sequential`
+  the file-order hashing read that runs beside a multi-stripe encode runs
+  before it instead, so one read of a file is in flight at a time. Output is
+  unchanged; the other shapes keep it beside the encode.
+- Host memory detection (physical memory narrowed by the cgroup v1 or v2
+  limit) moved to the new `hostmem-scryer-media` crate, which `par3-rs` shares.
+  Default budgets are unchanged.
+- The default creation memory limit on a 32-bit target is 1 GiB on a host
+  with more than 32 GiB of memory. An eighth of such a host does not fit a
+  32-bit address, and the limit fell to its 256 MiB floor; it now grows
+  with the host up to the 1 GiB cap and stays there.
+- The AArch64 NEON BLAKE3 kernel moved to the new `blake3-scryer-media` crate,
+  which `par3-rs` shares; the `blake3` feature depends on it. Digests and
+  speed are unchanged.
 - **Breaking:** `Par2Error` has a new variant, `Blake3IndexDisagreement { file_id, filename, slice }`. Exhaustive matches on `Par2Error` need an arm for it.
 - **Breaking:** `Par2Error` has a new variant, `Blake3IndexInconsistent { file_id, filename, digest }`. Exhaustive matches on `Par2Error` need an arm for it.
 - `Blake3Verifier` verification with `VerifyOptions::fast_verify` off is a full BLAKE3 verify: besides every slice, it checks that each file's full-file digest is the one its slice digests determine, and that a file whose first 16 KiB match their slice digests matches the 16 KiB digest. A mismatch returns `Par2Error::Blake3IndexInconsistent`. No MD5 is computed for a slice that matches its digest.

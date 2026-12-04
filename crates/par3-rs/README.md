@@ -150,7 +150,10 @@ sync the output paths the call returns, and their directories.
 
 The streaming engine has default budgets:
 
-- **256 MiB** of memory, shared, including what sessions keep.
+- **An eighth of the host's memory**, shared, including what sessions keep:
+  128 to 512 MiB for verification and repair, at least 256 MiB for creation
+  (`ExecutionOptions::for_creation`). A cgroup memory limit counts as the
+  host's memory when it is smaller.
 - **64 MiB** kept per session.
 - **32** open file handles.
 - **1 TiB** of recovery files scanned in total.
@@ -184,6 +187,16 @@ shortfall, and how files are identified without rereading them.
   losses when the maps exceed 8 MiB, and at any loss count for GF16 stripes
   wider than 64 KiB. `ExecutionOptions::fft_decoder` forces either decoder.
   See the [repair measurements](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/benchmarks/fft-matrix-repair.md).
+- Column repair, when the caller knows which bytes are damaged (for example
+  articles that failed to download): `Par3RepairSession::plan_column_repair`
+  takes a `session::DamageMap` of byte ranges and rebuilds only those
+  columns of the damaged blocks. It needs as many recovery blocks per cohort
+  as the most blocks damaged at any one column, not one per damaged block,
+  reads only the damaged columns of each surviving block, checks every
+  extent the map names against its fingerprint before anything is written,
+  and hands the bytes to a writer callback, so it opens no path. Extents the
+  map does not name are not examined. The plan estimates its cost against
+  ordinary repair; the caller picks.
 - Shared blocks, packed tails, repeated chunks, Data packets, and files that
   are only partly protected.
 - Deduplication when creating.
@@ -265,8 +278,10 @@ Scanning skips corrupt packets and keeps going. Malformed sets,
 contradictory metadata, running out of resources, and I/O failures are
 errors. Path components that would escape the output directory are refused.
 
-The only `unsafe` code is one Windows module that creates owner-only staging
-directories and reads file identities; every other target forbids `unsafe`.
+The only `unsafe` code is OS calls: a Windows module that creates owner-only
+staging directories and reads file identities, the macOS and Linux file-clone
+and in-kernel copy calls staging makes, the mount-type probe, and read-ahead
+advice on Linux and macOS.
 
 This is a clean-room implementation of the
 [PAR3 draft](https://parchive.github.io/doc/Parity_Volume_Set_Specification_v3.0.html)

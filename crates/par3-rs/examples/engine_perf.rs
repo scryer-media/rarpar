@@ -1,8 +1,10 @@
 //! Stage-level native benchmark driver, not a supported CLI.
 //!
 //! Arguments: OP DATA CARRIERS OUTPUT WORKERS MEMORY_MIB [CODEC BLOCK RECOVERY INTERLEAVE].
-//! OP is create, scan, verify, assess, reassess, repair, placement, or inside;
-//! assess accepts whatever status the assessment finds. Inputs are explicitly
+//! OP is create, scan, verify, assess, reassess, repair, column, placement, or
+//! inside; assess accepts whatever status the assessment finds. `column`
+//! repairs the damage named in PAR3_BENCH_DAMAGE (`NAME:START-END;...`) in
+//! place in DATA, without an assessment, and prints the plan's estimate. Inputs are explicitly
 //! generated `.bin` files in DATA; carriers are `.par3` files in CARRIERS.
 //! `inside` embeds PAR3 in the one `.zip`/`.7z` archive in DATA, with CARRIERS
 //! as its scratch directory and the result written into OUTPUT.
@@ -16,6 +18,9 @@
 //! PAR3_BENCH_FFT_DECODER=matrix or full forces that FFT repair decoder;
 //! `auto` or unset keeps the default. The decoder and the additive transforms
 //! the run performed are recorded in metrics (the matrix decoder runs none).
+//! PAR3_BENCH_READ_STRATEGY=sequential, positioned or prefetch selects the
+//! read strategy; unset keeps the default (positioned). Metrics record the
+//! readahead advice calls.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -28,7 +33,7 @@ use par3_rs::creation::{CreationCodec, CreationOptions, CreationPlan, CreationSo
 use par3_rs::fft::FftDecoder;
 use par3_rs::ingest::{PacketScanner, ScanEvent};
 use par3_rs::placement::{PlacementOptions, search_extent};
-use par3_rs::runtime::{ExecutionOptions, IoSnapshot, MemoryBudget, Stage};
+use par3_rs::runtime::{ExecutionOptions, IoSnapshot, MemoryBudget, ReadStrategy, Stage};
 use par3_rs::session::{Par3RepairSession, RepairStatus};
 use par3_rs::source::{DiskSourceAccess, SourceAccess, SourceId, SourceSnapshot};
 
@@ -70,6 +75,12 @@ impl SourceAccess for Counted {
     ) -> std::io::Result<Option<Box<dyn std::io::Read + Send>>> {
         self.0.open_sequential(source)
     }
+    fn positioned_reads(&self, source: SourceId) -> bool {
+        self.0.positioned_reads(source)
+    }
+    fn advise(&self, source: SourceId, offset: u64, len: u64) -> std::io::Result<bool> {
+        self.0.advise(source, offset, len)
+    }
     fn open_file(&self, source: SourceId) -> std::io::Result<Option<par3_rs::source::SourceFile>> {
         self.0.open_file(source)
     }
@@ -93,7 +104,7 @@ fn files(directory: &Path, extension: &str) -> Result<Vec<PathBuf>> {
 fn metric(name: &str, started: Instant, before: IoSnapshot, options: &ExecutionOptions) {
     let after = options.diagnostics.source_io();
     println!(
-        "{{\"stage\":\"{name}\",\"seconds\":{:.9},\"source_read_bytes\":{},\"source_read_calls\":{},\"reserved_peak\":{},\"handle_peak\":{},\"file_opens\":{},\"snapshots\":{}}}",
+        "{{\"stage\":\"{name}\",\"seconds\":{:.9},\"source_read_bytes\":{},\"source_read_calls\":{},\"reserved_peak\":{},\"handle_peak\":{},\"file_opens\":{},\"snapshots\":{},\"advice_calls\":{}}}",
         started.elapsed().as_secs_f64(),
         after.read_bytes - before.read_bytes,
         after.read_calls - before.read_calls,
@@ -101,7 +112,76 @@ fn metric(name: &str, started: Instant, before: IoSnapshot, options: &ExecutionO
         options.handles.peak(),
         options.diagnostics.file_opens(),
         SNAPSHOTS.load(Ordering::Relaxed),
+        options.diagnostics.source_advice(),
     );
+}
+
+/// Column repair of the damage in `PAR3_BENCH_DAMAGE`, written in place into
+/// the files in DATA. No assessment runs: the damage is given.
+fn column_repair(
+    session: &mut Par3RepairSession,
+    data: &Path,
+    sources: &[CreationSource],
+    options: &ExecutionOptions,
+) -> Result<()> {
+    use par3_rs::session::DamageMap;
+    use std::io::{Seek, SeekFrom, Write};
+
+    let spec = std::env::var("PAR3_BENCH_DAMAGE").map_err(|_| "column needs PAR3_BENCH_DAMAGE")?;
+    let mut damage = DamageMap::new();
+    for item in spec.split(';').filter(|item| !item.is_empty()) {
+        let (name, range) = item.split_once(':').ok_or("damage is NAME:START-END")?;
+        let (start, end) = range.split_once('-').ok_or("damage is NAME:START-END")?;
+        let source = sources
+            .iter()
+            .find(|source| source.name == name)
+            .ok_or("damage names an unknown file")?
+            .source;
+        damage.add_range(source, start.parse()?..end.parse()?);
+    }
+    let before = options.diagnostics.source_io();
+    let start = Instant::now();
+    let plan = session.plan_column_repair(&damage)?;
+    metric("column_plan", start, before, options);
+    let cost = plan.cost_estimate();
+    println!(
+        "{{\"need\":{},\"damaged_blocks\":{},\"windows\":{},\"rebuilt_bytes\":{},\"estimate_column\":{},\"estimate_ordinary\":{},\"ordinary_is_cheaper\":{}}}",
+        plan.need().need(),
+        plan.damaged_blocks(),
+        plan.windows(),
+        plan.rebuilt_bytes(),
+        cost.column(),
+        cost.ordinary(),
+        cost.ordinary_is_cheaper()
+    );
+    let mut files = std::collections::HashMap::new();
+    let (mut writes, mut written) = (0u64, 0u64);
+    let before = options.diagnostics.source_io();
+    let start = Instant::now();
+    session.execute_column_repair(&plan, &mut |source, offset, bytes| {
+        let file = match files.entry(source) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let name = &sources[source.0 as usize].name;
+                entry.insert(
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(data.join(name))?,
+                )
+            }
+        };
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        writes += 1;
+        written += bytes.len() as u64;
+        Ok(())
+    })?;
+    metric("column_repair", start, before, options);
+    println!(
+        "{{\"column_writes\":{writes},\"column_written_bytes\":{written},\"column_opens\":{}}}",
+        files.len()
+    );
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -135,6 +215,13 @@ fn main() -> Result<()> {
         Ok("matrix") => FftDecoder::Matrix,
         Ok("full") => FftDecoder::Full,
         _ => return Err("invalid PAR3_BENCH_FFT_DECODER".into()),
+    };
+    options.read_strategy = match std::env::var("PAR3_BENCH_READ_STRATEGY").as_deref() {
+        Err(std::env::VarError::NotPresent) => options.read_strategy,
+        Ok("sequential") => ReadStrategy::Sequential,
+        Ok("positioned") => ReadStrategy::positioned(),
+        Ok("prefetch") => ReadStrategy::prefetch(),
+        _ => return Err("invalid PAR3_BENCH_READ_STRATEGY".into()),
     };
     let mut access = DiskSourceAccess::with_options(options.clone());
     let mut sources = Vec::new();
@@ -326,6 +413,8 @@ fn main() -> Result<()> {
                 report.matches.len(),
                 report.read_bytes
             );
+        } else if operation == "column" {
+            column_repair(&mut session, data, &sources, &options)?;
         } else {
             let before = options.diagnostics.source_io();
             let start = Instant::now();

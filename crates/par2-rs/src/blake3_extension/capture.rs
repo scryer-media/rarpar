@@ -16,7 +16,7 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 #[derive(Default)]
 struct State {
     consumed: u64,
-    hasher: Option<Box<super::wide::Stream>>,
+    hasher: Option<Box<blake3_scryer_media::Hasher>>,
     digest: Option<Digest>,
     md5: Option<[u8; 16]>,
 }
@@ -46,13 +46,13 @@ impl Slot {
         }
         state.consumed = end;
         let hasher = state.hasher.get_or_insert_with(|| {
-            let mut hasher = super::wide::Stream::new();
+            let mut hasher = blake3_scryer_media::Hasher::new();
             hasher.update(prefix);
             Box::new(hasher)
         });
         hasher.update(bytes);
         if end == self.size {
-            state.digest = Some(hasher.finalize());
+            state.digest = Some(*hasher.finalize().as_bytes());
             state.hasher = None;
         }
         Ok(())
@@ -66,7 +66,7 @@ fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
     use rayon::prelude::*;
 
     let hash = |(index, span): (usize, &[u8])| {
-        super::wide::subtree(base + (index * SPAN_BYTES) as u64, span)
+        blake3_scryer_media::subtree(base + (index * SPAN_BYTES) as u64, span)
     };
     if reedsolomon_rs::threading::parallel_enabled() {
         bytes.par_chunks(SPAN_BYTES).enumerate().map(hash).collect()
@@ -81,8 +81,8 @@ fn span_cvs(bytes: &[u8], base: u64) -> Vec<Digest> {
 fn whole_slice(bytes: &[u8], position: Option<u64>) -> Digest {
     if bytes.len() <= SPAN_BYTES {
         return match position {
-            Some(start) => super::wide::subtree(start, bytes),
-            None => super::wide::hash(bytes),
+            Some(start) => blake3_scryer_media::subtree(start, bytes),
+            None => *blake3_scryer_media::hash(bytes).as_bytes(),
         };
     }
     let cvs = span_cvs(bytes, position.unwrap_or(0));
@@ -311,8 +311,8 @@ impl CreateByteObserver for Capture {
         }
         let hasher = state.hasher.get_or_insert_with(|| {
             Box::new(match position {
-                Some(start) => super::wide::Stream::at(start),
-                None => super::wide::Stream::new(),
+                Some(start) => blake3_scryer_media::Hasher::with_input_offset(start),
+                None => blake3_scryer_media::Hasher::new(),
             })
         });
         hasher.update(bytes);
@@ -320,7 +320,7 @@ impl CreateByteObserver for Capture {
             state.digest = Some(if position.is_some() {
                 hasher.finalize_non_root()
             } else {
-                hasher.finalize()
+                *hasher.finalize().as_bytes()
             });
             state.hasher = None;
         }

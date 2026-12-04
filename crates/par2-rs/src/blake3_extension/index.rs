@@ -236,6 +236,7 @@ impl Blake3IndexBuilder {
 /// files. Built by [`Blake3IndexBuilder`]; a
 /// [`Blake3Verifier`](super::Blake3Verifier) holds one too
 /// ([`Blake3Verifier::index`](super::Blake3Verifier::index)).
+#[cfg_attr(test, derive(Clone))]
 pub struct Blake3Index {
     pub(super) metadata: Par2FileSet,
     pub(super) index: Index,
@@ -321,9 +322,12 @@ impl Blake3Index {
     /// The digest is a BLAKE3 of the set ID, the recovery packet type and
     /// the exponent followed by the payload, so the payload can be fed in
     /// pieces of any size and is never held whole.
+    ///
+    /// It judges by the index alone. [`crate::RecoveryBlockCheck`] checks a
+    /// block whichever hash its set carries.
     pub fn recovery_check(&self, exponent: u32) -> Option<Blake3RecoveryCheck> {
         let (_, expected) = self.index.rows.get(&exponent)?;
-        let mut hasher = super::wide::Stream::new();
+        let mut hasher = blake3_scryer_media::Hasher::new();
         hasher.update(&recovery_prefix(self.metadata.recovery_set_id, exponent));
         Some(Blake3RecoveryCheck {
             hasher,
@@ -335,6 +339,10 @@ impl Blake3Index {
 
     /// An incremental check of file `id` against its slice digests and its
     /// full-file and 16 KiB digests, or `None` for a file outside the index.
+    ///
+    /// It judges by the index alone, with none of the IFSC cross-checks of
+    /// the path verification. [`crate::FileChecksumStream`] checks a file
+    /// whichever hash its set carries, under those checks.
     pub fn file_check(&self, id: &FileId) -> Option<Blake3FileCheck<'_>> {
         let length = self.metadata.files.get(id)?.length;
         let digests = self.file_digests(id)?;
@@ -353,6 +361,7 @@ impl Blake3Index {
             valid: Vec::with_capacity(digests.len()),
             prefix_hasher: blake3::Hasher::new(),
             fed: 0,
+            pool_hash: false,
         })
     }
 
@@ -492,7 +501,7 @@ impl Blake3Index {
 
 /// Recovery payload check from [`Blake3Index::recovery_check`].
 pub struct Blake3RecoveryCheck {
-    hasher: super::wide::Stream,
+    hasher: blake3_scryer_media::Hasher,
     expected: Digest,
     fed: u64,
     size: u64,
@@ -532,13 +541,15 @@ pub struct Blake3FileCheck<'a> {
     length: u64,
     slice_size: u64,
     tree: bool,
-    current: Box<super::wide::Stream>,
+    current: Box<blake3_scryer_media::Hasher>,
     /// Bytes of the slice `current` holds; zero before its first byte.
     filled: u64,
     computed: Vec<Digest>,
     valid: Vec<bool>,
     prefix_hasher: blake3::Hasher,
     fed: u64,
+    /// See [`Blake3FileCheck::set_pool_hashing`].
+    pool_hash: bool,
 }
 
 /// Outcome of [`Blake3FileCheck::finish`].
@@ -568,34 +579,113 @@ impl Blake3FileCheck<'_> {
         let inside = self.length.saturating_sub(self.fed).min(bytes.len() as u64) as usize;
         self.fed += bytes.len() as u64;
         let mut bytes = &bytes[..inside];
-        let whole_file = self.length <= self.slice_size;
+        let split = self.pool_hash
+            && bytes.len() >= super::POOL_HASH_BYTES.saturating_mul(rayon::current_num_threads());
+        if split {
+            if self.filled != 0 {
+                bytes = self.hash_segment(bytes, true);
+            }
+            bytes = self.hash_whole_slices(bytes);
+        }
         while !bytes.is_empty() {
-            if self.filled == 0 {
-                *self.current = if self.tree && !whole_file {
-                    super::wide::Stream::at(self.computed.len() as u64 * self.slice_size)
-                } else {
-                    super::wide::Stream::new()
-                };
-            }
-            let start = self.computed.len() as u64 * self.slice_size;
-            let slice_len = (self.length - start).min(self.slice_size);
-            let take = ((slice_len - self.filled).min(bytes.len() as u64)) as usize;
-            self.current.update(&bytes[..take]);
-            self.filled += take as u64;
-            bytes = &bytes[take..];
-            if self.filled == slice_len {
-                let digest = if self.tree && !whole_file {
-                    self.current.finalize_non_root()
-                } else {
-                    self.current.finalize()
-                };
-                self.valid
-                    .push(self.digests.get(self.computed.len()) == Some(&digest));
-                self.computed.push(digest);
-                self.filled = 0;
-            }
+            bytes = self.hash_segment(bytes, split);
         }
         self.valid.len() - before
+    }
+
+    /// Let [`Self::update`] hash on the Rayon pool the calling thread is in.
+    /// Off by default.
+    ///
+    /// Hashing forks onto whatever pool `update` is called from, or Rayon's
+    /// global pool when it is called from no pool, so turn this on only
+    /// when every `update` call is made from inside the pool that should do
+    /// the work (inside its `install`, or from one of its tasks). A piece of
+    /// at least [`POOL_HASH_BYTES`](crate::POOL_HASH_BYTES) per pool thread
+    /// is split across the pool: the whole slices it holds side by side, a
+    /// stretch within one slice as one split hash. Anything smaller stays on
+    /// the calling thread. Every fork wakes the pool's idle workers, so the
+    /// CPU a split costs grows with the pool's width: size the pool, and
+    /// the pieces, for the work. Verdicts are the same either way.
+    pub fn set_pool_hashing(&mut self, enabled: bool) {
+        self.pool_hash = enabled;
+    }
+
+    /// Whether [`Self::set_pool_hashing`] is on.
+    #[must_use]
+    pub fn pool_hashing(&self) -> bool {
+        self.pool_hash
+    }
+
+    /// Hash the front of `bytes` into the slice in progress, up to the end
+    /// of that slice, and judge the slice when it completes. Returns the
+    /// rest.
+    fn hash_segment<'b>(&mut self, bytes: &'b [u8], split: bool) -> &'b [u8] {
+        let whole_file = self.length <= self.slice_size;
+        if self.filled == 0 {
+            *self.current = if self.tree && !whole_file {
+                blake3_scryer_media::Hasher::with_input_offset(
+                    self.computed.len() as u64 * self.slice_size,
+                )
+            } else {
+                blake3_scryer_media::Hasher::new()
+            };
+        }
+        let start = self.computed.len() as u64 * self.slice_size;
+        let slice_len = (self.length - start).min(self.slice_size);
+        let take = ((slice_len - self.filled).min(bytes.len() as u64)) as usize;
+        if split {
+            self.current.update_rayon(&bytes[..take]);
+        } else {
+            self.current.update(&bytes[..take]);
+        }
+        self.filled += take as u64;
+        if self.filled == slice_len {
+            let digest = if self.tree && !whole_file {
+                self.current.finalize_non_root()
+            } else {
+                *self.current.finalize().as_bytes()
+            };
+            self.push_digest(digest);
+            self.filled = 0;
+        }
+        &bytes[take..]
+    }
+
+    fn push_digest(&mut self, digest: Digest) {
+        self.valid
+            .push(self.digests.get(self.computed.len()) == Some(&digest));
+        self.computed.push(digest);
+    }
+
+    /// Hash the complete slices at the front of `bytes`, which starts on a
+    /// slice boundary, side by side on the current pool when there are
+    /// at least two. Returns the rest.
+    fn hash_whole_slices<'b>(&mut self, bytes: &'b [u8]) -> &'b [u8] {
+        use rayon::prelude::*;
+        let first = self.computed.len() as u64;
+        let mut slices = Vec::new();
+        let mut at = 0usize;
+        loop {
+            let start = (first + slices.len() as u64) * self.slice_size;
+            let len = self.length.saturating_sub(start).min(self.slice_size) as usize;
+            if len == 0 || bytes.len() - at < len {
+                break;
+            }
+            slices.push((start, &bytes[at..at + len]));
+            at += len;
+        }
+        if slices.len() < 2 {
+            return bytes;
+        }
+        let (length, slice_size) = (self.length, self.slice_size);
+        let digests: Vec<Digest> = slices
+            .par_iter()
+            .map(|&(start, slice)| super::slice_value(length, slice_size, start, slice))
+            .collect();
+        for digest in digests {
+            self.push_digest(digest);
+        }
+        &bytes[at..]
     }
 
     /// Whether the index's full-file digest is the one its slice digests

@@ -230,9 +230,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.8"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -240,6 +240,15 @@ dependencies = [
  "constant_time_eq 0.6.2",
  "cpufeatures 0.3.1",
  "rayon-core",
+]
+
+[[package]]
+name = "blake3-scryer-media"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "libc",
+ "rayon",
 ]
 
 [[package]]
@@ -1306,6 +1315,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostmem-scryer-media"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "http"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2035,10 +2051,12 @@ name = "par2-rs"
 version = "0.15.0"
 dependencies = [
  "blake3",
+ "blake3-scryer-media",
  "bytes",
  "cap-std",
  "crc-turbo",
  "criterion",
+ "hostmem-scryer-media",
  "libc",
  "md-5",
  "memmap2",
@@ -2055,8 +2073,10 @@ name = "par3-rs"
 version = "0.9.0"
 dependencies = [
  "blake3",
+ "blake3-scryer-media",
  "cap-std",
  "crc-turbo",
+ "hostmem-scryer-media",
  "libc",
  "rayon",
  "reedsolomon-rs",
