@@ -212,7 +212,7 @@
 
 - The minimum supported Rust version is 1.94, down from 1.100.1.
 
-- Use reedsolomon-rs 0.5.1.
+- Use reedsolomon-rs 0.6.0.
 
 ## 0.8.5
 

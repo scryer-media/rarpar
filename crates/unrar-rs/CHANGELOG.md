@@ -3,7 +3,7 @@
 ## 0.16.11
 
 - The minimum supported Rust version is 1.97.1, the floor its ppmd-turbo dependency declares.
-- Raise the internal reedsolomon-rs dependency floor to 0.5.1.
+- Raise the internal reedsolomon-rs dependency floor to 0.6.0.
 
 ## 0.16.10
 
