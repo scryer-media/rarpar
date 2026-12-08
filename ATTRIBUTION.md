@@ -24,15 +24,17 @@ Taken: the polynomial basis built on subspace polynomials of a Cantor basis
 (the LCH basis), the O(n log n) additive transform and its inverse
 (`reedsolomon_rs::fft`), and the erasure decoder that recovers lost symbols
 through the formal derivative of the error locator (the derivative,
-forward and inverse passes of `par3_rs::fft`). The PAR3 specification
-defines its FFT recovery matrix in this basis, so the codeword itself follows
-this paper.
+forward and inverse passes of `par3_rs::fft`). The PAR3 draft specification
+has no FFT matrix. The FFT Matrix packet is defined by par3cmdline, the
+reference implementation, which computes its recovery blocks with Leopard-RS
+in this basis; `par3-rs` writes the same codeword, so the codeword itself
+follows this paper.
 
 The Cantor basis the field arithmetic is written in is from D. G. Cantor,
 "On arithmetical algorithms over finite fields", Journal of Combinatorial
 Theory, Series A 50(2), pp. 285-300, 1989,
 [doi:10.1016/0097-3165(89)90020-4](https://doi.org/10.1016/0097-3165(89)90020-4),
-as fixed by the PAR3 specification.
+as used by par3cmdline's FFT codec.
 
 ### Chen, Lin, Tang, Han, Cai, Yu, Li, Bai and Bai: capacity-window decoding
 
