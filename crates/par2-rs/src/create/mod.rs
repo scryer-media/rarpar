@@ -96,6 +96,13 @@ impl Par2Creator {
     /// Nothing is read back and nothing is synced: callers that need the
     /// outputs on stable storage sync them (and their directory) after this
     /// returns.
+    ///
+    /// A cancel through [`Par2CreatorOptions::cancellation`] is honoured
+    /// until publishing begins: the call returns [`Par2Error::Cancelled`]
+    /// and leaves no output and no `.par2-create-` entry. A cancel after
+    /// publishing has begun is not honoured: the call completes, returns
+    /// `Ok` with every output installed, and the caller owns the outputs.
+    /// [`create_blake3`](Self::create_blake3) follows the same rule.
     pub fn create(&self, plan: &Par2CreatePlan) -> Result<Par2CreateOutcome> {
         self.create_inner(plan, None)
     }

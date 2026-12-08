@@ -104,7 +104,9 @@ pub struct Par2CreatorOptions {
     pub overwrite: bool,
     /// Suppress filesystem writes while retaining validation and planning.
     pub dry_run: bool,
-    /// Cooperative cancellation shared with the caller.
+    /// Cooperative cancellation shared with the caller. Honoured until the
+    /// outputs start to be published; a cancel after that is not honoured
+    /// and creation completes (see [`Par2Creator::create`](crate::create::Par2Creator::create)).
     pub cancellation: CancellationToken,
     /// Optional progress observer.
     pub progress: Option<ProgressCallback>,

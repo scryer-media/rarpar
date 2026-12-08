@@ -48,6 +48,29 @@ fn validation_checkpoint(cancellation: &CancellationToken) {
 #[cfg(not(test))]
 fn validation_checkpoint(_: &CancellationToken) {}
 
+/// The [`CancellationToken::identity`] of the one creation to cancel just
+/// before its first output is linked, or zero; named for the same reason as
+/// [`CANCEL_AFTER_VALIDATION_SCAN`].
+#[cfg(test)]
+static CANCEL_AT_FIRST_PUBLISH: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+fn publish_checkpoint(cancellation: &CancellationToken) {
+    use std::sync::atomic::Ordering;
+
+    let identity = cancellation.identity();
+    if CANCEL_AT_FIRST_PUBLISH
+        .compare_exchange(identity, 0, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        cancellation.cancel();
+    }
+}
+
+#[cfg(not(test))]
+fn publish_checkpoint(_: &CancellationToken) {}
+
 pub(crate) fn estimate_critical_packet_bytes(sources: &[CreationSource]) -> Result<usize> {
     let main_body = 12usize
         .checked_add(sources.len().checked_mul(16).ok_or_else(|| {
@@ -1169,7 +1192,9 @@ impl StagedOutputs {
     }
 
     fn commit(self, overwrite: bool, cancellation: &CancellationToken) -> Result<()> {
-        self.commit_with_publish_hook(overwrite, cancellation, |_, _| {})
+        self.commit_with_publish_hook(overwrite, cancellation, |_, _| {
+            publish_checkpoint(cancellation)
+        })
     }
 
     fn commit_with_publish_hook<F>(
@@ -1319,10 +1344,13 @@ impl StagedOutputs {
                     });
                 }
             }
+            // The last point a cancel is honoured. Once the first output is
+            // linked the loop runs to the end: stopping part way would leave
+            // the installed outputs in quarantine, which a cancel must not.
+            if cancellation.is_cancelled() {
+                return Err(Par2Error::Cancelled);
+            }
             for (index, (stage, target)) in stage_paths.iter().zip(targets.iter()).enumerate() {
-                if cancellation.is_cancelled() {
-                    return Err(Par2Error::Cancelled);
-                }
                 let pin = stage_handles
                     .get_mut(index)
                     .and_then(|slot| slot.take())
@@ -3509,6 +3537,138 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".par2-create-")
         }));
+    }
+
+    fn no_transaction_entries(directory: &Path) -> bool {
+        fs::read_dir(directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".par2-create-")
+        })
+    }
+
+    /// Create a three-output set over the same source in `directory`,
+    /// cancelling at the first publish when `cancel_at_publish` is set.
+    fn create_three_outputs(
+        directory: &Path,
+        cancel_at_publish: bool,
+    ) -> (Result<Par2CreateOutcome>, Vec<PathBuf>) {
+        use super::super::options::{BlockSizing, RecoveryAmount, VolumeScheme};
+        use std::sync::atomic::Ordering;
+
+        let source = directory.join("source.bin");
+        let data = (0..4_000usize)
+            .map(|offset| (offset.wrapping_mul(31) ^ (offset >> 3)) as u8)
+            .collect::<Vec<_>>();
+        fs::write(&source, data).unwrap();
+        let cancellation = CancellationToken::new();
+        let mut options = Par2CreatorOptions::with_output(
+            directory.join("set"),
+            Some(directory.to_path_buf()),
+            vec![source],
+        );
+        options.block_sizing = BlockSizing::Bytes(400);
+        options.recovery_amount = RecoveryAmount::Count(3);
+        options.volume_scheme = VolumeScheme::Variable;
+        options.cancellation = cancellation.clone();
+        let creator = crate::create::Par2Creator::new(options);
+        let plan = creator.plan().unwrap();
+        if cancel_at_publish {
+            CANCEL_AT_FIRST_PUBLISH.store(cancellation.identity(), Ordering::Relaxed);
+        }
+        let result = creator.create(&plan);
+        assert_eq!(cancellation.is_cancelled(), cancel_at_publish);
+        (result, plan.output_paths.clone())
+    }
+
+    #[test]
+    fn a_cancel_after_publishing_begins_completes_the_set() {
+        let reference = tempfile::tempdir().unwrap();
+        let (expected, expected_paths) = create_three_outputs(reference.path(), false);
+        expected.unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let (result, paths) = create_three_outputs(directory.path(), true);
+        let outcome = result.unwrap();
+
+        assert!(paths.len() >= 2, "{paths:?}");
+        assert_eq!(outcome.output_paths, paths);
+        assert_eq!(paths.len(), expected_paths.len());
+        for (path, expected_path) in paths.iter().zip(&expected_paths) {
+            assert_eq!(path.file_name(), expected_path.file_name());
+            assert_eq!(fs::read(path).unwrap(), fs::read(expected_path).unwrap());
+        }
+        assert!(no_transaction_entries(directory.path()));
+    }
+
+    #[test]
+    fn a_cancel_before_publishing_leaves_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let staged = test_staged_outputs(&directory, &["first", "second"]);
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+
+        let error = staged.commit(false, &cancellation).unwrap_err();
+
+        assert!(matches!(error, Par2Error::Cancelled));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_cancel_after_the_backups_restores_every_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.par2");
+        let second = directory.path().join("second.par2");
+        fs::write(&first, b"old-first").unwrap();
+        fs::write(&second, b"old-second").unwrap();
+        let staged = test_staged_outputs(&directory, &["first", "second"]);
+        let cancellation = CancellationToken::new();
+
+        // Cancelled as the last backup is taken: the backup loop finishes
+        // and the check before publishing sees it.
+        let error = staged
+            .commit_with_transaction_hooks(
+                true,
+                &cancellation,
+                |target, _| {
+                    if target == second.as_path() {
+                        cancellation.cancel();
+                    }
+                },
+                |_, _| {},
+            )
+            .unwrap_err();
+
+        assert!(matches!(error, Par2Error::Cancelled));
+        assert_eq!(fs::read(&first).unwrap(), b"old-first");
+        assert_eq!(fs::read(&second).unwrap(), b"old-second");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_cancel_at_the_first_publish_over_existing_targets_installs_the_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.par2");
+        let second = directory.path().join("second.par2");
+        fs::write(&first, b"old-first").unwrap();
+        fs::write(&second, b"old-second").unwrap();
+        let staged = test_staged_outputs(&directory, &["first", "second"]);
+        let cancellation = CancellationToken::new();
+
+        staged
+            .commit_with_publish_hook(true, &cancellation, |_, target| {
+                if target == first.as_path() {
+                    cancellation.cancel();
+                }
+            })
+            .unwrap();
+
+        assert!(cancellation.is_cancelled());
+        assert_eq!(fs::read(&first).unwrap(), b"staged-first");
+        assert_eq!(fs::read(&second).unwrap(), b"staged-second");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     #[test]

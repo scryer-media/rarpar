@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.1
+
+- A cancel that arrives while `Par2Creator::create` (or `create_blake3`) is
+  publishing its outputs is no longer honoured: the call completes and returns
+  `Ok` with every output installed. A cancel before publishing begins returns
+  `Par2Error::Cancelled` as before. A cancel no longer leaves a
+  `.par2-create-quarantine-` folder holding outputs that were already
+  published.
+
 ## 0.15.0
 
 - Add `Blake3FileCheck::set_pool_hashing` and `pool_hashing`: off by default;
