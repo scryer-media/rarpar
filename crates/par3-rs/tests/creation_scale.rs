@@ -93,7 +93,10 @@ fn create_and_repair(blocks: u64, percent: u32, damage: &[u64]) -> Written {
     std::fs::create_dir_all(&repaired).unwrap();
     let report = session.repair(&repaired, false).unwrap();
     assert_eq!(report.reconstructed_blocks, damage.len() as u64);
-    assert!(std::fs::read(repaired.join("big.bin")).unwrap() == bytes, "repair differs");
+    assert!(
+        std::fs::read(repaired.join("big.bin")).unwrap() == bytes,
+        "repair differs"
+    );
     drop(session);
     assert_eq!(options.memory.used(), 0);
     Written {
@@ -108,7 +111,13 @@ fn forty_thousand_blocks_fit_one_cohort() {
     let written = create_and_repair(40_000, 10, &[0, 39_999]);
     assert_eq!(written.cohorts, 1);
     assert_eq!(written.recovery, 4_000);
-    assert_eq!(written.codec, CreationCodec::Fft { capacity_log2: 12, interleave: 0 });
+    assert_eq!(
+        written.codec,
+        CreationCodec::Fft {
+            capacity_log2: 12,
+            interleave: 0
+        }
+    );
 }
 
 #[test]
@@ -117,7 +126,13 @@ fn seventy_thousand_blocks_split_over_two_cohorts() {
     let written = create_and_repair(70_000, 10, &[1, 34_568, 69_998]);
     assert_eq!(written.cohorts, 2);
     assert_eq!(written.recovery, 7_000);
-    assert_eq!(written.codec, CreationCodec::Fft { capacity_log2: 12, interleave: 1 });
+    assert_eq!(
+        written.codec,
+        CreationCodec::Fft {
+            capacity_log2: 12,
+            interleave: 1
+        }
+    );
 }
 
 #[test]
@@ -125,7 +140,13 @@ fn two_hundred_thousand_blocks_split_over_four_cohorts() {
     let written = create_and_repair(200_000, 10, &[3, 100_000, 199_999]);
     assert_eq!(written.cohorts, 4);
     assert_eq!(written.recovery, 20_000);
-    assert_eq!(written.codec, CreationCodec::Fft { capacity_log2: 13, interleave: 3 });
+    assert_eq!(
+        written.codec,
+        CreationCodec::Fft {
+            capacity_log2: 13,
+            interleave: 3
+        }
+    );
 }
 
 #[test]
@@ -135,7 +156,13 @@ fn one_and_a_half_million_blocks_split_over_twenty_seven_cohorts() {
     assert_eq!(written.cohorts, 27);
     // 150,000 requested, completed to whole rows of 27.
     assert_eq!(written.recovery, 150_012);
-    assert_eq!(written.codec, CreationCodec::Fft { capacity_log2: 13, interleave: 26 });
+    assert_eq!(
+        written.codec,
+        CreationCodec::Fft {
+            capacity_log2: 13,
+            interleave: 26
+        }
+    );
 }
 
 /// A cohort's recovery repairs only its own inputs: with two cohorts of two
@@ -153,7 +180,10 @@ fn recovery_serves_only_its_own_cohort() {
     }];
     let options = CreationOptions {
         block_size: BLOCK,
-        codec: CreationCodec::Fft { capacity_log2: 1, interleave: 1 },
+        codec: CreationCodec::Fft {
+            capacity_log2: 1,
+            interleave: 1,
+        },
         recovery_count: 4,
         volumes: VolumeLayout::Uniform(4),
         execution: execution(),
@@ -184,11 +214,18 @@ fn recovery_serves_only_its_own_cohort() {
             }
         }
         let assessed = session.assess().unwrap();
-        let cohort = assessed.requirements.iter().find(|r| r.cohort == 0).map(|r| (r.cohorts, r.lost, r.additional));
+        let cohort = assessed
+            .requirements
+            .iter()
+            .find(|r| r.cohort == 0)
+            .map(|r| (r.cohorts, r.lost, r.additional));
         (assessed.status, cohort)
     };
     // Blocks 0, 2 and 4 are all in cohort 0.
-    assert_eq!(assess(&[0, 2, 4]), (RepairStatus::NeedRecovery, Some((2, 3, 1))));
+    assert_eq!(
+        assess(&[0, 2, 4]),
+        (RepairStatus::NeedRecovery, Some((2, 3, 1)))
+    );
     // Two in each cohort.
     assert_eq!(assess(&[0, 1, 2, 3]).0, RepairStatus::Ready);
 }
@@ -230,7 +267,10 @@ fn an_interleaved_plan_runs_in_its_stated_minimum() {
     let (scratch1, scratch2, scratch3) = (folder("s1"), folder("s2"), folder("s3"));
     let free = plan(8 << 30).unwrap();
     assert_eq!(free.requirements().cohorts, 2);
-    let minimum = free.memory_requirements(&out2.join("set"), &scratch2).unwrap().minimum_bytes;
+    let minimum = free
+        .memory_requirements(&out2.join("set"), &scratch2)
+        .unwrap()
+        .minimum_bytes;
     let counted = minimum_creation_memory(
         &options(8 << 30),
         CreationShape::new(1, blocks, "big.bin".len() as u64),
@@ -245,30 +285,86 @@ fn an_interleaved_plan_runs_in_its_stated_minimum() {
     let expected = free.execute(&out1.join("set"), &scratch1).unwrap();
     assert_eq!(written.len(), expected.len());
     for (one, other) in written.iter().zip(&expected) {
-        assert!(std::fs::read(one).unwrap() == std::fs::read(other).unwrap(), "{one:?}");
+        assert!(
+            std::fs::read(one).unwrap() == std::fs::read(other).unwrap(),
+            "{one:?}"
+        );
     }
     let under = plan(minimum - 1).and_then(|plan| plan.execute(&out3.join("set"), &scratch3));
-    assert!(matches!(under, Err(EngineError::ResourceLimit(_))), "{under:?}");
+    assert!(
+        matches!(under, Err(EngineError::ResourceLimit(_))),
+        "{under:?}"
+    );
     assert!(std::fs::read_dir(&out3).unwrap().next().is_none());
     assert!(std::fs::read_dir(&scratch3).unwrap().next().is_none());
 }
 
-/// With the default retained-plan limit a set is refused before it reaches
-/// two cohorts: the plan charges 1,024 bytes per input block against
-/// `retained_bytes`, 64 MiB unless the caller raises it.
+/// Without deduplication the plan holds a checksum per input block and a
+/// carrier entry per recovery block, so 200,000 blocks at 10% plan and write
+/// inside 8 MiB under the default retained-plan limit. Deduplication charges
+/// its worst case per block, which that limit still refuses.
 #[test]
-fn the_default_retained_limit_refuses_seventy_thousand_blocks() {
-    let mut access = MemorySourceAccess::default();
-    access.insert(SourceId(1), 1, input(70_000).into());
+fn two_hundred_thousand_blocks_plan_and_write_in_eight_mebibytes() {
+    const BUDGET: usize = 8 << 20;
     let sources = [CreationSource {
         name: "big.bin".to_owned(),
         source: SourceId(1),
     }];
-    let options = CreationOptions {
+    let access = |blocks: u64| {
+        let mut access = MemorySourceAccess::default();
+        access.insert(SourceId(1), 1, input(blocks).into());
+        Arc::new(access)
+    };
+    let mut options = CreationOptions {
         block_size: BLOCK,
+        volumes: VolumeLayout::Uniform(1 << 40),
         ..CreationOptions::default()
     };
-    let refused = CreationPlan::build_with_recovery_percent(Arc::new(access), &sources, options, 10);
+    options.execution.memory = MemoryBudget::new(BUDGET);
+    let memory = options.execution.memory.clone();
+    let plan =
+        CreationPlan::build_with_recovery_percent(access(200_000), &sources, options.clone(), 10)
+            .unwrap();
+    assert_eq!(plan.requirements().cohorts, 4);
+    let tree = common::TempTree::new("creation-scale-budget");
+    plan.execute(&tree.path().join("set"), tree.path()).unwrap();
+    assert!(memory.peak() <= BUDGET, "{} > {BUDGET}", memory.peak());
+
+    let options = CreationOptions {
+        block_size: BLOCK,
+        deduplication: par3_rs::creation::Deduplication::Aligned,
+        ..CreationOptions::default()
+    };
+    let refused = CreationPlan::build_with_recovery_percent(access(70_000), &sources, options, 10);
     let refused = format!("{:?}", refused.err());
-    assert!(refused.contains("ResourceLimit") && refused.contains("retained creation plan"), "{refused}");
+    assert!(
+        refused.contains("ResourceLimit") && refused.contains("retained creation plan"),
+        "{refused}"
+    );
+}
+
+/// What the counts alone say a posting-sized set needs: 768,000-byte blocks,
+/// 10% recovery, without deduplication, one file per 1 GiB. Up to 1 TiB
+/// (1.43 million blocks) it is inside 64 MiB.
+#[test]
+fn a_posting_set_up_to_a_tebibyte_needs_under_sixty_four_mebibytes() {
+    let tree = common::TempTree::new("creation-scale-posting");
+    for gib in [10u64, 100, 1024] {
+        let block = 768_000u64;
+        let blocks = (gib << 30).div_ceil(block);
+        let mut options = CreationOptions {
+            block_size: block,
+            recovery_count: blocks.div_ceil(10),
+            ..CreationOptions::default()
+        };
+        options.execution.memory = MemoryBudget::new(usize::MAX);
+        let minimum = minimum_creation_memory(
+            &options,
+            CreationShape::new(gib, blocks, gib * 12),
+            &tree.path().join("set"),
+            tree.path(),
+        )
+        .unwrap();
+        assert!(minimum < 64 << 20, "{gib} GiB, {blocks} blocks: {minimum}");
+    }
 }

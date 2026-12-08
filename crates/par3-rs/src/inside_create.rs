@@ -192,7 +192,8 @@ impl InsertionPlan {
                         &mut output,
                         self.plan.input_set_id(),
                         options.clone(),
-                    ),
+                    )
+                    .with_streamed(self.plan.external_headers()),
                 );
                 self.plan.write_embedded(&mut carrier, scratch_directory)?;
                 carrier

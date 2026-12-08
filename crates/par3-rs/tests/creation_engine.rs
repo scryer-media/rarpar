@@ -71,7 +71,7 @@ fn percentage_planning_charges_the_same_recovery_metadata_as_an_exact_count() {
     }];
     // The source alone fits the larger ceiling, but keeping it alongside
     // the recovery metadata does not. The smaller ceiling refuses both plans.
-    for retained in [75 << 10, 20 << 10] {
+    for retained in [70 << 10, 4 << 10] {
         let mut options = CreationOptions {
             block_size: 65536,
             recovery_count: 128,
@@ -80,12 +80,12 @@ fn percentage_planning_charges_the_same_recovery_metadata_as_an_exact_count() {
         options.execution.retained_bytes = retained;
         let memory = options.execution.memory.clone();
         let exact = CreationPlan::build(access.clone(), &sources, options.clone());
-        assert_eq!(exact.is_ok(), retained == 75 << 10);
+        assert_eq!(exact.is_ok(), retained == 70 << 10);
         let charge = memory.used();
         drop(exact);
         let percent =
             CreationPlan::build_with_recovery_percent(access.clone(), &sources, options, 12800);
-        assert_eq!(percent.is_ok(), retained == 75 << 10);
+        assert_eq!(percent.is_ok(), retained == 70 << 10);
         assert_eq!(memory.used(), charge);
         drop(percent);
         assert_eq!(memory.used(), 0);
@@ -664,7 +664,7 @@ fn grouped_carriers(
     options.execution.memory = par3_rs::runtime::MemoryBudget::new(memory);
     // Room for the plan but not for the source beside it, so the encode
     // walks the source and its reads measure the walk.
-    options.execution.retained_bytes = recovery_count as usize * 128 + (24 << 10);
+    options.execution.retained_bytes = recovery_count as usize * 24 + (12 << 10);
     let execution = options.execution.clone();
     let plan = CreationPlan::build(
         Arc::new(access),

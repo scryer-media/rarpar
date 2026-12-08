@@ -7,8 +7,8 @@ use par3_rs::creation::{
     VolumeLayout, minimum_creation_memory,
 };
 use par3_rs::runtime::{
-    CancellationToken, EngineError, ExecutionOptions, MemoryBudget, MemoryCategory, ProgressCallback,
-    ProgressEvent, ProgressPhase, Stage,
+    CancellationToken, EngineError, ExecutionOptions, MemoryBudget, MemoryCategory,
+    ProgressCallback, ProgressEvent, ProgressPhase, Stage,
 };
 use par3_rs::source::{MemorySourceAccess, SourceId};
 use std::path::{Path, PathBuf};
@@ -65,11 +65,18 @@ impl Events {
 fn monotonic_end(scope: &[(ProgressPhase, u64)]) -> u64 {
     assert_eq!(scope.first().map(|e| e.0), Some(ProgressPhase::Begin));
     assert_eq!(scope.last().map(|e| e.0), Some(ProgressPhase::End));
-    assert!(scope.windows(2).all(|pair| pair[0].1 <= pair[1].1), "{scope:?}");
+    assert!(
+        scope.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        "{scope:?}"
+    );
     scope.last().unwrap().1
 }
 
-fn options(codec: CreationCodec, events: &Events, act: impl Fn(&ProgressEvent) + Send + Sync + 'static) -> CreationOptions {
+fn options(
+    codec: CreationCodec,
+    events: &Events,
+    act: impl Fn(&ProgressEvent) + Send + Sync + 'static,
+) -> CreationOptions {
     let mut execution = ExecutionOptions::for_creation();
     execution.workers = 2;
     execution.progress = Some(events.callback(act));
@@ -103,7 +110,11 @@ fn folders(tree: &common::TempTree) -> (PathBuf, PathBuf) {
 
 #[test]
 fn a_build_counts_every_source_byte_once_into_one_scope() {
-    for deduplication in [Deduplication::None, Deduplication::Aligned, Deduplication::Sliding] {
+    for deduplication in [
+        Deduplication::None,
+        Deduplication::Aligned,
+        Deduplication::Sliding,
+    ] {
         let (access, sources, total) = sources();
         let events = Events::default();
         let mut options = options(CreationCodec::Cauchy, &events, |_| {});
@@ -190,7 +201,10 @@ fn a_cancel_while_writing_resident_rows_stops_within_a_packet() {
     let end = monotonic_end(&carriers[0]);
     // One more packet, and the buffer its writer flushes on the way out.
     let packet = 4096 + 88;
-    assert!(end <= at + packet + (64 << 10), "{end} after a cancel at {at}");
+    assert!(
+        end <= at + packet + (64 << 10),
+        "{end} after a cancel at {at}"
+    );
     assert!(end < sizes[0] + sizes[1]);
     assert!(listing(&out).is_empty(), "{:?}", listing(&out));
     assert!(listing(&scratch).is_empty());
@@ -224,9 +238,16 @@ fn a_cancel_before_installing_leaves_nothing_behind() {
         let tree = common::TempTree::new("cancel-staged");
         let (out, scratch) = folders(&tree);
         let result = plan.execute(&out.join("set"), &scratch);
-        assert!(matches!(result, Err(EngineError::Cancelled)), "{stage:?}: {result:?}");
+        assert!(
+            matches!(result, Err(EngineError::Cancelled)),
+            "{stage:?}: {result:?}"
+        );
         assert!(listing(&out).is_empty(), "{stage:?}: {:?}", listing(&out));
-        assert!(listing(&scratch).is_empty(), "{stage:?}: {:?}", listing(&scratch));
+        assert!(
+            listing(&scratch).is_empty(),
+            "{stage:?}: {:?}",
+            listing(&scratch)
+        );
         assert!(events.scopes(Stage::Create)[1].iter().all(|e| e.1 == 0));
         if memory.is_some() {
             // The rows went to a scratch file, which the cancel removed.
@@ -296,7 +317,11 @@ fn named_sources() -> (Arc<MemorySourceAccess>, Vec<CreationSource>) {
     let mut access = MemorySourceAccess::default();
     let mut sources = Vec::new();
     for (index, (name, length, seed)) in NAMED.iter().enumerate() {
-        access.insert(SourceId(index as u64), 1, named_bytes(*length, *seed).into());
+        access.insert(
+            SourceId(index as u64),
+            1,
+            named_bytes(*length, *seed).into(),
+        );
         sources.push(CreationSource {
             name: (*name).to_owned(),
             source: SourceId(index as u64),
@@ -345,16 +370,16 @@ fn listed_directories_are_described_as_the_simple_entry_describes_them() {
         ..CreationOptions::default()
     };
     let directories: Vec<String> = listed.iter().map(|name| (*name).to_owned()).collect();
-    let plan =
-        CreationPlan::build_with_directories(access, &sources, &directories, options, None)
-            .unwrap();
+    let plan = CreationPlan::build_with_directories(access, &sources, &directories, options, None)
+        .unwrap();
     let (out, scratch) = folders(&tree);
     let paths = plan.execute(&out.join("engine"), &scratch).unwrap();
-    let ids: Vec<_> = par3_rs::Par3Set::from_packets(common::packets_of(&std::fs::read(&paths[0]).unwrap()))
-        .unwrap()
-        .iter()
-        .map(par3_rs::Par3Set::input_set_id)
-        .collect();
+    let ids: Vec<_> =
+        par3_rs::Par3Set::from_packets(common::packets_of(&std::fs::read(&paths[0]).unwrap()))
+            .unwrap()
+            .iter()
+            .map(par3_rs::Par3Set::input_set_id)
+            .collect();
     assert_eq!(ids, [simple.set_id]);
     let engine_set = read(&paths, simple.set_id);
     let described = |set: &par3_rs::Par3Set| {
@@ -365,10 +390,21 @@ fn listed_directories_are_described_as_the_simple_entry_describes_them() {
     };
     assert_eq!(described(&engine_set), described(&simple_set));
     let names: Vec<&str> = engine_set.directories().iter().map(|d| d.path()).collect();
-    for name in ["empty", "deep", "deep/er", "deep/er/est", "sub", "sub/inner"] {
+    for name in [
+        "empty",
+        "deep",
+        "deep/er",
+        "deep/er/est",
+        "sub",
+        "sub/inner",
+    ] {
         assert!(names.contains(&name), "{name} in {names:?}");
     }
-    assert!(par3_rs::verify_set(&engine_set, &base).unwrap().is_complete());
+    assert!(
+        par3_rs::verify_set(&engine_set, &base)
+            .unwrap()
+            .is_complete()
+    );
     // A caller rebuilding the tree elsewhere recreates every listed folder.
     let rebuilt = tree.path().join("rebuilt");
     std::fs::create_dir_all(&rebuilt).unwrap();
@@ -386,7 +422,10 @@ fn listed_directories_are_described_as_the_simple_entry_describes_them() {
             CreationOptions::default(),
             None,
         );
-        assert!(matches!(refused, Err(EngineError::InvalidState(_))), "{clash}");
+        assert!(
+            matches!(refused, Err(EngineError::InvalidState(_))),
+            "{clash}"
+        );
     }
 }
 
@@ -397,17 +436,93 @@ fn listed_directories_are_described_as_the_simple_entry_describes_them() {
 fn a_plan_runs_in_its_stated_minimum_and_the_counts_bound_it() {
     let cases = [
         // (codec, block, recovery, deduplication, data, layout, workers, listed)
-        (CreationCodec::Cauchy, 4096, 8, Deduplication::None, false, VolumeLayout::Variable, 1, false),
-        (CreationCodec::Cauchy, 4096, 16, Deduplication::Aligned, true, VolumeLayout::Uniform(4), 4, true),
-        (CreationCodec::Cauchy, 64, 300, Deduplication::None, false, VolumeLayout::Variable, 4, false),
-        (CreationCodec::FftAuto, 4096, 8, Deduplication::None, false, VolumeLayout::Variable, 4, false),
-        (CreationCodec::FftAuto, 4096, 1, Deduplication::None, false, VolumeLayout::Variable, 2, false),
-        (CreationCodec::FftAuto, 4096, 0, Deduplication::None, true, VolumeLayout::Variable, 2, false),
-        (CreationCodec::FftAuto, 8192, 12, Deduplication::Sliding, true, VolumeLayout::SizeLimited(64 << 10), 2, true),
-        (CreationCodec::FftAuto, 64, 300, Deduplication::Aligned, false, VolumeLayout::Variable, 4, false),
+        (
+            CreationCodec::Cauchy,
+            4096,
+            8,
+            Deduplication::None,
+            false,
+            VolumeLayout::Variable,
+            1,
+            false,
+        ),
+        (
+            CreationCodec::Cauchy,
+            4096,
+            16,
+            Deduplication::Aligned,
+            true,
+            VolumeLayout::Uniform(4),
+            4,
+            true,
+        ),
+        (
+            CreationCodec::Cauchy,
+            64,
+            300,
+            Deduplication::None,
+            false,
+            VolumeLayout::Variable,
+            4,
+            false,
+        ),
+        (
+            CreationCodec::FftAuto,
+            4096,
+            8,
+            Deduplication::None,
+            false,
+            VolumeLayout::Variable,
+            4,
+            false,
+        ),
+        (
+            CreationCodec::FftAuto,
+            4096,
+            1,
+            Deduplication::None,
+            false,
+            VolumeLayout::Variable,
+            2,
+            false,
+        ),
+        (
+            CreationCodec::FftAuto,
+            4096,
+            0,
+            Deduplication::None,
+            true,
+            VolumeLayout::Variable,
+            2,
+            false,
+        ),
+        (
+            CreationCodec::FftAuto,
+            8192,
+            12,
+            Deduplication::Sliding,
+            true,
+            VolumeLayout::SizeLimited(64 << 10),
+            2,
+            true,
+        ),
+        (
+            CreationCodec::FftAuto,
+            64,
+            300,
+            Deduplication::Aligned,
+            false,
+            VolumeLayout::Variable,
+            4,
+            false,
+        ),
     ];
-    for (codec, block_size, recovery_count, deduplication, store_data, volumes, workers, listed) in cases {
-        let label = format!("{codec:?} {block_size} {recovery_count} {deduplication:?} {store_data} {volumes:?} {workers}");
+    for (codec, block_size, recovery_count, deduplication, store_data, volumes, workers, listed) in
+        cases
+    {
+        let label = format!(
+            "{codec:?} {block_size} {recovery_count} {deduplication:?} {store_data} {volumes:?} {workers}"
+        );
         let options = || {
             let mut execution = ExecutionOptions::for_creation();
             execution.workers = workers;
@@ -433,31 +548,52 @@ fn a_plan_runs_in_its_stated_minimum_and_the_counts_bound_it() {
             std::fs::create_dir_all(&path).unwrap();
             path
         };
-        let (out1, out2, scratch1, scratch2) = (folder("o1"), folder("o2"), folder("s1"), folder("s2"));
+        let (out1, out2, scratch1, scratch2) =
+            (folder("o1"), folder("o2"), folder("s1"), folder("s2"));
         let (access, sources) = named_sources();
-        let free = CreationPlan::build_with_directories(access, &sources, &directories, options(), None).unwrap();
-        let minimum = free.memory_requirements(&out2.join("set"), &scratch2).unwrap().minimum_bytes;
+        let free =
+            CreationPlan::build_with_directories(access, &sources, &directories, options(), None)
+                .unwrap();
+        let minimum = free
+            .memory_requirements(&out2.join("set"), &scratch2)
+            .unwrap()
+            .minimum_bytes;
         let shape = CreationShape::new(
             NAMED.len() as u64,
-            NAMED.iter().map(|(_, length, _)| length.div_ceil(block_size)).sum(),
-            NAMED.iter().map(|(name, ..)| name.len() as u64).sum::<u64>()
-                + directories.iter().map(|name| name.len() as u64).sum::<u64>(),
+            NAMED
+                .iter()
+                .map(|(_, length, _)| length.div_ceil(block_size))
+                .sum(),
+            NAMED
+                .iter()
+                .map(|(name, ..)| name.len() as u64)
+                .sum::<u64>()
+                + directories
+                    .iter()
+                    .map(|name| name.len() as u64)
+                    .sum::<u64>(),
         )
         .with_directories(if listed { 3 } else { 1 });
-        let counted = minimum_creation_memory(&options(), shape, &out2.join("set"), &scratch2).unwrap();
+        let counted =
+            minimum_creation_memory(&options(), shape, &out2.join("set"), &scratch2).unwrap();
         assert!(counted >= minimum, "{label}: {counted} < {minimum}");
         let mut tight = options();
         tight.execution.memory = MemoryBudget::new(minimum);
         let (access, sources) = named_sources();
-        let plan = CreationPlan::build_with_directories(access, &sources, &directories, tight, None)
-            .unwrap_or_else(|error| panic!("{label}: build under {minimum}: {error:?}"));
+        let plan =
+            CreationPlan::build_with_directories(access, &sources, &directories, tight, None)
+                .unwrap_or_else(|error| panic!("{label}: build under {minimum}: {error:?}"));
         let written = plan
             .execute(&out2.join("set"), &scratch2)
             .unwrap_or_else(|error| panic!("{label}: execute under {minimum}: {error:?}"));
         let expected = free.execute(&out1.join("set"), &scratch1).unwrap();
         assert_eq!(written.len(), expected.len(), "{label}");
         for (one, other) in written.iter().zip(&expected) {
-            assert_eq!(std::fs::read(one).unwrap(), std::fs::read(other).unwrap(), "{label}");
+            assert_eq!(
+                std::fs::read(one).unwrap(),
+                std::fs::read(other).unwrap(),
+                "{label}"
+            );
         }
         assert!(listing(&scratch2).is_empty(), "{label}");
         // And it is the least: one byte fewer and a reservation the run
@@ -466,10 +602,17 @@ fn a_plan_runs_in_its_stated_minimum_and_the_counts_bound_it() {
         below.execution.memory = MemoryBudget::new(minimum - 1);
         let (access, sources) = named_sources();
         let (out3, scratch3) = (folder("o3"), folder("s3"));
-        let under = CreationPlan::build_with_directories(access, &sources, &directories, below, None)
-            .and_then(|plan| plan.execute(&out3.join("set"), &scratch3));
-        assert!(matches!(under, Err(EngineError::ResourceLimit(_))), "{label}: {under:?}");
-        assert!(listing(&out3).is_empty() && listing(&scratch3).is_empty(), "{label}");
+        let under =
+            CreationPlan::build_with_directories(access, &sources, &directories, below, None)
+                .and_then(|plan| plan.execute(&out3.join("set"), &scratch3));
+        assert!(
+            matches!(under, Err(EngineError::ResourceLimit(_))),
+            "{label}: {under:?}"
+        );
+        assert!(
+            listing(&out3).is_empty() && listing(&scratch3).is_empty(),
+            "{label}"
+        );
     }
 }
 
@@ -510,9 +653,75 @@ fn an_error_while_installing_leaves_no_temporary() {
     );
     let (staged, spooled) = seen.lock().unwrap().clone();
     let temporary = |name: &String| name.starts_with(".par3-repair-") && name.ends_with(".tmp");
-    assert_eq!(staged.iter().filter(|name| temporary(name)).count(), 2, "{staged:?}");
+    assert_eq!(
+        staged.iter().filter(|name| temporary(name)).count(),
+        2,
+        "{staged:?}"
+    );
     assert_eq!(spooled.len(), 1, "{spooled:?}");
     assert!(spooled.iter().all(temporary));
-    assert!(listing(&out).iter().all(|name| !temporary(name)), "{:?}", listing(&out));
+    assert!(
+        listing(&out).iter().all(|name| !temporary(name)),
+        "{:?}",
+        listing(&out)
+    );
     assert!(listing(&scratch).is_empty());
+}
+
+/// The length of every file now in `directory`, added up.
+fn folder_bytes(directory: &Path) -> u64 {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+/// Spooled recovery rows are given back carrier by carrier: the spool and
+/// the staged outputs together reach `peak_disk_bytes` and never pass it,
+/// the spool alone reaches `scratch_bytes`, and the peak is below the two
+/// added up.
+#[test]
+fn a_spooled_set_holds_exactly_its_stated_disk_peak() {
+    for codec in [CreationCodec::Cauchy, CreationCodec::FftAuto] {
+        let (access, sources, _) = sources();
+        let tree = common::TempTree::new("disk-peak");
+        let (out, scratch) = folders(&tree);
+        let stem = out.join("set");
+        let layout = |options: &mut CreationOptions| options.volumes = VolumeLayout::Uniform(8);
+        let mut free = options(codec, &Events::default(), |_| {});
+        layout(&mut free);
+        let minimum = CreationPlan::build(access.clone(), &sources, free)
+            .unwrap()
+            .memory_requirements(&stem, &scratch)
+            .unwrap()
+            .minimum_bytes;
+        let seen = Arc::new(Mutex::new((0u64, 0u64)));
+        let (folders_seen, at) = (seen.clone(), (out.clone(), scratch.clone()));
+        let mut options = options(codec, &Events::default(), move |event| {
+            if event.stage == Stage::Carrier {
+                let (outputs, spool) = (folder_bytes(&at.0), folder_bytes(&at.1));
+                let mut seen = folders_seen.lock().unwrap();
+                seen.0 = seen.0.max(outputs + spool);
+                seen.1 = seen.1.max(spool);
+            }
+        });
+        layout(&mut options);
+        options.execution.memory = MemoryBudget::new(minimum);
+        let plan = CreationPlan::build(access, &sources, options).unwrap();
+        let requirements = plan.requirements().clone();
+        assert!(requirements.output_sizes.len() > 3, "{codec:?}");
+        plan.execute(&stem, &scratch).unwrap();
+        let (most, spool) = *seen.lock().unwrap();
+        assert_eq!(
+            spool, requirements.scratch_bytes,
+            "{codec:?}: the rows were spooled"
+        );
+        assert_eq!(most, plan.peak_disk_bytes(), "{codec:?}");
+        let outputs: u64 = requirements.output_sizes.iter().sum();
+        assert!(most < outputs + requirements.scratch_bytes, "{codec:?}");
+        assert_eq!(folder_bytes(&out), outputs, "{codec:?}");
+        assert!(listing(&scratch).is_empty(), "{codec:?}");
+    }
 }

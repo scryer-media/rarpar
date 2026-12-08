@@ -11,9 +11,9 @@ use crate::create::{MetadataRepeats, metadata_repeats};
 use crate::fft::{FftCodec, FftGeometry};
 use crate::gf::MulAccBatch;
 use crate::packet::{
-    BlockChecksum, BlockRange, CauchyMatrixPacket, ChunkDescription, ChunkTail, CreatorPacket,
-    DirectoryPacket, ExternalDataPacket, FftMatrixPacket, FilePacket, GaloisField, PacketBody,
-    PacketHeader, PacketType, RootPacket, StartPacket,
+    BlockChecksum, BlockRange, CHECKSUM_PAIR_LEN, CauchyMatrixPacket, ChunkDescription, ChunkTail,
+    CreatorPacket, DirectoryPacket, FftMatrixPacket, FilePacket, GaloisField, HEADER_SIZE,
+    PacketBody, PacketHeader, PacketType, RootPacket, StartPacket,
 };
 use crate::placement::{CrcFilter, SlidingCrc, SlidingWindow};
 use crate::runtime::{EngineError, EngineResult, ExecutionOptions, Reservation};
@@ -127,6 +127,20 @@ pub enum Deduplication {
     Sliding,
 }
 
+/// How many copies of the set's metadata a carrier holds; see
+/// [`CreationPlan::set_metadata_copies`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MetadataCopies {
+    /// As the reference writes: a whole copy at the head, then, for a
+    /// carrier of `n` rows or blocks, `floor(log2 n)` further copies of every
+    /// packet after the Creator packet, spread between the payload packets.
+    #[default]
+    Reference,
+    /// The whole copy at the head of each carrier only.
+    Once,
+}
+
 /// Explicit recovery-volume layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeLayout {
@@ -199,11 +213,190 @@ struct Piece {
     length: u64,
     offset: u64,
 }
-struct Block {
+/// Consecutive full blocks read from consecutive bytes of one source.
+#[derive(Clone, Copy)]
+struct FullRun {
+    first: u64,
+    count: u64,
+    source: SourceId,
+    snapshot: SourceSnapshot,
+    at: u64,
+}
+
+/// A block that packed tails share: no checksum, its pieces, and its fill.
+struct PackedBlock {
     pieces: Vec<Piece>,
     used: u64,
-    checksum: Option<BlockChecksum>,
 }
+
+/// The plan's logical blocks, held in [`BLOCK_BYTES`] each: one checksum per
+/// block, the full blocks as runs of consecutive source bytes, and the few
+/// blocks packed tails share, each with its pieces. Every piece a block reads
+/// is derived from these when it is needed.
+#[derive(Default)]
+struct Blocks {
+    /// One per block; a packed block's entry is unused.
+    checksums: Vec<BlockChecksum>,
+    /// Ascending by first block.
+    runs: Vec<FullRun>,
+    /// Ascending by block index.
+    packed: Vec<(u64, PackedBlock)>,
+    block_size: u64,
+}
+
+/// An External Data packet the plan writes from its checksums: its header,
+/// and the blocks `first..end` it describes.
+struct ExternalRun {
+    header: [u8; HEADER_SIZE],
+    first: usize,
+    end: usize,
+}
+
+impl ExternalRun {
+    fn len(&self) -> u64 {
+        (HEADER_SIZE + 8 + CHECKSUM_PAIR_LEN * (self.end - self.first)) as u64
+    }
+}
+
+/// What [`Blocks`] holds per block: its checksum.
+const BLOCK_BYTES: usize = size_of::<BlockChecksum>();
+
+/// What a plan keeps per carrier: its unit range and its size.
+const CARRIER_BYTES: usize = size_of::<(u64, u64)>() + size_of::<u64>();
+
+/// What a deduplicating build may hold per input block at its peak: a chunk
+/// description per block and per tail, twice over (described and written),
+/// the lookup maps, the packed tails and their slots.
+const DEDUPLICATED_BLOCK_BYTES: usize = 1024;
+
+/// What the plan charges per input block. Without deduplication a block is
+/// its checksum, and its own data carrier when data carriers may hold one
+/// block each; every file's runs, tail and chunks are in the per-file charge.
+fn input_block_plan_bytes(options: &CreationOptions) -> usize {
+    match options.deduplication {
+        Deduplication::None if options.store_data => BLOCK_BYTES + CARRIER_BYTES,
+        Deduplication::None => BLOCK_BYTES,
+        Deduplication::Aligned | Deduplication::Sliding => DEDUPLICATED_BLOCK_BYTES,
+    }
+}
+
+/// What the plan charges per recovery block: at most one carrier each.
+const RECOVERY_BLOCK_BYTES: usize = CARRIER_BYTES;
+
+impl Blocks {
+    fn new(block_size: u64, capacity: usize) -> Self {
+        Self {
+            checksums: Vec::with_capacity(capacity),
+            runs: Vec::new(),
+            packed: Vec::new(),
+            block_size,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.checksums.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.checksums.is_empty()
+    }
+
+    /// Add a full block read from `piece`, returning its index.
+    fn push_full(&mut self, piece: &Piece, checksum: BlockChecksum) -> u64 {
+        let index = self.checksums.len() as u64;
+        match self.runs.last_mut() {
+            Some(run)
+                if run.source == piece.source
+                    && run.snapshot == piece.snapshot
+                    && run.first + run.count == index
+                    && run.at + run.count * self.block_size == piece.at =>
+            {
+                run.count += 1;
+            }
+            _ => self.runs.push(FullRun {
+                first: index,
+                count: 1,
+                source: piece.source,
+                snapshot: piece.snapshot,
+                at: piece.at,
+            }),
+        }
+        self.checksums.push(checksum);
+        index
+    }
+
+    /// Add an empty block for packed tails, returning its index.
+    fn push_packed(&mut self) -> usize {
+        let index = self.checksums.len();
+        self.checksums.push(BlockChecksum {
+            rolling_hash: 0,
+            fingerprint: [0; 16],
+        });
+        self.packed.push((
+            index as u64,
+            PackedBlock {
+                pieces: Vec::new(),
+                used: 0,
+            },
+        ));
+        index
+    }
+
+    fn packed_at(&self, index: usize) -> Option<&PackedBlock> {
+        self.packed
+            .binary_search_by_key(&(index as u64), |(at, _)| *at)
+            .ok()
+            .map(|at| &self.packed[at].1)
+    }
+
+    fn packed_mut(&mut self, index: usize) -> &mut PackedBlock {
+        let at = self
+            .packed
+            .binary_search_by_key(&(index as u64), |(at, _)| *at)
+            .expect("a packed block");
+        &mut self.packed[at].1
+    }
+
+    /// The pieces block `index` reads, in block order.
+    fn pieces(&self, index: usize) -> impl Iterator<Item = Piece> + '_ {
+        let packed = self.packed_at(index);
+        let full = if packed.is_some() {
+            None
+        } else {
+            let at = self.runs.partition_point(|run| run.first <= index as u64);
+            let run = &self.runs[at - 1];
+            Some(Piece {
+                source: run.source,
+                snapshot: run.snapshot,
+                at: run.at + (index as u64 - run.first) * self.block_size,
+                length: self.block_size,
+                offset: 0,
+            })
+        };
+        full.into_iter().chain(
+            packed
+                .into_iter()
+                .flat_map(|block| block.pieces.iter().cloned()),
+        )
+    }
+
+    /// Runs of consecutive blocks that carry checksums, as `first..end`.
+    fn checksum_runs(&self) -> Vec<(usize, usize)> {
+        let mut runs = Vec::new();
+        let mut start = 0;
+        for (packed, _) in self.packed.iter().map(|(at, block)| (*at as usize, block)) {
+            if start < packed {
+                runs.push((start, packed));
+            }
+            start = packed + 1;
+        }
+        if start < self.len() {
+            runs.push((start, self.len()));
+        }
+        runs
+    }
+}
+
 struct PlannedFile {
     name: String,
     source: SourceId,
@@ -251,13 +444,17 @@ pub struct CreationRequirements {
     pub source_bytes: u64,
     /// Full blocks reused by deduplication.
     pub reused_blocks: u64,
-    /// Exact recovery scratch size.
+    /// Exact recovery scratch size: the length of the spool, and so the most
+    /// the scratch folder holds. A spooled file shrinks as the recovery
+    /// carriers are staged; [`CreationPlan::peak_disk_bytes`] adds the
+    /// staged outputs to it.
     pub scratch_bytes: u64,
     /// Bytes of one complete copy of the metadata: the whole index file, and
     /// the first copy at the head of each carrier. A carrier of `n` rows
     /// (recovery) or blocks (data) also repeats every metadata packet but the
     /// Creator packet `floor(log2(n))` more times between its payload packets,
-    /// as the reference does; `output_sizes` counts those copies.
+    /// as the reference does, unless [`CreationPlan::set_metadata_copies`]
+    /// chose otherwise; `output_sizes` counts those copies.
     pub metadata_bytes: u64,
     /// Exact index and carrier lengths, in execution order.
     pub output_sizes: Vec<u64>,
@@ -399,8 +596,14 @@ pub fn minimum_creation_memory(
                 },
                 generator: 0,
             }),
-            CreationCodec::Fft { capacity_log2, interleave } => CodecFloor::Fft(FftGeometry::new(
-                shape.input_blocks.div_ceil(interleave.saturating_add(1)).max(1),
+            CreationCodec::Fft {
+                capacity_log2,
+                interleave,
+            } => CodecFloor::Fft(FftGeometry::new(
+                shape
+                    .input_blocks
+                    .div_ceil(interleave.saturating_add(1))
+                    .max(1),
                 capacity_log2,
             )?),
             CreationCodec::FftAuto => {
@@ -427,6 +630,8 @@ pub fn minimum_creation_memory(
         Deduplication::Sliding => blocks.saturating_add(1).saturating_mul(2),
     };
     let children = files.saturating_add(directories);
+    // The widest packet the plan holds whole. External Data packets are
+    // written from the checksums and checked by hash alone, never held.
     let widest = [
         48 + creator,
         48 + 128,
@@ -436,7 +641,6 @@ pub fn minimum_creation_memory(
         (48 + 64usize)
             .saturating_add(names)
             .saturating_add(children.saturating_mul(16)),
-        (48 + 8usize).saturating_add(blocks.saturating_mul(24)),
     ]
     .into_iter()
     .max()
@@ -445,7 +649,10 @@ pub fn minimum_creation_memory(
     // Directory packet per directory, each with its name; every child hash
     // once; and External Data runs, which only packed tail blocks separate.
     let runs = files.saturating_add(1);
-    let packets = files.saturating_add(directories).saturating_add(runs).saturating_add(4);
+    let packets = files
+        .saturating_add(directories)
+        .saturating_add(runs)
+        .saturating_add(4);
     let metadata = (48 + creator + 3 * 192)
         .saturating_add(files.saturating_mul(48 + 27))
         .saturating_add(directories.saturating_mul(48 + 6))
@@ -523,10 +730,10 @@ pub fn minimum_creation_memory(
         stripe: options.execution.stripe_bytes.min(64 << 10),
         files,
         plan: wide(count_bound)
-            .saturating_mul(128)
+            .saturating_mul(RECOVERY_BLOCK_BYTES)
             .saturating_add(creator.saturating_mul(4))
             .saturating_add(4096)
-            .saturating_add(blocks.saturating_mul(1024))
+            .saturating_add(blocks.saturating_mul(input_block_plan_bytes(options)))
             .saturating_add(names.saturating_mul(16))
             .saturating_add(files.saturating_mul(2048))
             .saturating_add(directories.saturating_mul(256)),
@@ -698,8 +905,12 @@ pub struct CreationPlan {
     /// Directory names the caller asked to describe beyond those above the
     /// file names.
     directories: Vec<String>,
-    blocks: Vec<Block>,
+    blocks: Blocks,
+    /// The metadata packets the plan holds whole, Creator first.
     metadata: Vec<Vec<u8>>,
+    /// The External Data packets, which follow `metadata` in every copy and
+    /// are written from `blocks`.
+    external: Vec<ExternalRun>,
     id: InputSetId,
     root: Fingerprint,
     matrix: Fingerprint,
@@ -776,7 +987,14 @@ impl CreationPlan {
         if recovery_percent.is_some() {
             options.recovery_count = 0;
         }
-        Self::build_ordered(access, sources, directories, options, true, recovery_percent)
+        Self::build_ordered(
+            access,
+            sources,
+            directories,
+            options,
+            true,
+            recovery_percent,
+        )
     }
 
     /// Size recovery as a percentage of the blocks left after deduplication and
@@ -827,7 +1045,12 @@ impl CreationPlan {
             .execution
             .memory
             .reserve_as(MemoryCategory::Caches, entry_bytes)?;
-        let recovery_plan_bytes = |count: u64| usize::try_from(count).ok()?.checked_mul(128);
+        let recovery_plan_bytes = |count: u64| {
+            usize::try_from(count)
+                .ok()?
+                .checked_mul(RECOVERY_BLOCK_BYTES)
+        };
+        let per_block = input_block_plan_bytes(&options);
         let mut estimate = recovery_plan_bytes(options.recovery_count)
             .and_then(|n| n.checked_add(options.creator.len().checked_mul(4)?))
             .and_then(|n| n.checked_add(4096))
@@ -847,7 +1070,7 @@ impl CreationPlan {
             estimate = estimate
                 .checked_add(
                     blocks
-                        .checked_mul(1024)
+                        .checked_mul(per_block)
                         .ok_or(EngineError::resource_limit("creation plan"))?,
                 )
                 .and_then(|n| n.checked_add(source.name.len().checked_mul(16)?))
@@ -935,13 +1158,20 @@ impl CreationPlan {
             let wide = crate::evidence::WIDE_VERIFY_BYTES
                 .min(longest)
                 .max(crate::hash::PARALLEL_HASH_BYTES);
+            // A buffer's finished chunks wait in the ready queue until the
+            // walk takes them, an entry per chunk, with the queue's slack.
+            let ready = |width: usize| {
+                let chunks = (width as u64 / options.block_size).saturating_add(2);
+                usize::try_from(chunks)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(2 * size_of::<(u64, Fingerprint, u64)>())
+            };
             for width in [wide, crate::hash::PARALLEL_HASH_BYTES] {
                 while ahead_buffers.len() < 2 {
-                    match options
-                        .execution
-                        .memory
-                        .reserve_as(MemoryCategory::SourceScratch, width)
-                    {
+                    match options.execution.memory.reserve_as(
+                        MemoryCategory::SourceScratch,
+                        width.saturating_add(ready(width)),
+                    ) {
                         Ok(reservation) if options.execution.memory.available() >= 128 << 10 => {
                             _ahead_memory.push(reservation);
                             ahead_buffers.push(vec![0; width]);
@@ -982,10 +1212,20 @@ impl CreationPlan {
         };
         let mut kept = BTreeMap::new();
         let mut files = Vec::new();
-        let mut blocks: Vec<Block> = Vec::new();
+        // Every block a source can make, so the table is not regrown.
+        let mut blocks = Blocks::new(
+            options.block_size,
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot.len.div_ceil(options.block_size))
+                .sum::<u64>()
+                .try_into()
+                .map_err(|_| EngineError::resource_limit("creation blocks"))?,
+        );
         let mut full = BTreeMap::<Fingerprint, u64>::new();
         let mut locators = BTreeMap::<u64, Vec<Fingerprint>>::new();
-        // At most 16 bytes per block, inside the per-block plan estimate above.
+        // Sliding only: at most 16 bytes per block, inside
+        // `DEDUPLICATED_BLOCK_BYTES`.
         let mut filter = CrcFilter::new(std::iter::empty());
         let rolling = (options.deduplication == Deduplication::Sliding)
             .then(|| SlidingCrc::new(options.block_size));
@@ -1108,19 +1348,22 @@ impl CreationPlan {
                         reused += 1;
                         index
                     } else {
-                        let index = blocks.len() as u64;
-                        blocks.push(Block {
-                            pieces: vec![piece],
-                            used: length,
-                            checksum: Some(BlockChecksum {
+                        let index = blocks.push_full(
+                            &piece,
+                            BlockChecksum {
                                 fingerprint: hash,
                                 rolling_hash,
-                            }),
-                        });
-                        full.insert(hash, index);
-                        locators.entry(rolling_hash).or_default().push(hash);
-                        if rolling.is_some() && !filter.insert(rolling_hash) {
-                            filter = CrcFilter::new(locators.keys().copied());
+                            },
+                        );
+                        // Only a deduplicating build looks blocks up again.
+                        if options.deduplication != Deduplication::None {
+                            full.insert(hash, index);
+                        }
+                        if rolling.is_some() {
+                            locators.entry(rolling_hash).or_default().push(hash);
+                            if !filter.insert(rolling_hash) {
+                                filter = CrcFilter::new(locators.keys().copied());
+                            }
                         }
                         index
                     };
@@ -1142,18 +1385,12 @@ impl CreationPlan {
                     let (index, offset) = if let Some(alias) = alias {
                         alias
                     } else {
-                        let index = packing.take(length).unwrap_or_else(|| {
-                            blocks.push(Block {
-                                pieces: Vec::new(),
-                                used: 0,
-                                checksum: None,
-                            });
-                            blocks.len() - 1
-                        });
-                        let offset = blocks[index].used;
-                        blocks[index].pieces.push(Piece { offset, ..piece });
-                        blocks[index].used += length;
-                        packing.place(index, options.block_size - blocks[index].used);
+                        let index = packing.take(length).unwrap_or_else(|| blocks.push_packed());
+                        let block = blocks.packed_mut(index);
+                        let offset = block.used;
+                        block.pieces.push(Piece { offset, ..piece });
+                        block.used += length;
+                        packing.place(index, options.block_size - block.used);
                         tails.insert((length, hash), (index as u64, offset));
                         (index as u64, offset)
                     };
@@ -1407,6 +1644,7 @@ impl CreationPlan {
             directories: directories.to_vec(),
             blocks,
             metadata: Vec::new(),
+            external: Vec::new(),
             id: InputSetId::ZERO,
             root: [0; 16],
             matrix: [0; 16],
@@ -1462,6 +1700,88 @@ impl CreationPlan {
     #[must_use]
     pub fn input_set_id(&self) -> InputSetId {
         self.id
+    }
+
+    /// Choose how many metadata copies each carrier holds, and lay the
+    /// carriers out again for it: a size-limited layout fits more payload
+    /// packets in a carrier with fewer copies, so the carriers, their sizes
+    /// and their names can change. [`MetadataCopies::Reference`] is what a
+    /// plan starts with. On an error the plan keeps its earlier layout.
+    pub fn set_metadata_copies(&mut self, copies: MetadataCopies) -> EngineResult<()> {
+        let repeat = match copies {
+            MetadataCopies::Reference => true,
+            MetadataCopies::Once => false,
+        };
+        let earlier = (
+            std::mem::take(&mut self.volumes),
+            std::mem::take(&mut self.data_volumes),
+            std::mem::take(&mut self.requirements.output_sizes),
+            self.repeat_metadata,
+        );
+        self.repeat_metadata = repeat;
+        if let Err(error) = self.plan_volumes() {
+            (
+                self.volumes,
+                self.data_volumes,
+                self.requirements.output_sizes,
+                self.repeat_metadata,
+            ) = earlier;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The most bytes, by file length, that [`Self::execute`] holds at once
+    /// in the recovery spool and the staged outputs together, for a caller
+    /// whose scratch folder and outputs share one filesystem. It is exact
+    /// when the rows are spooled to a file (at most
+    /// `requirements().scratch_bytes` of it), and an upper bound when they
+    /// stay in memory. The spool gives back each recovery carrier's rows once
+    /// that carrier is staged, so the figure is below the spool and the
+    /// outputs added up. Installing the outputs links the staged files and
+    /// copies nothing; filesystem block rounding is not counted.
+    #[must_use]
+    pub fn peak_disk_bytes(&self) -> u64 {
+        let sizes = &self.requirements.output_sizes;
+        let mut held = 0u64;
+        let mut peak = self.requirements.scratch_bytes;
+        for number in self.writing_order() {
+            held = held.saturating_add(sizes[number]);
+            let spool = match (number, self.spool_start(number)) {
+                // The index goes first, beside the whole spool.
+                (0, _) => self.requirements.scratch_bytes,
+                (_, Some(start)) => {
+                    let (_, rows) = self.volumes[number - 1];
+                    start.saturating_add(
+                        rows.saturating_mul(self.requirements.cohorts)
+                            .saturating_mul(self.options.block_size),
+                    )
+                }
+                (_, None) => 0,
+            };
+            peak = peak.max(held.saturating_add(spool));
+        }
+        peak
+    }
+
+    /// The order execution writes its outputs in: the index, the recovery
+    /// carriers last first, then the data carriers.
+    fn writing_order(&self) -> impl Iterator<Item = usize> + use<> {
+        let recovery = self.volumes.len();
+        let total = self.requirements.output_sizes.len();
+        std::iter::once(0)
+            .chain((1..=recovery).rev())
+            .chain(recovery + 1..total)
+    }
+
+    /// Where recovery carrier `number`'s rows start in the spool, or `None`
+    /// for an output that is not a recovery carrier.
+    fn spool_start(&self, number: usize) -> Option<u64> {
+        let (first_row, _) = *self.volumes.get(number.checked_sub(1)?)?;
+        Some(
+            (first_row * self.requirements.cohorts - self.options.first_recovery)
+                * self.options.block_size,
+        )
     }
 
     // Assemble a single embedded file from the original body and optional ZIP
@@ -1837,14 +2157,19 @@ impl CreationPlan {
         }
         // The spool is scratch this process reads back and deletes; nothing
         // makes it durable.
-        let mut staged = Vec::new();
+        let mut staged: Vec<Option<crate::session_repair::ScratchFile>> =
+            destinations.iter().map(|_| None).collect();
         // Bytes handed to the staged outputs, ending at the sum of
         // `requirements().output_sizes`.
         let mut writing = self
             .options
             .execution
             .stage(crate::runtime::Stage::Carrier)?;
-        for (number, destination) in destinations.iter().enumerate() {
+        // Recovery carriers are written last first, so a spooled file gives
+        // back each carrier's rows, the end of what it holds, once that
+        // carrier is staged; see `Self::peak_disk_bytes`.
+        for number in self.writing_order() {
+            let destination = &destinations[number];
             self.options.execution.cancel.check()?;
             let temporary =
                 crate::session_repair::ScratchFile::new(destination, &self.options.execution)?;
@@ -1877,7 +2202,8 @@ impl CreationPlan {
                     self.id,
                     self.options.execution.clone(),
                 )
-                .with_known(&self.metadata),
+                .with_known(&self.metadata)
+                .with_streamed(self.external_headers()),
             );
             self.write_output(number, &mut spool, &mut out)?;
             let out = out
@@ -1888,10 +2214,16 @@ impl CreationPlan {
             out.finish(self.requirements.output_sizes[number])?;
             drop(out);
             drop(_output_buffer);
-            staged.push(temporary);
+            staged[number] = Some(temporary);
+            if let RecoverySpool::File { file, .. } = &mut spool
+                && let Some(start) = self.spool_start(number)
+            {
+                file.set_len(start)?;
+            }
         }
         drop(writing);
         drop(spool);
+        let staged: Vec<_> = staged.into_iter().flatten().collect();
         self.release_resident();
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
@@ -2054,6 +2386,9 @@ impl CreationPlan {
         for packet in &self.metadata {
             out.write_all(packet)?;
         }
+        for run in &self.external {
+            self.write_external(run, out)?;
+        }
         // The first copy is authenticated now, before a payload buffer is
         // taken beside it; every later copy is compared, not retained.
         out.flush()?;
@@ -2061,7 +2396,17 @@ impl CreationPlan {
         // Creator packet as the reference spreads it: after each of its
         // `units` rows or blocks, cycling through the packets.
         let common = self.metadata.get(1..).unwrap_or_default();
-        let repeats = |units: u64| MetadataRepeats::new(common, units, self.repeat_metadata);
+        let repeats = |units: u64| {
+            MetadataRepeats::counted(
+                common.len() + self.external.len(),
+                units,
+                self.repeat_metadata,
+            )
+        };
+        let write_common = |index: usize, out: &mut _| match common.get(index) {
+            Some(packet) => Write::write_all(out, packet),
+            None => self.write_external(&self.external[index - common.len()], out),
+        };
         // A payload held whole is read once, then hashed and written from
         // the same bytes; without room for one it streams twice, as it
         // always did. Resident recovery rows are already whole.
@@ -2109,7 +2454,8 @@ impl CreationPlan {
                     )?,
                 }
                 if (index - first + 1).is_multiple_of(cohorts) {
-                    repeats.after((index - first + 1) / cohorts, out)?;
+                    repeats
+                        .after_each((index - first + 1) / cohorts, |at| write_common(at, out))?;
                 }
             }
         } else if number > self.volumes.len() {
@@ -2123,10 +2469,74 @@ impl CreationPlan {
                     whole.as_mut().map(|(body, _)| body.as_mut_slice()),
                     |offset, bytes| self.read_block(index as usize, offset, bytes, None),
                 )?;
-                repeats.after(index - first + 1, out)?;
+                repeats.after_each(index - first + 1, |at| write_common(at, out))?;
             }
         }
         Ok(())
+    }
+
+    /// The header of the External Data packet for blocks `first..end`, its
+    /// hash taken over the body [`Self::write_external`] writes.
+    fn external_run(&self, first: usize, end: usize) -> ExternalRun {
+        let length = (HEADER_SIZE + 8 + CHECKSUM_PAIR_LEN * (end - first)) as u64;
+        let mut hasher = FingerprintHasher::new();
+        hasher.update(&length.to_le_bytes());
+        hasher.update(self.id.as_bytes());
+        hasher.update(&PacketType::ExternalData.signature());
+        self.external_body(first, end, |bytes| {
+            hasher.update(bytes);
+            Ok(())
+        })
+        .expect("hashing does not fail");
+        let mut header = Vec::with_capacity(HEADER_SIZE);
+        PacketHeader {
+            hash: hasher.finalize(),
+            length,
+            input_set_id: self.id,
+            packet_type: PacketType::ExternalData,
+        }
+        .write(&mut header);
+        ExternalRun {
+            header: header.try_into().expect("a whole header"),
+            first,
+            end,
+        }
+    }
+
+    /// The headers of the External Data packets, which carriers write from
+    /// the plan's checksums rather than from held bytes; see
+    /// `AuthenticatingWriter::with_streamed`.
+    pub(crate) fn external_headers(&self) -> impl Iterator<Item = [u8; HEADER_SIZE]> + '_ {
+        self.external.iter().map(|run| run.header)
+    }
+
+    /// One External Data packet, header and body, to `out`.
+    fn write_external(&self, run: &ExternalRun, out: &mut impl Write) -> std::io::Result<()> {
+        out.write_all(&run.header)?;
+        self.external_body(run.first, run.end, |bytes| out.write_all(bytes))
+    }
+
+    /// The body of the External Data packet for blocks `first..end`, as the
+    /// packet serialises it, handed to `emit` a few kilobytes at a time.
+    fn external_body(
+        &self,
+        first: usize,
+        end: usize,
+        mut emit: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let mut chunk = [0u8; 8 + CHECKSUM_PAIR_LEN * 170];
+        chunk[..8].copy_from_slice(&(first as u64).to_le_bytes());
+        let mut used = 8;
+        for checksum in &self.blocks.checksums[first..end] {
+            if used + CHECKSUM_PAIR_LEN > chunk.len() {
+                emit(&chunk[..used])?;
+                used = 0;
+            }
+            chunk[used..used + 8].copy_from_slice(&checksum.rolling_hash.to_le_bytes());
+            chunk[used + 8..used + CHECKSUM_PAIR_LEN].copy_from_slice(&checksum.fingerprint);
+            used += CHECKSUM_PAIR_LEN;
+        }
+        emit(&chunk[..used])
     }
 
     /// Write the one carrier an embedded plan places inside its archive, the
@@ -2186,7 +2596,7 @@ impl CreationPlan {
             .resident
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for piece in &self.blocks[index].pieces {
+        for piece in self.blocks.pieces(index) {
             let start = offset.max(piece.offset);
             let end = (offset + out.len() as u64).min(piece.offset + piece.length);
             if start >= end {
@@ -2555,7 +2965,7 @@ impl CreationPlan {
     /// What the authenticating writer's index of the metadata packets takes:
     /// one ordered-map entry per packet, nodes included.
     fn claim_bytes(&self) -> usize {
-        self.metadata.len().saturating_mul(CLAIM_BYTES)
+        (self.metadata.len() + self.external.len()).saturating_mul(CLAIM_BYTES)
     }
 
     /// The owed source checks of one encode pass: at most one entry per
@@ -2622,7 +3032,11 @@ impl CreationPlan {
                     // The field, every row with a stripe buffer to stage in
                     // and its bookkeeping, the widest group of source
                     // stripes, and a pool as wide as the workers allow.
-                    let unit = if self.requirements.field.size == 2 { 2 } else { 1 };
+                    let unit = if self.requirements.field.size == 2 {
+                        2
+                    } else {
+                        1
+                    };
                     let stripe = stripe.min(block) / unit * unit;
                     crate::gf::construction_cost(&self.requirements.field)
                         .saturating_add(count.saturating_mul(stripe.saturating_mul(2) + 64))
@@ -2899,34 +3313,26 @@ impl CreationPlan {
         );
         self.root = root.hash();
         packets.push(root);
-        let mut start = 0;
-        while start < self.blocks.len() {
-            if self.blocks[start].checksum.is_none() {
-                start += 1;
-                continue;
-            }
-            let mut end = start + 1;
-            while end < self.blocks.len() && self.blocks[end].checksum.is_some() {
-                end += 1;
-            }
-            packets.push(Packet::new(
-                self.id,
-                PacketBody::ExternalData(ExternalDataPacket {
-                    first_block_index: start as u64,
-                    checksums: self.blocks[start..end]
-                        .iter()
-                        .map(|block| block.checksum.expect("full block"))
-                        .collect(),
-                }),
-            ));
-            start = end;
-        }
         self.metadata = packets
             .into_iter()
             .map(|packet| packet.to_bytes())
             .collect();
-        self.requirements.metadata_bytes =
-            self.metadata.iter().map(|packet| packet.len() as u64).sum();
+        // One External Data packet per run of checksummed blocks, as the
+        // reference writes them. Their bodies are the checksums the plan
+        // already holds, so only each header is kept; the body is written
+        // from the checksums every time a copy goes out.
+        self.external = self
+            .blocks
+            .checksum_runs()
+            .into_iter()
+            .map(|(first, end)| self.external_run(first, end))
+            .collect();
+        self.requirements.metadata_bytes = self
+            .metadata
+            .iter()
+            .map(|packet| packet.len() as u64)
+            .chain(self.external.iter().map(ExternalRun::len))
+            .sum();
         Ok(())
     }
 
@@ -3034,6 +3440,13 @@ impl CreationPlan {
                     "volume cannot hold one payload packet",
                 ));
             }
+            // Held at exactly one entry per carrier, as the plan charges.
+            if self.options.volumes != VolumeLayout::Variable && cap != 0 {
+                let carriers = usize::try_from(remaining.div_ceil(cap))
+                    .map_err(|_| EngineError::resource_limit("volume count"))?;
+                volumes.reserve_exact(carriers);
+                self.requirements.output_sizes.reserve_exact(carriers);
+            }
             let mut growth = 1u64;
             while remaining != 0 {
                 self.options.execution.cancel.check()?;
@@ -3068,7 +3481,8 @@ impl CreationPlan {
 /// of their spare room, so the first one that fits is found in logarithmic
 /// time rather than by scanning; a closed slot or a full block has no room.
 /// The tree and the slot list stay under 48 bytes per placed tail or block,
-/// inside the 1024 bytes per block the plan reserves before it starts.
+/// inside the per-file charge without deduplication (one tail per file) and
+/// inside [`DEDUPLICATED_BLOCK_BYTES`] per block with it.
 #[derive(Default)]
 struct TailSlots {
     /// Leaves from `tree.len() / 2`, one per slot; each inner node holds the
@@ -3362,7 +3776,7 @@ fn fetch(
 /// parallel-hash buffers. The pool hashes one buffer, file hash and chunk hashes side by
 /// side, while the calling thread computes its CRCs and reads the next one.
 /// Finished chunks wait here until the walk asks for them, at most two
-/// buffers' worth, each inside the per-block plan estimate.
+/// buffers' worth, each charged with its buffer.
 struct HashAhead<'a> {
     pool: &'a rayon::ThreadPool,
     /// One or two buffers; reads overlap hashing only with two.
@@ -4568,7 +4982,9 @@ mod tests {
             (CreationCodec::FftAuto, 64, 300, false, 2, Some(4 << 20)),
         ];
         for (codec, block_size, recovery_count, store_data, workers, budget) in cases {
-            let label = format!("{codec:?} {block_size} {recovery_count} {store_data} {workers} {budget:?}");
+            let label = format!(
+                "{codec:?} {block_size} {recovery_count} {store_data} {workers} {budget:?}"
+            );
             let (access, sources) = two_sources();
             let mut options = CreationOptions {
                 block_size,
@@ -4587,7 +5003,10 @@ mod tests {
             let tree = crate::test_reference::TempTree::new("stated-peak");
             let stem = tree.path().join("set");
             let stated = plan.memory_requirements(&stem, tree.path()).unwrap();
-            assert!(stated.retained_bytes <= stated.peak_bytes, "{label}: {stated:?}");
+            assert!(
+                stated.retained_bytes <= stated.peak_bytes,
+                "{label}: {stated:?}"
+            );
             assert!(stated.peak_bytes <= memory.limit(), "{label}: {stated:?}");
             memory.reset_peak();
             plan.execute(&stem, tree.path()).unwrap();

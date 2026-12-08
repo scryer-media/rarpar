@@ -381,7 +381,8 @@ pub fn insert_set(
             copied.push(hash);
             writers.push(BufWriter::with_capacity(
                 size,
-                AuthenticatingWriter::new(file, plan.input_set_id(), execution.clone()),
+                AuthenticatingWriter::new(file, plan.input_set_id(), execution.clone())
+                    .with_streamed(plan.external_headers()),
             ));
         }
         plan.write_embedded_set(

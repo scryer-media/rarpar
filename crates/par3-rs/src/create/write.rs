@@ -228,6 +228,8 @@ pub(crate) fn metadata_repeats(units: u64) -> u64 {
 /// the gaps between units.
 pub(crate) struct MetadataRepeats<'a> {
     common: &'a [Vec<u8>],
+    /// Packets in one copy after the Creator packet.
+    packets: usize,
     total: u64,
     units: u64,
     emitted: u64,
@@ -238,10 +240,19 @@ impl<'a> MetadataRepeats<'a> {
     /// The copies for a carrier of `units` rows or blocks, or none at all
     /// when `repeat` is false.
     pub(crate) fn new(common: &'a [Vec<u8>], units: u64, repeat: bool) -> Self {
+        let mut repeats = Self::counted(common.len(), units, repeat);
+        repeats.common = common;
+        repeats
+    }
+
+    /// [`Self::new`] for `packets` packets the caller writes itself, by
+    /// index, through [`Self::after_each`].
+    pub(crate) fn counted(packets: usize, units: u64, repeat: bool) -> Self {
         Self {
-            common,
+            common: &[],
+            packets,
             total: if repeat {
-                metadata_repeats(units) * common.len() as u64
+                metadata_repeats(units) * packets as u64
             } else {
                 0
             },
@@ -253,10 +264,21 @@ impl<'a> MetadataRepeats<'a> {
 
     /// Write what is due once `done` units have been written.
     pub(crate) fn after(&mut self, done: u64, out: &mut impl Write) -> std::io::Result<()> {
+        let common = self.common;
+        self.after_each(done, |index| out.write_all(&common[index]))
+    }
+
+    /// Hand `emit` the index of each packet due once `done` units have been
+    /// written, in order.
+    pub(crate) fn after_each(
+        &mut self,
+        done: u64,
+        mut emit: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let target = (u128::from(self.total) * u128::from(done) / u128::from(self.units)) as u64;
         while self.emitted < target {
-            out.write_all(&self.common[self.cursor])?;
-            self.cursor = (self.cursor + 1) % self.common.len();
+            emit(self.cursor)?;
+            self.cursor = (self.cursor + 1) % self.packets;
             self.emitted += 1;
         }
         Ok(())

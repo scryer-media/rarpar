@@ -721,6 +721,9 @@ pub(crate) struct AuthenticatingWriter<'k, W> {
     /// The known packets by the hash their header claims, each with whether a
     /// copy has been authenticated in full and matched it.
     claimed: BTreeMap<Fingerprint, (usize, bool)>,
+    /// Headers of the metadata packets the caller streams rather than holds
+    /// ([`Self::with_streamed`]), by the hash they claim.
+    streamed: BTreeMap<Fingerprint, [u8; HEADER_SIZE]>,
     /// Packets proven by comparison rather than by their hash.
     #[cfg(test)]
     compared: usize,
@@ -753,9 +756,28 @@ impl<'k, W: std::io::Write> AuthenticatingWriter<'k, W> {
             packet: None,
             known: &[],
             claimed: BTreeMap::new(),
+            streamed: BTreeMap::new(),
             #[cfg(test)]
             compared: 0,
         }
+    }
+
+    /// Name metadata packets the caller writes from a stream it does not
+    /// hold, by their whole headers. A packet whose header is one of these
+    /// is authenticated by its hash alone and never retained: the header
+    /// fixes its type and length, and the caller built it from a body that
+    /// parses, so the hash proves the bytes are that body. Only packet types
+    /// whose bodies parse at every length the header allows may be named
+    /// here; External Data is one.
+    pub(crate) fn with_streamed(
+        mut self,
+        headers: impl IntoIterator<Item = [u8; HEADER_SIZE]>,
+    ) -> Self {
+        for header in headers {
+            self.streamed
+                .insert(header[8..24].try_into().expect("16 bytes"), header);
+        }
+        self
     }
 
     /// Name the metadata packets the caller will write more than once; see
@@ -860,7 +882,13 @@ impl<'k, W: std::io::Write> AuthenticatingWriter<'k, W> {
             return Err(unauthenticated);
         }
         let empty = header.length == HEADER_SIZE as u64;
+        let streamed = prefix_len == 0
+            && self
+                .streamed
+                .get(&header.hash)
+                .is_some_and(|known| *known == self.header);
         if prefix_len == 0
+            && !streamed
             && let Some(&(index, true)) = self.claimed.get(&header.hash)
         {
             let known = &self.known[index];
@@ -884,7 +912,7 @@ impl<'k, W: std::io::Write> AuthenticatingWriter<'k, W> {
             }
             return Ok(());
         }
-        let retained = if prefix_len == 0 {
+        let retained = if prefix_len == 0 && !streamed {
             // The scanner's charge for the wire copy, doubled for the parsed
             // body it builds while the copy is still held.
             let retained_len = usize::try_from(header.length)
