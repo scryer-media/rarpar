@@ -273,6 +273,414 @@ pub struct CreationRequirements {
     pub recovery_count: u64,
 }
 
+/// What [`CreationPlan::execute`] will take from the plan's
+/// [`ExecutionOptions::memory`] budget, from
+/// [`CreationPlan::memory_requirements`]. Every allocation execution makes
+/// that grows with the inputs or the recovery count is reserved from that
+/// budget first, so the run never holds more than its limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CreationMemory {
+    /// Bytes the plan holds now: its metadata and layout, and the sources it
+    /// kept from the hash pass, if it kept them.
+    pub retained_bytes: usize,
+    /// The most of the budget execution holds at once, `retained_bytes`
+    /// included, and never more than the budget's limit. It is an upper
+    /// bound: execution sizes its stripes, row batches and worker pools to
+    /// what the budget has free, so it takes less when the budget has less.
+    pub peak_bytes: usize,
+    /// The smallest [`ExecutionOptions::memory`] limit with which this
+    /// plan's build, from the same sources and options, and its execution to
+    /// the same `stem` and scratch folder both succeed, when nothing else
+    /// shares the budget. It may exceed the plan's own limit.
+    /// [`minimum_creation_memory`] gives a figure no smaller than this from
+    /// counts alone.
+    pub minimum_bytes: usize,
+}
+
+/// Counts that size a creation before its sources exist; see
+/// [`minimum_creation_memory`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CreationShape {
+    /// Sources the set will describe.
+    pub files: u64,
+    /// The sum over the sources of `ceil(length / block_size)`.
+    pub input_blocks: u64,
+    /// The bytes of every source name and of every name given to
+    /// [`CreationPlan::build_with_directories`], added up.
+    pub name_bytes: u64,
+    /// The directories the set will describe, each counted once: those
+    /// above each source name and each listed directory, and the listed
+    /// directories themselves.
+    pub directories: u64,
+}
+
+impl CreationShape {
+    /// `files` sources covering `input_blocks` blocks between them, with
+    /// `name_bytes` of names and no directories.
+    #[must_use]
+    pub fn new(files: u64, input_blocks: u64, name_bytes: u64) -> Self {
+        Self {
+            files,
+            input_blocks,
+            name_bytes,
+            directories: 0,
+        }
+    }
+
+    /// The same counts, describing `directories` directories.
+    #[must_use]
+    pub fn with_directories(mut self, directories: u64) -> Self {
+        self.directories = directories;
+        self
+    }
+}
+
+/// The least [`ExecutionOptions::memory`] limit with which a plan of a set
+/// of `shape` is built with `options` and executed to `stem` and
+/// `scratch_directory`, computed from the counts alone: nothing is read and
+/// no source need exist. The figure is never below
+/// [`CreationMemory::minimum_bytes`] for any such set. It bounds the
+/// metadata, the output count and the codec geometry from the counts, so it
+/// can exceed what a given set needs, most for sets with many
+/// deduplicated blocks. `options.memory` is not used: an FFT codec's tables
+/// are built once here, outside it.
+pub fn minimum_creation_memory(
+    options: &CreationOptions,
+    shape: CreationShape,
+    stem: &Path,
+    scratch_directory: &Path,
+) -> EngineResult<usize> {
+    if options.block_size == 0 {
+        return Err(EngineError::InvalidState("zero creation block size"));
+    }
+    let wide = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+    let (files, blocks, names, directories) = (
+        wide(shape.files),
+        wide(shape.input_blocks),
+        wide(shape.name_bytes),
+        wide(shape.directories),
+    );
+    let (first, count) = (options.first_recovery, options.recovery_count);
+    // Every cohort count a plan of at most this many blocks may choose, and
+    // the recovery count completed to whole rows of the largest.
+    let (cohorts, count_bound) = match options.codec {
+        CreationCodec::Cauchy => (1..=1, count),
+        CreationCodec::Fft { interleave, .. } => {
+            let cohorts = interleave
+                .checked_add(1)
+                .ok_or(EngineError::InvalidState("creation cohort overflow"))?;
+            (cohorts..=cohorts, count)
+        }
+        CreationCodec::FftAuto if count == 0 => (1..=1, 0),
+        CreationCodec::FftAuto => {
+            let cohorts = match fft_geometry_for(shape.input_blocks.max(1), first, count)? {
+                (CreationCodec::Fft { interleave, .. }, _) => interleave + 1,
+                _ => 1,
+            };
+            (1..=cohorts, count.saturating_add(cohorts - 1))
+        }
+    };
+    let codec = if count == 0 {
+        CodecFloor::None
+    } else {
+        match options.codec {
+            CreationCodec::Cauchy => CodecFloor::Cauchy(GaloisField {
+                size: if shape
+                    .input_blocks
+                    .saturating_add(first)
+                    .saturating_add(count)
+                    <= 256
+                {
+                    1
+                } else {
+                    2
+                },
+                generator: 0,
+            }),
+            CreationCodec::Fft { capacity_log2, interleave } => CodecFloor::Fft(FftGeometry::new(
+                shape.input_blocks.div_ceil(interleave.saturating_add(1)).max(1),
+                capacity_log2,
+            )?),
+            CreationCodec::FftAuto => {
+                // The widest capacity any cohort count reaches is one
+                // cohort's, and the most inputs beside it the field allows.
+                let capacity = first
+                    .saturating_add(count_bound)
+                    .max(1)
+                    .checked_next_power_of_two()
+                    .unwrap_or(u64::MAX)
+                    .min(FFT_MAX_COHORT_CAPACITY);
+                let inputs = shape.input_blocks.min(65536 - capacity).max(1);
+                CodecFloor::Fft(FftGeometry::new(inputs, capacity.trailing_zeros() as i8)?)
+            }
+        }
+    };
+    let creator = options.creator.len();
+    // A chunk description is at most 56 bytes; a file has at most two
+    // without deduplication, one per block and a tail with aligned
+    // deduplication, and twice that with sliding.
+    let chunks = |blocks: usize| match options.deduplication {
+        Deduplication::None => 2usize,
+        Deduplication::Aligned => blocks.saturating_add(1),
+        Deduplication::Sliding => blocks.saturating_add(1).saturating_mul(2),
+    };
+    let children = files.saturating_add(directories);
+    let widest = [
+        48 + creator,
+        48 + 128,
+        (48 + 27usize)
+            .saturating_add(names)
+            .saturating_add(chunks(blocks).saturating_mul(56)),
+        (48 + 64usize)
+            .saturating_add(names)
+            .saturating_add(children.saturating_mul(16)),
+        (48 + 8usize).saturating_add(blocks.saturating_mul(24)),
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    // Creator, Start, matrix and Root; a File packet per source and a
+    // Directory packet per directory, each with its name; every child hash
+    // once; and External Data runs, which only packed tail blocks separate.
+    let runs = files.saturating_add(1);
+    let packets = files.saturating_add(directories).saturating_add(runs).saturating_add(4);
+    let metadata = (48 + creator + 3 * 192)
+        .saturating_add(files.saturating_mul(48 + 27))
+        .saturating_add(directories.saturating_mul(48 + 6))
+        .saturating_add(names.saturating_mul(2))
+        .saturating_add(children.saturating_mul(16))
+        .saturating_add(
+            files
+                .saturating_mul(chunks(0))
+                .max(chunks(blocks).saturating_add(files.saturating_mul(2)))
+                .saturating_mul(56),
+        )
+        .saturating_add(runs.saturating_mul(56))
+        .saturating_add(blocks.saturating_mul(24));
+    let metadata = metadata as u64;
+    let common = metadata.saturating_sub(48 + creator as u64);
+    let carriers = |units: u64, per_unit: u64, extra: u64| -> u64 {
+        if units == 0 {
+            return 0;
+        }
+        let packet = options.block_size.saturating_add(extra);
+        let size = |count: u64| {
+            packet
+                .saturating_mul(count)
+                .saturating_mul(per_unit)
+                .saturating_add(metadata)
+                .saturating_add(common.saturating_mul(metadata_repeats(count)))
+        };
+        let cap = match options.volumes {
+            VolumeLayout::Variable => {
+                let mut pieces = 0;
+                let (mut left, mut growth) = (units, 1u64);
+                while left != 0 {
+                    left -= left.min(growth);
+                    growth = growth.saturating_mul(2);
+                    pieces += 1;
+                }
+                return pieces;
+            }
+            VolumeLayout::Uniform(limit) => limit / per_unit,
+            VolumeLayout::SizeLimited(bytes) => {
+                let (mut low, mut high) =
+                    (0, bytes.saturating_sub(metadata) / packet.max(1) / per_unit);
+                while low < high {
+                    let middle = low + (high - low).div_ceil(2);
+                    if size(middle) <= bytes {
+                        low = middle;
+                    } else {
+                        high = middle - 1;
+                    }
+                }
+                low
+            }
+        };
+        if cap == 0 { units } else { units.div_ceil(cap) }
+    };
+    let recovery = cohorts
+        .map(|cohorts| {
+            let rows = match options.codec {
+                CreationCodec::FftAuto => count.div_ceil(cohorts),
+                _ => count / cohorts,
+            };
+            carriers(rows, cohorts, 88)
+        })
+        .max()
+        .unwrap_or(0);
+    let data = if options.store_data {
+        carriers(shape.input_blocks, 1, 56)
+    } else {
+        0
+    };
+    let outputs = wide(recovery.saturating_add(data).saturating_add(1));
+    let mut execution = options.execution.clone();
+    execution.memory = crate::runtime::MemoryBudget::new(usize::MAX);
+    let floor = Floor {
+        stripe: options.execution.stripe_bytes.min(64 << 10),
+        files,
+        plan: wide(count_bound)
+            .saturating_mul(128)
+            .saturating_add(creator.saturating_mul(4))
+            .saturating_add(4096)
+            .saturating_add(blocks.saturating_mul(1024))
+            .saturating_add(names.saturating_mul(16))
+            .saturating_add(files.saturating_mul(2048))
+            .saturating_add(directories.saturating_mul(256)),
+        paths: path_cost_bytes(stem, scratch_directory, outputs),
+        claims: packets.saturating_mul(CLAIM_BYTES),
+        widest,
+        sliding: sliding_window_bytes(options),
+        owed: files.saturating_mul(OWED_BYTES),
+        codec,
+    };
+    floor.minimum(&execution, options.block_size)
+}
+
+/// What sizes the least budget a creation runs in.
+struct Floor {
+    /// The configured stripe, at most 64 KiB.
+    stripe: usize,
+    files: usize,
+    /// The plan's own reservation once built.
+    plan: usize,
+    paths: usize,
+    claims: usize,
+    /// The widest metadata packet.
+    widest: usize,
+    sliding: usize,
+    owed: usize,
+    codec: CodecFloor,
+}
+
+/// The codec an encode builds, for its floor.
+enum CodecFloor {
+    None,
+    Cauchy(GaloisField),
+    Fft(FftGeometry),
+}
+
+impl Floor {
+    /// The least limit under which the build, then each stage of execution,
+    /// finds every reservation it cannot do without. Optional ones (wider
+    /// buffers, worker pools, kept sources, resident rows) are taken only
+    /// from room those leave, except the FFT codec's pool, whose cost the
+    /// FFT floor follows.
+    fn minimum(&self, execution: &ExecutionOptions, block_size: u64) -> EngineResult<usize> {
+        // The source entries, the plan, the read buffer and the sliding
+        // window, all at once.
+        let build = self
+            .files
+            .saturating_mul(64)
+            .saturating_add(self.plan)
+            .saturating_add(self.stripe)
+            .saturating_add(self.sliding);
+        let fixed = self.plan.saturating_add(self.paths);
+        let block = usize::try_from(block_size).unwrap_or(usize::MAX);
+        let writing = writing_floor_bytes(self.stripe, self.claims, self.widest, block);
+        let mut budget = build.max(fixed.saturating_add(writing));
+        match &self.codec {
+            CodecFloor::None => {}
+            CodecFloor::Cauchy(field) => {
+                // The field, one row and its stripe buffer, and one source
+                // stripe.
+                let unit = if field.size == 2 { 2 } else { 1 };
+                let stripe = self.stripe.min(block) / unit * unit;
+                let encode = self
+                    .owed
+                    .saturating_add(crate::gf::construction_cost(field))
+                    .saturating_add(stripe.saturating_mul(2))
+                    .saturating_add(64);
+                budget = budget.max(fixed.saturating_add(encode));
+            }
+            CodecFloor::Fft(geometry) => {
+                let held = fixed.saturating_add(self.owed);
+                let free = budget.saturating_sub(held);
+                let free = crate::fft::encode_floor_bytes(*geometry, execution, block_size, free)?;
+                budget = budget.max(held.saturating_add(free));
+            }
+        }
+        Ok(budget)
+    }
+}
+
+/// What a sliding search reserves for its window while the build walks.
+fn sliding_window_bytes(options: &CreationOptions) -> usize {
+    if options.deduplication != Deduplication::Sliding {
+        return 0;
+    }
+    usize::try_from(options.block_size)
+        .unwrap_or(usize::MAX)
+        .saturating_add(options.execution.stripe_bytes.min(64 << 10))
+        .saturating_add(4096)
+}
+
+/// The least the carrier stage reserves for one output; see
+/// [`CreationPlan::writing_floor`]. A payload is held whole when a block
+/// fits, else streamed through a stripe.
+fn writing_floor_bytes(stripe: usize, claims: usize, packet: usize, block: usize) -> usize {
+    stripe.saturating_add(claims).saturating_add(
+        packet
+            .saturating_add(512)
+            .saturating_mul(2)
+            .max(block.min(stripe.saturating_add(512))),
+    )
+}
+
+/// What execution reserves for `outputs` destination and staging paths.
+fn path_cost_bytes(stem: &Path, scratch_directory: &Path, outputs: usize) -> usize {
+    stem.as_os_str()
+        .len()
+        .saturating_mul(4)
+        .saturating_add(scratch_directory.as_os_str().len().saturating_mul(2))
+        .saturating_add(1024)
+        .saturating_mul(outputs)
+}
+
+/// Budget for one entry of the authenticating writer's packet index.
+const CLAIM_BYTES: usize = 96;
+/// Budget for one owed source check in an encode pass.
+const OWED_BYTES: usize = 64;
+
+/// A writer that counts what reaches the file into a progress scope.
+struct CountedWrites<'g, W> {
+    inner: W,
+    progress: &'g mut crate::runtime::StageGuard,
+}
+
+impl<W: Write> Write for CountedWrites<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.progress.advance(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the next execution on this thread cancels itself just before
+    /// its first output is installed: after the last check that honours a
+    /// cancel.
+    static CANCEL_AT_FIRST_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn publish_checkpoint(cancel: &crate::runtime::CancellationToken) {
+    if CANCEL_AT_FIRST_PUBLISH.with(|flag| flag.replace(false)) {
+        cancel.cancel();
+    }
+}
+
+#[cfg(not(test))]
+fn publish_checkpoint(_: &crate::runtime::CancellationToken) {}
+
 /// Source bytes a plan kept from its hash pass, charged to the budget until
 /// the encode that reads them has run.
 struct ResidentSources {
@@ -287,6 +695,9 @@ pub struct CreationPlan {
     access: Arc<dyn SourceAccess>,
     options: CreationOptions,
     files: Vec<PlannedFile>,
+    /// Directory names the caller asked to describe beyond those above the
+    /// file names.
+    directories: Vec<String>,
     blocks: Vec<Block>,
     metadata: Vec<Vec<u8>>,
     id: InputSetId,
@@ -328,6 +739,11 @@ impl CreationPlan {
     /// them, so each source is read once. Otherwise execution reads the
     /// sources again. The packets and recovery data are the same either way.
     ///
+    /// The [`Stage::Create`](crate::runtime::Stage::Create) scope a build
+    /// opens counts the source bytes the hash pass has walked and ends at the
+    /// sum of the source lengths. Cancellation is checked before every chunk
+    /// and every read.
+    ///
     /// The inputs are stored in the reference's order — longest file tail
     /// (size modulo block size) first, then largest file, then name — whatever order `sources` lists
     /// them in. That order is decided from the source sizes alone, before any
@@ -337,7 +753,30 @@ impl CreationPlan {
         sources: &[CreationSource],
         options: CreationOptions,
     ) -> EngineResult<Self> {
-        Self::build_ordered(access, sources, options, true, None)
+        Self::build_ordered(access, sources, &[], options, true, None)
+    }
+
+    /// [`Self::build`], or [`Self::build_with_recovery_percent`] when
+    /// `recovery_percent` is given, for a set that also describes
+    /// `directories`: relative, `/`-separated directory names that need hold
+    /// no source, such as empty folders. The directories above each source
+    /// name are described without being listed, as are those above each name
+    /// given here. A name is checked by the rules a source name is, and one
+    /// that is also a source name, or lies beneath one, is refused. Given
+    /// the same names, the set describes them exactly as
+    /// [`crate::create::create`] does for
+    /// [`InputSpec::with_directories`](crate::create::InputSpec::with_directories).
+    pub fn build_with_directories(
+        access: Arc<dyn SourceAccess>,
+        sources: &[CreationSource],
+        directories: &[String],
+        mut options: CreationOptions,
+        recovery_percent: Option<u32>,
+    ) -> EngineResult<Self> {
+        if recovery_percent.is_some() {
+            options.recovery_count = 0;
+        }
+        Self::build_ordered(access, sources, directories, options, true, recovery_percent)
     }
 
     /// Size recovery as a percentage of the blocks left after deduplication and
@@ -350,7 +789,7 @@ impl CreationPlan {
         percent: u32,
     ) -> EngineResult<Self> {
         options.recovery_count = 0;
-        Self::build_ordered(access, sources, options, true, Some(percent))
+        Self::build_ordered(access, sources, &[], options, true, Some(percent))
     }
 
     /// Plan the sources in the order given. An embedded carrier lays its body
@@ -360,17 +799,20 @@ impl CreationPlan {
         sources: &[CreationSource],
         options: CreationOptions,
     ) -> EngineResult<Self> {
-        Self::build_ordered(access, sources, options, false, None)
+        Self::build_ordered(access, sources, &[], options, false, None)
     }
 
     fn build_ordered(
         access: Arc<dyn SourceAccess>,
         sources: &[CreationSource],
+        directories: &[String],
         mut options: CreationOptions,
         reference_order: bool,
         recovery_percent: Option<u32>,
     ) -> EngineResult<Self> {
-        let _progress = options.execution.stage(crate::runtime::Stage::Create)?;
+        // Advanced by the bytes each chunk of the walk covers, so it ends at
+        // the sum of the source lengths whatever the deduplication mode.
+        let mut progress = options.execution.stage(crate::runtime::Stage::Create)?;
         if options.block_size == 0 {
             return Err(EngineError::InvalidState("zero creation block size"));
         }
@@ -416,6 +858,12 @@ impl CreationPlan {
                 .ok_or(EngineError::resource_limit("creation source size"))?;
             snapshots.push(snapshot);
         }
+        for directory in directories {
+            validate_name(directory)?;
+            estimate = estimate
+                .checked_add(directory.len().saturating_mul(16).saturating_add(256))
+                .ok_or(EngineError::resource_limit("creation plan"))?;
+        }
         if estimate > options.execution.retained_bytes {
             return Err(EngineError::budget_limit(
                 "retained creation plan",
@@ -436,7 +884,21 @@ impl CreationPlan {
             .map(|snapshot| snapshot.len)
             .max()
             .unwrap_or(0);
-        let _scratch = crate::evidence::verification_buffer(&options.execution, longest)?;
+        let mut _scratch = crate::evidence::verification_buffer(&options.execution, longest)?;
+        // What a build must still be able to reserve once the walk starts:
+        // the sliding search's window. A wide read buffer or kept sources
+        // never take that room.
+        let later = sliding_window_bytes(&options);
+        if later > options.execution.memory.available() {
+            let small = options.execution.stripe_bytes.min(64 << 10);
+            if _scratch.bytes() > small {
+                drop(_scratch);
+                _scratch = options
+                    .execution
+                    .memory
+                    .reserve_as(MemoryCategory::SourceScratch, small)?;
+            }
+        }
         let stripe = _scratch.bytes().max(1);
         let mut buffer = vec![0; stripe];
         // A source of at least `PARALLEL_SOURCE_BYTES` may start one pool for
@@ -505,6 +967,7 @@ impl CreationPlan {
                 && estimate
                     .checked_add(bytes)
                     .is_some_and(|need| need <= options.execution.retained_bytes)
+                && bytes.saturating_add(later) <= options.execution.memory.available()
         }) {
             Some(bytes) => match options
                 .execution
@@ -707,6 +1170,7 @@ impl CreationPlan {
                     );
                 }
                 at += length;
+                progress.advance(length);
             }
             ensure_snapshot(access.as_ref(), source.source, snapshot)?;
             if let Some(bytes) = reader.keep.take() {
@@ -732,6 +1196,17 @@ impl CreationPlan {
         }
         for file in &files {
             let mut ancestor = parent(&file.name);
+            while !ancestor.is_empty() {
+                if names.contains_key(ancestor) {
+                    return Err(EngineError::InvalidState(
+                        "creation path is both a file and a directory",
+                    ));
+                }
+                ancestor = parent(ancestor);
+            }
+        }
+        for directory in directories {
+            let mut ancestor = directory.as_str();
             while !ancestor.is_empty() {
                 if names.contains_key(ancestor) {
                     return Err(EngineError::InvalidState(
@@ -769,7 +1244,16 @@ impl CreationPlan {
                         options.execution.retained_bytes,
                     ));
                 }
-                reservation.grow_by(extra)?;
+                // Kept sources give way to the plan, as they do to the
+                // percentage path's recovery metadata.
+                match reservation.grow_by(extra) {
+                    Err(EngineError::ResourceLimit(_)) if resident.is_some() => {
+                        kept.clear();
+                        drop(resident.take());
+                        reservation.grow_by(extra)?;
+                    }
+                    grown => grown?,
+                }
                 options.recovery_count = count;
             }
         }
@@ -920,6 +1404,7 @@ impl CreationPlan {
             access,
             options,
             files,
+            directories: directories.to_vec(),
             blocks,
             metadata: Vec::new(),
             id: InputSetId::ZERO,
@@ -1294,6 +1779,24 @@ impl CreationPlan {
     /// to storage: no storage barrier is issued. A caller that
     /// needs durability synchronizes the returned paths, and their parent
     /// directories if it wants the installation itself to survive a crash.
+    ///
+    /// A cancel through [`ExecutionOptions::cancel`] is honoured until the
+    /// outputs start to be installed: the call returns
+    /// [`EngineError::Cancelled`] and leaves no output, no staged
+    /// temporary beside the outputs and no spool in `scratch_directory`. A
+    /// cancel after the first output is installed is not honoured: the call
+    /// installs the rest and returns `Ok`.
+    ///
+    /// Progress, through [`ExecutionOptions::progress`]: the
+    /// [`Stage::Encode`](crate::runtime::Stage::Encode) scopes count
+    /// recovery bytes, one scope per cohort, together
+    /// `requirements().scratch_bytes`; a
+    /// [`Stage::Carrier`](crate::runtime::Stage::Carrier) scope then counts
+    /// the bytes written to the staged outputs and ends at the sum of
+    /// `requirements().output_sizes`; the enclosing
+    /// [`Stage::Create`](crate::runtime::Stage::Create) scope counts the
+    /// outputs installed. An encode the budget refuses beside the plan's
+    /// kept sources runs again from the start in a new scope.
     pub fn execute(&self, stem: &Path, scratch_directory: &Path) -> EngineResult<Vec<PathBuf>> {
         let mut progress = self
             .options
@@ -1307,20 +1810,7 @@ impl CreationPlan {
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
         }
-        let output_count = self
-            .volumes
-            .len()
-            .checked_add(self.data_volumes.len())
-            .and_then(|n| n.checked_add(1))
-            .ok_or(EngineError::resource_limit("output paths"))?;
-        let path_cost = stem
-            .as_os_str()
-            .len()
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(scratch_directory.as_os_str().len().checked_mul(2)?))
-            .and_then(|n| n.checked_add(1024))
-            .and_then(|n| n.checked_mul(output_count))
-            .ok_or(EngineError::resource_limit("output paths"))?;
+        let path_cost = self.path_cost(stem, scratch_directory)?;
         let _paths = self
             .options
             .execution
@@ -1341,9 +1831,19 @@ impl CreationPlan {
             }
         }
         let mut spool = self.encode_sources(scratch_directory)?;
+        // Sources kept for the data carriers give way to what writing needs.
+        if self.options.execution.memory.available() < self.writing_floor() {
+            self.release_resident();
+        }
         // The spool is scratch this process reads back and deletes; nothing
         // makes it durable.
         let mut staged = Vec::new();
+        // Bytes handed to the staged outputs, ending at the sum of
+        // `requirements().output_sizes`.
+        let mut writing = self
+            .options
+            .execution
+            .stage(crate::runtime::Stage::Carrier)?;
         for (number, destination) in destinations.iter().enumerate() {
             self.options.execution.cancel.check()?;
             let temporary =
@@ -1354,6 +1854,12 @@ impl CreationPlan {
                 .execution
                 .memory
                 .reserve_as(MemoryCategory::OutputStaging, buffer_size)?;
+            // The writer's index of the metadata packets it may meet.
+            let _claims = self
+                .options
+                .execution
+                .memory
+                .reserve_as(MemoryCategory::OutputStaging, self.claim_bytes())?;
             let file = OpenOptions::new()
                 .write(true)
                 .open_budgeted(temporary.path(), &self.options.execution)?;
@@ -1364,7 +1870,10 @@ impl CreationPlan {
             let mut out = std::io::BufWriter::with_capacity(
                 buffer_size,
                 crate::ingest::AuthenticatingWriter::new(
-                    file,
+                    CountedWrites {
+                        inner: file,
+                        progress: &mut writing,
+                    },
                     self.id,
                     self.options.execution.clone(),
                 )
@@ -1381,16 +1890,22 @@ impl CreationPlan {
             drop(_output_buffer);
             staged.push(temporary);
         }
+        drop(writing);
         drop(spool);
         self.release_resident();
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
         }
+        // The last point a cancel is honoured. Once the first output is
+        // linked the rest follow: stopping part way would leave a partial
+        // set at the destinations, so a cancel from here on is not honoured
+        // and the call completes, as `par2-rs` creation does.
+        self.options.execution.cancel.check()?;
+        publish_checkpoint(&self.options.execution.cancel);
         let mut installed = Vec::new();
         for (temporary, destination) in staged.iter().zip(&destinations) {
-            let result = self.options.execution.cancel.check().and_then(|()| {
-                std::fs::hard_link(temporary.path(), destination).map_err(EngineError::from)
-            });
+            let result =
+                std::fs::hard_link(temporary.path(), destination).map_err(EngineError::from);
             if let Err(cause) = result {
                 return if installed.is_empty() {
                     Err(cause)
@@ -1436,6 +1951,18 @@ impl CreationPlan {
     /// Encode the recovery rows into a spool: resident when they fit the
     /// budget, otherwise a scratch file in `scratch_directory`.
     fn encode(&self, scratch_directory: &Path) -> EngineResult<RecoverySpool> {
+        // A pass owes a check of every source it read, so the owed set can
+        // hold one entry per source.
+        let _owed = if self.options.recovery_count == 0 {
+            None
+        } else {
+            Some(
+                self.options
+                    .execution
+                    .memory
+                    .reserve_as(MemoryCategory::Caches, self.owed_bytes())?,
+            )
+        };
         Ok(match self.options.codec {
             _ if self.options.recovery_count == 0 => RecoverySpool::Memory {
                 rows: Vec::new(),
@@ -1527,6 +2054,9 @@ impl CreationPlan {
         for packet in &self.metadata {
             out.write_all(packet)?;
         }
+        // The first copy is authenticated now, before a payload buffer is
+        // taken beside it; every later copy is compared, not retained.
+        out.flush()?;
         // After the first copy, a carrier repeats the metadata after the
         // Creator packet as the reference spreads it: after each of its
         // `units` rows or blocks, cycling through the packets.
@@ -1549,6 +2079,8 @@ impl CreationPlan {
             let count = rows * cohorts;
             let mut repeats = repeats(rows);
             for index in first..first + count {
+                // Resident rows are written without a read that would check.
+                self.options.execution.cancel.check()?;
                 let mut prefix = Vec::with_capacity(40);
                 prefix.extend_from_slice(&self.root);
                 prefix.extend_from_slice(&self.matrix);
@@ -2007,7 +2539,155 @@ impl CreationPlan {
             .saturating_add(512)
             .saturating_mul(2)
             .saturating_add(3 * (64 << 10));
-        writing.max(scanning)
+        writing.max(scanning).saturating_add(self.claim_bytes())
+    }
+
+    /// The least the carrier stage reserves for one output: its buffer, the
+    /// writer's index of the metadata, and the larger of a metadata packet
+    /// held for authentication and a streamed payload's stripe.
+    fn writing_floor(&self) -> usize {
+        let stripe = self.options.execution.stripe_bytes.min(64 << 10);
+        let packet = self.metadata.iter().map(Vec::len).max().unwrap_or(0);
+        let block = usize::try_from(self.options.block_size).unwrap_or(usize::MAX);
+        writing_floor_bytes(stripe, self.claim_bytes(), packet, block)
+    }
+
+    /// What the authenticating writer's index of the metadata packets takes:
+    /// one ordered-map entry per packet, nodes included.
+    fn claim_bytes(&self) -> usize {
+        self.metadata.len().saturating_mul(CLAIM_BYTES)
+    }
+
+    /// The owed source checks of one encode pass: at most one entry per
+    /// source.
+    fn owed_bytes(&self) -> usize {
+        self.files.len().saturating_mul(OWED_BYTES)
+    }
+
+    /// What [`Self::execute`] reserves for its destination and staging paths.
+    fn path_cost(&self, stem: &Path, scratch_directory: &Path) -> EngineResult<usize> {
+        let output_count = self
+            .volumes
+            .len()
+            .checked_add(self.data_volumes.len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(EngineError::resource_limit("output paths"))?;
+        stem.as_os_str()
+            .len()
+            .checked_mul(4)
+            .and_then(|n| n.checked_add(scratch_directory.as_os_str().len().checked_mul(2)?))
+            .and_then(|n| n.checked_add(1024))
+            .and_then(|n| n.checked_mul(output_count))
+            .ok_or(EngineError::resource_limit("output paths"))
+    }
+
+    /// The memory [`Self::execute`] will reserve from the plan's budget for
+    /// `stem` and `scratch_directory`, before it runs. See
+    /// [`CreationMemory`].
+    ///
+    /// An FFT plan builds the transform tables once here, under a
+    /// reservation of their size, to size the encoder's stripes exactly as
+    /// the encoder does; a budget without room for them refuses the call.
+    pub fn memory_requirements(
+        &self,
+        stem: &Path,
+        scratch_directory: &Path,
+    ) -> EngineResult<CreationMemory> {
+        let execution = &self.options.execution;
+        let plan = self._reservation.bytes();
+        let resident = self
+            .resident
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, |resident| resident._reservation.bytes());
+        let retained = plan.saturating_add(resident);
+        let paths = self.path_cost(stem, scratch_directory)?;
+        let stripe = execution.stripe_bytes.min(64 << 10);
+        let block = usize::try_from(self.options.block_size).unwrap_or(usize::MAX);
+        // One output at a time: its buffer, a payload held whole or a
+        // streamed one's stripe, and the authenticating writer.
+        let writing = stripe
+            .saturating_add(block.max(stripe.saturating_add(512)))
+            .saturating_add(self.carrier_stage_bytes());
+        let count = usize::try_from(self.options.recovery_count).unwrap_or(usize::MAX);
+        let (encoding, rows) = if count == 0 {
+            (0, 0)
+        } else {
+            let encoding = match self.options.codec {
+                CreationCodec::FftAuto => {
+                    return Err(EngineError::InvalidState("unresolved FFT geometry"));
+                }
+                CreationCodec::Cauchy => {
+                    // The field, every row with a stripe buffer to stage in
+                    // and its bookkeeping, the widest group of source
+                    // stripes, and a pool as wide as the workers allow.
+                    let unit = if self.requirements.field.size == 2 { 2 } else { 1 };
+                    let stripe = stripe.min(block) / unit * unit;
+                    crate::gf::construction_cost(&self.requirements.field)
+                        .saturating_add(count.saturating_mul(stripe.saturating_mul(2) + 64))
+                        .saturating_add(
+                            crate::gf::BATCH_SOURCES
+                                .min(self.blocks.len())
+                                .max(1)
+                                .saturating_mul(stripe),
+                        )
+                        .saturating_add(crate::runtime::WorkerPool::unnarrowed_bytes(
+                            execution,
+                            usize::MAX,
+                        ))
+                }
+                CreationCodec::Fft { capacity_log2, .. } => {
+                    let geometry = FftGeometry::new(
+                        (self.blocks.len() as u64).div_ceil(self.requirements.cohorts),
+                        capacity_log2,
+                    )?;
+                    crate::fft::encode_peak_bytes(geometry, execution, self.options.block_size)?
+                }
+            };
+            // Rows are kept in memory only when they fit beside what
+            // writing takes; the most room they could find is the budget
+            // less the plan's metadata, since kept sources give way to them.
+            let room = execution
+                .memory
+                .limit()
+                .saturating_sub(plan)
+                .saturating_sub(paths)
+                .saturating_sub(self.owed_bytes());
+            let rows = usize::try_from(self.requirements.scratch_bytes)
+                .ok()
+                .filter(|&rows| rows.saturating_add(self.carrier_stage_bytes()) <= room)
+                .unwrap_or(0);
+            (self.owed_bytes().saturating_add(encoding), rows)
+        };
+        let peak = retained
+            .saturating_add(paths)
+            .saturating_add(rows)
+            .saturating_add(encoding.max(writing))
+            .min(execution.memory.limit());
+        let floor = Floor {
+            stripe,
+            files: self.files.len(),
+            plan,
+            paths,
+            claims: self.claim_bytes(),
+            widest: self.metadata.iter().map(Vec::len).max().unwrap_or(0),
+            sliding: sliding_window_bytes(&self.options),
+            owed: self.owed_bytes(),
+            codec: match self.options.codec {
+                _ if count == 0 => CodecFloor::None,
+                CreationCodec::Fft { capacity_log2, .. } => CodecFloor::Fft(FftGeometry::new(
+                    (self.blocks.len() as u64).div_ceil(self.requirements.cohorts),
+                    capacity_log2,
+                )?),
+                _ => CodecFloor::Cauchy(self.requirements.field),
+            },
+        };
+        Ok(CreationMemory {
+            retained_bytes: retained,
+            peak_bytes: peak,
+            minimum_bytes: floor.minimum(execution, self.options.block_size)?,
+        })
     }
 
     /// One payload-sized buffer, if the budget has room for it now.
@@ -2117,12 +2797,14 @@ impl CreationPlan {
             galois_field: self.requirements.field,
             legacy_random: None,
         };
-        // Every directory the set describes is an ancestor of a file name,
-        // ordered the way the reference lists them: a directory after the
-        // directories beneath it. The Directory packets go out in this order
-        // too.
-        let directories =
-            crate::create::directory_names(self.files.iter().map(|file| file.name.as_str()), &[]);
+        // Every directory the set describes is an ancestor of a file name or
+        // a name the caller listed, ordered the way the reference lists them:
+        // a directory after the directories beneath it. The Directory packets
+        // go out in this order too.
+        let directories = crate::create::directory_names(
+            self.files.iter().map(|file| file.name.as_str()),
+            &self.directories,
+        );
         self.id = crate::create::input_set_id(
             self.files.iter().map(|file| crate::create::SetIdFile {
                 name: &file.name,
@@ -3822,5 +4504,98 @@ mod tests {
         assert_eq!(layout(4), "|a|bc|a|bc");
         assert_eq!(layout(3), "|a|b|c");
         assert_eq!(layout(5), "|a|b|c|a|bc");
+    }
+
+    /// Two sources, a repeat of the first and an odd tail, behind one access.
+    fn two_sources() -> (Arc<crate::source::MemorySourceAccess>, Vec<CreationSource>) {
+        let mut access = crate::source::MemorySourceAccess::default();
+        let mut sources = Vec::new();
+        for (index, length) in [(0u64, 90_000u64), (1, 33_333)] {
+            let bytes: Vec<u8> = (0..length).map(|i| (i * 131 + i / 977) as u8).collect();
+            access.insert(SourceId(index), 1, bytes.into());
+            sources.push(CreationSource {
+                name: format!("{index}.bin"),
+                source: SourceId(index),
+            });
+        }
+        (Arc::new(access), sources)
+    }
+
+    /// A cancel raised as the first output is about to be installed is not
+    /// honoured: the whole set is installed and execution succeeds.
+    #[test]
+    fn a_cancel_at_the_first_install_completes_the_set() {
+        let (access, sources) = two_sources();
+        let mut options = CreationOptions {
+            block_size: 4096,
+            recovery_count: 16,
+            volumes: VolumeLayout::Uniform(4),
+            ..CreationOptions::default()
+        };
+        options.execution.workers = 2;
+        let cancel = options.execution.cancel.clone();
+        let plan = CreationPlan::build(access, &sources, options).unwrap();
+        let tree = crate::test_reference::TempTree::new("cancel-first-install");
+        let stem = tree.path().join("set");
+        CANCEL_AT_FIRST_PUBLISH.with(|flag| flag.set(true));
+        let paths = plan.execute(&stem, tree.path()).unwrap();
+        assert!(!CANCEL_AT_FIRST_PUBLISH.with(std::cell::Cell::get));
+        assert!(cancel.check().is_err());
+        assert_eq!(paths, plan.output_paths(&stem).collect::<Vec<_>>());
+        for (path, size) in paths.iter().zip(&plan.requirements().output_sizes) {
+            assert_eq!(std::fs::metadata(path).unwrap().len(), *size);
+        }
+        assert_eq!(
+            std::fs::read_dir(tree.path()).unwrap().count(),
+            paths.len(),
+            "no temporary or spool is left"
+        );
+    }
+
+    /// Execution never holds more of the budget than
+    /// `memory_requirements` states, which never exceeds the limit, across
+    /// codecs, fields, row placement, data carriers and worker counts.
+    #[test]
+    fn execution_stays_within_its_stated_peak() {
+        let cases = [
+            // (codec, block size, recovery, store data, workers, budget)
+            (CreationCodec::Cauchy, 4096, 64, false, 1, None),
+            (CreationCodec::Cauchy, 4096, 64, false, 4, Some(400 << 10)),
+            (CreationCodec::Cauchy, 64, 300, true, 4, None),
+            (CreationCodec::FftAuto, 4096, 64, false, 4, None),
+            (CreationCodec::FftAuto, 4096, 64, true, 1, Some(400 << 10)),
+            (CreationCodec::FftAuto, 64, 300, false, 4, None),
+            (CreationCodec::FftAuto, 64, 300, false, 2, Some(4 << 20)),
+        ];
+        for (codec, block_size, recovery_count, store_data, workers, budget) in cases {
+            let label = format!("{codec:?} {block_size} {recovery_count} {store_data} {workers} {budget:?}");
+            let (access, sources) = two_sources();
+            let mut options = CreationOptions {
+                block_size,
+                codec,
+                recovery_count,
+                store_data,
+                volumes: VolumeLayout::Variable,
+                ..CreationOptions::default()
+            };
+            options.execution.workers = workers;
+            if let Some(limit) = budget {
+                options.execution.memory = crate::runtime::MemoryBudget::new(limit);
+            }
+            let memory = options.execution.memory.clone();
+            let plan = CreationPlan::build(access, &sources, options).unwrap();
+            let tree = crate::test_reference::TempTree::new("stated-peak");
+            let stem = tree.path().join("set");
+            let stated = plan.memory_requirements(&stem, tree.path()).unwrap();
+            assert!(stated.retained_bytes <= stated.peak_bytes, "{label}: {stated:?}");
+            assert!(stated.peak_bytes <= memory.limit(), "{label}: {stated:?}");
+            memory.reset_peak();
+            plan.execute(&stem, tree.path()).unwrap();
+            assert!(
+                memory.peak() <= stated.peak_bytes,
+                "{label}: held {} of a stated {stated:?}",
+                memory.peak()
+            );
+        }
     }
 }

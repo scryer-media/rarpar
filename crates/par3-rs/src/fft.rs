@@ -1210,52 +1210,25 @@ impl FftCodec {
     /// GF(2^8), word rows for GF(2^16)). A caller holding output beside the
     /// encode leaves this much so the stripe stays at its configured width.
     pub(crate) fn encode_stripe_bytes(&self, block_size: u64) -> usize {
-        let target = self
-            .options
-            .stripe_bytes
-            .min(usize::try_from(block_size).unwrap_or(usize::MAX));
-        if self.geometry.is_trivial() {
-            return target.saturating_mul(2).saturating_add(64);
-        }
-        let unit = self.geometry.field_bytes();
-        let rows = self.geometry.capacity.saturating_mul(2);
-        let per_byte = if self.geometry.bits == 8 {
-            workspace_per_byte::<u8>(rows, unit)
-        } else {
-            workspace_per_byte::<u16>(rows, unit)
-        }
-        .unwrap_or(usize::MAX);
-        let lane = if self.geometry.bits == 8 { 1 } else { 2 };
-        (target / unit * unit)
-            .saturating_mul(per_byte)
-            .saturating_add(rows.saturating_mul(ROW_BYTES))
-            .saturating_add(BANK_SLACK)
-            .saturating_add(self.walk_units_bytes(rows, target, lane))
+        encode_stripe_charge(
+            self.geometry,
+            self.field.as_ref(),
+            &self.options,
+            block_size,
+            self.worker_count(),
+        )
     }
 
     /// What a walked transform of `rows` rows of `lane`-byte symbols over a
-    /// `stripe`-byte stripe, or any narrower one the budget admits, keeps
-    /// beside the scratch: the units of its sweeps, most for the inverse
-    /// over every row. A narrower stripe never needs more of them under the
-    /// same sweeps, but rows under 64 symbols take radix-2 sweeps, which
-    /// keep different units and may walk where the wider rows would not, so
-    /// the wider of the two is charged. Nothing when neither tiles.
+    /// `stripe`-byte stripe keeps beside the scratch; see [`walk_units_charge`].
     fn walk_units_bytes(&self, rows: usize, stripe: usize, lane: usize) -> usize {
-        let Some(field) = &self.field else {
-            return 0;
-        };
-        let unit = self.geometry.field_bytes();
-        let units = |stripe: usize| {
-            field.walk_units_bytes(
-                rows,
-                stripe / unit,
-                lane,
-                true,
-                self.options.fft_backend,
-                self.worker_count(),
-            )
-        };
-        units(stripe).max(units(stripe.min(63 * unit)))
+        walk_units_charge(
+            self.geometry,
+            self.field.as_ref(),
+            &self.options,
+            (rows, stripe, lane),
+            self.worker_count(),
+        )
     }
 
     fn byte_buffers(&self, block_size: u64) -> EngineResult<(usize, Reservation)> {
@@ -1341,6 +1314,179 @@ impl FftCodec {
             .and_then(|kept| kept.checked_add(spare))
             .ok_or(EngineError::resource_limit("FFT rows"))?;
         Ok((per_byte, kept))
+    }
+}
+
+/// [`FftCodec::encode_stripe_bytes`] for a codec of `geometry` whose field is
+/// `field` and which runs on `threads` workers.
+fn encode_stripe_charge(
+    geometry: FftGeometry,
+    field: Option<&TransformField>,
+    options: &ExecutionOptions,
+    block_size: u64,
+    threads: usize,
+) -> usize {
+    let target = options
+        .stripe_bytes
+        .min(usize::try_from(block_size).unwrap_or(usize::MAX));
+    if geometry.is_trivial() {
+        return target.saturating_mul(2).saturating_add(64);
+    }
+    let unit = geometry.field_bytes();
+    let rows = geometry.capacity.saturating_mul(2);
+    let per_byte = if geometry.bits == 8 {
+        workspace_per_byte::<u8>(rows, unit)
+    } else {
+        workspace_per_byte::<u16>(rows, unit)
+    }
+    .unwrap_or(usize::MAX);
+    let lane = if geometry.bits == 8 { 1 } else { 2 };
+    (target / unit * unit)
+        .saturating_mul(per_byte)
+        .saturating_add(rows.saturating_mul(ROW_BYTES))
+        .saturating_add(BANK_SLACK)
+        .saturating_add(walk_units_charge(
+            geometry,
+            field,
+            options,
+            (rows, target, lane),
+            threads,
+        ))
+}
+
+/// What a walked transform of `rows` rows of `lane`-byte symbols over a
+/// `stripe`-byte stripe, or any narrower one the budget admits, keeps
+/// beside the scratch: the units of its sweeps, most for the inverse
+/// over every row. A narrower stripe never needs more of them under the
+/// same sweeps, but rows under 64 symbols take radix-2 sweeps, which
+/// keep different units and may walk where the wider rows would not, so
+/// the wider of the two is charged. Nothing when neither tiles.
+fn walk_units_charge(
+    geometry: FftGeometry,
+    field: Option<&TransformField>,
+    options: &ExecutionOptions,
+    (rows, stripe, lane): (usize, usize, usize),
+    threads: usize,
+) -> usize {
+    let Some(field) = field else {
+        return 0;
+    };
+    let unit = geometry.field_bytes();
+    let units = |stripe: usize| {
+        field.walk_units_bytes(
+            rows,
+            stripe / unit,
+            lane,
+            true,
+            options.fft_backend,
+            threads,
+        )
+    };
+    units(stripe).max(units(stripe.min(63 * unit)))
+}
+
+/// The most an FFT encode of `geometry` under `options` reserves at once:
+/// the codec's tables and worker stacks as [`FftCodec::new`] admits them,
+/// and the stripes [`FftCodec::encode`] admits, for whatever worker count
+/// memory narrows the pool to. The tables are built here, under a
+/// reservation of their size, because the stripe charge depends on them.
+pub(crate) fn encode_peak_bytes(
+    geometry: FftGeometry,
+    options: &ExecutionOptions,
+    block_size: u64,
+) -> EngineResult<usize> {
+    if geometry.is_trivial() {
+        return Ok(encode_stripe_charge(geometry, None, options, block_size, 1));
+    }
+    let tables = TransformField::allocation_bytes(geometry.bits).map_err(transform_error)?;
+    let _tables = options
+        .memory
+        .reserve_as(MemoryCategory::CodecTables, tables)?;
+    let mut field = TransformField::new(geometry.bits).map_err(transform_error)?;
+    field.set_four_step(reedsolomon_rs::fft::four_step_preferred(
+        options.fft_backend,
+    ));
+    let widest = options.workers.min(geometry.domain / 2).max(1);
+    let stripes = (1..=widest)
+        .map(|threads| encode_stripe_charge(geometry, Some(&field), options, block_size, threads))
+        .max()
+        .unwrap_or(0);
+    Ok(tables
+        .saturating_add(crate::runtime::WorkerPool::unnarrowed_bytes(
+            options,
+            geometry.domain / 2,
+        ))
+        .saturating_add(stripes))
+}
+
+/// The fewest bytes an FFT encode of `geometry` needs free as its codec is
+/// made, given that `available` bytes are free then: `available` itself if
+/// it is enough, else the least amount that is. The codec takes its tables,
+/// then worker stacks from what lies past its headroom, then the narrowest
+/// stripe its rows admit beside the stacks; more room can buy a worker
+/// whose stacks and transform units cost more than the room it brought, so
+/// the answer is found by raising `available` until the narrowest stripe
+/// fits beside the pool that room admits. The tables are built under a
+/// reservation of their size from `options.memory`.
+pub(crate) fn encode_floor_bytes(
+    geometry: FftGeometry,
+    options: &ExecutionOptions,
+    block_size: u64,
+    available: usize,
+) -> EngineResult<usize> {
+    if geometry.is_trivial() {
+        // Two one-byte stripes and their bookkeeping.
+        return Ok(available.max(2 + 64));
+    }
+    let tables = TransformField::allocation_bytes(geometry.bits).map_err(transform_error)?;
+    let _tables = options
+        .memory
+        .reserve_as(MemoryCategory::CodecTables, tables)?;
+    let mut field = TransformField::new(geometry.bits).map_err(transform_error)?;
+    field.set_four_step(reedsolomon_rs::fft::four_step_preferred(
+        options.fft_backend,
+    ));
+    let unit = geometry.field_bytes();
+    let rows = geometry.capacity.saturating_mul(2);
+    let (per_byte, lane) = if geometry.bits == 8 {
+        (workspace_per_byte::<u8>(rows, unit), 1)
+    } else {
+        (workspace_per_byte::<u16>(rows, unit), 2)
+    };
+    let per_byte = per_byte.ok_or(EngineError::resource_limit("FFT stripes"))?;
+    let target = options
+        .stripe_bytes
+        .min(usize::try_from(block_size).unwrap_or(usize::MAX));
+    let headroom = geometry.domain * 96 + 64;
+    let worker = crate::runtime::WorkerPool::WORKER_BYTES;
+    let mut available = available;
+    loop {
+        let after = available.saturating_sub(tables);
+        let workers = options
+            .workers
+            .min(geometry.domain / 2)
+            .min(after.saturating_sub(headroom) / worker);
+        let (threads, stacks) = if workers < 2 {
+            (1, 0)
+        } else {
+            (workers, workers * worker)
+        };
+        let need = tables
+            .saturating_add(stacks)
+            .saturating_add(unit.saturating_mul(per_byte))
+            .saturating_add(rows.saturating_mul(ROW_BYTES))
+            .saturating_add(BANK_SLACK)
+            .saturating_add(walk_units_charge(
+                geometry,
+                Some(&field),
+                options,
+                (rows, target, lane),
+                threads,
+            ));
+        if available >= need {
+            return Ok(available);
+        }
+        available = need;
     }
 }
 

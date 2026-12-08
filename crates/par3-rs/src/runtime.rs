@@ -546,6 +546,12 @@ impl MemoryBudget {
         self.0.peak.load(Ordering::Acquire)
     }
 
+    /// Start the peak over from what is reserved now.
+    #[cfg(test)]
+    pub(crate) fn reset_peak(&self) {
+        self.0.peak.store(self.used(), Ordering::Release);
+    }
+
     /// Bytes available for another reservation.
     #[must_use]
     pub fn available(&self) -> usize {
@@ -1001,7 +1007,7 @@ pub(crate) struct WorkerPool {
 
 impl WorkerPool {
     const STACK_BYTES: usize = 256 << 10;
-    const WORKER_BYTES: usize = Self::STACK_BYTES + (64 << 10);
+    pub(crate) const WORKER_BYTES: usize = Self::STACK_BYTES + (64 << 10);
 
     pub(crate) fn for_work_with_scratch(
         options: &ExecutionOptions,

@@ -44,13 +44,21 @@ fn verification_measures_real_reads_and_balances_stage_events() {
 }
 
 #[test]
-fn creation_reports_only_outputs_installed_before_cancellation() {
+fn creation_completes_the_set_once_installing_has_begun() {
     use par3_rs::creation::{CreationOptions, CreationPlan, CreationSource};
+    use std::sync::atomic::{AtomicBool, Ordering};
     let mut options = ExecutionOptions::default();
     options.workers = 1;
     let cancel = options.cancel.clone();
+    // Armed once the plan is built, so the build's own Create scope, which
+    // counts source bytes, does not cancel it.
+    let armed = Arc::new(AtomicBool::new(false));
+    let trigger = armed.clone();
     options.progress = Some(ProgressCallback::new(move |event| {
-        if event.stage == Stage::Create && event.phase == ProgressPhase::Advance {
+        if trigger.load(Ordering::Acquire)
+            && event.stage == Stage::Create
+            && event.phase == ProgressPhase::Advance
+        {
             cancel.cancel();
         }
     }));
@@ -70,20 +78,21 @@ fn creation_reports_only_outputs_installed_before_cancellation() {
         },
     )
     .unwrap();
+    armed.store(true, Ordering::Release);
     let tree = common::TempTree::new("partial-creation");
-    match plan
-        .execute(&tree.path().join("set"), tree.path())
-        .unwrap_err()
-    {
-        EngineError::OutputInterrupted { installed, cause } => {
-            assert_eq!(installed, vec![tree.path().join("set.par3")]);
-            assert!(matches!(*cause, EngineError::Cancelled));
-            let bytes = std::fs::read(&installed[0]).unwrap();
-            assert!(!common::packets_of(&bytes).is_empty());
-        }
-        error => panic!("partial installation was lost: {error}"),
+    // The cancel arrives after the first output is installed, and is not
+    // honoured: every output is installed and none is left staged.
+    let installed = plan.execute(&tree.path().join("set"), tree.path()).unwrap();
+    assert!(options.cancel.check().is_err());
+    assert_eq!(installed[0], tree.path().join("set.par3"));
+    assert!(installed.len() > 1);
+    for path in &installed {
+        assert!(!common::packets_of(&std::fs::read(path).unwrap()).is_empty());
     }
-    assert_eq!(std::fs::read_dir(tree.path()).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(tree.path()).unwrap().count(),
+        installed.len()
+    );
     assert_eq!(options.handles.used(), 0);
 }
 
