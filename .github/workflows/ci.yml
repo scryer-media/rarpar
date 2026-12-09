@@ -2836,7 +2836,9 @@ jobs:
       SANITIZER_TOOLCHAIN: ${{ matrix.platform == 'linux-aarch64' && 'nightly-2026-10-01' || 'nightly-2026-11-23' }}
       RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
-      TSAN_OPTIONS: halt_on_error=1
+      # One suppression, for crossbeam-deque under rayon; see
+      # docs/unsafe-validation.md.
+      TSAN_OPTIONS: halt_on_error=1:suppressions=${{ github.workspace }}/.github/tsan/thread.supp
     steps:
       - name: Gate on the crate being affected
         id: gate

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.1
+
+- Add `CreationPlan::build_with_directories`, which also describes the
+  directories it is given, so a set can record empty directories.
+- Add `CreationPlan::memory_requirements`, returning the new `CreationMemory`
+  (`retained_bytes`, `peak_bytes`, `minimum_bytes`), and
+  `minimum_creation_memory`, which states the smallest memory limit for a set
+  from its counts alone (the new `CreationShape`), before any source is read.
+- Add `MetadataCopies` and `CreationPlan::set_metadata_copies`. `Reference`,
+  the default, writes the same bytes as before; `Once` writes one copy of the
+  metadata in each recovery file.
+- Add `CreationPlan::peak_disk_bytes`. Execution writes the recovery files
+  last-first and gives spool space back as each is staged, so the peak on
+  disk is lower than before; the installed files are unchanged.
+- A creation plan charges the memory it measures: 24 bytes for each input
+  block without deduplication, where it charged 1,024, and 24 bytes for each
+  recovery block. Sets of more than about 65,000 input blocks no longer need
+  a raised `retained_bytes` limit. Limits too small for a set are still
+  refused before any work starts.
+- A cancel that arrives after `CreationPlan::execute` has installed its first
+  output is no longer honoured: the call completes with every output
+  installed. A cancel before that returns as before and leaves no output or
+  temporary file.
+- Creation reports progress while it hashes sources and while it writes
+  recovery files.
+
 ## 0.9.0
 
 ### Changed

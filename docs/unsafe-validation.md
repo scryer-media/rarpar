@@ -256,8 +256,18 @@ What no lane above runs, so that a pass is not read as more than it is:
 failed, cancelled or skipped while crates are affected; the Miri shards alone
 may be skipped, and only when discovery found no Miri-covered crate
 affected. `ci-complete` needs it, so a memory-safety failure fails the
-required check. No retry or interpreter check is disabled, and no sanitizer
-suppression is used. Memcheck carries one suppression, on ARM64 only:
+required check. No retry or interpreter check is disabled, and
+AddressSanitizer runs with no suppression. ThreadSanitizer carries one:
+`.github/tsan/thread.supp`, loaded by every `unsafe-sanitizer` thread lane,
+holds one `race` entry for `crossbeam_deque::deque::Stealer`. rayon's
+work-stealing queue lets a thief read a slot before it confirms the steal;
+the owner may write that slot in between, and the thief then drops what it
+read because the confirm fails. ThreadSanitizer reports the read and the
+write as a race, seen on x86-64 in
+`fft::differential_tests::light_decoders_agree_on_random_losses_and_consume_every_stripe_once`
+(par3-rs), with both stacks inside crossbeam-deque and no code of this
+repository on either side. Remove it when crossbeam-deque's ThreadSanitizer
+mode covers that read. Memcheck carries one suppression, on ARM64 only:
 `.github/valgrind/aarch64-memcheck.supp`, loaded by the ARM64
 `unsafe-valgrind` runner (the reedsolomon-rs and par3-rs lanes hit it), holds
 one `Memcheck:Cond` entry for `reedsolomon_rs::fft::add_tile`. ARM64 Memcheck
