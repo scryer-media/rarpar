@@ -547,7 +547,7 @@ fn checked_memory_mul(left: usize, right: usize, reason: &'static str) -> Result
 /// holds the name each of `options.inputs` is recorded under.
 pub(crate) fn build_plan_with_cache(
     options: &Par2CreatorOptions,
-    names: Option<&[String]>,
+    names: Option<&Vec<String>>,
     cache: Option<&super::source::SourceScanCache>,
 ) -> Result<Par2CreatePlan> {
     build_plan_with_identities(options, names, cache).map(|(plan, _)| plan)
@@ -559,7 +559,7 @@ pub(crate) fn build_plan_with_cache(
 /// stay out of the plan itself so plan equality means what it always has.
 pub(crate) fn build_plan_with_identities(
     options: &Par2CreatorOptions,
-    names: Option<&[String]>,
+    names: Option<&Vec<String>>,
     cache: Option<&super::source::SourceScanCache>,
 ) -> Result<(Par2CreatePlan, super::source::SourceIdentities)> {
     if options.cancellation.is_cancelled() {

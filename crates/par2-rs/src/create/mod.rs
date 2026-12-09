@@ -114,7 +114,7 @@ impl Par2Creator {
 
     /// Validate inputs, hash sources, and allocate packets and output volumes.
     pub fn plan(&self) -> Result<Par2CreatePlan> {
-        build_plan_with_cache(&self.options, self.source_names(), Some(&self.scan))
+        build_plan_with_cache(&self.options, self.names.as_ref(), Some(&self.scan))
     }
 
     /// Create the outputs described by a validated plan.
@@ -226,7 +226,7 @@ impl Par2Creator {
         // open of a source for its bytes is checked against them.
         let (canonical, identities) = self::plan::build_plan_with_identities(
             &self.options,
-            self.source_names(),
+            self.names.as_ref(),
             Some(&self.scan),
         )?;
         if plan != &canonical {

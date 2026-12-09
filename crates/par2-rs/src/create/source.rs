@@ -399,7 +399,7 @@ impl SourceIdentities {
 pub(crate) fn collect_sources(
     base_path: &Path,
     inputs: &[PathBuf],
-    names: Option<&[String]>,
+    names: Option<&Vec<String>>,
     block_size: u64,
     cancellation: &CancellationToken,
     progress: Option<&ProgressCallback>,
@@ -569,7 +569,7 @@ pub(crate) fn collect_sources(
 pub(crate) fn collect_input_lengths(
     base_path: &Path,
     inputs: &[PathBuf],
-    names: Option<&[String]>,
+    names: Option<&Vec<String>>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<InputLength>> {
     if inputs.is_empty() {
@@ -1116,7 +1116,10 @@ fn resolve_input_path(base: &Path, input: &Path) -> Result<PathBuf> {
 }
 
 /// Refuses a list of source names that does not name every input once.
-fn check_source_names(inputs: &[PathBuf], names: Option<&[String]>) -> Result<()> {
+//
+// The list travels as `Option<&Vec<_>>`, one word that is null when absent,
+// so no test of it reads a length that was never written.
+fn check_source_names(inputs: &[PathBuf], names: Option<&Vec<String>>) -> Result<()> {
     match names {
         Some(names) if names.len() != inputs.len() => Err(Par2Error::InvalidCreationOptions {
             reason: format!(
