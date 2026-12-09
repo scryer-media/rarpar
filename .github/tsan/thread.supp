@@ -1,0 +1,4 @@
+# crossbeam-deque, under rayon: a thief reads a queue slot before it confirms
+# the steal, and drops the value when the confirm fails. The owner may write
+# that slot in between. See docs/unsafe-validation.md.
+race:crossbeam_deque::deque::Stealer
