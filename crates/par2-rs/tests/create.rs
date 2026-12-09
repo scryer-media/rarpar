@@ -1320,6 +1320,15 @@ fn unsafe_or_clashing_source_names_are_refused() {
             "{names:?}: {error:?}"
         );
     }
+    // A name cannot also be a folder of another name.
+    for names in [vec!["a", "a/b.bin", "c"], vec!["a/b/c.bin", "x", "a/b"]] {
+        let error = plan(names.clone()).unwrap_err();
+        assert!(
+            matches!(&error, Par2Error::UnsafeCreationSource { reason, .. } if reason.contains("below")),
+            "{names:?}: {error:?}"
+        );
+    }
+    plan(vec!["a", "a-b/c.bin", "ab/c.bin"]).unwrap();
     let planned = plan(vec!["./d/./a.bin", "b", "c"]).unwrap();
     assert!(
         planned

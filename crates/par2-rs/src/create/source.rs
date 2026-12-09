@@ -543,6 +543,20 @@ pub(crate) fn collect_sources(
                 ),
             });
         }
+        // A name may not also be a folder of another name: `a` and `a/b.bin`
+        // cannot both be laid out.
+        for (source, (input, _)) in sources.iter().zip(active_inputs.iter()) {
+            let name = source.par2_name.as_str();
+            if name
+                .match_indices('/')
+                .any(|(at, _)| names.contains(&name[..at]))
+            {
+                return Err(Par2Error::UnsafeCreationSource {
+                    path: input.display().to_string(),
+                    reason: "PAR2 name lies below another source's name".to_string(),
+                });
+            }
+        }
     }
     Ok(CollectedSources {
         sources,
