@@ -1098,3 +1098,226 @@ fn repair_keeps_a_private_target_private_and_gives_a_missing_one_the_default_mod
         default_mode
     );
 }
+
+// The files of a small set with folders: name, bytes. Lengths differ so the
+// slices of each file are told apart, and one file spans several slices.
+fn named_set_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "show/a.bin",
+            (0..200u32).map(|i| (i * 7 + 3) as u8).collect(),
+        ),
+        (
+            "show/sub/b.bin",
+            (0..97u32).map(|i| (i * 13 + 1) as u8).collect(),
+        ),
+        ("c.bin", (0..64u32).map(|i| (i * 31 + 5) as u8).collect()),
+    ]
+}
+
+// Creates a set over `inputs` (named by `names` when given) into `out` as
+// `set.par2`, and returns each output's file name and bytes, by name.
+fn create_named_set(
+    out: &std::path::Path,
+    base: &std::path::Path,
+    inputs: Vec<std::path::PathBuf>,
+    names: Option<Vec<String>>,
+) -> Vec<(String, Vec<u8>)> {
+    fs::create_dir_all(out).unwrap();
+    let mut options =
+        Par2CreatorOptions::with_output(out.join("set.par2"), Some(base.to_path_buf()), inputs);
+    options.block_sizing = BlockSizing::Bytes(32);
+    options.recovery_amount = RecoveryAmount::Count(5);
+    options.volume_scheme = VolumeScheme::Variable;
+    let creator = match names {
+        Some(names) => Par2Creator::with_source_names(options, names),
+        None => Par2Creator::new(options),
+    };
+    let plan = creator.plan().unwrap();
+    let outcome = creator.create(&plan).unwrap();
+    let mut outputs: Vec<(String, Vec<u8>)> = outcome
+        .output_paths
+        .iter()
+        .map(|path| {
+            (
+                path.file_name().unwrap().to_str().unwrap().to_owned(),
+                fs::read(path).unwrap(),
+            )
+        })
+        .collect();
+    outputs.sort();
+    outputs
+}
+
+// Lays the named set out under `root` by its names and returns the paths.
+fn lay_out_named_set(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    named_set_files()
+        .into_iter()
+        .map(|(name, bytes)| {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// A set whose sources are named by the caller is byte for byte the set made
+/// from files really laid out under those names: the recorded names, the
+/// file and recovery set identifiers and every recovery block follow from
+/// the names and bytes, not from where the files are read.
+#[test]
+fn named_sources_write_the_set_a_tree_of_those_names_writes() {
+    let directory = tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    let tree_inputs = lay_out_named_set(&tree);
+    let from_tree = create_named_set(&directory.path().join("out-tree"), &tree, tree_inputs, None);
+
+    // The same bytes, scattered under other names in other folders, none of
+    // them below the base path.
+    let scattered = directory.path().join("scattered");
+    let base = directory.path().join("empty-base");
+    fs::create_dir_all(&base).unwrap();
+    let mut inputs = Vec::new();
+    let mut names = Vec::new();
+    for (index, (name, bytes)) in named_set_files().into_iter().enumerate() {
+        let path = scattered
+            .join(format!("folder{index}"))
+            .join(format!("x{index}"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        inputs.push(path);
+        names.push(name.to_owned());
+    }
+    let from_names = create_named_set(
+        &directory.path().join("out-named"),
+        &base,
+        inputs.clone(),
+        Some(names),
+    );
+    assert_eq!(from_tree.len(), from_names.len());
+    assert!(from_tree.len() > 1);
+    assert_eq!(from_tree, from_names);
+
+    // A name spelled with `\` is the same name.
+    let backslashed: Vec<String> = named_set_files()
+        .into_iter()
+        .map(|(name, _)| name.replace('/', "\\"))
+        .collect();
+    let from_backslashes = create_named_set(
+        &directory.path().join("out-backslashed"),
+        &base,
+        inputs,
+        Some(backslashed),
+    );
+    assert_eq!(from_tree, from_backslashes);
+
+    // The set verifies against the tree it names.
+    let set = Par2FileSet::from_paths(
+        &from_tree
+            .iter()
+            .map(|(name, _)| directory.path().join("out-named").join(name))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let mut recorded: Vec<&str> = set
+        .files
+        .values()
+        .map(|file| file.filename.as_str())
+        .collect();
+    recorded.sort_unstable();
+    assert_eq!(recorded, ["c.bin", "show/a.bin", "show/sub/b.bin"]);
+}
+
+/// A creator given no names writes the set it wrote before names could be
+/// given: the outputs of this set are pinned by their MD5 digests, taken
+/// from par2-rs 0.15.1.
+#[test]
+fn a_creator_without_names_writes_the_set_it_always_wrote() {
+    use md5::{Digest, Md5};
+    let directory = tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    let inputs = lay_out_named_set(&tree);
+    let outputs = create_named_set(&directory.path().join("out"), &tree, inputs, None);
+    let digests: Vec<(String, String)> = outputs
+        .iter()
+        .map(|(name, bytes)| {
+            let digest = Md5::digest(bytes);
+            (
+                name.clone(),
+                digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            )
+        })
+        .collect();
+    let pinned: Vec<(String, String)> = PINNED_UNNAMED_SET
+        .iter()
+        .map(|(name, digest)| ((*name).to_owned(), (*digest).to_owned()))
+        .collect();
+    assert_eq!(digests, pinned);
+}
+
+const PINNED_UNNAMED_SET: &[(&str, &str)] = &[
+    ("set.par2", "86e093aa436e4da0264cb7068e04c4b1"),
+    ("set.vol0+1.par2", "7a4b34c61a4188d17c2bd56f98fb85ba"),
+    ("set.vol1+2.par2", "c110943c3f76b82da9ca5665d080cc07"),
+    ("set.vol3+2.par2", "af5e98ec57984f30e1814ca22beb4fa2"),
+];
+
+/// A name that is empty, absolute or climbs out with `..`, two inputs with
+/// one name and a name list of the wrong length are refused at planning.
+#[test]
+fn unsafe_or_clashing_source_names_are_refused() {
+    let directory = tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    let inputs = lay_out_named_set(&tree);
+    let plan = |names: Vec<&str>| {
+        let mut options = Par2CreatorOptions::with_output(
+            directory.path().join("out.par2"),
+            Some(tree.clone()),
+            inputs.clone(),
+        );
+        options.block_sizing = BlockSizing::Bytes(32);
+        options.recovery_amount = RecoveryAmount::Count(1);
+        Par2Creator::with_source_names(options, names.into_iter().map(str::to_owned).collect())
+            .plan()
+    };
+    for names in [
+        vec!["", "b", "c"],
+        vec!["/abs", "b", "c"],
+        vec!["\\abs", "b", "c"],
+        vec!["a/../b", "b", "c"],
+        vec!["..", "b", "c"],
+        vec!["a\\..\\x", "b", "c"],
+    ] {
+        let error = plan(names.clone()).unwrap_err();
+        assert!(
+            matches!(error, Par2Error::UnsafeCreationSource { .. }),
+            "{names:?}: {error:?}"
+        );
+    }
+    let error = plan(vec!["same", "other", "same"]).unwrap_err();
+    assert!(
+        matches!(&error, Par2Error::UnsafeCreationSource { reason, .. } if reason.contains("duplicate")),
+        "{error:?}"
+    );
+    let error = plan(vec!["a", "b"]).unwrap_err();
+    assert!(
+        matches!(error, Par2Error::InvalidCreationOptions { .. }),
+        "{error:?}"
+    );
+    // A name with a control character is recorded percent-encoded, as a
+    // derived name is.
+    let planned = plan(vec!["a\u{1}.bin", "b", "c"]).unwrap();
+    assert!(
+        planned
+            .sources
+            .iter()
+            .any(|source| source.par2_name == "a%01.bin"),
+        "{:?}",
+        planned
+            .sources
+            .iter()
+            .map(|source| &source.par2_name)
+            .collect::<Vec<_>>()
+    );
+}

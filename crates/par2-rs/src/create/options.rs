@@ -60,7 +60,9 @@ pub enum VolumeScheme {
 /// Inputs and safety controls for PAR2 creation.
 ///
 /// `inputs` contains explicit files only. The creator resolves their names
-/// relative to `base_path` and never walks a directory or expands a file list.
+/// relative to `base_path`, or records the names given to
+/// [`Par2Creator::with_source_names`](crate::create::Par2Creator::with_source_names),
+/// and never walks a directory or expands a file list.
 #[derive(Clone)]
 pub struct Par2CreatorOptions {
     /// Output path or stem. A `.par2` suffix is added when absent.

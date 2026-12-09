@@ -389,9 +389,14 @@ impl SourceIdentities {
 /// The whole-file digest and the per-slice checksums are deliberately NOT read
 /// here — see [`CreationSource`] for what a planned source carries and who
 /// fills the rest in.
+///
+/// `names`, when given, holds the name each input is recorded under, by
+/// input index; see [`check_source_names`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_sources(
     base_path: &Path,
     inputs: &[PathBuf],
+    names: Option<&[String]>,
     block_size: u64,
     cancellation: &CancellationToken,
     progress: Option<&ProgressCallback>,
@@ -412,12 +417,14 @@ pub(crate) fn collect_sources(
         });
     }
 
+    check_source_names(inputs, names)?;
     let mut active_inputs = Vec::with_capacity(inputs.len());
     let mut skipped_empty = Vec::new();
-    for input in inputs {
+    for (index, input) in inputs.iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
+        let name = names.map(|names| names[index].as_str());
         let path = resolve_input_path(&base, input)?;
         let metadata = fs::metadata(&path).map_err(Par2Error::Io)?;
         if !metadata.is_file() {
@@ -426,21 +433,9 @@ pub(crate) fn collect_sources(
                 reason: "source is not a regular file".to_string(),
             });
         }
-        let relative = path
-            .strip_prefix(&base)
-            .map_err(|_| Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source is outside the base directory".to_string(),
-            })?;
-        validate_relative_path(relative, input)?;
-        if relative.to_str().is_none() {
-            return Err(Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source filename is not valid UTF-8".to_string(),
-            });
-        }
+        source_relative_name(&base, &path, input, name)?;
         if metadata.len() > 0 {
-            active_inputs.push(input);
+            active_inputs.push((input, name));
         } else {
             // Validated exactly like a protected input above — a zero-length
             // file that is outside the base path or is not a regular file is
@@ -465,13 +460,14 @@ pub(crate) fn collect_sources(
     let mut total_slices = 0usize;
 
     let hash_one =
-        |(index, input): (usize, &&PathBuf)| -> Result<(CreationSource, SourceFingerprint)> {
+        |(index, (input, name)): (usize, &(&PathBuf, Option<&str>))| -> Result<(CreationSource, SourceFingerprint)> {
             if cancellation.is_cancelled() {
                 return Err(Par2Error::Cancelled);
             }
             resolve_source_identity(
                 &base,
                 input,
+                *name,
                 block_size,
                 cancellation,
                 progress,
@@ -519,7 +515,7 @@ pub(crate) fn collect_sources(
         sources.push(source);
     }
 
-    for (source, input) in sources.iter().zip(active_inputs.iter()) {
+    for (source, (input, _)) in sources.iter().zip(active_inputs.iter()) {
         if !names.insert(source.par2_name.clone()) {
             return Err(Par2Error::UnsafeCreationSource {
                 path: input.display().to_string(),
@@ -556,6 +552,7 @@ pub(crate) fn collect_sources(
 pub(crate) fn collect_input_lengths(
     base_path: &Path,
     inputs: &[PathBuf],
+    names: Option<&[String]>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<InputLength>> {
     if inputs.is_empty() {
@@ -572,8 +569,9 @@ pub(crate) fn collect_input_lengths(
         });
     }
 
+    check_source_names(inputs, names)?;
     let mut lengths = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    for (index, input) in inputs.iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
@@ -585,19 +583,12 @@ pub(crate) fn collect_input_lengths(
                 reason: "source is not a regular file".to_string(),
             });
         }
-        let relative = path
-            .strip_prefix(&base)
-            .map_err(|_| Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source is outside the base directory".to_string(),
-            })?;
-        validate_relative_path(relative, input)?;
-        if relative.to_str().is_none() {
-            return Err(Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source filename is not valid UTF-8".to_string(),
-            });
-        }
+        source_relative_name(
+            &base,
+            &path,
+            input,
+            names.map(|names| names[index].as_str()),
+        )?;
         if metadata.len() > 0 {
             lengths.push(InputLength {
                 length: metadata.len(),
@@ -950,6 +941,7 @@ impl ForwardSourceProvider for DiskSourceProvider<'_> {
 fn resolve_source_identity(
     base: &Path,
     input: &Path,
+    name: Option<&str>,
     block_size: u64,
     cancellation: &CancellationToken,
     progress: Option<&ProgressCallback>,
@@ -973,19 +965,7 @@ fn resolve_source_identity(
         });
     }
     let fingerprint = SourceFingerprint::from_metadata(&metadata);
-    let relative = path
-        .strip_prefix(base)
-        .map_err(|_| Par2Error::UnsafeCreationSource {
-            path: input.display().to_string(),
-            reason: "source is outside the base directory".to_string(),
-        })?;
-    validate_relative_path(relative, input)?;
-    let relative_name = relative
-        .to_str()
-        .ok_or_else(|| Par2Error::UnsafeCreationSource {
-            path: input.display().to_string(),
-            reason: "source filename is not valid UTF-8".to_string(),
-        })?;
+    let relative_name = source_relative_name(base, &path, input, name)?;
     let par2_name = relative_name.replace('\\', "/");
     let par2_name = translate_par2_name_to_relative(&par2_name).map_err(|error| {
         Par2Error::UnsafeCreationSource {
@@ -1115,6 +1095,50 @@ fn resolve_input_path(base: &Path, input: &Path) -> Result<PathBuf> {
     }
 
     fs::canonicalize(base.join(input)).map_err(Par2Error::Io)
+}
+
+/// Refuses a list of source names that does not name every input once.
+fn check_source_names(inputs: &[PathBuf], names: Option<&[String]>) -> Result<()> {
+    match names {
+        Some(names) if names.len() != inputs.len() => Err(Par2Error::InvalidCreationOptions {
+            reason: format!(
+                "{} source names were given for {} source files",
+                names.len(),
+                inputs.len()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The relative name a source is recorded under, before PAR2 name
+/// translation: `name` when the caller gave one, else the source's path below
+/// `base`. Either must be a safe relative path: not empty, not absolute, and
+/// without a `..` part. A derived name must also lie below `base` and be
+/// valid UTF-8; a given name is read from wherever `path` is.
+fn source_relative_name<'a>(
+    base: &Path,
+    path: &'a Path,
+    input: &Path,
+    name: Option<&'a str>,
+) -> Result<&'a str> {
+    if let Some(name) = name {
+        validate_relative_path(Path::new(&name.replace('\\', "/")), input)?;
+        return Ok(name);
+    }
+    let relative = path
+        .strip_prefix(base)
+        .map_err(|_| Par2Error::UnsafeCreationSource {
+            path: input.display().to_string(),
+            reason: "source is outside the base directory".to_string(),
+        })?;
+    validate_relative_path(relative, input)?;
+    relative
+        .to_str()
+        .ok_or_else(|| Par2Error::UnsafeCreationSource {
+            path: input.display().to_string(),
+            reason: "source filename is not valid UTF-8".to_string(),
+        })
 }
 
 fn validate_relative_path(relative: &Path, input: &Path) -> Result<()> {
@@ -2386,6 +2410,7 @@ mod tests {
         let collected = collect_sources(
             dir.path(),
             std::slice::from_ref(&path),
+            None,
             16,
             &cancellation,
             None,

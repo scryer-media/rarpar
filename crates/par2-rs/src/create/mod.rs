@@ -68,6 +68,9 @@ pub struct Par2Creator {
     /// entry still re-validates. Clones share it: a clone is the same creator
     /// over the same inputs, not a second opinion about them.
     scan: std::sync::Arc<self::source::SourceScanCache>,
+    /// The name each input is recorded under, by input index, when the
+    /// caller chose them; see [`Self::with_source_names`].
+    names: Option<Vec<String>>,
 }
 
 impl Par2Creator {
@@ -76,6 +79,26 @@ impl Par2Creator {
         Self {
             options,
             scan: std::sync::Arc::new(self::source::SourceScanCache::new()),
+            names: None,
+        }
+    }
+
+    /// Construct a creator that records `names[i]` as the name of
+    /// `options.inputs[i]`, in place of that input's path below the base
+    /// path.
+    ///
+    /// Each input is still read from its own path, which need not lie below
+    /// the base path. A name is relative, with `/` (or `\`) between its
+    /// parts; it goes through the same translation and limits as a name
+    /// derived from a path, and the set's file and recovery set identifiers
+    /// follow from it, so the outputs are the ones a set created from files
+    /// laid out under those names would have. Planning refuses a name that is
+    /// empty, absolute or has a `..` part, two inputs with one name, and a
+    /// list whose length differs from the inputs'.
+    pub fn with_source_names(options: Par2CreatorOptions, names: Vec<String>) -> Self {
+        Self {
+            names: Some(names),
+            ..Self::new(options)
         }
     }
 
@@ -84,9 +107,14 @@ impl Par2Creator {
         &self.options
     }
 
+    /// The names given by [`Self::with_source_names`], by input index.
+    pub fn source_names(&self) -> Option<&[String]> {
+        self.names.as_deref()
+    }
+
     /// Validate inputs, hash sources, and allocate packets and output volumes.
     pub fn plan(&self) -> Result<Par2CreatePlan> {
-        build_plan_with_cache(&self.options, Some(&self.scan))
+        build_plan_with_cache(&self.options, self.source_names(), Some(&self.scan))
     }
 
     /// Create the outputs described by a validated plan.
@@ -196,8 +224,11 @@ impl Par2Creator {
         // has not moved since `plan()` produced them.
         // The identity scan's fingerprints come back with it: every later
         // open of a source for its bytes is checked against them.
-        let (canonical, identities) =
-            self::plan::build_plan_with_identities(&self.options, Some(&self.scan))?;
+        let (canonical, identities) = self::plan::build_plan_with_identities(
+            &self.options,
+            self.source_names(),
+            Some(&self.scan),
+        )?;
         if plan != &canonical {
             return Err(Par2Error::InvalidCreationOptions {
                 reason: "creation plan differs from creator options or current inputs".to_string(),

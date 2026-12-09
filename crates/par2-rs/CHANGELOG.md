@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.15.2
+
+- Add `Par2Creator::with_source_names(options, names)`: `names[i]` is
+  recorded as the name of `options.inputs[i]`, in place of its path below
+  `base_path`, and the file is still read from its own path, which need not
+  lie below `base_path`. A name gets the same translation and limits as a
+  derived one, and the file and recovery set identifiers follow from it, so
+  the outputs are byte for byte those of a set created from files laid out
+  under those names. Planning refuses a name that is empty, absolute or has a
+  `..` part, two inputs with one name, and a name list whose length differs
+  from the inputs'. Add `Par2Creator::source_names`. A creator built with
+  `Par2Creator::new` writes the same set as before.
+
 ## 0.15.1
 
 - A cancel that arrives while `Par2Creator::create` (or `create_blake3`) is
