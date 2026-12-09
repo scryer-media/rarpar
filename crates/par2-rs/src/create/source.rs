@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -285,6 +286,7 @@ impl SourceScanCache {
     fn take(
         &self,
         path: &Path,
+        par2_name: &str,
         fingerprint: &SourceFingerprint,
         block_size: u64,
     ) -> Option<CreationSource> {
@@ -296,6 +298,7 @@ impl SourceScanCache {
             entry.block_size == block_size
                 && entry.fingerprint == *fingerprint
                 && entry.source.path == path
+                && entry.source.par2_name == par2_name
         })?;
         Some(entries.swap_remove(index).source)
     }
@@ -989,8 +992,9 @@ fn resolve_source_identity(
     // reported one slice at a time, with the same byte steps a real scan of
     // this file would produce, so the callback stream a caller sees does not
     // depend on which read the hashes came from.
-    if let Some(source) = cache.and_then(|cache| cache.take(&path, &fingerprint, block_size)) {
-        debug_assert_eq!(source.par2_name, par2_name);
+    if let Some(source) =
+        cache.and_then(|cache| cache.take(&path, &par2_name, &fingerprint, block_size))
+    {
         report_scan_progress(
             ScanProgress {
                 progress,
@@ -1121,10 +1125,19 @@ fn source_relative_name<'a>(
     path: &'a Path,
     input: &Path,
     name: Option<&'a str>,
-) -> Result<&'a str> {
+) -> Result<Cow<'a, str>> {
     if let Some(name) = name {
-        validate_relative_path(Path::new(&name.replace('\\', "/")), input)?;
-        return Ok(name);
+        // A given name is recorded without its `.` and empty parts, as a
+        // derived name is, so `a.bin` and `./a.bin` are one name.
+        let slashed = name.replace('\\', "/");
+        validate_relative_path(Path::new(&slashed), input)?;
+        let plain = slashed
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        validate_relative_path(Path::new(&plain), input)?;
+        return Ok(Cow::Owned(plain));
     }
     let relative = path
         .strip_prefix(base)
@@ -1135,6 +1148,7 @@ fn source_relative_name<'a>(
     validate_relative_path(relative, input)?;
     relative
         .to_str()
+        .map(Cow::Borrowed)
         .ok_or_else(|| Par2Error::UnsafeCreationSource {
             path: input.display().to_string(),
             reason: "source filename is not valid UTF-8".to_string(),

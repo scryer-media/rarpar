@@ -1288,6 +1288,8 @@ fn unsafe_or_clashing_source_names_are_refused() {
         vec!["a/../b", "b", "c"],
         vec!["..", "b", "c"],
         vec!["a\\..\\x", "b", "c"],
+        vec![".", "b", "c"],
+        vec!["./", "b", "c"],
     ] {
         let error = plan(names.clone()).unwrap_err();
         assert!(
@@ -1305,6 +1307,26 @@ fn unsafe_or_clashing_source_names_are_refused() {
         matches!(error, Par2Error::InvalidCreationOptions { .. }),
         "{error:?}"
     );
+    // `.` and empty parts are dropped before a name is recorded, so two
+    // spellings of one name clash, and a name keeps one spelling.
+    for names in [
+        vec!["a.bin", "./a.bin", "c"],
+        vec!["d/a.bin", "d/./a.bin", "c"],
+        vec!["d/a.bin", "d//a.bin", "c"],
+    ] {
+        let error = plan(names.clone()).unwrap_err();
+        assert!(
+            matches!(&error, Par2Error::UnsafeCreationSource { reason, .. } if reason.contains("duplicate")),
+            "{names:?}: {error:?}"
+        );
+    }
+    let planned = plan(vec!["./d/./a.bin", "b", "c"]).unwrap();
+    assert!(
+        planned
+            .sources
+            .iter()
+            .any(|source| source.par2_name == "d/a.bin")
+    );
     // A name with a control character is recorded percent-encoded, as a
     // derived name is.
     let planned = plan(vec!["a\u{1}.bin", "b", "c"]).unwrap();
@@ -1320,4 +1342,28 @@ fn unsafe_or_clashing_source_names_are_refused() {
             .map(|source| &source.par2_name)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn one_file_given_twice_under_two_names_is_two_sources() {
+    let directory = tempdir().unwrap();
+    let tree = directory.path().join("tree");
+    let inputs = lay_out_named_set(&tree);
+    let twice = vec![inputs[0].clone(), inputs[0].clone()];
+    let mut options =
+        Par2CreatorOptions::with_output(directory.path().join("out.par2"), None, twice);
+    options.block_sizing = BlockSizing::Bytes(32);
+    options.recovery_amount = RecoveryAmount::Count(1);
+    let creator =
+        Par2Creator::with_source_names(options, vec!["one.bin".to_owned(), "two.bin".to_owned()]);
+    let planned = creator.plan().unwrap();
+    let mut names: Vec<_> = planned
+        .sources
+        .iter()
+        .map(|source| source.par2_name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["one.bin", "two.bin"]);
+    assert_ne!(planned.sources[0].file_id, planned.sources[1].file_id);
+    creator.create(&planned).unwrap();
 }
