@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -285,6 +286,7 @@ impl SourceScanCache {
     fn take(
         &self,
         path: &Path,
+        par2_name: &str,
         fingerprint: &SourceFingerprint,
         block_size: u64,
     ) -> Option<CreationSource> {
@@ -296,6 +298,7 @@ impl SourceScanCache {
             entry.block_size == block_size
                 && entry.fingerprint == *fingerprint
                 && entry.source.path == path
+                && entry.source.par2_name == par2_name
         })?;
         Some(entries.swap_remove(index).source)
     }
@@ -389,9 +392,14 @@ impl SourceIdentities {
 /// The whole-file digest and the per-slice checksums are deliberately NOT read
 /// here — see [`CreationSource`] for what a planned source carries and who
 /// fills the rest in.
+///
+/// `names`, when given, holds the name each input is recorded under, by
+/// input index; see [`check_source_names`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_sources(
     base_path: &Path,
     inputs: &[PathBuf],
+    names: Option<&Vec<String>>,
     block_size: u64,
     cancellation: &CancellationToken,
     progress: Option<&ProgressCallback>,
@@ -412,12 +420,14 @@ pub(crate) fn collect_sources(
         });
     }
 
+    check_source_names(inputs, names)?;
     let mut active_inputs = Vec::with_capacity(inputs.len());
     let mut skipped_empty = Vec::new();
-    for input in inputs {
+    for (index, input) in inputs.iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
+        let name = names.map(|names| names[index].as_str());
         let path = resolve_input_path(&base, input)?;
         let metadata = fs::metadata(&path).map_err(Par2Error::Io)?;
         if !metadata.is_file() {
@@ -426,21 +436,9 @@ pub(crate) fn collect_sources(
                 reason: "source is not a regular file".to_string(),
             });
         }
-        let relative = path
-            .strip_prefix(&base)
-            .map_err(|_| Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source is outside the base directory".to_string(),
-            })?;
-        validate_relative_path(relative, input)?;
-        if relative.to_str().is_none() {
-            return Err(Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source filename is not valid UTF-8".to_string(),
-            });
-        }
+        source_relative_name(&base, &path, input, name)?;
         if metadata.len() > 0 {
-            active_inputs.push(input);
+            active_inputs.push((input, name));
         } else {
             // Validated exactly like a protected input above — a zero-length
             // file that is outside the base path or is not a regular file is
@@ -465,13 +463,14 @@ pub(crate) fn collect_sources(
     let mut total_slices = 0usize;
 
     let hash_one =
-        |(index, input): (usize, &&PathBuf)| -> Result<(CreationSource, SourceFingerprint)> {
+        |(index, (input, name)): (usize, &(&PathBuf, Option<&str>))| -> Result<(CreationSource, SourceFingerprint)> {
             if cancellation.is_cancelled() {
                 return Err(Par2Error::Cancelled);
             }
             resolve_source_identity(
                 &base,
                 input,
+                *name,
                 block_size,
                 cancellation,
                 progress,
@@ -519,7 +518,7 @@ pub(crate) fn collect_sources(
         sources.push(source);
     }
 
-    for (source, input) in sources.iter().zip(active_inputs.iter()) {
+    for (source, (input, _)) in sources.iter().zip(active_inputs.iter()) {
         if !names.insert(source.par2_name.clone()) {
             return Err(Par2Error::UnsafeCreationSource {
                 path: input.display().to_string(),
@@ -545,6 +544,20 @@ pub(crate) fn collect_sources(
             });
         }
     }
+    // A name may not also be a folder of another name: `a` and `a/b.bin`
+    // cannot both be laid out.
+    for (source, (input, _)) in sources.iter().zip(active_inputs.iter()) {
+        let name = source.par2_name.as_str();
+        if name
+            .match_indices('/')
+            .any(|(at, _)| names.contains(&name[..at]))
+        {
+            return Err(Par2Error::UnsafeCreationSource {
+                path: input.display().to_string(),
+                reason: "PAR2 name lies below another source's name".to_string(),
+            });
+        }
+    }
     Ok(CollectedSources {
         sources,
         skipped_empty,
@@ -556,6 +569,7 @@ pub(crate) fn collect_sources(
 pub(crate) fn collect_input_lengths(
     base_path: &Path,
     inputs: &[PathBuf],
+    names: Option<&Vec<String>>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<InputLength>> {
     if inputs.is_empty() {
@@ -572,8 +586,9 @@ pub(crate) fn collect_input_lengths(
         });
     }
 
+    check_source_names(inputs, names)?;
     let mut lengths = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    for (index, input) in inputs.iter().enumerate() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
@@ -585,19 +600,12 @@ pub(crate) fn collect_input_lengths(
                 reason: "source is not a regular file".to_string(),
             });
         }
-        let relative = path
-            .strip_prefix(&base)
-            .map_err(|_| Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source is outside the base directory".to_string(),
-            })?;
-        validate_relative_path(relative, input)?;
-        if relative.to_str().is_none() {
-            return Err(Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source filename is not valid UTF-8".to_string(),
-            });
-        }
+        source_relative_name(
+            &base,
+            &path,
+            input,
+            names.map(|names| names[index].as_str()),
+        )?;
         if metadata.len() > 0 {
             lengths.push(InputLength {
                 length: metadata.len(),
@@ -950,6 +958,7 @@ impl ForwardSourceProvider for DiskSourceProvider<'_> {
 fn resolve_source_identity(
     base: &Path,
     input: &Path,
+    name: Option<&str>,
     block_size: u64,
     cancellation: &CancellationToken,
     progress: Option<&ProgressCallback>,
@@ -973,19 +982,7 @@ fn resolve_source_identity(
         });
     }
     let fingerprint = SourceFingerprint::from_metadata(&metadata);
-    let relative = path
-        .strip_prefix(base)
-        .map_err(|_| Par2Error::UnsafeCreationSource {
-            path: input.display().to_string(),
-            reason: "source is outside the base directory".to_string(),
-        })?;
-    validate_relative_path(relative, input)?;
-    let relative_name = relative
-        .to_str()
-        .ok_or_else(|| Par2Error::UnsafeCreationSource {
-            path: input.display().to_string(),
-            reason: "source filename is not valid UTF-8".to_string(),
-        })?;
+    let relative_name = source_relative_name(base, &path, input, name)?;
     let par2_name = relative_name.replace('\\', "/");
     let par2_name = translate_par2_name_to_relative(&par2_name).map_err(|error| {
         Par2Error::UnsafeCreationSource {
@@ -1009,8 +1006,9 @@ fn resolve_source_identity(
     // reported one slice at a time, with the same byte steps a real scan of
     // this file would produce, so the callback stream a caller sees does not
     // depend on which read the hashes came from.
-    if let Some(source) = cache.and_then(|cache| cache.take(&path, &fingerprint, block_size)) {
-        debug_assert_eq!(source.par2_name, par2_name);
+    if let Some(source) =
+        cache.and_then(|cache| cache.take(&path, &par2_name, &fingerprint, block_size))
+    {
         report_scan_progress(
             ScanProgress {
                 progress,
@@ -1115,6 +1113,63 @@ fn resolve_input_path(base: &Path, input: &Path) -> Result<PathBuf> {
     }
 
     fs::canonicalize(base.join(input)).map_err(Par2Error::Io)
+}
+
+/// Refuses a list of source names that does not name every input once.
+//
+// The list travels as `Option<&Vec<_>>`, one word that is null when absent,
+// so no test of it reads a length that was never written.
+fn check_source_names(inputs: &[PathBuf], names: Option<&Vec<String>>) -> Result<()> {
+    match names {
+        Some(names) if names.len() != inputs.len() => Err(Par2Error::InvalidCreationOptions {
+            reason: format!(
+                "{} source names were given for {} source files",
+                names.len(),
+                inputs.len()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// The relative name a source is recorded under, before PAR2 name
+/// translation: `name` when the caller gave one, else the source's path below
+/// `base`. Either must be a safe relative path: not empty, not absolute, and
+/// without a `..` part. A derived name must also lie below `base` and be
+/// valid UTF-8; a given name is read from wherever `path` is.
+fn source_relative_name<'a>(
+    base: &Path,
+    path: &'a Path,
+    input: &Path,
+    name: Option<&'a str>,
+) -> Result<Cow<'a, str>> {
+    if let Some(name) = name {
+        // A given name is recorded without its `.` and empty parts, as a
+        // derived name is, so `a.bin` and `./a.bin` are one name.
+        let slashed = name.replace('\\', "/");
+        validate_relative_path(Path::new(&slashed), input)?;
+        let plain = slashed
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        validate_relative_path(Path::new(&plain), input)?;
+        return Ok(Cow::Owned(plain));
+    }
+    let relative = path
+        .strip_prefix(base)
+        .map_err(|_| Par2Error::UnsafeCreationSource {
+            path: input.display().to_string(),
+            reason: "source is outside the base directory".to_string(),
+        })?;
+    validate_relative_path(relative, input)?;
+    relative
+        .to_str()
+        .map(Cow::Borrowed)
+        .ok_or_else(|| Par2Error::UnsafeCreationSource {
+            path: input.display().to_string(),
+            reason: "source filename is not valid UTF-8".to_string(),
+        })
 }
 
 fn validate_relative_path(relative: &Path, input: &Path) -> Result<()> {
@@ -2386,6 +2441,7 @@ mod tests {
         let collected = collect_sources(
             dir.path(),
             std::slice::from_ref(&path),
+            None,
             16,
             &cancellation,
             None,
