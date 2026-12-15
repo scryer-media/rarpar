@@ -253,15 +253,32 @@ pub(super) fn open_archive(
         return Err(OpenFailure::Format("Unexpected end of archive"));
     }
     reader.seek(SeekFrom::Start(0)).map_err(OpenFailure::Io)?;
-    let archive = match Archive::read(&mut reader, &Password::empty()) {
+    // Use the CLI's decoder budget for header decoding too. Bound a plain
+    // header by the same ceiling as an unpacked encoded header.
+    let defaults = sevenz_turbo::ArchiveLimits::default();
+    let limits = sevenz_turbo::ArchiveLimits {
+        memory_limit_bytes: 256 << 20,
+        max_end_header_bytes: defaults.max_header_unpacked_bytes,
+        ..defaults
+    };
+    let archive = match Archive::read_with_limits(&mut reader, &Password::empty(), &limits) {
         Ok(archive) => archive,
         Err(SevenZError::PasswordRequired) => {
             let Some(text) = password() else {
                 return Err(OpenFailure::Aborted);
             };
             reader.seek(SeekFrom::Start(0)).map_err(OpenFailure::Io)?;
-            Archive::read(&mut reader, &Password::from(text.as_str()))
-                .map_err(|_| OpenFailure::WrongPassword)?
+            Archive::read_with_limits(&mut reader, &Password::from(text.as_str()), &limits)
+                .map_err(|error| {
+                    if error.limit_hit().is_some() {
+                        OpenFailure::Format("7z header resource limit exceeded")
+                    } else {
+                        OpenFailure::WrongPassword
+                    }
+                })?
+        }
+        Err(error) if error.limit_hit().is_some() => {
+            return Err(OpenFailure::Format("7z header resource limit exceeded"));
         }
         Err(SevenZError::Io(error, _)) if error.kind() == io::ErrorKind::UnexpectedEof => {
             return Err(OpenFailure::Format("Unexpected end of archive"));
