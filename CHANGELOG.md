@@ -3,6 +3,13 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.11.1
+
+- The 7z commands prefix Windows device names with an underscore on extraction.
+  Both plain and password-protected archives use a 64 MiB end-header limit and
+  a 256 MiB header decoder budget. A limit refusal is reported separately from
+  an incorrect password.
+
 ## rarpar 0.11.0
 
 - New global `--read-strategy auto|sequential|positioned|prefetch` sets how PAR2 and PAR3 verification, the PAR2 repair scan, and PAR2 and PAR3 creation (`par3 create` and `par3 inside insert`) read one file from several threads. `auto`, the default, picks once per run from the storage under the input: `prefetch` (positioned reads behind readahead advice in file order) on rotating disks, including md, dm and cache layers with a rotating member, and `positioned` on flash and wherever the storage cannot be told quickly (macOS, Windows, network and other file systems without a block device, errors, unfamiliar layouts, and a walk past 40 system calls, 2 ms or four layers). The `par3` facade picks the same way. `--json` reports of `auto`, `inspect`, `cleanup`, `par verify`, `par repair`, `par3 create`, `par3 verify`, `par3 repair` and `par3 inside insert` carry the choice, why the medium is `unknown` when it is (`unsupported`, `error` or `budget`), and the detection's system calls and microseconds as `read_strategy`.
