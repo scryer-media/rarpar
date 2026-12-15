@@ -218,6 +218,33 @@ pub(super) struct Opened {
 
 const SIGNATURE: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
 
+fn header_limits() -> sevenz_turbo::ArchiveLimits {
+    // Use the CLI's decoder budget for header decoding too. Bound a plain
+    // header by the same ceiling as an unpacked encoded header.
+    let defaults = sevenz_turbo::ArchiveLimits::default();
+    sevenz_turbo::ArchiveLimits {
+        memory_limit_bytes: 256 << 20,
+        max_end_header_bytes: defaults.max_header_unpacked_bytes,
+        ..defaults
+    }
+}
+
+fn header_failure(error: SevenZError, retry: bool) -> OpenFailure {
+    // Older sevenz-turbo releases omit decoder refusals from limit_hit().
+    if error.limit_hit().is_some() || matches!(error, SevenZError::MaxMemLimited { .. }) {
+        return OpenFailure::Format("7z header resource limit exceeded");
+    }
+    if retry {
+        return OpenFailure::WrongPassword;
+    }
+    match error {
+        SevenZError::Io(error, _) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            OpenFailure::Format("Unexpected end of archive")
+        }
+        _ => OpenFailure::Format("Headers Error"),
+    }
+}
+
 /// Read the archive, asking `password` for the header password if it turns
 /// out to be encrypted.
 pub(super) fn open_archive(
@@ -253,14 +280,7 @@ pub(super) fn open_archive(
         return Err(OpenFailure::Format("Unexpected end of archive"));
     }
     reader.seek(SeekFrom::Start(0)).map_err(OpenFailure::Io)?;
-    // Use the CLI's decoder budget for header decoding too. Bound a plain
-    // header by the same ceiling as an unpacked encoded header.
-    let defaults = sevenz_turbo::ArchiveLimits::default();
-    let limits = sevenz_turbo::ArchiveLimits {
-        memory_limit_bytes: 256 << 20,
-        max_end_header_bytes: defaults.max_header_unpacked_bytes,
-        ..defaults
-    };
+    let limits = header_limits();
     let archive = match Archive::read_with_limits(&mut reader, &Password::empty(), &limits) {
         Ok(archive) => archive,
         Err(SevenZError::PasswordRequired) => {
@@ -269,21 +289,9 @@ pub(super) fn open_archive(
             };
             reader.seek(SeekFrom::Start(0)).map_err(OpenFailure::Io)?;
             Archive::read_with_limits(&mut reader, &Password::from(text.as_str()), &limits)
-                .map_err(|error| {
-                    if error.limit_hit().is_some() {
-                        OpenFailure::Format("7z header resource limit exceeded")
-                    } else {
-                        OpenFailure::WrongPassword
-                    }
-                })?
+                .map_err(|error| header_failure(error, true))?
         }
-        Err(error) if error.limit_hit().is_some() => {
-            return Err(OpenFailure::Format("7z header resource limit exceeded"));
-        }
-        Err(SevenZError::Io(error, _)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            return Err(OpenFailure::Format("Unexpected end of archive"));
-        }
-        Err(_) => return Err(OpenFailure::Format("Headers Error")),
+        Err(error) => return Err(header_failure(error, false)),
     };
     let packed: u64 = archive.pack_sizes().iter().sum();
     Ok(Opened {
@@ -295,9 +303,50 @@ pub(super) fn open_archive(
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_limits_cover_plain_and_encoded_headers() {
+        let limits = header_limits();
+        assert_eq!(limits.max_end_header_bytes, 64 << 20);
+        assert_eq!(
+            limits.max_header_unpacked_bytes,
+            limits.max_end_header_bytes
+        );
+        assert_eq!(limits.memory_limit_bytes, 256 << 20);
+    }
+
+    #[test]
+    fn header_limits_take_precedence_on_both_attempts() {
+        for retry in [false, true] {
+            for error in [
+                SevenZError::MaxMemLimited {
+                    max_kb: 256 << 10,
+                    actaul_kb: (256 << 10) + 1,
+                },
+                SevenZError::EndHeaderTooLarge {
+                    limit_bytes: 64 << 20,
+                    declared_bytes: (64 << 20) + 1,
+                },
+                SevenZError::LimitExceeded {
+                    what: sevenz_turbo::Limit::MemoryBytes,
+                    limit: 1024,
+                    requested: 1025,
+                },
+            ] {
+                assert!(matches!(
+                    header_failure(error, retry),
+                    OpenFailure::Format("7z header resource limit exceeded")
+                ));
+            }
+        }
+        assert!(matches!(
+            header_failure(SevenZError::PasswordRequired, true),
+            OpenFailure::WrongPassword
+        ));
+    }
 
     /// A link planted at a later volume number ends the set there: only the
     /// first volume, which the user names, may be a link. Sizes come from

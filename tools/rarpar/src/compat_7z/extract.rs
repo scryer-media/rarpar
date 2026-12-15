@@ -660,19 +660,23 @@ fn windows_device_name(part: &str) -> bool {
     (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
         && matches!(
             number,
-            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
         )
 }
 
 /// 7-Zip's `Correct_FsPath` for an extracted item, as relative path parts.
 fn correct_parts(name: &str, is_dir: bool) -> Vec<String> {
+    correct_parts_for(name, is_dir, cfg!(windows))
+}
+
+fn correct_parts_for(name: &str, is_dir: bool, windows: bool) -> Vec<String> {
     let mut parts = split_path(name);
     let mut index = 0;
     while index < parts.len() {
         let part = &mut parts[index];
         if part == "." || part == ".." {
             part.clear();
-        } else if cfg!(windows) {
+        } else if windows {
             *part = part
                 .chars()
                 .map(|c| {
@@ -685,13 +689,13 @@ fn correct_parts(name: &str, is_dir: bool) -> Vec<String> {
                     }
                 })
                 .collect();
-            if windows_device_name(part) {
-                part.insert(0, '_');
-            }
             let trimmed = part.trim_end_matches(['.', ' ']).len();
             let tail = part.len() - trimmed;
             part.truncate(trimmed);
             part.push_str(&"_".repeat(tail));
+            if windows_device_name(part) {
+                part.insert(0, '_');
+            }
         }
         if parts[index].is_empty() {
             if is_dir || index != parts.len() - 1 {
@@ -1717,24 +1721,27 @@ mod tests {
             "ConIn$",
             "conout$.txt",
             "com1",
+            "COM0",
+            "lPt0.txt",
             "LPT9.dat",
             "Com²",
             "lpt³",
         ] {
             assert!(windows_device_name(name), "{name}");
         }
-        for name in [
-            "console",
-            "x.aux",
-            "COM10",
-            "COM0",
-            "lpt",
-            "éé",
-            "日本語",
-            "file.",
-        ] {
+        for name in ["console", "x.aux", "COM10", "lpt", "éé", "日本語", "file."] {
             assert!(!windows_device_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn correct_windows_suffixes_before_device_names() {
+        let name = "aux./COM0/Lpt0.txt/aux.txt/nul /report.";
+        assert_eq!(
+            correct_parts_for(name, false, true),
+            ["aux_", "_COM0", "_Lpt0.txt", "_aux.txt", "nul_", "report_"]
+        );
+        assert_eq!(correct_parts_for(name, false, false), split_path(name));
     }
 
     #[test]
