@@ -185,9 +185,9 @@ pub fn derive_rar5_material(
     let count = 1u32 << kdf_count;
     let password = rar_password_compat(password);
     // The derivation's HMAC is `crypto::kdf_hmac`, not the backend seam: this
-    // loop runs up to 2^24 times, so it goes straight to `sha2`'s SHA-256
-    // compression on every backend rather than crossing FFI twice per
-    // iteration. Everything else in this module still uses the backend.
+    // loop runs up to 2^24 times, so each tag is two SHA-256 block-function
+    // calls on cached ipad/opad states rather than two full hashes. Everything
+    // else in this module still uses the backend.
     let password_mac = kdf_hmac::KdfHmacKey::new(password.as_bytes());
 
     let mut salt_block = [0u8; 20];
@@ -1497,8 +1497,8 @@ fn sha1_hw_enabled() -> bool {
     })
 }
 
-/// `RARPAR_ARM_SHA=0`: run the portable SHA-1 and SHA-256 on a 32-bit ARM
-/// core that has the SHA instructions.
+/// `RARPAR_ARM_SHA=0`: run the portable SHA-1 on a 32-bit ARM core that has
+/// the SHA-1 instructions.
 #[cfg(unrar_arm_kernel)]
 pub(crate) fn arm_sha_pinned_off() -> bool {
     std::env::var_os("RARPAR_ARM_SHA").is_some_and(|v| v == "0")
