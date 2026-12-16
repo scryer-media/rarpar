@@ -2951,6 +2951,10 @@ mod arm_tests {
 
     #[test]
     fn arm_accumulate_and_map_match_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         for factor in factors() {
             let plan = MulPlan::new(factor);
             for (len, sa, da) in cases() {
@@ -2986,6 +2990,10 @@ mod arm_tests {
 
     #[test]
     fn arm_butterflies_match_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         for factor in factors() {
             let plan = MulPlan::new(factor);
             for (len, la, ra) in cases() {
@@ -3027,6 +3035,10 @@ mod arm_tests {
 
     #[test]
     fn arm_radix4_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let fs = factors();
         for (round, (len, a0, a1)) in cases().into_iter().enumerate().step_by(2) {
             let plans = [0, 1, 2].map(|k| MulPlan::new(fs[(round + 7 * k) % fs.len()]));
@@ -3083,6 +3095,10 @@ mod arm_tests {
 
     #[test]
     fn arm_batch_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let fs = factors();
         let plans: Vec<MulPlan> = fs.iter().map(|&f| MulPlan::new(f)).collect();
         for count in 1..=BATCH_GROUP {
@@ -3117,6 +3133,10 @@ mod arm_tests {
 
     #[test]
     fn arm_xor_into_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         for (len, sa, da) in cases() {
             let src = noise(len as u64 + 77, len);
             let dst = noise(len as u64 + 78, len);
@@ -3134,6 +3154,10 @@ mod arm_tests {
     #[test]
     #[ignore = "throughput measurement"]
     fn arm_gf8_throughput_vs_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         use crate::gf_simd::arm_tests::{pair, report};
         use std::hint::black_box;
         const LEN: usize = 1 << 20;

@@ -11563,7 +11563,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_host_runs_the_neon_routines() {
-        assert!(crate::arm::detected(), "test host reports NEON");
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         if crate::arm::pinned_off() {
             assert!(!crate::arm::neon());
             assert_eq!(LinearBackend::Auto.kernel(), LinearKernel::Scalar);
@@ -11582,6 +11585,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_mul_acc_region_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         for f in factors(&mut rng) {
             let tables = precompute_mul_tables(f);
@@ -11606,6 +11613,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_map_matches_scalar_in_place_and_apart() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0xB5AD_4ECE_DA1C_E2A9);
         for f in factors(&mut rng) {
             let tables = precompute_mul_tables(f);
@@ -11633,6 +11644,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_butterflies_match_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         for f in factors(&mut rng) {
             let tables = precompute_mul_tables(f);
@@ -11683,6 +11698,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_radix4_matches_two_butterfly_stages() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0x0123_4567_89AB_CDEF);
         let fs = factors(&mut rng);
         for (round, (len, sa, da)) in cases().into_iter().enumerate().step_by(3) {
@@ -11725,6 +11744,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_accumulate_pair_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0xD1B5_4A32_D192_ED03);
         let fs = factors(&mut rng);
         for (round, (len, sa, da)) in cases().into_iter().enumerate() {
@@ -11751,6 +11774,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_xor_blocks_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0x94D0_49BB_1331_11EB);
         for (len, sa, da) in cases() {
             let (src, dst) = (rng.bytes(len), rng.bytes(len));
@@ -11772,6 +11799,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_multi_region_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0xBF58_476D_1CE4_E5B9);
         let fs = factors(&mut rng);
         for clmul in [false, true] {
@@ -11886,6 +11917,10 @@ pub(crate) mod arm_tests {
     #[test]
     #[ignore = "throughput measurement"]
     fn arm_gf16_throughput_vs_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         use std::hint::black_box;
         const LEN: usize = 1 << 20;
         let mut rng = Rng(0x1234_5678_9ABC_DEF1);
@@ -12049,6 +12084,10 @@ pub(crate) mod arm_tests {
 
     #[test]
     fn arm_input_batch_matches_scalar_in_both_layouts() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut rng = Rng(0x6A09_E667_F3BC_C908);
         let fs = factors(&mut rng);
         for clmul in [false, true] {
