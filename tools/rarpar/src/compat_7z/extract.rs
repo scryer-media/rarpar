@@ -639,15 +639,44 @@ struct Extractor<'a> {
     buffer: Vec<u8>,
 }
 
+// Win32 recognizes device stems even with an extension or a space before
+// the extension. Only the ASCII letters fold. The three superscripts are
+// also device numbers on Windows.
+fn windows_device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let Some((prefix, number)) = stem.split_at_checked(3) else {
+        return false;
+    };
+    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            number,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+}
+
 /// 7-Zip's `Correct_FsPath` for an extracted item, as relative path parts.
 fn correct_parts(name: &str, is_dir: bool) -> Vec<String> {
+    correct_parts_for(name, is_dir, cfg!(windows))
+}
+
+fn correct_parts_for(name: &str, is_dir: bool, windows: bool) -> Vec<String> {
     let mut parts = split_path(name);
     let mut index = 0;
     while index < parts.len() {
         let part = &mut parts[index];
         if part == "." || part == ".." {
             part.clear();
-        } else if cfg!(windows) {
+        } else if windows {
             *part = part
                 .chars()
                 .map(|c| {
@@ -664,6 +693,9 @@ fn correct_parts(name: &str, is_dir: bool) -> Vec<String> {
             let tail = part.len() - trimmed;
             part.truncate(trimmed);
             part.push_str(&"_".repeat(tail));
+            if windows_device_name(part) {
+                part.insert(0, '_');
+            }
         }
         if parts[index].is_empty() {
             if is_dir || index != parts.len() - 1 {
@@ -1679,6 +1711,48 @@ pub(super) fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_device_stems_are_distinct_from_ordinary_names() {
+        for name in [
+            "Con",
+            "prn.txt",
+            "AUX .log",
+            "nul",
+            "ConIn$",
+            "conout$.txt",
+            "com1",
+            "COM0",
+            "lPt0.txt",
+            "LPT9.dat",
+            "Com²",
+            "lpt³",
+        ] {
+            assert!(windows_device_name(name), "{name}");
+        }
+        for name in ["console", "x.aux", "COM10", "lpt", "éé", "日本語", "file."] {
+            assert!(!windows_device_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn correct_windows_suffixes_before_device_names() {
+        let name = "aux./COM0/Lpt0.txt/aux.txt/nul /report.";
+        assert_eq!(
+            correct_parts_for(name, false, true),
+            ["aux_", "_COM0", "_Lpt0.txt", "_aux.txt", "nul_", "report_"]
+        );
+        assert_eq!(correct_parts_for(name, false, false), split_path(name));
+    }
+
+    #[test]
+    fn correction_applies_to_each_path_component_on_windows() {
+        let parts = correct_parts("dir/aux/report.", false);
+        if cfg!(windows) {
+            assert_eq!(parts, ["dir", "_aux", "report_"]);
+        } else {
+            assert_eq!(parts, ["dir", "aux", "report."]);
+        }
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

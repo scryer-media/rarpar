@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.12
+
+- The crate builds for 32-bit Android (`armv7-linux-androideabi`).
+
 ## 0.16.11
 
 - The minimum supported Rust version is 1.97.1, the floor its ppmd-turbo dependency declares.
