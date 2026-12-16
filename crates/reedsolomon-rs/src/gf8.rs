@@ -162,6 +162,12 @@ impl MulPlan {
             unsafe { self.neon(source, destination) };
             return;
         }
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        if crate::arm::neon() {
+            // SAFETY: NEON was detected and the lengths are equal.
+            unsafe { self.arm_neon(source, destination) };
+            return;
+        }
         #[cfg(target_arch = "x86_64")]
         {
             // SAFETY (every arm): `x86_tier` reports a tier only after
@@ -794,6 +800,98 @@ impl MulPlan {
             at += 16;
         }
         at
+    }
+
+    /// The `[low | high]` nibble tables the 32-bit ARM kernels load.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    fn arm_tables(&self) -> [u8; 32] {
+        let mut tables = [0; 32];
+        tables[..16].copy_from_slice(&self.low);
+        tables[16..].copy_from_slice(&self.high);
+        tables
+    }
+
+    /// [`Self::neon`] on 32-bit ARM: whole vectors in assembly, then the
+    /// scalar tail.
+    ///
+    /// # Safety
+    /// NEON must be available and the slices must have equal lengths.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    pub(crate) unsafe fn arm_neon(&self, source: &[u8], destination: &mut [u8]) {
+        debug_assert_eq!(source.len(), destination.len());
+        let tables = self.arm_tables();
+        // SAFETY: the caller's contract; distinct borrows cannot overlap.
+        let at = unsafe {
+            crate::arm::gf8_acc(
+                tables.as_ptr(),
+                source.as_ptr(),
+                destination.as_mut_ptr(),
+                source.len(),
+            )
+        };
+        self.scalar(&source[at..], &mut destination[at..]);
+    }
+
+    /// [`Self::butterfly_neon`] on 32-bit ARM; returns the bytes processed.
+    ///
+    /// # Safety
+    /// NEON must be available and the rows must have equal lengths.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    pub(crate) unsafe fn butterfly_arm<const INVERSE: bool>(
+        &self,
+        left: &mut [u8],
+        right: &mut [u8],
+    ) -> usize {
+        debug_assert_eq!(left.len(), right.len());
+        let tables = self.arm_tables();
+        let (l, r, len) = (left.as_mut_ptr(), right.as_mut_ptr(), left.len());
+        // SAFETY: the caller's contract; distinct borrows cannot overlap.
+        unsafe {
+            if INVERSE {
+                crate::arm::gf8_butterfly_inv(tables.as_ptr(), l, r, len)
+            } else {
+                crate::arm::gf8_butterfly_fwd(tables.as_ptr(), l, r, len)
+            }
+        }
+    }
+
+    /// [`Self::radix4_neon`] on 32-bit ARM; returns the bytes processed.
+    ///
+    /// # Safety
+    /// NEON must be available and all four rows must have equal lengths.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    pub(crate) unsafe fn radix4_arm<const INVERSE: bool>(
+        plans: [&Self; 3],
+        rows: [&mut [u8]; 4],
+    ) -> usize {
+        let len = rows[0].len();
+        debug_assert!(rows.iter().all(|row| row.len() == len));
+        let mut tables = [0; 96];
+        for (at, plan) in plans.iter().enumerate() {
+            tables[at * 32..at * 32 + 32].copy_from_slice(&plan.arm_tables());
+        }
+        let [a, b, c, d] = rows;
+        let rows = [a, b, c, d].map(<[u8]>::as_mut_ptr);
+        // SAFETY: the caller's contract; distinct borrows cannot overlap.
+        unsafe {
+            if INVERSE {
+                crate::arm::gf8_radix4_inv(tables.as_ptr(), &rows, len)
+            } else {
+                crate::arm::gf8_radix4_fwd(tables.as_ptr(), &rows, len)
+            }
+        }
+    }
+
+    /// [`Self::map_neon`] on 32-bit ARM; returns the bytes processed.
+    ///
+    /// # Safety
+    /// NEON must be available.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    pub(crate) unsafe fn map_arm(&self, row: &mut [u8]) -> usize {
+        let tables = self.arm_tables();
+        let at = row.as_mut_ptr();
+        // SAFETY: the kernel maps the row in place, 16 bytes at a time.
+        unsafe { crate::arm::gf8_map(tables.as_ptr(), at, at, row.len()) }
     }
 
     /// [`Self::map_scalar`] on AVX2; returns the bytes processed.
@@ -1471,7 +1569,19 @@ fn xor_into(source: &[u8], destination: &mut [u8]) {
         X86Tier::GfniAvx2 | X86Tier::Avx2 => unsafe { xor_avx2(source, destination) },
         X86Tier::Ssse3 | X86Tier::Scalar => 0,
     };
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    let done = if crate::arm::neon() {
+        let blocks = source.len() / 32;
+        // SAFETY: NEON was detected; both slices hold `blocks` whole blocks.
+        unsafe { crate::arm::xor_blocks(destination.as_mut_ptr(), source.as_ptr(), blocks, 32) };
+        blocks * 32
+    } else {
+        0
+    };
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "arm", target_endian = "little")
+    )))]
     let done = 0;
     for (to, from) in destination[done..].iter_mut().zip(&source[done..]) {
         *to ^= from;
@@ -1589,6 +1699,10 @@ pub fn kernel_name() -> &'static str {
     if std::arch::is_aarch64_feature_detected!("neon") {
         return "neon";
     }
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        return "neon";
+    }
     #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
     return "wasm-relaxed-simd";
     #[cfg(all(
@@ -1612,7 +1726,11 @@ pub struct PlanSrc<'a> {
 /// Sources a grouped kernel streams per pass over the destination: the same
 /// bound on concurrent read streams the GF(2¹⁶) kernels settled on (eight
 /// keeps the strips of every stream inside a 32 KiB L1).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 const BATCH_GROUP: usize = 8;
 
 /// How many sources a caller should hand [`mul_acc_input_batch`] per call:
@@ -1638,6 +1756,12 @@ pub fn input_batch_width() -> usize {
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("neon") {
+                return BATCH_GROUP;
+            }
+        }
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        {
+            if crate::arm::neon() {
                 return BATCH_GROUP;
             }
         }
@@ -1698,6 +1822,12 @@ pub fn mul_acc_input_batch(destination: &mut [u8], inputs: &[PlanSrc<'_>]) {
         for_each_group(destination, inputs, |d, g| unsafe { batch_neon(d, g) });
         return;
     }
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        // SAFETY: NEON was detected; every slice has the destination's length.
+        for_each_group(destination, inputs, |d, g| unsafe { batch_arm(d, g) });
+        return;
+    }
     // wasm simd128 folds source by source through the unrolled
     // `MulPlan::accumulate`: under wasmtime on an Apple M5 Max a grouped
     // kernel ties it at 64 KiB and loses a third at 1 MiB and above with
@@ -1712,7 +1842,11 @@ pub fn mul_acc_input_batch(destination: &mut [u8], inputs: &[PlanSrc<'_>]) {
 /// every zero-map source; a group of one goes to [`MulPlan::accumulate`]
 /// instead, whose one-source kernel the grouped strips cannot beat. No
 /// allocation: a set with zero maps is regrouped through a stack array.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 fn for_each_group(
     destination: &mut [u8],
     inputs: &[PlanSrc<'_>],
@@ -1986,6 +2120,46 @@ unsafe fn batch_neon(destination: &mut [u8], inputs: &[PlanSrc<'_>]) {
     );
 }
 
+/// [`batch_neon`] on 32-bit ARM: the 64-byte destination strip stays in
+/// registers while the group streams past it; the remainder shorter than a
+/// strip goes source by source to [`MulPlan::arm_neon`].
+///
+/// # Safety
+/// NEON must be available and the slices must have equal lengths.
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn batch_arm(destination: &mut [u8], inputs: &[PlanSrc<'_>]) {
+    debug_assert!(!inputs.is_empty() && inputs.len() <= BATCH_GROUP);
+    let tables: [[u8; 32]; BATCH_GROUP] =
+        std::array::from_fn(|k| inputs.get(k).unwrap_or(&inputs[0]).plan.arm_tables());
+    let entries: [crate::arm::TableEntry; BATCH_GROUP] =
+        std::array::from_fn(|k| crate::arm::TableEntry {
+            region: inputs.get(k).unwrap_or(&inputs[0]).src.as_ptr(),
+            tables: tables[k].as_ptr(),
+        });
+    let vec_len = destination.len() & !63;
+    if vec_len > 0 {
+        let args = crate::arm::Gf8BatchArgs {
+            dst: destination.as_mut_ptr(),
+            bytes: vec_len,
+            entries: entries.as_ptr(),
+            count: inputs.len(),
+        };
+        // SAFETY: NEON; every source and the destination hold `vec_len`
+        // bytes, and the sources are shared borrows distinct from it.
+        unsafe { crate::arm::gf8_batch(&args) };
+    }
+    if vec_len < destination.len() {
+        for input in inputs {
+            // SAFETY: NEON; equal lengths.
+            unsafe {
+                input
+                    .plan
+                    .arm_neon(&input.src[vec_len..], &mut destination[vec_len..])
+            };
+        }
+    }
+}
+
 /// The grouped SVE2 kernel: up to [`crate::sve2::MAP8_BATCH`] table pairs
 /// stay in registers while every source of the group streams past two
 /// destination vectors, with no tail.
@@ -2209,6 +2383,10 @@ mod tests {
                     #[cfg(target_arch = "aarch64")]
                     if std::arch::is_aarch64_feature_detected!("neon") {
                         check("neon", &|d, g| unsafe { batch_neon(d, g) });
+                    }
+                    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+                    if crate::arm::detected() {
+                        check("arm neon", &|d, g| unsafe { batch_arm(d, g) });
                     }
                     let _ = check;
                 }
@@ -2434,6 +2612,10 @@ mod tests {
             // SAFETY (all kernel entries): each is pushed only after its
             // features were detected, and every caller passes equal lengths.
             kernels.push(("neon", |p, s, d| unsafe { p.neon(s, d) }));
+        }
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        if crate::arm::detected() {
+            kernels.push(("arm neon", |p, s, d| unsafe { p.arm_neon(s, d) }));
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -2701,5 +2883,340 @@ mod tests {
                 assert_eq!(actual, expected, "pattern {pattern}, count {count}");
             }
         }
+    }
+}
+
+/// The 32-bit ARM routines against the scalar tier: every factor, lengths
+/// through two vectors past each loop boundary, every source and destination
+/// alignment 0..15, in place where the API allows it.
+#[cfg(all(test, target_arch = "arm", target_endian = "little"))]
+mod arm_tests {
+    use super::*;
+
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// (length, alignment a, alignment b): every length up to 160 at four
+    /// pairs, and the lengths around each loop boundary at all 256 pairs.
+    fn cases() -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for len in 0..=160 {
+            for (a, b) in [(0, 0), (1, 2), (15, 15), (7, 0)] {
+                out.push((len, a, b));
+            }
+        }
+        for len in [0usize, 15, 16, 17, 47, 63, 64, 65, 80, 96, 127, 128, 129] {
+            for a in 0..16 {
+                for b in 0..16 {
+                    out.push((len, a, b));
+                }
+            }
+        }
+        out
+    }
+
+    /// Factors 0, 1, the generator's powers and a spread of others.
+    fn factors() -> Vec<u8> {
+        let mut out = vec![0u8, 1, 0xFF, 0x80, 0x1D];
+        let mut power = 1u8;
+        for _ in 0..12 {
+            power = mul(power, 2);
+            out.push(power);
+        }
+        out.extend([0x53, 0xCA, 0x37]);
+        out
+    }
+
+    /// `data` copied to `align` bytes past a 16-byte boundary in a buffer
+    /// with 0xC3 padding on both sides; returns the buffer and the start.
+    fn place(data: &[u8], align: usize) -> (Vec<u8>, usize) {
+        let mut buf = vec![0xC3; data.len() + 64];
+        let at = (16 - buf.as_ptr() as usize % 16) % 16 + align;
+        buf[at..at + data.len()].copy_from_slice(data);
+        (buf, at)
+    }
+
+    fn padding_intact(buf: &[u8], at: usize, len: usize) -> bool {
+        buf[..at].iter().chain(&buf[at + len..]).all(|&b| b == 0xC3)
+    }
+
+    #[test]
+    fn arm_accumulate_and_map_match_scalar() {
+        for factor in factors() {
+            let plan = MulPlan::new(factor);
+            for (len, sa, da) in cases() {
+                let src = noise(len as u64 * 31 + sa as u64, len);
+                let dst = noise(len as u64 * 17 + da as u64 + 99, len);
+                let mut want = dst.clone();
+                plan.scalar(&src, &mut want);
+                let (s, s_at) = place(&src, sa);
+                let (mut d, d_at) = place(&dst, da);
+                unsafe { plan.arm_neon(&s[s_at..s_at + len], &mut d[d_at..d_at + len]) };
+                assert_eq!(
+                    &d[d_at..d_at + len],
+                    &want[..],
+                    "acc factor {factor} len {len} {sa}/{da}"
+                );
+                assert!(padding_intact(&d, d_at, len), "acc wrote outside");
+
+                let mut want = src.clone();
+                plan.map_scalar(&mut want);
+                let (mut row, at) = place(&src, sa);
+                let done = unsafe { plan.map_arm(&mut row[at..at + len]) };
+                assert_eq!(done, len / 16 * 16);
+                plan.map_scalar(&mut row[at + done..at + len]);
+                assert_eq!(
+                    &row[at..at + len],
+                    &want[..],
+                    "map factor {factor} len {len} {sa}"
+                );
+                assert!(padding_intact(&row, at, len), "map wrote outside");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_butterflies_match_scalar() {
+        for factor in factors() {
+            let plan = MulPlan::new(factor);
+            for (len, la, ra) in cases() {
+                let left = noise(len as u64 * 7 + la as u64, len);
+                let right = noise(len as u64 * 11 + ra as u64 + 5, len);
+                for inverse in [false, true] {
+                    let (mut wl, mut wr) = (left.clone(), right.clone());
+                    if inverse {
+                        plan.butterfly_scalar::<true>(&mut wl, &mut wr);
+                    } else {
+                        plan.butterfly_scalar::<false>(&mut wl, &mut wr);
+                    }
+                    let (mut l, l_at) = place(&left, la);
+                    let (mut r, r_at) = place(&right, ra);
+                    let (lr, rr) = (&mut l[l_at..l_at + len], &mut r[r_at..r_at + len]);
+                    let done = unsafe {
+                        if inverse {
+                            plan.butterfly_arm::<true>(lr, rr)
+                        } else {
+                            plan.butterfly_arm::<false>(lr, rr)
+                        }
+                    };
+                    assert_eq!(done, len / 16 * 16);
+                    if inverse {
+                        plan.butterfly_scalar::<true>(&mut lr[done..], &mut rr[done..]);
+                    } else {
+                        plan.butterfly_scalar::<false>(&mut lr[done..], &mut rr[done..]);
+                    }
+                    assert_eq!(
+                        (&*lr, &*rr),
+                        (&wl[..], &wr[..]),
+                        "bf {inverse} {factor} {len}"
+                    );
+                    assert!(padding_intact(&l, l_at, len) && padding_intact(&r, r_at, len));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arm_radix4_matches_scalar() {
+        let fs = factors();
+        for (round, (len, a0, a1)) in cases().into_iter().enumerate().step_by(2) {
+            let plans = [0, 1, 2].map(|k| MulPlan::new(fs[(round + 7 * k) % fs.len()]));
+            let refs = [&plans[0], &plans[1], &plans[2]];
+            let rows: [Vec<u8>; 4] = std::array::from_fn(|k| noise((round * 4 + k) as u64, len));
+            let aligns = [a0, a1, (a0 + 3) % 16, (a1 + 11) % 16];
+            for inverse in [false, true] {
+                let mut want = rows.clone();
+                let [wa, wb, wc, wd] = &mut want;
+                if inverse {
+                    MulPlan::radix4_scalar::<true>(refs, [wa, wb, wc, wd]);
+                } else {
+                    MulPlan::radix4_scalar::<false>(refs, [wa, wb, wc, wd]);
+                }
+                let mut placed: [(Vec<u8>, usize); 4] =
+                    std::array::from_fn(|k| place(&rows[k], aligns[k]));
+                let [(ba, ia), (bb, ib), (bc, ic), (bd, id)] = &mut placed;
+                let (ra, rb, rc, rd) = (
+                    &mut ba[*ia..*ia + len],
+                    &mut bb[*ib..*ib + len],
+                    &mut bc[*ic..*ic + len],
+                    &mut bd[*id..*id + len],
+                );
+                let done = unsafe {
+                    if inverse {
+                        MulPlan::radix4_arm::<true>(refs, [&mut *ra, &mut *rb, &mut *rc, &mut *rd])
+                    } else {
+                        MulPlan::radix4_arm::<false>(refs, [&mut *ra, &mut *rb, &mut *rc, &mut *rd])
+                    }
+                };
+                assert_eq!(done, len / 16 * 16);
+                let tails = [
+                    &mut ra[done..],
+                    &mut rb[done..],
+                    &mut rc[done..],
+                    &mut rd[done..],
+                ];
+                if inverse {
+                    MulPlan::radix4_scalar::<true>(refs, tails);
+                } else {
+                    MulPlan::radix4_scalar::<false>(refs, tails);
+                }
+                for (k, (buf, at)) in placed.iter().enumerate() {
+                    assert_eq!(
+                        &buf[*at..*at + len],
+                        &want[k][..],
+                        "radix4 {inverse} row {k} len {len}"
+                    );
+                    assert!(padding_intact(buf, *at, len));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arm_batch_matches_scalar() {
+        let fs = factors();
+        let plans: Vec<MulPlan> = fs.iter().map(|&f| MulPlan::new(f)).collect();
+        for count in 1..=BATCH_GROUP {
+            for (round, (len, sa, da)) in cases().into_iter().enumerate().step_by(5) {
+                let srcs: Vec<(Vec<u8>, usize)> = (0..count)
+                    .map(|k| place(&noise((round * 9 + k) as u64, len), (sa + 5 * k) % 16))
+                    .collect();
+                let inputs: Vec<PlanSrc<'_>> = srcs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, (buf, at))| PlanSrc {
+                        plan: &plans[(round + 3 * k) % plans.len()],
+                        src: &buf[*at..*at + len],
+                    })
+                    .collect();
+                let dst = noise(round as u64 + 1234, len);
+                let mut want = dst.clone();
+                for input in &inputs {
+                    input.plan.scalar(input.src, &mut want);
+                }
+                let (mut d, d_at) = place(&dst, da);
+                unsafe { batch_arm(&mut d[d_at..d_at + len], &inputs) };
+                assert_eq!(
+                    &d[d_at..d_at + len],
+                    &want[..],
+                    "batch count {count} len {len}"
+                );
+                assert!(padding_intact(&d, d_at, len), "batch wrote outside");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_xor_into_matches_scalar() {
+        for (len, sa, da) in cases() {
+            let src = noise(len as u64 + 77, len);
+            let dst = noise(len as u64 + 78, len);
+            let want: Vec<u8> = src.iter().zip(&dst).map(|(a, b)| a ^ b).collect();
+            let (s, s_at) = place(&src, sa);
+            let (mut d, d_at) = place(&dst, da);
+            xor_into(&s[s_at..s_at + len], &mut d[d_at..d_at + len]);
+            assert_eq!(&d[d_at..d_at + len], &want[..], "xor len {len} {sa}/{da}");
+            assert!(padding_intact(&d, d_at, len));
+        }
+    }
+
+    /// One line per GF(2^8) routine: NEON against the scalar tier, 1 MiB
+    /// regions, one thread. Run in release with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn arm_gf8_throughput_vs_scalar() {
+        use crate::gf_simd::arm_tests::{pair, report};
+        use std::hint::black_box;
+        const LEN: usize = 1 << 20;
+        let srcs: Vec<Vec<u8>> = (0..8).map(|k| noise(k + 1, LEN)).collect();
+        let mut rows: Vec<Vec<u8>> = (0..4).map(|k| noise(k + 50, LEN)).collect();
+        let plans: Vec<MulPlan> = (0..8u8)
+            .map(|k| MulPlan::new(k.wrapping_mul(29) | 2))
+            .collect();
+        let line = |name: &str, rates| report("gf8", name, rates);
+        let plan = &plans[0];
+        let [r0, r1, r2, r3] = &mut rows[..] else {
+            unreachable!()
+        };
+        line(
+            "accumulate",
+            pair(LEN, |neon| unsafe {
+                if neon {
+                    plan.arm_neon(black_box(&srcs[0]), r0)
+                } else {
+                    plan.scalar(black_box(&srcs[0]), r0)
+                }
+            }),
+        );
+        line(
+            "map",
+            pair(LEN, |neon| unsafe {
+                if neon {
+                    plan.map_arm(black_box(&mut r0[..]));
+                } else {
+                    plan.map_scalar(black_box(&mut r0[..]));
+                }
+            }),
+        );
+        line(
+            "butterfly fwd",
+            pair(2 * LEN, |neon| unsafe {
+                if neon {
+                    plan.butterfly_arm::<false>(r0, r1);
+                } else {
+                    plan.butterfly_scalar::<false>(r0, r1);
+                }
+            }),
+        );
+        let three = [&plans[0], &plans[1], &plans[2]];
+        line(
+            "radix4 fwd",
+            pair(4 * LEN, |neon| unsafe {
+                let rows: [&mut [u8]; 4] = [r0, r1, r2, r3];
+                if neon {
+                    MulPlan::radix4_arm::<false>(three, rows);
+                } else {
+                    MulPlan::radix4_scalar::<false>(three, rows);
+                }
+            }),
+        );
+        line(
+            "xor_into",
+            pair(LEN, |neon| {
+                if neon {
+                    xor_into(black_box(&srcs[0]), black_box(&mut r0[..]));
+                } else {
+                    for (d, x) in black_box(&mut r0[..]).iter_mut().zip(black_box(&srcs[0])) {
+                        *d ^= x;
+                    }
+                }
+            }),
+        );
+        let inputs: Vec<PlanSrc<'_>> = plans
+            .iter()
+            .zip(&srcs)
+            .map(|(plan, src)| PlanSrc { plan, src })
+            .collect();
+        line(
+            "batch x8",
+            pair(8 * LEN, |neon| unsafe {
+                if neon {
+                    batch_arm(r0, black_box(&inputs))
+                } else {
+                    for input in &inputs {
+                        input.plan.scalar(input.src, r0);
+                    }
+                }
+            }),
+        );
     }
 }

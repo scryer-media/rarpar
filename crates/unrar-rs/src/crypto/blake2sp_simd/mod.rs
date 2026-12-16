@@ -1,7 +1,9 @@
-//! A multi-way SIMD implementation of BLAKE2sp for `aarch64` and `wasm32`
-//! (`simd128`). Whole-tree hashing on AArch64 can use SVE2 for bulk
+//! A multi-way SIMD implementation of BLAKE2sp for `aarch64`, ARMv7 and
+//! `wasm32` (`simd128`). Whole-tree hashing on AArch64 can use SVE2 for bulk
 //! compression after runtime feature detection. The four-leaf workers use
-//! baseline NEON.
+//! baseline NEON. On ARMv7 every compression runs in NEON assembly
+//! (`blake2s_arm.inc`) when the CPU has NEON, whole runs of blocks per call,
+//! and in the portable scalar operations otherwise.
 //!
 //! The upstream `blake2s_simd` crate only ships AVX2/SSE4.1/portable backends,
 //! so on ARM and wasm its BLAKE2sp falls back to scalar. This module provides a
@@ -32,8 +34,8 @@ mod tests;
 
 use simd::{IV, Simd, compress4};
 // The portable scalar kernel is the arch-independent test oracle on these
-// targets (the selected backend is always NEON or simd128), so it is only
-// referenced from the differential tests.
+// targets (the selected backend is always NEON, simd128 or the ARMv7 one), so
+// it is only referenced from the differential tests.
 #[cfg(test)]
 use simd::Scalar;
 
@@ -57,6 +59,7 @@ const OUT: usize = 32;
 /// Select the baseline SIMD backend for this target.
 ///
 /// - `aarch64` → NEON.
+/// - ARMv7 → the NEON assembly, or the scalar operations without NEON.
 /// - `wasm32 + simd128` → wasm `simd128`.
 ///
 /// This module is only compiled/used on those targets (guarded by the caller in
@@ -64,6 +67,8 @@ const OUT: usize = 32;
 /// is reserved for the differential tests.
 #[cfg(target_arch = "aarch64")]
 type Backend = simd::Neon;
+#[cfg(unrar_arm_kernel)]
+type Backend = simd::arm::Arm;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 type Backend = simd::Wasm;
 
@@ -195,6 +200,13 @@ impl Blake2spState {
     #[inline(always)]
     unsafe fn compress_superblock<S: Simd>(&mut self, data: &[u8]) {
         debug_assert!(data.len() >= SUPERBLOCK);
+        #[cfg(unrar_arm_kernel)]
+        if S::ARM_ASM && simd::arm::neon() {
+            // SAFETY: NEON is present and `data` holds one super-block.
+            unsafe { arm_superblocks(&mut self.h, data.as_ptr(), 1, self.count) };
+            self.count = self.count.wrapping_add(BLOCK as u64);
+            return;
+        }
         let block = |i: usize| -> &[u8; BLOCK] {
             (&data[i * BLOCK..i * BLOCK + BLOCK])
                 .try_into()
@@ -299,6 +311,16 @@ impl Blake2spState {
 
     #[inline(always)]
     unsafe fn update_bulk<S: Simd>(&mut self, mut input: &[u8]) {
+        #[cfg(unrar_arm_kernel)]
+        if S::ARM_ASM && simd::arm::neon() && input.len() >= SUPERBLOCK + NEEDED_TAIL {
+            // The super-blocks the loop below would take, in one call per
+            // leaf group.
+            let n = (input.len() - NEEDED_TAIL) / SUPERBLOCK;
+            // SAFETY: NEON is present and `input` holds `n` super-blocks.
+            unsafe { arm_superblocks(&mut self.h, input.as_ptr(), n, self.count) };
+            self.count = self.count.wrapping_add(n as u64 * BLOCK as u64);
+            input = &input[n * SUPERBLOCK..];
+        }
         while input.len() >= SUPERBLOCK + NEEDED_TAIL {
             // SAFETY: backend gated by the caller; see `Simd` safety note.
             unsafe { self.compress_superblock::<S>(input) };
@@ -379,10 +401,8 @@ impl Blake2spState {
             // SAFETY: the kernel calls are gated by the caller's target; see the
             // `Simd` trait safety note. `finalize` dispatches the right backend.
             unsafe {
-                let mut hg = Self::load_group::<S>(&self.h[group]);
                 let blocks = [&p0[0], &p0[1], &p0[2], &p0[3]];
-                compress4::<S, true>(&mut hg, &blocks, c0, f0_0, f1_0);
-                Self::store_group::<S>(&hg, &mut arr0);
+                compress4_final::<S>(&self.h[group], &mut arr0, &blocks, c0, f0_0, f1_0);
             }
 
             // Optional step 1 for lanes that have a second block; other lanes'
@@ -392,10 +412,8 @@ impl Blake2spState {
                 let mut arr1 = [[0u32; 4]; 8];
                 // SAFETY: as above.
                 unsafe {
-                    let mut hg = Self::load_group::<S>(&arr0);
                     let blocks = [&p1[0], &p1[1], &p1[2], &p1[3]];
-                    compress4::<S, true>(&mut hg, &blocks, c1, f0_1, f1_1);
-                    Self::store_group::<S>(&hg, &mut arr1);
+                    compress4_final::<S>(&arr0, &mut arr1, &blocks, c1, f0_1, f1_1);
                 }
                 Some(arr1)
             } else {
@@ -455,24 +473,24 @@ pub fn hash(data: &[u8]) -> [u8; OUT] {
     state.finalize()
 }
 
-// The group API is production wiring on aarch64: `hash_pipeline` sets
+// The group API is production wiring on aarch64 and ARMv7: `hash_pipeline` sets
 // `LEAVES_PER_WORKER = GROUP_LEAVES` there and its `BlakeWorkerState` *is*
 // `Blake2spLeafGroup`, so every aarch64 member hash runs through this API. The
 // differential test in `hash_pipeline` checks it rather than being its only
 // consumer.
 /// Number of leaves one vector group covers — the kernel is 4-wide.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 pub(crate) const GROUP_LEAVES: usize = 4;
 /// Number of vector groups a whole BLAKE2sp tree splits into.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 const GROUPS: usize = DEGREE / GROUP_LEAVES; // 2
 /// One group super-block feeds each of the group's leaves one 64-byte block, so
 /// it is a *contiguous* 256-byte half of the tree's 512-byte super-block.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 const GROUP_SUPERBLOCK: usize = GROUP_LEAVES * BLOCK; // 256
 /// Group twin of [`NEEDED_TAIL`]: bytes that must follow a group super-block
 /// for it to be non-final for all four of the group's leaves.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 const GROUP_NEEDED_TAIL: usize = (GROUP_LEAVES - 1) * BLOCK + 1; // 193
 
 /// One half of a BLAKE2sp tree: the four leaves `4*group .. 4*group+4`, driven
@@ -496,7 +514,7 @@ const GROUP_NEEDED_TAIL: usize = (GROUP_LEAVES - 1) * BLOCK + 1; // 193
 /// so combining them is the caller's job — the only cross-group step, run once
 /// per stream over 256 bytes, and cheap enough that the caller can keep using
 /// whatever root BLAKE2s it already has.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 #[derive(Clone)]
 pub(crate) struct Blake2spLeafGroup {
     /// This group's leaf state, transposed: `h[j]` lane `i` is leaf
@@ -511,7 +529,7 @@ pub(crate) struct Blake2spLeafGroup {
     group: usize,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 impl Blake2spLeafGroup {
     /// Create the state for leaves `4*group .. 4*group+4`.
     pub(crate) fn new(group: usize) -> Self {
@@ -544,6 +562,13 @@ impl Blake2spLeafGroup {
     #[inline(always)]
     unsafe fn compress_group_superblock<S: Simd>(&mut self, data: &[u8]) {
         debug_assert!(data.len() >= GROUP_SUPERBLOCK);
+        #[cfg(unrar_arm_kernel)]
+        if S::ARM_ASM && simd::arm::neon() {
+            // SAFETY: NEON is present and `data` holds one group super-block.
+            unsafe { arm_blocks(&mut self.h, data.as_ptr(), 1, GROUP_SUPERBLOCK, self.count) };
+            self.count = self.count.wrapping_add(BLOCK as u64);
+            return;
+        }
         let block = |i: usize| -> &[u8; BLOCK] {
             (&data[i * BLOCK..i * BLOCK + BLOCK])
                 .try_into()
@@ -611,6 +636,16 @@ impl Blake2spLeafGroup {
 
         // Phase 2: the buffer is empty, so `input` now starts on a group
         // super-block boundary and can be compressed in place.
+        #[cfg(unrar_arm_kernel)]
+        if S::ARM_ASM && simd::arm::neon() && input.len() >= GROUP_SUPERBLOCK + GROUP_NEEDED_TAIL {
+            // The super-blocks the loop below would take, in one call.
+            let n = (input.len() - GROUP_NEEDED_TAIL) / GROUP_SUPERBLOCK;
+            // SAFETY: NEON is present and `input` holds `n` group
+            // super-blocks.
+            unsafe { arm_blocks(&mut self.h, input.as_ptr(), n, GROUP_SUPERBLOCK, self.count) };
+            self.count = self.count.wrapping_add(n as u64 * BLOCK as u64);
+            input = &input[n * GROUP_SUPERBLOCK..];
+        }
         while input.len() >= GROUP_SUPERBLOCK + GROUP_NEEDED_TAIL {
             // SAFETY: backend gated by the caller; see `Simd` safety note.
             unsafe { self.compress_group_superblock::<S>(input) };
@@ -672,10 +707,8 @@ impl Blake2spLeafGroup {
         // SAFETY: the kernel calls are gated by the caller's target; see the
         // `Simd` trait safety note. `finalize_leaves` dispatches the backend.
         unsafe {
-            let mut hg = Blake2spState::load_group::<S>(&self.h);
             let blocks = [&p0[0], &p0[1], &p0[2], &p0[3]];
-            compress4::<S, true>(&mut hg, &blocks, c0, f0_0, f1_0);
-            Blake2spState::store_group::<S>(&hg, &mut arr0);
+            compress4_final::<S>(&self.h, &mut arr0, &blocks, c0, f0_0, f1_0);
         }
 
         let arr1 = if max_steps == 2 {
@@ -683,10 +716,8 @@ impl Blake2spLeafGroup {
             let mut arr1 = [[0u32; 4]; 8];
             // SAFETY: as above.
             unsafe {
-                let mut hg = Blake2spState::load_group::<S>(&arr0);
                 let blocks = [&p1[0], &p1[1], &p1[2], &p1[3]];
-                compress4::<S, true>(&mut hg, &blocks, c1, f0_1, f1_1);
-                Blake2spState::store_group::<S>(&hg, &mut arr1);
+                compress4_final::<S>(&arr0, &mut arr1, &blocks, c1, f0_1, f1_1);
             }
             Some(arr1)
         } else {
@@ -717,6 +748,92 @@ impl Blake2spLeafGroup {
     pub(crate) fn finalize_leaves(&self) -> [[u8; OUT]; GROUP_LEAVES] {
         // SAFETY: see [`Blake2spState::update`].
         unsafe { self.finalize_leaves_with::<Backend>() }
+    }
+}
+
+/// Advance the leaf state `from` by one final-path block per leaf into `to`:
+/// [`compress4`] over the backend's vectors, or on ARMv7 with NEON one call
+/// of the assembly.
+#[inline(always)]
+unsafe fn compress4_final<S: Simd>(
+    from: &[[u32; 4]; 8],
+    to: &mut [[u32; 4]; 8],
+    blocks: &[&[u8; BLOCK]; 4],
+    count: [u64; 4],
+    f0: [u32; 4],
+    f1: [u32; 4],
+) {
+    #[cfg(unrar_arm_kernel)]
+    if S::ARM_ASM && simd::arm::neon() {
+        *to = *from;
+        let job = simd::arm::Job {
+            lanes: blocks.map(|block| block.as_ptr()),
+            step: 0,
+            nblocks: 1,
+            t0: count.map(|value| value as u32),
+            t1: count.map(|value| (value >> 32) as u32),
+            f0,
+            f1,
+        };
+        // SAFETY: NEON is present; each lane is one 64-byte block.
+        unsafe { simd::arm::compress(to, &job) };
+        return;
+    }
+    // SAFETY: the backend intrinsics are gated by the caller's target; see
+    // the `Simd` trait safety note.
+    unsafe {
+        let mut hg = Blake2spState::load_group::<S>(from);
+        compress4::<S, true>(&mut hg, blocks, count, f0, f1);
+        Blake2spState::store_group::<S>(&hg, to);
+    }
+}
+
+/// Advance the four leaves `h` by `n` non-final blocks each in one call of the
+/// ARMv7 assembly: leaf `i`'s blocks start at `data + i * BLOCK` and recur
+/// every `step` bytes. `count` is the bytes each leaf has folded in so far.
+///
+/// # Safety
+///
+/// The CPU has NEON, `n` is nonzero, and `data` is readable for
+/// `(n - 1) * step + 4 * BLOCK` bytes.
+#[cfg(unrar_arm_kernel)]
+unsafe fn arm_blocks(h: &mut [[u32; 4]; 8], data: *const u8, n: usize, step: usize, count: u64) {
+    let first = count.wrapping_add(BLOCK as u64);
+    // SAFETY: inside `data`'s first four blocks.
+    let lanes = unsafe {
+        [
+            data,
+            data.add(BLOCK),
+            data.add(2 * BLOCK),
+            data.add(3 * BLOCK),
+        ]
+    };
+    let job = simd::arm::Job {
+        lanes,
+        step,
+        nblocks: n,
+        t0: [first as u32; 4],
+        t1: [(first >> 32) as u32; 4],
+        f0: [0; 4],
+        f1: [0; 4],
+    };
+    // SAFETY: the caller's contract.
+    unsafe { simd::arm::compress(h, &job) };
+}
+
+/// [`arm_blocks`] for both leaf groups of `n` whole-tree super-blocks at
+/// `data`.
+///
+/// # Safety
+///
+/// The CPU has NEON, `n` is nonzero, and `data` is readable for
+/// `n * SUPERBLOCK` bytes.
+#[cfg(unrar_arm_kernel)]
+unsafe fn arm_superblocks(h: &mut [[[u32; 4]; 8]; 2], data: *const u8, n: usize, count: u64) {
+    // SAFETY: the caller's contract; group 1 starts half a super-block in.
+    unsafe {
+        arm_blocks(&mut h[0], data, n, SUPERBLOCK, count);
+        arm_blocks(&mut h[1], data.add(SUPERBLOCK / 2), n, SUPERBLOCK, count);
     }
 }
 

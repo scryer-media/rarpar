@@ -50,7 +50,13 @@ const DEFAULT_INPUT_GROUPING: usize = 12;
 /// idealInputMultiple/2`, rounded down to a multiple of `idealInputMultiple`,
 /// which is 8 for CLMUL_NEON/SHA3) — a fact about the kernel's group shape,
 /// not about any core.
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    )),
+    allow(dead_code)
+)]
 const CLMUL_INPUT_GROUPING: usize = 16;
 /// Upper bound on any family's input grouping: sizes the fixed per-row arrays
 /// (coefficient rows, prepared-source descriptors) that must not touch the
@@ -233,9 +239,15 @@ pub(crate) fn configured_create_threads() -> usize {
 /// Process-stable by construction: the staging plan and the
 /// batch loop must agree.
 fn configured_input_grouping(stripe_len: usize) -> usize {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     let family_default = CLMUL_INPUT_GROUPING;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    )))]
     let family_default = DEFAULT_INPUT_GROUPING;
     static CONFIGURED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     CONFIGURED
@@ -284,8 +296,18 @@ fn configured_interleave_lanes() -> usize {
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .filter(|&lanes| (1..=MAX_INPUT_GROUPING).contains(&lanes))
-            .unwrap_or(gf_simd::INPUT_BATCH_INTERLEAVE_LANES)
+            .unwrap_or(default_interleave_lanes())
     })
+}
+
+/// The kernel's interleave width where its grouped kernel runs. A 32-bit ARM
+/// core without NEON stays lane-major, which its scalar kernels read directly.
+fn default_interleave_lanes() -> usize {
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if gf_simd::LinearBackend::Auto.kernel() != gf_simd::LinearKernel::Neon {
+        return 1;
+    }
+    gf_simd::INPUT_BATCH_INTERLEAVE_LANES
 }
 
 /// Kernel granularity of the `Simd` family.
@@ -298,7 +320,11 @@ fn configured_interleave_lanes() -> usize {
 /// number. Elsewhere the family stays at the scalar word it has always used
 /// unless the interleave is pinned on.
 fn simd_stride() -> usize {
-    if cfg!(target_arch = "aarch64") || configured_interleave_lanes() > 1 {
+    if cfg!(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    )) || configured_interleave_lanes() > 1
+    {
         gf_simd::INPUT_BATCH_BLOCK_BYTES
     } else {
         2
@@ -4643,6 +4669,7 @@ mod tests {
 
     /// The transform arm the automatic policy admits for one create shape,
     /// resolved against the default transform budget.
+    #[cfg(target_pointer_width = "64")]
     fn auto_transform_for(
         slice_size: usize,
         source_count: usize,
@@ -4673,6 +4700,8 @@ mod tests {
 
     /// Default limit on a 64 GiB host, the machine the shapes below were
     /// measured on; a fixed figure keeps the pins independent of the test host.
+    /// A 32-bit address space cannot express it.
+    #[cfg(target_pointer_width = "64")]
     const MEASURED_HOST_LIMIT: usize = 8 * 1024 * 1024 * 1024;
 
     #[test]
@@ -4744,6 +4773,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn narrow_band_shapes_fit_the_default_transform_budget() {
         // 10 x 100 MiB at 32,008-byte slices: 32,760 sources and 3,277
         // recovery blocks (10%), whose dense reservation buys a ~2.9 KiB band.
@@ -4790,6 +4820,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn shapes_the_fold_margin_rules_out_stay_dense() {
         // The measured losing shape: n = 5600 at 768,000-byte slices with 32
         // recovery blocks, where the plan performs MORE folds than the dense
@@ -6894,6 +6925,26 @@ mod tests {
     /// The slice-per-source families batch by kernel shape: sixteen on the
     /// aarch64 CLMUL family (two full eight-source passes), twelve elsewhere;
     /// the folded and packed XOR-JIT families are structurally twelve.
+    /// The interleaved layout is the default only where the grouped NEON
+    /// kernel runs; a 32-bit ARM core without it (or pinned off) stays
+    /// lane-major.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    #[test]
+    fn arm_interleave_default_follows_the_neon_selection() {
+        let neon = gf_simd::LinearBackend::Auto.kernel() == gf_simd::LinearKernel::Neon;
+        let want = if neon {
+            gf_simd::INPUT_BATCH_INTERLEAVE_LANES
+        } else {
+            1
+        };
+        assert_eq!(default_interleave_lanes(), want);
+        if std::env::var_os("RARPAR_PAR2_CREATE_INTERLEAVE").is_none() {
+            assert_eq!(configured_interleave_lanes(), want);
+        }
+        assert_eq!(simd_stride(), gf_simd::INPUT_BATCH_BLOCK_BYTES);
+        eprintln!("arm: create interleave default {want} (NEON selected: {neon})");
+    }
+
     #[test]
     fn input_grouping_follows_the_kernel_family() {
         let simd = KernelContract::for_kernel(ResolvedKernel::Simd, 512);
@@ -6901,9 +6952,15 @@ mod tests {
         assert_eq!(simd.input_grouping, portable.input_grouping);
         assert!((1..=MAX_INPUT_GROUPING).contains(&simd.input_grouping));
         if std::env::var_os("RARPAR_PAR2_CREATE_GROUPING").is_none() {
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(
+                target_arch = "aarch64",
+                all(target_arch = "arm", target_endian = "little")
+            ))]
             assert_eq!(simd.input_grouping, CLMUL_INPUT_GROUPING);
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(not(any(
+                target_arch = "aarch64",
+                all(target_arch = "arm", target_endian = "little")
+            )))]
             assert_eq!(simd.input_grouping, DEFAULT_INPUT_GROUPING);
         }
         #[cfg(target_arch = "x86_64")]

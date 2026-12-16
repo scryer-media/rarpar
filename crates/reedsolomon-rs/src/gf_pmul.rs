@@ -39,8 +39,32 @@ pub fn pmul_region(dst: &mut [u8], a: &[u8], b: &[u8]) {
         return;
     }
 
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        // SAFETY: NEON was detected; the operands have the destination's
+        // length and are shared borrows distinct from it.
+        unsafe { pmul_region_arm(dst, a, b) };
+        return;
+    }
+
     #[allow(unreachable_code)]
     pmul_region_scalar(dst, a, b);
+}
+
+/// [`pmul_region_neon_body`] on 32-bit ARM: whole 32-byte blocks in
+/// assembly, then the scalar tail.
+///
+/// # Safety
+/// NEON must be available; the three slices have equal lengths.
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn pmul_region_arm(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    let blocks = dst.len() / 32;
+    // SAFETY: the caller's contract.
+    unsafe { crate::arm::gf16_pmul(dst.as_mut_ptr(), a.as_ptr(), b.as_ptr(), blocks) };
+    let vec_len = blocks * 32;
+    if vec_len < dst.len() {
+        pmul_region_scalar(&mut dst[vec_len..], &a[vec_len..], &b[vec_len..]);
+    }
 }
 
 /// Scalar reference/fallback: one `gf::mul` per word.
@@ -158,6 +182,14 @@ mod tests {
                         assert_eq!(sha3, reference, "sha3 len={len} pat={pattern}");
                     }
                 }
+
+                #[cfg(all(target_arch = "arm", target_endian = "little"))]
+                {
+                    assert!(crate::arm::detected(), "test host reports NEON");
+                    let mut direct = vec![0u8; len];
+                    unsafe { pmul_region_arm(&mut direct, &a, &b) };
+                    assert_eq!(direct, reference, "arm len={len} pat={pattern}");
+                }
             }
         }
     }
@@ -179,5 +211,89 @@ mod tests {
                 .collect();
             assert_eq!(row, expected, "exp={exp}");
         }
+    }
+
+    /// The 32-bit ARM routine at every alignment of the three regions 0..15,
+    /// lengths through two blocks past each boundary, with 0, 1, generator
+    /// powers and random words in both operands.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    #[test]
+    fn pmul_region_arm_every_alignment() {
+        let mut state = 0x5851_F42D_4C95_7F2Du64;
+        let words = [0u16, 1, 2, 0x8000, 0xFFFF, gf::pow(2, 15), gf::pow(2, 1000)];
+        let place = |data: &[u8], align: usize| {
+            let mut buf = vec![0xC3u8; data.len() + 64];
+            let at = (16 - buf.as_ptr() as usize % 16) % 16 + align;
+            buf[at..at + data.len()].copy_from_slice(data);
+            (buf, at)
+        };
+        let mut cases = Vec::new();
+        for len in (0..=160).step_by(2) {
+            cases.extend([(len, 0, 0, 0), (len, 1, 2, 3), (len, 15, 15, 15)]);
+        }
+        for len in [0usize, 2, 30, 32, 34, 62, 64, 66, 96, 130] {
+            for da in 0..16 {
+                for sa in 0..16 {
+                    cases.push((len, da, sa, (sa * 7 + da) % 16));
+                }
+            }
+        }
+        for (len, da, aa, ba) in cases {
+            let mut word = |i: usize| -> [u8; 2] {
+                if i.is_multiple_of(3) {
+                    words[(i / 3) % words.len()].to_le_bytes()
+                } else {
+                    (xorshift(&mut state) as u16).to_le_bytes()
+                }
+            };
+            let a: Vec<u8> = (0..len / 2).flat_map(&mut word).collect();
+            let b: Vec<u8> = (0..len / 2).flat_map(&mut word).collect();
+            let mut reference = vec![0u8; len];
+            pmul_region_scalar(&mut reference, &a, &b);
+            let (pa, a_at) = place(&a, aa);
+            let (pb, b_at) = place(&b, ba);
+            let (mut pd, d_at) = place(&vec![0x5A; len], da);
+            unsafe {
+                pmul_region_arm(
+                    &mut pd[d_at..d_at + len],
+                    &pa[a_at..a_at + len],
+                    &pb[b_at..b_at + len],
+                )
+            };
+            assert_eq!(
+                &pd[d_at..d_at + len],
+                &reference[..],
+                "len={len} {da}/{aa}/{ba}"
+            );
+            assert!(
+                pd[..d_at]
+                    .iter()
+                    .chain(&pd[d_at + len..])
+                    .all(|&x| x == 0xC3)
+            );
+        }
+    }
+
+    /// NEON against scalar for the element-wise product, 1 MiB regions, one
+    /// thread. Run in release with `--ignored --nocapture`.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn arm_pmul_throughput_vs_scalar() {
+        use crate::gf_simd::arm_tests::{pair, report};
+        use std::hint::black_box;
+        const LEN: usize = 1 << 20;
+        let mut state = 0x7777_1234_ABCD_0001u64;
+        let a: Vec<u8> = (0..LEN).map(|_| xorshift(&mut state) as u8).collect();
+        let b: Vec<u8> = (0..LEN).map(|_| xorshift(&mut state) as u8).collect();
+        let mut dst = vec![0u8; LEN];
+        let rates = pair(LEN, |neon| unsafe {
+            if neon {
+                pmul_region_arm(&mut dst, black_box(&a), &b)
+            } else {
+                pmul_region_scalar(&mut dst, black_box(&a), &b)
+            }
+        });
+        report("gf16", "pmul_region", rates);
     }
 }

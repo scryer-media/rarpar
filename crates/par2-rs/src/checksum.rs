@@ -652,7 +652,7 @@ mod tests {
         let (mut left, mut right) = (Md5State::new(), Md5State::new());
         left.update_pair(&mut right, &[0x5a; 129]);
         let after = crate::md5_pair_asm::executions();
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         let backend = 0;
         #[cfg(target_arch = "x86_64")]
         let backend = if crate::md5_pair_asm::avx512vl_selected() {
@@ -685,6 +685,8 @@ mod tests {
         }
         #[cfg(target_arch = "aarch64")]
         let selected = "aarch64-baseline";
+        #[cfg(target_arch = "arm")]
+        let selected = "arm-baseline";
         #[cfg(target_arch = "x86_64")]
         let selected = match backend {
             3 => "x86-avx512vl",
@@ -920,6 +922,8 @@ mod tests {
         let after = crate::md5_pair_asm::executions();
         #[cfg(target_arch = "aarch64")]
         assert!(after[0] > before[0], "AArch64 assembly must execute");
+        #[cfg(target_arch = "arm")]
+        assert!(after[0] > before[0], "ARM assembly must execute");
         #[cfg(target_arch = "x86_64")]
         {
             if baseline {
@@ -949,7 +953,7 @@ mod tests {
                 );
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         let _ = baseline;
         eprintln!("MD5 assembly differential/bounds execution: before={before:?}, after={after:?}");
     }
@@ -1041,6 +1045,133 @@ mod tests {
         }
         assert_assembly_executions(before, true);
         assert_single_executions(before_single);
+    }
+
+    /// Single and paired block routines against the Rust oracle at every
+    /// block count 0 to 9, every start alignment 0 to 15 of each stream, on
+    /// random, all-zero and all-ones data.
+    #[cfg(par2_md5_asm)]
+    #[test]
+    fn block_routines_match_scalar_at_every_count_and_alignment() {
+        let before = crate::md5_pair_asm::executions();
+        let mut seed = 0x0a7f_3c1d_9e42_6b58;
+        let mut random = vec![0; 9 * 64 + 16];
+        fill_pseudorandom(&mut random, &mut seed);
+        let patterns = [random, vec![0; 9 * 64 + 16], vec![0xff; 9 * 64 + 16]];
+        for (p, data) in patterns.iter().enumerate() {
+            for other in &patterns {
+                for blocks in 0..=9 {
+                    let len = blocks * 64;
+                    for offset in 0..16 {
+                        for other_offset in 0..16 {
+                            let x = &data[offset..offset + len];
+                            let y = &other[other_offset..other_offset + len];
+                            let left = std::array::from_fn(|_| next_pseudorandom(&mut seed) as u32);
+                            let right =
+                                std::array::from_fn(|_| next_pseudorandom(&mut seed) as u32);
+                            let (mut expected_left, mut expected_right) = (left, right);
+                            crate::md5_simd::compress_scalar_state(&mut expected_left, x);
+                            crate::md5_simd::compress_scalar_state(&mut expected_right, y);
+                            let (mut actual_left, mut actual_right) = (left, right);
+                            crate::md5_pair_asm::compress_pair(
+                                &mut actual_left,
+                                &mut actual_right,
+                                x,
+                                y,
+                            );
+                            assert_eq!(
+                                (actual_left, actual_right),
+                                (expected_left, expected_right),
+                                "pattern {p}, blocks {blocks}, alignment {offset}/{other_offset}"
+                            );
+                            if other_offset == 0 {
+                                assert_single_matches(left, x, expected_left);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_assembly_executions(before, true);
+    }
+
+    /// Block-routine throughput over 4 MiB buffers against the Rust oracle
+    /// and RustCrypto, by thread CPU time, the routines alternating within
+    /// each of six rounds. Run with `--ignored --nocapture` on a release
+    /// build.
+    #[cfg(all(
+        par2_md5_asm,
+        target_arch = "arm",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn arm_block_routine_throughput() {
+        use md5::Digest as _;
+        const LEN: usize = 4 << 20;
+        const ROUNDS: usize = 6;
+        let mut seed = 0x7e57_0a2d_0004_0001;
+        let mut x = vec![0; LEN];
+        let mut y = vec![0; LEN];
+        fill_pseudorandom(&mut x, &mut seed);
+        fill_pseudorandom(&mut y, &mut seed);
+        let thread_cpu = || {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid out-pointer.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+        };
+        let routines: [(&str, usize, &dyn Fn()); 6] = [
+            ("single asm", LEN, &|| {
+                let mut state = [1, 2, 3, 4];
+                crate::md5_asm::blocks_scalar(&mut state, &x);
+                std::hint::black_box(state);
+            }),
+            ("single rust oracle", LEN, &|| {
+                let mut state = [1, 2, 3, 4];
+                crate::md5_simd::compress_scalar_state(&mut state, &x);
+                std::hint::black_box(state);
+            }),
+            ("single rustcrypto", LEN, &|| {
+                std::hint::black_box(md5::Md5::digest(&x));
+            }),
+            ("pair asm", 2 * LEN, &|| {
+                let (mut left, mut right) = ([1, 2, 3, 4], [5, 6, 7, 8]);
+                crate::md5_pair_asm::compress_pair(&mut left, &mut right, &x, &y);
+                std::hint::black_box((left, right));
+            }),
+            ("pair as two singles", 2 * LEN, &|| {
+                let (mut left, mut right) = ([1, 2, 3, 4], [5, 6, 7, 8]);
+                crate::md5_asm::blocks_scalar(&mut left, &x);
+                crate::md5_asm::blocks_scalar(&mut right, &y);
+                std::hint::black_box((left, right));
+            }),
+            ("pair rust oracle", 2 * LEN, &|| {
+                let (mut left, mut right) = ([1, 2, 3, 4], [5, 6, 7, 8]);
+                crate::md5_simd::compress_pair(&mut left, &mut right, &x, &y);
+                std::hint::black_box((left, right));
+            }),
+        ];
+        let mut times = vec![Vec::with_capacity(ROUNDS); routines.len()];
+        for _ in 0..ROUNDS {
+            for ((_, _, run), samples) in routines.iter().zip(times.iter_mut()) {
+                let start = thread_cpu();
+                run();
+                samples.push(thread_cpu() - start);
+            }
+        }
+        for ((name, bytes, _), samples) in routines.iter().zip(times.iter_mut()) {
+            samples.sort_by(f64::total_cmp);
+            let rate = |secs: f64| *bytes as f64 / secs / 1e6;
+            eprintln!(
+                "md5 arm {name:>22}: best {:.0} median {:.0} MB/s (cpu)",
+                rate(samples[0]),
+                rate(samples[ROUNDS / 2])
+            );
+        }
     }
 
     #[cfg(par2_md5_asm)]

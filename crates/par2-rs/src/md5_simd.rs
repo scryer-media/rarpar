@@ -16,6 +16,7 @@
 //! | x86_64/x86 + AVX2      | 8     | `__m256i`          |
 //! | x86_64 (SSE2 baseline) | 4     | `__m128i`          |
 //! | aarch64 (NEON baseline)| 8     | 2 x `uint32x4_t`   |
+//! | ARMv7 + NEON (asm)     | 8     | 2 x Q register     |
 //! | wasm32 + simd128       | 4     | `v128`             |
 //! | anything else          | 1     | `u32` (scalar)     |
 //!
@@ -31,7 +32,11 @@
 //! native MD5 backend on x86-64 and AArch64, a batch of one goes to the
 //! single-stream assembly and a batch of two to the paired assembly, since a
 //! lane kernel's block costs the same however few lanes are live. AArch64
-//! builds without it (`crypto-rust`) hash those on scalar chains. The 16-lane kernel is chosen over the 8-lane one on measurement: each
+//! builds without it (`crypto-rust`) hash those on scalar chains. ARMv7
+//! follows AArch64: scalar chains up to four messages and, with the native
+//! backend and NEON reported in `AT_HWCAP`, two interleaved 4-lane sets in
+//! one assembly loop (`md5_neon_arm.inc`) from five; without NEON its widest
+//! batch is four. The 16-lane kernel is chosen over the 8-lane one on measurement: each
 //! block step is a latency-bound chain, so doubling the lanes nearly doubles
 //! throughput (about 9.0 against 4.9 GB/s per core on Sapphire Rapids for
 //! sixteen 1 MiB messages). The 32-lane kernel issues each step for two
@@ -740,7 +745,14 @@ macro_rules! neon_load {
 /// schedules together on the integer pipes. `LANES` is the kernel's own
 /// constant. A 4-lane vector set is one dependency chain whose every step
 /// pays vector latency, so up to four messages run faster this way.
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(test, not(par2_md5_asm))
+    )
+))]
 macro_rules! chains_op {
     (splat, $k:expr) => {
         [$k as u32; LANES]
@@ -762,7 +774,14 @@ macro_rules! chains_op {
     };
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(test, not(par2_md5_asm))
+    )
+))]
 macro_rules! chains_load {
     ($ptrs:expr) => {{
         let mut m = [[0u32; LANES]; 16];
@@ -776,11 +795,32 @@ macro_rules! chains_load {
     }};
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(test, not(par2_md5_asm))
+    )
+))]
 md5_multi_kernel!(md5_chains2, [u32; 2], 2, chains_op, chains_load);
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(test, not(par2_md5_asm))
+    )
+))]
 md5_multi_kernel!(md5_chains3, [u32; 3], 3, chains_op, chains_load);
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(
+        target_arch = "arm",
+        target_endian = "little",
+        any(test, not(par2_md5_asm))
+    )
+))]
 md5_multi_kernel!(md5_chains4, [u32; 4], 4, chains_op, chains_load);
 
 // ---------------------------------------------------------------------------
@@ -917,6 +957,213 @@ fn sve2_available() -> bool {
             && std::arch::is_aarch64_feature_detected!("sha3")
     })
 }
+
+// ---------------------------------------------------------------------------
+// ARMv7 NEON kernel: two interleaved 4-lane sets, 8 messages, in assembly
+// ---------------------------------------------------------------------------
+
+/// NEON on 32-bit ARM: `HWCAP_NEON` (bit 12) of `AT_HWCAP`, read once.
+/// `RARPAR_ARM_NEON=0` pins the scalar kernels on a NEON core. Other systems
+/// report nothing and keep the scalar kernels.
+#[cfg(all(par2_md5_asm, target_arch = "arm"))]
+fn arm_neon_available() -> bool {
+    static NEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NEON.get_or_init(|| {
+        if std::env::var_os("RARPAR_ARM_NEON").is_some_and(|v| v == "0") {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: getauxval has no preconditions.
+            (unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 12)) != 0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    })
+}
+
+/// The `md5_multi_kernel!` driver for the ARMv7 assembly: one call runs every
+/// block that all lanes read in place before any lane can finish, then one
+/// call per remaining block, with extraction as in the macro. Lanes past
+/// `plans.len()` follow lane 0 through the in-place run and read the zero
+/// block afterwards; they are never extracted.
+///
+/// # Safety
+///
+/// NEON must be present; `plans.len() <= 8`.
+#[cfg(all(par2_md5_asm, target_arch = "arm"))]
+unsafe fn md5_neon_x2_arm(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
+    const LANES: usize = 8;
+    debug_assert!(plans.len() <= LANES);
+    debug_assert_eq!(plans.len(), out.len());
+    if plans.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    record_kernel("md5_neon_x2_arm");
+
+    let max_blocks = plans
+        .iter()
+        .map(|plan| plan.total_blocks)
+        .max()
+        .unwrap_or(0);
+    let min_blocks = plans
+        .iter()
+        .map(|plan| plan.total_blocks)
+        .min()
+        .unwrap_or(0);
+    let in_place_blocks = plans
+        .iter()
+        .map(|plan| plan.in_place_blocks())
+        .min()
+        .unwrap_or(0);
+
+    // a, b, c, d for lanes 0..8, the layout the routine loads into q0-q7.
+    let mut state = [
+        [MD5_A0; LANES],
+        [MD5_B0; LANES],
+        [MD5_C0; LANES],
+        [MD5_D0; LANES],
+    ];
+    for (lane, plan) in plans.iter().enumerate() {
+        if let Some(init) = plan.init {
+            for (word, value) in state.iter_mut().zip(init) {
+                word[lane] = value;
+            }
+        }
+    }
+
+    let mut ptrs: [*const u8; LANES] = [ZERO_BLOCK.as_ptr(); LANES];
+    // No lane finishes before block `min_blocks - 1`.
+    let bulk = in_place_blocks.min(min_blocks.saturating_sub(1));
+    if bulk > 0 {
+        for (lane, slot) in ptrs.iter_mut().enumerate() {
+            *slot = plans.get(lane).unwrap_or(&plans[0]).data.as_ptr();
+        }
+        // SAFETY: every lane (spares follow lane 0) holds `bulk` whole blocks
+        // in place; `bulk` blocks of `data` fit in `usize`.
+        unsafe { md5_neon_x2_arm_blocks(&mut state, &ptrs, bulk as usize, ARM_K.as_ptr()) };
+        ptrs = [ZERO_BLOCK.as_ptr(); LANES];
+    }
+    for index in bulk..max_blocks {
+        for (slot, plan) in ptrs.iter_mut().zip(plans) {
+            *slot = plan.block_ptr(index);
+        }
+        // SAFETY: each pointer is one readable 64-byte block.
+        unsafe { md5_neon_x2_arm_blocks(&mut state, &ptrs, 1, ARM_K.as_ptr()) };
+        if index + 1 >= min_blocks {
+            for (lane, plan) in plans.iter().enumerate() {
+                if plan.total_blocks != index + 1 {
+                    continue;
+                }
+                for (word, chunk) in state.iter().zip(out[lane].as_chunks_mut::<4>().0) {
+                    chunk.copy_from_slice(&word[lane].to_le_bytes());
+                }
+            }
+        }
+    }
+}
+
+/// The round constants at a fixed address for the routine.
+#[cfg(all(par2_md5_asm, target_arch = "arm"))]
+static ARM_K: [u32; 64] = crate::md5_pair_asm::K;
+
+/// One or two messages on the ARMv7 stream assembly: the paired routine while
+/// both lanes have blocks, the single routine for the longer lane's rest.
+#[cfg(all(par2_md5_asm, target_arch = "arm"))]
+fn md5_pair_lanes_arm(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
+    debug_assert!(plans.len() <= 2);
+    debug_assert_eq!(plans.len(), out.len());
+    #[cfg(test)]
+    record_kernel("md5_pair_lanes_arm");
+
+    fn block<'a>(plan: &'a LanePlan<'_>, index: u64) -> &'a [u8] {
+        // SAFETY: `block_ptr` returns one readable 64-byte block that lives
+        // as long as the plan.
+        unsafe { std::slice::from_raw_parts(plan.block_ptr(index), BLOCK) }
+    }
+    fn rest(plan: &LanePlan<'_>, state: &mut [u32; 4], mut from: u64) {
+        let in_place = plan.in_place_blocks();
+        if from < in_place {
+            let bytes = &plan.data[from as usize * BLOCK..in_place as usize * BLOCK];
+            crate::md5_asm::blocks(state, bytes);
+            from = in_place;
+        }
+        for index in from..plan.total_blocks {
+            crate::md5_asm::blocks(state, block(plan, index));
+        }
+    }
+    let start = |plan: &LanePlan<'_>| plan.init.unwrap_or([MD5_A0, MD5_B0, MD5_C0, MD5_D0]);
+
+    let mut states = [[0u32; 4]; 2];
+    match plans {
+        [x] => {
+            states[0] = start(x);
+            rest(x, &mut states[0], 0);
+        }
+        [x, y] => {
+            let (mut left, mut right) = (start(x), start(y));
+            let common = x.in_place_blocks().min(y.in_place_blocks());
+            let bytes = common as usize * BLOCK;
+            crate::md5_pair_asm::compress_lanes(
+                &mut left,
+                &mut right,
+                &x.data[..bytes],
+                &y.data[..bytes],
+            );
+            let both = x.total_blocks.min(y.total_blocks);
+            for index in common..both {
+                crate::md5_pair_asm::compress_lanes(
+                    &mut left,
+                    &mut right,
+                    block(x, index),
+                    block(y, index),
+                );
+            }
+            rest(x, &mut left, both);
+            rest(y, &mut right, both);
+            states = [left, right];
+        }
+        _ => return,
+    }
+    for (digest, state) in out.iter_mut().zip(states) {
+        for (chunk, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
+/// `r0` state (`[a; 8], [b; 8], [c; 8], [d; 8]`), `r1` the eight block
+/// pointers, `r2` the block count (nonzero), `r3` the 64 constants. Each
+/// pointer advances 64 bytes per block; element loads take any alignment.
+#[cfg(all(par2_md5_asm, target_arch = "arm"))]
+#[unsafe(naked)]
+unsafe extern "C" fn md5_neon_x2_arm_blocks(
+    _state: &mut [[u32; 8]; 4],
+    _ptrs: &[*const u8; 8],
+    _nblocks: usize,
+    _k: *const u32,
+) {
+    core::arch::naked_asm!(include_str!("md5_neon_arm.inc"), arm_fpu_restore!())
+}
+
+/// The target's own `.fpu`, restored after a routine that selects NEON.
+#[cfg(all(par2_md5_asm, target_arch = "arm", par2_arm_neon_target))]
+macro_rules! arm_fpu_restore {
+    () => {
+        ".fpu neon"
+    };
+}
+#[cfg(all(par2_md5_asm, target_arch = "arm", not(par2_arm_neon_target)))]
+macro_rules! arm_fpu_restore {
+    () => {
+        ".fpu vfpv3-d16"
+    };
+}
+#[cfg(all(par2_md5_asm, target_arch = "arm"))]
+use arm_fpu_restore;
 
 // ---------------------------------------------------------------------------
 // x86 SSE2 kernel: 4 lanes in __m128i
@@ -1556,6 +1803,17 @@ pub fn max_lanes() -> usize {
         return 8;
     }
 
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    {
+        // Two 4-lane NEON sets where the assembly is built and NEON is
+        // reported; four scalar chains otherwise.
+        #[cfg(par2_md5_asm)]
+        if arm_neon_available() {
+            return 8;
+        }
+        return 4;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         return 4;
@@ -1713,6 +1971,42 @@ fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
         return;
     }
 
+    #[cfg(all(target_arch = "arm", target_endian = "little", par2_md5_asm))]
+    {
+        // By thread CPU time on ARMv7, the paired stream assembly beats the
+        // scalar chains at every width and the NEON kernel up to six lanes;
+        // the NEON kernel wins at seven and eight.
+        if plans.len() >= 7 && arm_neon_available() {
+            // SAFETY: NEON was detected at run time; `plans.len() <= 8`.
+            unsafe { md5_neon_x2_arm(plans, out) };
+        } else {
+            for (plans, out) in plans.chunks(2).zip(out.chunks_mut(2)) {
+                md5_pair_lanes_arm(plans, out);
+            }
+        }
+        return;
+    }
+
+    #[cfg(all(target_arch = "arm", target_endian = "little", not(par2_md5_asm)))]
+    {
+        match plans.len() {
+            // SAFETY: the chain kernels use only baseline instructions; each
+            // call passes at most its lane count.
+            0..=2 => unsafe { md5_chains2(plans, out) },
+            // SAFETY: as above.
+            3 => unsafe { md5_chains3(plans, out) },
+            // SAFETY: as above.
+            4 => unsafe { md5_chains4(plans, out) },
+            _ => {
+                let (head_plans, tail_plans) = plans.split_at(4);
+                let (head_out, tail_out) = out.split_at_mut(4);
+                md5_batch(head_plans, head_out);
+                md5_batch(tail_plans, tail_out);
+            }
+        }
+        return;
+    }
+
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         unsafe { md5_multi_simd128(plans, out) };
@@ -1731,6 +2025,7 @@ fn md5_batch(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
             target_endian = "little"
         ),
         all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "arm", target_endian = "little"),
         all(target_arch = "wasm32", target_feature = "simd128"),
     ),
     allow(dead_code)
@@ -1780,7 +2075,10 @@ pub fn md5_multi_into(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]
     let lanes = max_lanes();
     let mut plans: Vec<LanePlan<'_>> = Vec::with_capacity(lanes.min(inputs.len()));
     for (chunk, digests) in inputs.chunks(lanes).zip(out.chunks_mut(lanes)) {
-        #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            par2_md5_asm,
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        ))]
         if short_batch(chunk, pad_to, digests) {
             continue;
         }
@@ -1807,7 +2105,10 @@ pub(crate) struct Md5MultiStream {
 
 enum Chains {
     /// One or two messages ride the stream assembly, as in [`md5_multi`].
-    #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        par2_md5_asm,
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+    ))]
     Short(Vec<crate::checksum::Md5State>),
     /// Chaining values in digest byte order, one per message.
     Lanes(Vec<[u8; 16]>),
@@ -1816,7 +2117,10 @@ enum Chains {
 impl Md5MultiStream {
     /// A stream of `messages` independent messages, none fed yet.
     pub(crate) fn new(messages: usize) -> Self {
-        #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(all(
+            par2_md5_asm,
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        ))]
         if (1..=2).contains(&messages) {
             return Self {
                 chains: Chains::Short(
@@ -1846,7 +2150,10 @@ impl Md5MultiStream {
             "every piece is the same whole number of blocks"
         );
         match &mut self.chains {
-            #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                par2_md5_asm,
+                any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+            ))]
             Chains::Short(states) => {
                 assert_eq!(states.len(), pieces.len(), "one piece per message");
                 match states.as_mut_slice() {
@@ -1885,7 +2192,10 @@ impl Md5MultiStream {
         assert_eq!(last.len(), out.len(), "one output slot per message");
         let fed = self.fed;
         match self.chains {
-            #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+            #[cfg(all(
+                par2_md5_asm,
+                any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+            ))]
             Chains::Short(mut states) => {
                 assert_eq!(states.len(), last.len(), "one last piece per message");
                 if let ([left, right], [x, y]) = (states.as_mut_slice(), last)
@@ -1984,7 +2294,10 @@ fn chaining_words(state: &[u8; 16]) -> [u32; 4] {
 }
 
 /// Zeros fed to the stream routines for PAR2 padding, a segment at a time.
-#[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    par2_md5_asm,
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+))]
 static ZERO_PAD: [u8; 64 * 1024] = [0u8; 64 * 1024];
 
 /// One or two messages on the stream assembly instead of a lane kernel.
@@ -1994,7 +2307,10 @@ static ZERO_PAD: [u8; 64 * 1024] = [0u8; 64 * 1024];
 /// on the paired one; from three messages on, the lane kernels (on AArch64,
 /// the scalar chain kernels) win. The same holds on x86-64 and AArch64.
 /// Returns `false`, untouched, for any other batch size.
-#[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    par2_md5_asm,
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+))]
 fn short_batch(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]]) -> bool {
     use crate::checksum::Md5State;
 
@@ -2492,6 +2808,193 @@ mod tests {
         }
     }
 
+    /// The ARMv7 NEON kernel over the wide-kernel matrix, then every start
+    /// alignment 0 to 15 (each lane offset differently) at every length up to
+    /// three blocks past the in-place run, against the scalar kernel.
+    /// `PAR2_EXPECT_NEON` makes a host without NEON a failure.
+    #[cfg(all(par2_md5_asm, target_arch = "arm"))]
+    #[test]
+    fn arm_neon_kernel_matches_scalar() {
+        if !arm_neon_available() {
+            assert!(
+                std::env::var_os("PAR2_EXPECT_NEON").is_none(),
+                "NEON expected but not reported"
+            );
+            eprintln!("SKIP: NEON not selected (not reported, or RARPAR_ARM_NEON=0)");
+            return;
+        }
+        let before = kernel_runs("md5_neon_x2_arm");
+        wide_kernel_matches_scalar("md5_neon_x2_arm", 8, md5_neon_x2_arm);
+        let mut rng = Xorshift(0xa7a7_0032_0000_0001);
+        let data: Vec<Vec<u8>> = (0..8).map(|_| rng.bytes(5 * 64 + 16)).collect();
+        for offset in 0..16 {
+            for len in 0..=5 * 64 {
+                for count in [5, 8] {
+                    let refs: Vec<&[u8]> = (0..count)
+                        .map(|lane| {
+                            let at = (offset + lane * 5) % 16;
+                            &data[lane][at..at + len]
+                        })
+                        .collect();
+                    for pad in [None, Some(len as u64 + 64)] {
+                        let plans: Vec<LanePlan<'_>> =
+                            refs.iter().map(|input| LanePlan::new(input, pad)).collect();
+                        let mut out = vec![[0u8; 16]; count];
+                        // SAFETY: NEON checked above; `count <= 8`.
+                        unsafe { md5_neon_x2_arm(&plans, &mut out) };
+                        let mut expected = vec![[0u8; 16]; count];
+                        md5_batch_scalar(&plans, &mut expected);
+                        assert_eq!(out, expected, "offset={offset} len={len} count={count}");
+                    }
+                }
+            }
+        }
+        assert!(kernel_runs("md5_neon_x2_arm") > before);
+    }
+
+    /// Public dispatch on ARMv7 reaches the kernel chosen for each batch
+    /// size. With the native backend: the stream state for one or two
+    /// messages, the paired stream assembly up to six and the NEON kernel at
+    /// seven and eight. Without it: the scalar chains.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    #[test]
+    fn dispatch_runs_the_selected_arm_kernel() {
+        let mut rng = Xorshift(0x0DD5_EED5_A732_4321);
+        let inputs: Vec<Vec<u8>> = (0..max_lanes()).map(|_| rng.bytes(777)).collect();
+        let refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+        let names = [
+            "md5_chains2",
+            "md5_chains3",
+            "md5_chains4",
+            "md5_pair_lanes_arm",
+            "md5_neon_x2_arm",
+        ];
+        for count in 1..=refs.len() {
+            let before = names.map(kernel_runs);
+            let digests = md5_multi(&refs[..count], Some(1024));
+            for (lane, input) in refs[..count].iter().enumerate() {
+                assert_eq!(digests[lane], reference_md5_padded(input, 1024));
+            }
+            let ran = names.map(kernel_runs);
+            let expected = match count {
+                1 | 2 if cfg!(par2_md5_asm) => None,
+                3..=6 if cfg!(par2_md5_asm) => Some("md5_pair_lanes_arm"),
+                _ if cfg!(par2_md5_asm) => Some("md5_neon_x2_arm"),
+                1 | 2 => Some("md5_chains2"),
+                3 => Some("md5_chains3"),
+                _ => Some("md5_chains4"),
+            };
+            for (at, name) in names.iter().enumerate() {
+                let delta = ran[at] - before[at];
+                if Some(*name) == expected {
+                    assert!(delta > 0, "{name} must run for count={count}");
+                } else {
+                    assert_eq!(delta, 0, "{name} must not run for count={count}");
+                }
+            }
+        }
+        eprintln!(
+            "multi-buffer MD5 dispatch: arm, lanes={}, {}",
+            max_lanes(),
+            if max_lanes() == 8 {
+                "NEON kernel from seven"
+            } else {
+                "no NEON kernel"
+            }
+        );
+    }
+
+    /// Thread CPU time in seconds.
+    #[cfg(all(target_arch = "arm", any(target_os = "linux", target_os = "android")))]
+    fn thread_cpu() -> f64 {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out-pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+    }
+
+    /// Every ARMv7 route for n 1 MiB messages, n from 1 to 8, by thread CPU
+    /// time, the routes alternating within each of six rounds: dispatch, the
+    /// NEON kernel, scalar chains (split at four) and the paired stream
+    /// assembly (split at two). Run with `--ignored --nocapture` on a release
+    /// build.
+    #[cfg(all(target_arch = "arm", any(target_os = "linux", target_os = "android")))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn arm_kernel_throughput() {
+        const MESSAGE: usize = 1 << 20;
+        const ROUNDS: usize = 6;
+        fn split(
+            plans: &[LanePlan<'_>],
+            out: &mut [[u8; 16]],
+            at: usize,
+            run: fn(&[LanePlan<'_>], &mut [[u8; 16]]),
+        ) {
+            for (plans, out) in plans.chunks(at).zip(out.chunks_mut(at)) {
+                run(plans, out);
+            }
+        }
+        fn chains(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
+            split(plans, out, 4, |plans, out| match plans.len() {
+                // SAFETY: baseline instructions; at most the chain count.
+                0..=2 => unsafe { md5_chains2(plans, out) },
+                3 => unsafe { md5_chains3(plans, out) },
+                _ => unsafe { md5_chains4(plans, out) },
+            });
+        }
+        #[cfg(par2_md5_asm)]
+        fn pairs(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
+            split(plans, out, 2, md5_pair_lanes_arm);
+        }
+        #[cfg(par2_md5_asm)]
+        fn neon(plans: &[LanePlan<'_>], out: &mut [[u8; 16]]) {
+            // SAFETY: listed only when NEON is available; at most 8 lanes.
+            unsafe { md5_neon_x2_arm(plans, out) }
+        }
+        type Route = fn(&[LanePlan<'_>], &mut [[u8; 16]]);
+        #[allow(unused_mut)]
+        let mut routes: Vec<(&str, Route)> = vec![("dispatch", md5_batch), ("chains", chains)];
+        #[cfg(par2_md5_asm)]
+        routes.push(("pairs", pairs));
+        #[cfg(par2_md5_asm)]
+        if arm_neon_available() {
+            routes.push(("neon", neon));
+        }
+
+        let mut rng = Xorshift(0x7E57_7E57_A732_0008);
+        let inputs: Vec<Vec<u8>> = (0..8).map(|_| rng.bytes(MESSAGE)).collect();
+        let plans: Vec<LanePlan<'_>> = inputs
+            .iter()
+            .map(|input| LanePlan::new(input, None))
+            .collect();
+        let mut expected = vec![[0u8; 16]; 8];
+        md5_batch_scalar(&plans, &mut expected);
+        for n in 1..=8 {
+            let mut times = vec![Vec::with_capacity(ROUNDS); routes.len()];
+            for _ in 0..ROUNDS {
+                for ((name, run), samples) in routes.iter().zip(times.iter_mut()) {
+                    let mut out = vec![[0u8; 16]; n];
+                    let start = thread_cpu();
+                    run(&plans[..n], &mut out);
+                    samples.push(thread_cpu() - start);
+                    assert_eq!(out, expected[..n], "{name}");
+                }
+            }
+            for ((name, _), samples) in routes.iter().zip(times.iter_mut()) {
+                samples.sort_by(f64::total_cmp);
+                let rate = |secs: f64| (n * MESSAGE) as f64 / secs / 1e6;
+                eprintln!(
+                    "md5 arm route n={n} {name:>8}: best {:.0} median {:.0} MB/s (cpu)",
+                    rate(samples[0]),
+                    rate(samples[ROUNDS / 2])
+                );
+            }
+        }
+    }
+
     /// Every kernel the host can reach must agree with the scalar reference,
     /// not merely the one runtime dispatch happens to select.
     #[test]
@@ -2571,7 +3074,10 @@ mod tests {
     /// Run one wide kernel over a lane-count x length x padding matrix, plus
     /// ragged batches and unaligned starts, against the scalar kernel and
     /// the independent RustCrypto digest.
-    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[cfg(any(
+        all(target_arch = "x86_64", target_endian = "little"),
+        all(par2_md5_asm, target_arch = "arm")
+    ))]
     fn wide_kernel_matches_scalar(
         name: &str,
         lanes: usize,
@@ -2686,7 +3192,10 @@ mod tests {
 
     /// Batches of one and two on the stream assembly: unequal lengths, PAR2
     /// padding past the data and past the 64 KiB zero segment, and no padding.
-    #[cfg(all(par2_md5_asm, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        par2_md5_asm,
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+    ))]
     #[test]
     fn short_batches_match_scalar() {
         let mut rng = Xorshift(0x5407_7BA7_C400_0002);
@@ -3026,6 +3535,18 @@ mod tests {
             #[cfg(par2_md5_asm)]
             if sve2_available() {
                 kernels.push(("md5_sve2_x2", 8, md5_sve2_x2));
+            }
+        }
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        {
+            kernels.push(("md5_chains2", 2, md5_chains2));
+            kernels.push(("md5_chains3", 3, md5_chains3));
+            kernels.push(("md5_chains4", 4, md5_chains4));
+            #[cfg(par2_md5_asm)]
+            kernels.push(("md5_pair_lanes_arm", 2, md5_pair_lanes_arm));
+            #[cfg(par2_md5_asm)]
+            if arm_neon_available() {
+                kernels.push(("md5_neon_x2_arm", 8, md5_neon_x2_arm));
             }
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

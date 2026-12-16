@@ -75,11 +75,23 @@ fn repair_memory_limit_for(host_memory: Option<u64>) -> usize {
 /// raises it further. Bounded in practice by the 32768-slice spec cap.
 const MATRIX_WORKSPACE_BUDGET_FLOOR: usize = 1024 * 1024 * 1024;
 const XOR_OUT_PAR_CHUNK: usize = 16;
-#[cfg(not(all(target_arch = "aarch64", par2_bench_diagnostics)))]
+#[cfg(not(all(
+    any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ),
+    par2_bench_diagnostics
+)))]
 const CPU_CONTROLLER_BUDGET_INPUTS: usize = 12;
 // A deliberately instrumented build may test the reference's 16-source
 // grouping. Normal builds retain their 12-entry scratch and policy.
-#[cfg(all(target_arch = "aarch64", par2_bench_diagnostics))]
+#[cfg(all(
+    any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ),
+    par2_bench_diagnostics
+))]
 const CPU_CONTROLLER_BUDGET_INPUTS: usize = 16;
 
 /// A plan for repairing missing/damaged slices.
@@ -827,23 +839,38 @@ const MAX_FOLDED_GROUPS: usize = FOLDED_WIDE_INPUT_GROUPING / crate::gf_simd::FO
 /// ParPar's aarch64 staging block: `sizeof(uint8x16x2_t)`, the `blockLen`
 /// argument every aarch64 `GF_PREPARE_PACKED_FUNCS` invocation passes
 /// (`parpar/gf16/gf16_clmul_neon.c:27`, `gf16_shuffle_neon.c`'s matching call).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 const NEON_PACKED_BLOCK_BYTES: usize = 32;
 
 /// ParPar's aarch64 checksum width: `sizeof(uint8x16_t)`, the final
 /// `GF_PREPARE_PACKED_FUNCS` argument, and the width
 /// `gf16_checksum_block_neon` (`parpar/gf16/gf16_checksum_arm.h:35-45`)
 /// accumulates into.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 const NEON_PACKED_CHECKSUM_BYTES: usize = 16;
 
 /// Selection gate for [`CpuKernelKind::NeonPacked`]. `RARPAR_PAR2_NEON_PACKED=0`
 /// pins the previous [`CpuKernelKind::Plain`] contract so the two staging
 /// shapes can be A/B'd in one binary; the default is the oracle's shape.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 fn neon_packed_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("RARPAR_PAR2_NEON_PACKED").is_none_or(|v| v != "0"))
+    *ENABLED.get_or_init(|| {
+        #[cfg(target_arch = "arm")]
+        if !arm_neon() {
+            return false;
+        }
+        std::env::var_os("RARPAR_PAR2_NEON_PACKED").is_none_or(|v| v != "0")
+    })
 }
 /// ParPar's XOR-JIT AVX2 compute tile (`gf16mul.cpp`), and the largest tile
 /// the cache rule below may choose.
@@ -1429,7 +1456,10 @@ enum CpuKernelKind {
     /// input count this controller batches (`parpar/gf16/gf16mul.cpp:1606-1624`;
     /// under `PARPAR_SLIM_GF16`, which par2cmdline-turbo's own build defines at
     /// `Makefile.am:330`, CLMUL is unconditional).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     NeonPacked,
     #[cfg(target_arch = "x86_64")]
     XorJit(reedsolomon_rs::xor_jit::JitWidth),
@@ -1475,7 +1505,10 @@ impl CpuKernelKind {
             // CLMUL idealInputMultiple=8 rounds that to 16. Batch width and
             // compute tile size are separate policy variables. Native A72
             // measurements retain 12 inputs: the 16-input control regressed.
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(
+                target_arch = "aarch64",
+                all(target_arch = "arm", target_endian = "little")
+            ))]
             Self::NeonPacked => CpuMethodContract {
                 stride: NEON_PACKED_BLOCK_BYTES,
                 alignment: 64,
@@ -1750,7 +1783,10 @@ fn prepare_stream_source(
         // `gf16_prepare_block_neon` is a plain 32-byte copy
         // (`parpar/gf16/gf16_neon_common.h:110-117`), and the copy into
         // `set.bufs` below already is that copy. Nothing further to stage.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        ))]
         CpuKernelKind::NeonPacked => {}
         CpuKernelKind::Plain => {}
     }
@@ -2046,6 +2082,176 @@ mod parpar_neon_checksum {
     }
 }
 
+/// [`parpar_neon_checksum`] on 32-bit ARM: the same recurrence, one
+/// whole-buffer assembly routine per accumulator width. Each 16-byte
+/// accumulator plane is doubled per block (`vadd.i16`, `vshr.s16 #15`, `vand`
+/// with 0x100b, `veor`), then every region of the block is XORed in.
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+mod parpar_neon_checksum {
+    use std::arch::naked_asm;
+
+    /// One routine per plane count: fold `blocks` blocks of `block_len`
+    /// bytes from `data` into the accumulator at `acc` (read, then written).
+    macro_rules! fold_routine {
+        ($name:ident, $double:expr, $load:expr, $xor:expr, $acc_load:expr, $acc_store:expr, $step:literal) => {
+            /// # Safety
+            /// NEON must be available; `data` readable for `blocks * block_len`
+            /// bytes, `block_len` a non-zero multiple of the plane bytes, `acc`
+            /// the plane bytes.
+            #[unsafe(naked)]
+            unsafe extern "C" fn $name(
+                data: *const u8,
+                blocks: usize,
+                block_len: usize,
+                acc: *mut u8,
+            ) {
+                naked_asm!(
+                    ".fpu neon",
+                    $acc_load,
+                    "movw r12, #0x100b",
+                    "vdup.16 q8, r12",
+                    "cmp r1, #0",
+                    "beq 3f",
+                    "1:",
+                    $double,
+                    "mov r12, r2",
+                    "2:",
+                    $load,
+                    $xor,
+                    concat!("subs r12, r12, #", $step),
+                    "bne 2b",
+                    "subs r1, r1, #1",
+                    "bne 1b",
+                    "3:",
+                    $acc_store,
+                    "bx lr",
+                    ".fpu vfpv3-d16",
+                )
+            }
+        };
+    }
+
+    macro_rules! double {
+        ($q:literal) => {
+            concat!(
+                "vadd.i16 q9, ",
+                $q,
+                ", ",
+                $q,
+                "\n",
+                "vshr.s16 q10, ",
+                $q,
+                ", #15\n",
+                "vand q10, q10, q8\n",
+                "veor ",
+                $q,
+                ", q9, q10\n",
+            )
+        };
+    }
+
+    fold_routine!(
+        fold1,
+        double!("q0"),
+        "vld1.8 {{d24-d25}}, [r0]!",
+        "veor q0, q0, q12",
+        "vld1.8 {{d0-d1}}, [r3]",
+        "vst1.8 {{d0-d1}}, [r3]",
+        "16"
+    );
+    fold_routine!(
+        fold2,
+        concat!(double!("q0"), double!("q1")),
+        "vld1.8 {{d24-d27}}, [r0]!",
+        "veor q0, q0, q12\nveor q1, q1, q13",
+        "vld1.8 {{d0-d3}}, [r3]",
+        "vst1.8 {{d0-d3}}, [r3]",
+        "32"
+    );
+    fold_routine!(
+        fold3,
+        concat!(double!("q0"), double!("q1"), double!("q2")),
+        "vld1.8 {{d24-d27}}, [r0]!\nvld1.8 {{d28-d29}}, [r0]!",
+        "veor q0, q0, q12\nveor q1, q1, q13\nveor q2, q2, q14",
+        "vld1.8 {{d0-d3}}, [r3]\nadd r12, r3, #32\nvld1.8 {{d4-d5}}, [r12]",
+        "vst1.8 {{d0-d3}}, [r3]\nadd r12, r3, #32\nvst1.8 {{d4-d5}}, [r12]",
+        "48"
+    );
+    fold_routine!(
+        fold4,
+        concat!(double!("q0"), double!("q1"), double!("q2"), double!("q3")),
+        "vld1.8 {{d24-d27}}, [r0]!\nvld1.8 {{d28-d31}}, [r0]!",
+        "veor q0, q0, q12\nveor q1, q1, q13\nveor q2, q2, q14\nveor q3, q3, q15",
+        "vld1.8 {{d0-d3}}, [r3]\nadd r12, r3, #32\nvld1.8 {{d4-d7}}, [r12]",
+        "vst1.8 {{d0-d3}}, [r3]\nadd r12, r3, #32\nvst1.8 {{d4-d7}}, [r12]",
+        "64"
+    );
+
+    /// Whether the CPU has NEON (`AT_HWCAP` bit 12), whatever the selection.
+    fn hardware_neon() -> bool {
+        static NEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: getauxval only reads the auxiliary vector.
+        *NEON.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 12) != 0)
+    }
+
+    /// Run the routine for `acc.len() / 16` planes. `false` for a shape the
+    /// routines do not take, or without NEON.
+    fn run(acc: &mut [u8], data: &[u8], block_len: usize) -> bool {
+        let width = acc.len();
+        if !hardware_neon()
+            || width == 0
+            || !width.is_multiple_of(16)
+            || width > 64
+            || block_len == 0
+            || !block_len.is_multiple_of(width)
+        {
+            return false;
+        }
+        let blocks = data.len() / block_len;
+        let routine = match width / 16 {
+            1 => fold1,
+            2 => fold2,
+            3 => fold3,
+            _ => fold4,
+        };
+        // SAFETY: the CPU has NEON; `data` holds `blocks` whole
+        // blocks, `block_len` is a non-zero multiple of the plane bytes and
+        // `acc` is exactly the plane bytes.
+        unsafe { routine(data.as_ptr(), blocks, block_len, acc.as_mut_ptr()) };
+        true
+    }
+
+    /// Whole-buffer sweep from a zero accumulator. `None` when the shape has
+    /// no NEON form or the CPU has no NEON; the caller then uses the portable
+    /// arm. Selection is [`enabled`]'s, as on aarch64.
+    pub(super) fn fold(data: &[u8], block_len: usize, checksum_width: usize) -> Option<[u8; 64]> {
+        let mut out = [0u8; 64];
+        run(&mut out[..checksum_width.min(64)], data, block_len).then_some(out)
+    }
+
+    /// Fold one block into `checksum`. `false` when the shape has no NEON
+    /// form or NEON is absent.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn update_block(checksum: &mut [u8], block: &[u8]) -> bool {
+        !block.is_empty() && run(checksum, block, block.len())
+    }
+
+    /// Selection gate: NEON present, and `RARPAR_PAR2_CKSUM_NEON` not `0`.
+    pub(super) fn enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            super::arm_neon() && std::env::var_os("RARPAR_PAR2_CKSUM_NEON").is_none_or(|v| v != "0")
+        })
+    }
+}
+
+/// Whether the 32-bit ARM NEON routines run here: the GF(2^16) dispatch's
+/// own detection.
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+fn arm_neon() -> bool {
+    crate::gf_simd::LinearBackend::Auto.kernel() == crate::gf_simd::LinearKernel::Neon
+}
+
 /// `checksum = gf16_mul2(checksum) XOR (XOR of every `width`-sized region of
 /// `block`)`, per little-endian u16 lane.
 ///
@@ -2128,7 +2334,10 @@ fn fold_packed_checksum(data: &[u8], block_len: usize, checksum_width: usize) ->
     // 16-byte-multiple widths have a faithful ParPar NEON form; see
     // [`parpar_neon_checksum`]. Shapes it declines fall through. NOTE: aarch64
     // currently only ever reaches width 2 — see that module's "Reachability".
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     if parpar_neon_checksum::enabled()
         && let Some(out) = parpar_neon_checksum::fold(data, block_len, checksum_width)
     {
@@ -2488,7 +2697,10 @@ fn finalize_output_bytes(
         }
         CpuKernelKind::Folded => crate::gf_simd::altmap_decode(buffer),
         // Identity staging has no inverse to apply — see the variant's note.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        ))]
         CpuKernelKind::NeonPacked => {}
         CpuKernelKind::Plain => {}
     }
@@ -5161,7 +5373,10 @@ fn execute_repair_streaming_with_trace(
     // oracle's own packed contract instead. NEON is baseline on aarch64, so
     // there is no feature to detect; `RARPAR_PAR2_NEON_PACKED=0` pins the old
     // 2-byte contract for A/B.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     let cpu_kernel = if neon_packed_enabled() {
         CpuKernelKind::NeonPacked
     } else {
@@ -5185,7 +5400,10 @@ fn execute_repair_streaming_with_trace(
             Some("32") => 32 * 1024,
             _ => method.ideal_chunk_size,
         },
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        ))]
         ideal_input_multiple: match std::env::var("RARPAR_BENCH_SOURCE_BATCH").ok().as_deref() {
             Some("12") => 1,
             Some("16") => 8,
@@ -7261,7 +7479,8 @@ pub(crate) mod tests {
         assert!(reason.contains("matrix workspace budget"));
 
         // ...unless the caller raises the limit explicitly.
-        assert!(repair_matrix_limit_reason(32_768, missing, Some(8 << 30)).is_none());
+        let needed = estimated_repair_matrix_bytes(32_768, missing);
+        assert!(repair_matrix_limit_reason(32_768, missing, Some(needed)).is_none());
 
         // Sets beyond the PAR2 total-slice cap are reported as such.
         let reason = repair_matrix_limit_reason(40_000, 1, None).unwrap();
@@ -8093,7 +8312,10 @@ pub(crate) mod tests {
         ];
         // The NEON port must clear the same bar. Counted so a port that
         // silently declined every shape cannot pass vacuously.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        ))]
         let mut neon_shapes_covered = 0usize;
 
         for (width, block_len) in shapes {
@@ -8114,7 +8336,10 @@ pub(crate) mod tests {
                     "checksum differs width={width} block_len={block_len} blocks={blocks}"
                 );
 
-                #[cfg(target_arch = "aarch64")]
+                #[cfg(any(
+                    target_arch = "aarch64",
+                    all(target_arch = "arm", target_endian = "little")
+                ))]
                 {
                     // Block-at-a-time, matching `gf16_checksum_block_neon`'s
                     // own load/mul2/xor/store contract.
@@ -8158,20 +8383,29 @@ pub(crate) mod tests {
             }
         }
 
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        ))]
         assert_eq!(
             neon_shapes_covered, 18,
             "NEON coverage went vacuous: expected all six 16-byte-multiple \
              shapes across three block counts"
         );
-        #[cfg(not(target_arch = "aarch64"))]
-        eprintln!("SKIP: NEON checksum arm not covered — target is not aarch64");
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        )))]
+        eprintln!("SKIP: NEON checksum arm not covered — target is not aarch64 or arm");
     }
 
     /// The NEON `mul2` idiom is a different construction from the scalar one
     /// (arithmetic-shift mask instead of a branch), so it is pinned over the
     /// whole 16-bit domain, including the 0x8000 reduction boundary.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     #[test]
     fn parpar_neon_vec_mul2_matches_scalar_exhaustively() {
         // Drive it through the public block form: a width-16 accumulator XORed
@@ -8197,11 +8431,90 @@ pub(crate) mod tests {
         }
     }
 
+    /// NEON checksum sweep against the portable one on 32-bit ARM, 1 MiB at
+    /// each width, one thread. Run in release with `--ignored --nocapture`.
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn arm_checksum_throughput_vs_portable() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+        let thread_cpu = || {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid, writable timespec for the call.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+            Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        };
+        let data: Vec<u8> = (0..1usize << 20).map(|i| (i * 131 + 7) as u8).collect();
+        for (width, block_len) in [(16usize, 32usize), (32, 32), (64, 256)] {
+            // NEON is side 0, portable side 1.
+            let call = |neon: bool| {
+                if neon {
+                    black_box(parpar_neon_checksum::fold(
+                        black_box(&data),
+                        block_len,
+                        width,
+                    ));
+                } else {
+                    let mut acc = [0u8; 64];
+                    for block in black_box(&data).chunks_exact(block_len) {
+                        update_packed_checksum(&mut acc[..width], block);
+                    }
+                    black_box(acc);
+                }
+            };
+            let calls = [true, false].map(|neon| {
+                let mut calls = 1usize;
+                loop {
+                    let start = thread_cpu();
+                    for _ in 0..calls {
+                        call(neon);
+                    }
+                    if thread_cpu() - start >= Duration::from_millis(50) {
+                        break calls;
+                    }
+                    calls *= 2;
+                }
+            });
+            let mut best = [Duration::MAX; 2];
+            let mut share = 1.0f64;
+            for _ in 0..6 {
+                for (side, neon) in [true, false].into_iter().enumerate() {
+                    let wall = Instant::now();
+                    let start = thread_cpu();
+                    for _ in 0..calls[side] {
+                        call(neon);
+                    }
+                    let cpu = thread_cpu() - start;
+                    share = share.min(cpu.as_secs_f64() / wall.elapsed().as_secs_f64());
+                    best[side] = best[side].min(cpu);
+                }
+            }
+            let rate = |side: usize| {
+                data.len() as f64 * calls[side] as f64 / best[side].as_secs_f64() / 1e6
+            };
+            eprintln!(
+                "arm par2 checksum w{width} block {block_len:<3}            neon {:>9.1} MB/s  scalar {:>8.1} MB/s  x{:>5.2}  cpu/wall {:.0}%",
+                rate(0),
+                rate(1),
+                rate(0) / rate(1),
+                share * 100.0
+            );
+        }
+    }
+
     /// The whole-sweep NEON arm must agree byte-for-byte with the portable arm
     /// it displaces, over every plane count (1-4) and a zero-block edge case.
     /// Both arms are called directly, so this holds regardless of which one the
     /// `RARPAR_PAR2_CKSUM_NEON` gate happens to select.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     #[test]
     fn parpar_neon_fold_agrees_with_portable_arm() {
         // `(16, 32)` is the aarch64 production shape — `NeonPacked`, and
@@ -8239,7 +8552,10 @@ pub(crate) mod tests {
     /// selects. Both halves are pinned: a regression in the numbers *or* a
     /// silent return to `Plain` would put `parpar_neon_checksum` back to being
     /// dead code, which is the failure this whole arm exists to prevent.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
     #[test]
     fn neon_packed_is_the_oracle_contract_and_reaches_the_checksum_port() {
         let method = CpuKernelKind::NeonPacked.method();
@@ -8276,11 +8592,17 @@ pub(crate) mod tests {
             "Plain's 2-byte contract has no oracle NEON form — that was the gap"
         );
 
-        // And it must be the default selection.
+        // And it must be the default selection where the NEON tier runs; a
+        // 32-bit ARM core without it (or pinned off) keeps `Plain`.
+        #[cfg(target_arch = "aarch64")]
+        let neon_tier = true;
+        #[cfg(target_arch = "arm")]
+        let neon_tier = arm_neon();
         if std::env::var_os("RARPAR_PAR2_NEON_PACKED").is_none() {
-            assert!(
+            assert_eq!(
                 neon_packed_enabled(),
-                "NeonPacked must be default-on when the pin is unset"
+                neon_tier,
+                "NeonPacked must be default-on when the pin is unset and NEON runs"
             );
         }
     }
@@ -8305,7 +8627,10 @@ pub(crate) mod tests {
     fn established_cpu_chunk_preferences_are_unchanged() {
         assert_eq!(CpuKernelKind::Plain.method().ideal_chunk_size, 32768);
         assert_eq!(CpuKernelKind::Folded.method().ideal_chunk_size, 8192);
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_endian = "little")
+        ))]
         assert_eq!(CpuKernelKind::NeonPacked.method().ideal_chunk_size, 32768);
         #[cfg(target_arch = "x86_64")]
         assert_eq!(

@@ -206,8 +206,10 @@ mod unix {
         (mode & 0o7777) as libc::mode_t
     }
 
+    /// File type bits. 32-bit Android stores `st_mode` wider than `mode_t`.
+    #[allow(clippy::unnecessary_cast)]
     fn file_type(stat: &libc::stat) -> libc::mode_t {
-        stat.st_mode & libc::S_IFMT
+        (stat.st_mode as libc::mode_t) & libc::S_IFMT
     }
 
     fn open_root(root: &Path) -> Result<OwnedFd, AnchorError> {
