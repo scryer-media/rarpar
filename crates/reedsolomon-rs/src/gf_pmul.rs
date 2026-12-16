@@ -219,6 +219,10 @@ mod tests {
     #[cfg(all(target_arch = "arm", target_endian = "little"))]
     #[test]
     fn pmul_region_arm_every_alignment() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let mut state = 0x5851_F42D_4C95_7F2Du64;
         let words = [0u16, 1, 2, 0x8000, 0xFFFF, gf::pow(2, 15), gf::pow(2, 1000)];
         let place = |data: &[u8], align: usize| {

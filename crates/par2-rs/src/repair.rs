@@ -2188,7 +2188,7 @@ mod parpar_neon_checksum {
     );
 
     /// Whether the CPU has NEON (`AT_HWCAP` bit 12), whatever the selection.
-    fn hardware_neon() -> bool {
+    pub(super) fn hardware_neon() -> bool {
         static NEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // SAFETY: getauxval only reads the auxiliary vector.
         *NEON.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP) } & (1 << 12) != 0)
@@ -8340,7 +8340,7 @@ pub(crate) mod tests {
                     target_arch = "aarch64",
                     all(target_arch = "arm", target_endian = "little")
                 ))]
-                {
+                if neon_checksum_runs() {
                     // Block-at-a-time, matching `gf16_checksum_block_neon`'s
                     // own load/mul2/xor/store contract.
                     let mut neon = vec![0u8; width];
@@ -8387,16 +8387,35 @@ pub(crate) mod tests {
             target_arch = "aarch64",
             all(target_arch = "arm", target_endian = "little")
         ))]
-        assert_eq!(
-            neon_shapes_covered, 18,
-            "NEON coverage went vacuous: expected all six 16-byte-multiple \
-             shapes across three block counts"
-        );
+        if neon_checksum_runs() {
+            assert_eq!(
+                neon_shapes_covered, 18,
+                "NEON coverage went vacuous: expected all six 16-byte-multiple \
+                 shapes across three block counts"
+            );
+        }
         #[cfg(not(any(
             target_arch = "aarch64",
             all(target_arch = "arm", target_endian = "little")
         )))]
         eprintln!("SKIP: NEON checksum arm not covered — target is not aarch64 or arm");
+    }
+
+    /// Whether the NEON checksum routines can run on this CPU, whatever the
+    /// selection.
+    #[cfg(any(
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_endian = "little")
+    ))]
+    fn neon_checksum_runs() -> bool {
+        #[cfg(target_arch = "arm")]
+        {
+            parpar_neon_checksum::hardware_neon()
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            true
+        }
     }
 
     /// The NEON `mul2` idiom is a different construction from the scalar one
@@ -8408,6 +8427,10 @@ pub(crate) mod tests {
     ))]
     #[test]
     fn parpar_neon_vec_mul2_matches_scalar_exhaustively() {
+        if !neon_checksum_runs() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         // Drive it through the public block form: a width-16 accumulator XORed
         // with a zero block is exactly one `gf16_vec_mul2_neon` application.
         let zero_block = [0u8; 16];
@@ -8517,6 +8540,10 @@ pub(crate) mod tests {
     ))]
     #[test]
     fn parpar_neon_fold_agrees_with_portable_arm() {
+        if !neon_checksum_runs() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         // `(16, 32)` is the aarch64 production shape — `NeonPacked`, and
         // ParPar's own `sizeof(uint8x16_t)` checksum over a
         // `sizeof(uint8x16x2_t)` block.
@@ -8558,6 +8585,10 @@ pub(crate) mod tests {
     ))]
     #[test]
     fn neon_packed_is_the_oracle_contract_and_reaches_the_checksum_port() {
+        if !neon_checksum_runs() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
         let method = CpuKernelKind::NeonPacked.method();
         // `GF_PREPARE_PACKED_FUNCS(gf16_clmul, _neon, sizeof(uint8x16x2_t),
         // gf16_prepare_block_neon, …, sizeof(uint8x16_t))` —

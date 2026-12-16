@@ -1092,7 +1092,11 @@ mod tests {
                 }
             }
         }
-        assert_assembly_executions(before, true);
+        // The dispatch runs one routine per CPU: only the ARM build has a
+        // single routine whose count must rise here.
+        if cfg!(target_arch = "arm") {
+            assert_assembly_executions(before, true);
+        }
     }
 
     /// Block-routine throughput over 4 MiB buffers against the Rust oracle
