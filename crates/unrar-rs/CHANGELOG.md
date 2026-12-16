@@ -3,6 +3,7 @@
 ## 0.16.13
 
 - On 32-bit ARM Linux and Android, BLAKE2sp runs NEON assembly when the CPU reports NEON, RAR29 SHA-1 runs on the SHA-1 instructions and the RAR5 key derivation's SHA-256 on the SHA-256 instructions when the CPU reports them, and the portable code runs otherwise. `RARPAR_ARM_NEON=0` and `RARPAR_ARM_SHA=0` pin the portable code.
+- Raise the crc-turbo requirement to 1.13, whose CRC-32 and CRC-64 use the CRC32 and PMULL instructions on 32-bit ARM.
 
 ## 0.16.12
 

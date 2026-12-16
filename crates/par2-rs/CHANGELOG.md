@@ -7,6 +7,8 @@
   from 7 lanes up when the CPU reports NEON. The repair checksum fold runs
   NEON assembly there too. `RARPAR_ARM_NEON=0` pins the code that needs no
   NEON.
+- Raise the crc-turbo requirement to 1.13, whose CRC-32 uses the CRC32 and
+  PMULL instructions on 32-bit ARM.
 
 ## 0.15.2
 
