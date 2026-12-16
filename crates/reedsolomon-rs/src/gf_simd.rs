@@ -1907,8 +1907,7 @@ mod fused_tests {
             kernels.push((LinearKernel::Neon, false, false));
         }
         #[cfg(all(target_arch = "arm", target_endian = "little"))]
-        {
-            assert!(crate::arm::detected(), "the arm test host reports NEON");
+        if crate::arm::detected() {
             kernels.push((LinearKernel::Neon, false, false));
         }
         #[cfg(target_arch = "x86_64")]

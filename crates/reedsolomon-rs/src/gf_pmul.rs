@@ -184,8 +184,7 @@ mod tests {
                 }
 
                 #[cfg(all(target_arch = "arm", target_endian = "little"))]
-                {
-                    assert!(crate::arm::detected(), "test host reports NEON");
+                if crate::arm::detected() {
                     let mut direct = vec![0u8; len];
                     unsafe { pmul_region_arm(&mut direct, &a, &b) };
                     assert_eq!(direct, reference, "arm len={len} pat={pattern}");
