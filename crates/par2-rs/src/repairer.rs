@@ -8720,7 +8720,9 @@ fn scan_shifted_short_len_from_file(
                     scan.stats.windows_stepped = scan.stats.windows_stepped.saturating_add(1);
                 }
                 let run = map.range(base, short_len)?;
-                let run = &run[..run.len().min((end - base) as usize)];
+                let held =
+                    usize::try_from(end - base).map_or(run.len(), |rest| rest.min(run.len()));
+                let run = &run[..held];
                 scan_shifted_short_windows(scan, &params, run, base, &mut next_unscanned_offset);
             }
         }
