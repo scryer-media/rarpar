@@ -22,11 +22,20 @@ fn input(blocks: u64) -> Vec<u8> {
         .collect()
 }
 
+/// A byte budget, held to the address space on a 32-bit target.
+const fn budget(bytes: u64) -> usize {
+    if bytes > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        bytes as usize
+    }
+}
+
 fn execution() -> ExecutionOptions {
     let mut execution = ExecutionOptions::for_creation();
     execution.workers = 2;
-    execution.memory = MemoryBudget::new(8 << 30);
-    execution.retained_bytes = 4 << 30;
+    execution.memory = MemoryBudget::new(budget(8 << 30));
+    execution.retained_bytes = budget(4 << 30);
     execution
 }
 
@@ -265,14 +274,14 @@ fn an_interleaved_plan_runs_in_its_stated_minimum() {
     };
     let (out1, out2, out3) = (folder("o1"), folder("o2"), folder("o3"));
     let (scratch1, scratch2, scratch3) = (folder("s1"), folder("s2"), folder("s3"));
-    let free = plan(8 << 30).unwrap();
+    let free = plan(budget(8 << 30)).unwrap();
     assert_eq!(free.requirements().cohorts, 2);
     let minimum = free
         .memory_requirements(&out2.join("set"), &scratch2)
         .unwrap()
         .minimum_bytes;
     let counted = minimum_creation_memory(
-        &options(8 << 30),
+        &options(budget(8 << 30)),
         CreationShape::new(1, blocks, "big.bin".len() as u64),
         &out2.join("set"),
         &scratch2,
