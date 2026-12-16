@@ -9038,7 +9038,41 @@ fn short_block_matches(data: &[u8], slice_size: u64, block: &SourceBlock) -> boo
         && padded_md5(data, slice_size) == block.checksum.md5
 }
 
+/// Tokens a test has armed to cancel themselves at a later poll, each with
+/// the polls still to pass first. A test names its own token, so tests
+/// running beside it are not touched.
+#[cfg(test)]
+static CANCEL_AT_A_LATER_POLL: std::sync::Mutex<Vec<(usize, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Cancels `cancel` at the poll after `polls` more have passed.
+#[cfg(test)]
+fn cancel_after_polls(cancel: &CancellationToken, polls: u32) {
+    CANCEL_AT_A_LATER_POLL
+        .lock()
+        .unwrap()
+        .push((cancel.identity(), polls));
+}
+
+#[cfg(test)]
+fn count_cancel_poll(cancel: &CancellationToken) {
+    let mut armed = CANCEL_AT_A_LATER_POLL.lock().unwrap();
+    let identity = cancel.identity();
+    if let Some(at) = armed.iter().position(|(armed, _)| *armed == identity) {
+        if armed[at].1 == 0 {
+            armed.swap_remove(at);
+            cancel.cancel();
+        } else {
+            armed[at].1 -= 1;
+        }
+    }
+}
+
 fn check_cancel_token(cancel: Option<&CancellationToken>) -> Result<()> {
+    #[cfg(test)]
+    if let Some(cancel) = cancel {
+        count_cancel_poll(cancel);
+    }
     match cancel {
         Some(cancel) if cancel.is_cancelled() => Err(Par2Error::Cancelled),
         _ => Ok(()),
@@ -13576,12 +13610,10 @@ mod tests {
                 .expect("described file");
             let baseline = state.blocks.clone();
             let mut blocks = ScanBlockState::new(&baseline);
+            // Past the polls made before the walk, within the eight it
+            // makes over the file.
             let cancel = CancellationToken::new();
-            let watchdog = cancel.clone();
-            let handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(5));
-                watchdog.cancel();
-            });
+            cancel_after_polls(&cancel, 4);
 
             let error = scanner
                 .scan_file_ordered_canonical_serial(
@@ -13600,7 +13632,6 @@ mod tests {
                     None,
                 )
                 .expect_err("cancellation stops a walk already under way");
-            handle.join().unwrap();
 
             assert!(
                 matches!(error, Par2Error::Cancelled),
@@ -13672,12 +13703,10 @@ mod tests {
         let scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
         let baseline = state.blocks.clone();
         let mut blocks = ScanBlockState::new(&baseline);
+        // Past the polls made before the scan, within the eight it makes
+        // over the file.
         let cancel = CancellationToken::new();
-        let watchdog = cancel.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(5));
-            watchdog.cancel();
-        });
+        cancel_after_polls(&cancel, 4);
 
         let error = scanner
             .scan_file_mmap_state(
@@ -13690,7 +13719,6 @@ mod tests {
                 Some(&cancel),
             )
             .expect_err("cancellation stops a scan already under way");
-        handle.join().unwrap();
 
         assert!(matches!(error, Par2Error::Cancelled), "got {error:?}");
     }
