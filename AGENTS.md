@@ -59,8 +59,9 @@ and PAR2 workflows.
   (`md5_pair_asm.rs`) and, on x86-64, the single-stream AVX-512VL routine
   (`md5_avx512_asm.rs`), which replaces the AWS-LC one where the paired
   AVX-512VL routine is selected. Preserve their pinned origins and license
-  notices. Other targets use RustCrypto `md-5`; `crypto-rust` excludes every
-  handwritten MD5 module.
+  notices. Little-endian 32-bit ARM uses the approved single-stream, paired
+  and NEON multi-buffer routines in the same modules. Other targets use
+  RustCrypto `md-5`; `crypto-rust` excludes every handwritten MD5 module.
   The `crypto-rust` feature is the supported opt-out for library consumers
   that cannot carry a C or assembly dependency; it must never be the default,
   never be selected by the release matrix, and never change the AWS-LC code
