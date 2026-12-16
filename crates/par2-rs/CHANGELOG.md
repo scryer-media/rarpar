@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.3
+
+- On 32-bit ARM Linux and Android, MD5 runs the crate's own assembly: a
+  single-stream routine, a paired routine, and an 8-lane NEON routine used
+  from 7 lanes up when the CPU reports NEON. The repair checksum fold runs
+  NEON assembly there too. `RARPAR_ARM_NEON=0` pins the code that needs no
+  NEON.
+
 ## 0.15.2
 
 - Add `Par2Creator::with_source_names(options, names)`: `names[i]` is

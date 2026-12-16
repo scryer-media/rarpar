@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+- On 32-bit ARM Linux and Android, the GF(2^16) and GF(2^8) multiply, accumulate, butterfly and batch routines run NEON assembly when the CPU reports NEON, and the scalar code otherwise. `RARPAR_ARM_NEON=0` pins the scalar code.
+
 ## 0.6.0
 
 - Breaking: `xor_jit::JitWidth` has a new `Sse2` variant, so an exhaustive `match` on it needs a new arm.

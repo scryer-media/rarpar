@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.13
+
+- On 32-bit ARM Linux and Android, BLAKE2sp runs NEON assembly when the CPU reports NEON, RAR29 SHA-1 runs on the SHA-1 instructions and the RAR5 key derivation's SHA-256 on the SHA-256 instructions when the CPU reports them, and the portable code runs otherwise. `RARPAR_ARM_NEON=0` and `RARPAR_ARM_SHA=0` pin the portable code.
+
 ## 0.16.12
 
 - The crate builds for 32-bit Android (`armv7-linux-androideabi`).
