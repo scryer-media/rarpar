@@ -367,6 +367,93 @@ impl Par2FileSetScanner {
     }
 }
 
+/// Whether a file's IFSC entries list one checksum per slice of `desc`, or
+/// cannot be measured yet because the slice size is unknown (`None`) or zero.
+fn checksums_fit(
+    desc: &FileDescription,
+    slice_size: Option<u64>,
+    checksums: &[SliceChecksum],
+) -> bool {
+    match slice_size {
+        Some(size) if size != 0 => checksums.len() as u64 == desc.length.div_ceil(size),
+        _ => true,
+    }
+}
+
+fn warn_unfit_checksums(desc: &FileDescription, checksums: &[SliceChecksum]) {
+    warn!(
+        file = %desc.filename,
+        actual = checksums.len(),
+        "IFSC entry count does not match file block count, discarding"
+    );
+}
+
+/// What [`take_checksums`] did with an IFSC packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChecksumIntake {
+    Held,
+    /// The file already holds an IFSC packet.
+    Duplicate,
+    /// The file is described and the packet does not list one entry per slice.
+    Unfit,
+}
+
+/// The one intake rule for IFSC packets, shared by the builder and by
+/// [`Par2FileSet::merge_packets`]. A described file takes the first packet
+/// that fits it; one that does not fit is not held and does not block a later
+/// one. An undescribed file, or any file while the slice size is unknown,
+/// holds the first packet that arrives, and [`settle_checksums`] checks it
+/// once the description and slice size are both known. Each file holds at
+/// most one packet.
+fn take_checksums(
+    files: &HashMap<FileId, FileDescription>,
+    held: &mut HashMap<FileId, Vec<SliceChecksum>>,
+    slice_size: Option<u64>,
+    file_id: FileId,
+    checksums: Vec<SliceChecksum>,
+) -> ChecksumIntake {
+    if held.contains_key(&file_id) {
+        return ChecksumIntake::Duplicate;
+    }
+    if let Some(desc) = files.get(&file_id)
+        && !checksums_fit(desc, slice_size, &checksums)
+    {
+        warn_unfit_checksums(desc, &checksums);
+        return ChecksumIntake::Unfit;
+    }
+    held.insert(file_id, checksums);
+    ChecksumIntake::Held
+}
+
+/// Drop the IFSC packet held for `desc`'s file if it does not fit, so a later
+/// fitting one can be taken. Run when a description arrives and when a
+/// builder learns the slice size.
+fn settle_checksums(
+    desc: &FileDescription,
+    held: &mut HashMap<FileId, Vec<SliceChecksum>>,
+    slice_size: Option<u64>,
+) {
+    if let Some(checksums) = held.get(&desc.file_id)
+        && !checksums_fit(desc, slice_size, checksums)
+    {
+        warn_unfit_checksums(desc, checksums);
+        held.remove(&desc.file_id);
+    }
+}
+
+/// The slice size as a buffer length. Verify, scan and repair each hold a
+/// whole slice in memory, so a slice size that `usize` cannot hold, or one
+/// past the largest possible allocation (`isize::MAX`), is refused. A set
+/// that passes this keeps every `slice_size as usize` in the crate exact.
+pub(crate) fn checked_slice_len(slice_size: u64) -> Result<usize> {
+    usize::try_from(slice_size)
+        .ok()
+        .filter(|size| isize::try_from(*size).is_ok())
+        .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+            reason: format!("PAR2 slice size {slice_size} is too large for this target"),
+        })
+}
+
 impl Par2FileSet {
     /// Create a new Par2FileSet by parsing packets from one or more .par2 file contents.
     ///
@@ -595,7 +682,7 @@ impl Par2FileSet {
                     if let std::collections::hash_map::Entry::Vacant(e) =
                         self.files.entry(fd.file_id)
                     {
-                        e.insert(FileDescription {
+                        let desc = e.insert(FileDescription {
                             file_id: fd.file_id,
                             hash_full: fd.hash_full,
                             hash_16k: fd.hash_16k,
@@ -603,16 +690,20 @@ impl Par2FileSet {
                             par2_name: fd.par2_name,
                             filename: fd.filename,
                         });
+                        settle_checksums(desc, &mut self.slice_checksums, Some(self.slice_size));
                     } else {
                         duplicates_ignored += 1;
                     }
                 }
                 Packet::InputFileSliceChecksum(ifsc) => {
-                    if let std::collections::hash_map::Entry::Vacant(e) =
-                        self.slice_checksums.entry(ifsc.file_id)
+                    if take_checksums(
+                        &self.files,
+                        &mut self.slice_checksums,
+                        Some(self.slice_size),
+                        ifsc.file_id,
+                        ifsc.checksums,
+                    ) == ChecksumIntake::Duplicate
                     {
-                        e.insert(ifsc.checksums);
-                    } else {
                         duplicates_ignored += 1;
                     }
                 }
@@ -794,16 +885,25 @@ impl Par2FileSetBuilder {
             && !self.extension_copies.iter().any(|copy| copy == body)
     }
 
-    /// Whether a packet with this key is already held.
+    /// The slice size, once the Main packet is held.
+    fn slice_size(&self) -> Option<u64> {
+        self.main_packet.as_ref().map(|main| main.slice_size)
+    }
+
+    /// Whether a packet with this key is already held for good.
     ///
     /// Lets a caller that must defer a packet decide, before retaining it, that
-    /// it is bound to be a duplicate: the builder's keys only ever accumulate.
+    /// it is bound to be a duplicate. Keys only accumulate, except an IFSC
+    /// packet's: one held before its file's description or the slice size is
+    /// known may still be dropped by [`settle_checksums`], so it is not final.
     pub(crate) fn would_duplicate(&self, packet: &Packet) -> bool {
         match packet {
             Packet::Main(_) => self.main_packet.is_some(),
             Packet::FileDescription(desc) => self.files.contains_key(&desc.file_id),
             Packet::InputFileSliceChecksum(ifsc) => {
                 self.slice_checksums.contains_key(&ifsc.file_id)
+                    && self.files.contains_key(&ifsc.file_id)
+                    && self.slice_size().is_some()
             }
             Packet::RecoverySlice(slice) => self.recovery_slices.contains_key(&slice.exponent),
             Packet::Creator(_) => self.creator.is_some(),
@@ -828,6 +928,10 @@ impl Par2FileSetBuilder {
             Packet::InputFileSliceChecksum(ifsc) => {
                 !self.slice_checksums.contains_key(&ifsc.file_id)
                     && self.slice_checksums.len() < MAX_FILES_PER_SET
+                    && self
+                        .files
+                        .get(&ifsc.file_id)
+                        .is_none_or(|desc| checksums_fit(desc, self.slice_size(), &ifsc.checksums))
             }
             Packet::RecoverySlice(slice) => {
                 slice.exponent <= MAX_RECOVERY_EXPONENT
@@ -889,7 +993,11 @@ impl Par2FileSetBuilder {
                     debug!("duplicate main packet (same recovery set ID), ignoring");
                     PacketAdmission::Duplicate
                 } else {
+                    let slice_size = Some(main.slice_size);
                     self.main_packet = Some(main);
+                    for desc in self.files.values() {
+                        settle_checksums(desc, &mut self.slice_checksums, slice_size);
+                    }
                     PacketAdmission::Retained
                 }
             }
@@ -908,30 +1016,38 @@ impl Par2FileSetBuilder {
                 } else {
                     #[cfg(feature = "blake3")]
                     self.name_bytes.insert(file_id, fd.par2_name_bytes);
-                    self.files.insert(
-                        file_id,
-                        FileDescription {
-                            file_id: fd.file_id,
-                            hash_full: fd.hash_full,
-                            hash_16k: fd.hash_16k,
-                            length: fd.file_length,
-                            par2_name: fd.par2_name,
-                            filename: fd.filename,
-                        },
-                    );
+                    let slice_size = self.slice_size();
+                    let desc = self.files.entry(file_id).or_insert(FileDescription {
+                        file_id: fd.file_id,
+                        hash_full: fd.hash_full,
+                        hash_16k: fd.hash_16k,
+                        length: fd.file_length,
+                        par2_name: fd.par2_name,
+                        filename: fd.filename,
+                    });
+                    settle_checksums(desc, &mut self.slice_checksums, slice_size);
                     PacketAdmission::Retained
                 }
             }
             Packet::InputFileSliceChecksum(ifsc) => {
-                // Use the first IFSC packet for each file ID
-                if self.slice_checksums.contains_key(&ifsc.file_id) {
-                    PacketAdmission::Duplicate
-                } else if self.slice_checksums.len() >= MAX_FILES_PER_SET {
+                if !self.slice_checksums.contains_key(&ifsc.file_id)
+                    && self.slice_checksums.len() >= MAX_FILES_PER_SET
+                {
                     warn!("discarding IFSC packet beyond the {MAX_FILES_PER_SET}-file set limit");
                     PacketAdmission::Rejected
                 } else {
-                    self.slice_checksums.insert(ifsc.file_id, ifsc.checksums);
-                    PacketAdmission::Retained
+                    let slice_size = self.slice_size();
+                    match take_checksums(
+                        &self.files,
+                        &mut self.slice_checksums,
+                        slice_size,
+                        ifsc.file_id,
+                        ifsc.checksums,
+                    ) {
+                        ChecksumIntake::Held => PacketAdmission::Retained,
+                        ChecksumIntake::Duplicate => PacketAdmission::Duplicate,
+                        ChecksumIntake::Unfit => PacketAdmission::Rejected,
+                    }
                 }
             }
             Packet::RecoverySlice(rs) => {
@@ -989,6 +1105,7 @@ impl Par2FileSetBuilder {
 
     pub(crate) fn build(mut self) -> Result<Par2FileSet> {
         let main = self.main_packet.ok_or(Par2Error::NoMainPacket)?;
+        checked_slice_len(main.slice_size)?;
         self.unicode_names.apply(&mut self.files);
 
         // Validate recovery block data lengths against slice_size.
@@ -1008,28 +1125,9 @@ impl Par2FileSetBuilder {
             true
         });
 
-        let mut slice_checksums = self.slice_checksums;
-        slice_checksums.retain(|file_id, checksums| {
-            let Some(desc) = self.files.get(file_id) else {
-                warn!("IFSC packet for unknown file {file_id}, discarding");
-                return false;
-            };
-            let expected = if desc.length == 0 {
-                0
-            } else {
-                desc.length.div_ceil(slice_size) as usize
-            };
-            if checksums.len() != expected {
-                warn!(
-                    file = %desc.filename,
-                    actual = checksums.len(),
-                    expected,
-                    "IFSC entry count does not match file block count, discarding"
-                );
-                return false;
-            }
-            true
-        });
+        // Every held IFSC packet was settled against its description and the
+        // slice size as each arrived.
+        let slice_checksums = self.slice_checksums;
 
         #[cfg_attr(not(feature = "blake3"), allow(unused_mut))]
         let mut set = Par2FileSet {
@@ -1182,6 +1280,181 @@ mod tests {
         scanner.scan_path(&path).unwrap();
         assert!(scanner.scan_path(&path).is_err());
         assert!(scanner.finish().is_err());
+    }
+
+    #[test]
+    fn loading_refuses_a_slice_size_no_buffer_can_hold() {
+        let main_body = make_main_body(!3u64, &[]);
+        let rsid = compute_rsid(&main_body);
+        let stream = make_full_packet(header::TYPE_MAIN, &main_body, rsid);
+        assert!(matches!(
+            Par2FileSet::from_files(&[&stream]),
+            Err(Par2Error::ResourceLimitExceeded { .. })
+        ));
+        assert_eq!(checked_slice_len(4096).unwrap(), 4096);
+        assert_eq!(
+            checked_slice_len(1u64 << 32).is_ok(),
+            cfg!(target_pointer_width = "64")
+        );
+    }
+
+    /// Main, File Description, two fitting IFSC packets that differ, and one
+    /// that does not fit, for an 8192-byte file in 4096-byte slices.
+    struct IfscCase {
+        file_id: FileId,
+        main: Packet,
+        description: Packet,
+        fit_a: Packet,
+        fit_b: Packet,
+        unfit: Packet,
+    }
+
+    impl IfscCase {
+        fn new() -> Self {
+            let id = [0x07; 16];
+            let main_body = make_main_body(4096, &[id]);
+            let rsid = compute_rsid(&main_body);
+            let packet = |packet_type: &[u8; 16], body: &[u8]| {
+                let bytes = make_full_packet(packet_type, body, rsid);
+                let mut packets = crate::packet::scan_packets(&bytes, 0).unwrap();
+                assert_eq!(packets.len(), 1);
+                packets.pop().unwrap().0
+            };
+            let fd_body = make_file_desc_body(id, [0xAA; 16], [0xAA; 16], 8192, "file.bin");
+            Self {
+                file_id: FileId::from_bytes(id),
+                main: packet(header::TYPE_MAIN, &main_body),
+                description: packet(header::TYPE_FILE_DESC, &fd_body),
+                fit_a: packet(
+                    header::TYPE_IFSC,
+                    &make_ifsc_body(id, &[(1, [1; 16]), (2, [2; 16])]),
+                ),
+                fit_b: packet(
+                    header::TYPE_IFSC,
+                    &make_ifsc_body(id, &[(3, [3; 16]), (4, [4; 16])]),
+                ),
+                unfit: packet(
+                    header::TYPE_IFSC,
+                    &make_ifsc_body(id, &[(5, [5; 16]), (6, [6; 16]), (7, [7; 16])]),
+                ),
+            }
+        }
+
+        fn crcs(packet: &Packet) -> Vec<u32> {
+            let Packet::InputFileSliceChecksum(ifsc) = packet else {
+                panic!("an IFSC packet");
+            };
+            ifsc.checksums.iter().map(|c| c.crc32).collect()
+        }
+
+        /// The set built from `packets` in one call, and the set built from
+        /// the first packet with each later one merged on its own.
+        fn both_ways(packets: &[Packet]) -> (Par2FileSet, Par2FileSet) {
+            let built = Par2FileSet::from_packets(packets.to_vec()).unwrap();
+            let mut merged = Par2FileSet::from_packets(packets[..1].to_vec()).unwrap();
+            for packet in &packets[1..] {
+                merged.merge_packets(vec![packet.clone()]).unwrap();
+            }
+            (built, merged)
+        }
+
+        fn held_crcs(&self, set: &Par2FileSet) -> Option<Vec<u32>> {
+            set.file_checksums(&self.file_id)
+                .map(|checksums| checksums.iter().map(|c| c.crc32).collect())
+        }
+    }
+
+    /// Building a set in one call holds the same IFSC checksums as starting
+    /// from the Main packet and merging the rest one at a time, for two
+    /// different IFSC packets of one file with its description anywhere
+    /// among them.
+    #[test]
+    fn two_ifsc_packets_for_a_file_are_held_the_same_built_or_merged() {
+        let case = IfscCase::new();
+        let pairs = [
+            (&case.fit_a, &case.fit_b),
+            (&case.unfit, &case.fit_a),
+            (&case.fit_a, &case.unfit),
+        ];
+        for (first, second) in pairs {
+            for position in 0..3 {
+                let mut rest = vec![first.clone(), second.clone()];
+                rest.insert(position, case.description.clone());
+                let mut packets = vec![case.main.clone()];
+                packets.extend(rest);
+                let (built, merged) = IfscCase::both_ways(&packets);
+                assert_eq!(
+                    case.held_crcs(&built),
+                    case.held_crcs(&merged),
+                    "first {:?}, second {:?}, description at {position}",
+                    IfscCase::crcs(first),
+                    IfscCase::crcs(second),
+                );
+            }
+        }
+    }
+
+    /// A described file takes the first IFSC packet that fits it; one that
+    /// does not fit is not held and does not block a later fitting one.
+    #[test]
+    fn a_described_file_takes_the_first_fitting_ifsc() {
+        let case = IfscCase::new();
+        let (built, merged) = IfscCase::both_ways(&[
+            case.main.clone(),
+            case.description.clone(),
+            case.unfit.clone(),
+            case.fit_a.clone(),
+            case.fit_b.clone(),
+        ]);
+        for set in [built, merged] {
+            assert_eq!(case.held_crcs(&set), Some(vec![1, 2]));
+        }
+    }
+
+    /// An undescribed file holds the first IFSC packet that arrives; a later
+    /// different one is ignored while it is held.
+    #[test]
+    fn an_undescribed_file_holds_the_first_ifsc() {
+        let case = IfscCase::new();
+        let (built, merged) =
+            IfscCase::both_ways(&[case.main.clone(), case.unfit.clone(), case.fit_a.clone()]);
+        for set in [built, merged] {
+            assert_eq!(case.held_crcs(&set), Some(vec![5, 6, 7]));
+        }
+    }
+
+    /// A description drops a held IFSC packet that does not fit it, after
+    /// which a later fitting one is taken.
+    #[test]
+    fn a_description_drops_a_held_ifsc_that_does_not_fit() {
+        let case = IfscCase::new();
+        let packets = [
+            case.main.clone(),
+            case.unfit.clone(),
+            case.description.clone(),
+        ];
+        let (built, mut merged) = IfscCase::both_ways(&packets);
+        assert_eq!(case.held_crcs(&built), None);
+        assert_eq!(case.held_crcs(&merged), None);
+        merged.merge_packets(vec![case.fit_b.clone()]).unwrap();
+        assert_eq!(case.held_crcs(&merged), Some(vec![3, 4]));
+    }
+
+    #[test]
+    fn ifsc_count_is_compared_at_full_width() {
+        // 2^32 + 2 slices: a count cut to 32 bits would read as 2.
+        let file_id = [0x02; 16];
+        let main_body = make_main_body(4, &[file_id]);
+        let rsid = compute_rsid(&main_body);
+        let length = ((1u64 << 32) + 2) * 4;
+        let fd_body = make_file_desc_body(file_id, [0xAA; 16], [0xAA; 16], length, "big.bin");
+        let ifsc_body = make_ifsc_body(file_id, &[(1, [1; 16]), (2, [2; 16])]);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&make_full_packet(header::TYPE_MAIN, &main_body, rsid));
+        stream.extend_from_slice(&make_full_packet(header::TYPE_FILE_DESC, &fd_body, rsid));
+        stream.extend_from_slice(&make_full_packet(header::TYPE_IFSC, &ifsc_body, rsid));
+        let set = Par2FileSet::from_files(&[&stream]).unwrap();
+        assert!(set.file_checksums(&FileId::from_bytes(file_id)).is_none());
     }
 
     #[test]

@@ -433,7 +433,7 @@ mod tests {
 
         assert!(!aggregate.is_enabled());
         assert_eq!(aggregate.table_prepare_nanos, u64::MAX);
-        assert_eq!(aggregate.decoded_buffer_grown_bytes, u64::MAX);
+        assert_eq!(aggregate.decoded_buffer_grown_bytes, usize::MAX as u64);
         assert_eq!(aggregate.pool_dispatch_nanos, u64::MAX);
     }
 }

@@ -96,7 +96,8 @@ fn probe_rar5<R: Read + Seek>(reader: &mut R) -> RarResult<VolumeProbe> {
     let (is_multi_volume, volume_number, is_solid) = match &parsed.main {
         Some(main) => (
             main.is_volume,
-            main.volume_number.map(|v| v as usize),
+            main.volume_number
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
             main.is_solid,
         ),
         None => (false, None, false),
@@ -418,6 +419,24 @@ mod tests {
 
         assert_eq!(result.format, ArchiveFormat::Rar5);
         assert!(result.has_recovery_record);
+    }
+
+    #[test]
+    fn test_probe_rar5_volume_number_past_u32_is_not_the_first_volume() {
+        let number = 1u64 << 32;
+        let mut main_body = crate::vint::encode_vint(0x0003); // VOLUME + VOLUME_NUMBER
+        main_body.extend_from_slice(&crate::vint::encode_vint(number));
+        let mut data = crate::signature::RAR5_SIGNATURE.to_vec();
+        data.extend_from_slice(&build_rar5_header(1, 0, &main_body));
+        data.extend_from_slice(&build_rar5_header(5, 0, &crate::vint::encode_vint(0)));
+        let result = probe_volume(&mut Cursor::new(data)).unwrap();
+
+        assert!(result.is_multi_volume);
+        assert!(!result.is_first_volume);
+        assert_eq!(
+            result.volume_number,
+            Some(usize::try_from(number).unwrap_or(usize::MAX))
+        );
     }
 
     #[test]

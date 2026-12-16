@@ -69,7 +69,7 @@ const GAP_ORACLE_MIN_SEGMENT_BYTES: usize = 64 * 1024;
 /// selectable set carries. `matches` is the expected-independent CRC-and-MD5
 /// match set the walk's own hash would produce there, ascending.
 pub(super) struct GapHit {
-    pub(super) offset: usize,
+    pub(super) offset: u64,
     pub(super) crc: u32,
     pub(super) matches: Vec<u32>,
 }
@@ -79,7 +79,7 @@ pub(super) struct GapOracle {
     /// Window-offset ranges `[start, end)` the pre-pass vouches for,
     /// ascending and disjoint. Every offset in them is either in `hits` or a
     /// plain step.
-    covered: Vec<(usize, usize)>,
+    covered: Vec<(u64, u64)>,
     /// Recorded offsets inside `covered`, ascending.
     hits: Vec<GapHit>,
     /// Byte ranges the pre-pass read, ascending and disjoint.
@@ -94,7 +94,7 @@ pub(super) enum GapStop<'a> {
     Uncovered,
     /// Every offset from the current one up to (not including) this one is a
     /// plain step. May be one past the last full window.
-    Skip(usize),
+    Skip(u64),
     /// A recorded offset: the walk runs its body with these facts.
     Hit(&'a GapHit),
 }
@@ -121,10 +121,10 @@ impl GapOracle {
     }
 
     /// First and one-past-last byte the pre-pass read, if it read any.
-    pub(super) fn read_extent(&self) -> Option<(usize, usize)> {
+    pub(super) fn read_extent(&self) -> Option<(u64, u64)> {
         let first = self.read_ranges.first()?;
         let last = self.read_ranges.last()?;
-        Some((first.0 as usize, last.1 as usize))
+        Some((first.0, last.1))
     }
 
     pub(super) fn bytes_read(&self) -> u64 {
@@ -136,7 +136,7 @@ impl GapOracle {
 }
 
 impl<'a> GapOracleWalk<'a> {
-    pub(super) fn locate(&mut self, offset: usize) -> GapStop<'a> {
+    pub(super) fn locate(&mut self, offset: u64) -> GapStop<'a> {
         let covered = &self.oracle.covered;
         while covered
             .get(self.region)
@@ -187,10 +187,10 @@ pub(super) fn union_len(a: &[(u64, u64)], b: &[(u64, u64)]) -> u64 {
 
 /// Window-offset ranges the walk could step through: every offset with a
 /// full window, less the settled runs it seeks over.
-fn gap_regions(settled_runs: &[(usize, usize)], last_full_offset: usize) -> Vec<(usize, usize)> {
+fn gap_regions(settled_runs: &[(u64, u64)], last_full_offset: u64) -> Vec<(u64, u64)> {
     let limit = last_full_offset + 1;
     let mut regions = Vec::new();
-    let mut cursor = 0usize;
+    let mut cursor = 0u64;
     for &(start, end) in settled_runs {
         let start = start.min(limit);
         if cursor < start {
@@ -272,17 +272,17 @@ impl RollingBlockScanner<'_> {
         &self,
         file: &File,
         path: &Path,
-        len: usize,
-        settled_runs: &[(usize, usize)],
+        len: u64,
+        settled_runs: &[(u64, u64)],
         blocks: &ScanBlockState<'_>,
         config: GapOracleConfig,
         cancel: Option<&CancellationToken>,
     ) -> Result<Option<GapOracle>> {
         let slice_size = self.table.slice_size as usize;
-        if slice_size == 0 || len < slice_size {
+        if slice_size == 0 || len < self.table.slice_size {
             return Ok(None);
         }
-        let last_full_offset = len - slice_size;
+        let last_full_offset = len - self.table.slice_size;
 
         // The CRCs some block could still be selected for, judged once, as
         // the scan starts. Selectability only shrinks during the walk (see
@@ -311,12 +311,12 @@ impl RollingBlockScanner<'_> {
             .saturating_add(
                 regions
                     .len()
-                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+                    .saturating_mul(std::mem::size_of::<(u64, u64)>()),
             );
         let segment_count = regions
             .iter()
-            .map(|(start, end)| (end - start).div_ceil(config.segment_bytes.max(1)))
-            .sum::<usize>();
+            .map(|(start, end)| (end - start).div_ceil(config.segment_bytes.max(1) as u64))
+            .sum::<u64>();
         // The segments are the gaps between settled runs, so advice could not
         // run ahead of them in one stream: Prefetch reads them as Positioned
         // does, with its reader count.
@@ -326,16 +326,16 @@ impl RollingBlockScanner<'_> {
             fixed_bytes,
             slice_size,
             config.segment_bytes,
-            segment_count.min(rayon::current_num_threads()).min(readers),
+            segment_count.min(rayon::current_num_threads().min(readers) as u64) as usize,
         ) else {
             return Ok(None);
         };
-        let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut segments: Vec<(u64, u64)> = Vec::new();
         for &(start, end) in &regions {
             let mut segment_start = start;
             while segment_start < end {
                 let segment_end = segment_start
-                    .saturating_add(admission.segment_bytes)
+                    .saturating_add(admission.segment_bytes as u64)
                     .min(end);
                 segments.push((segment_start, segment_end));
                 segment_start = segment_end;
@@ -412,7 +412,7 @@ impl RollingBlockScanner<'_> {
         };
         for (index, facts) in outcomes {
             let (start, end) = segments[index];
-            let read = (start as u64, (end - 1 + slice_size) as u64);
+            let read = (start, end - 1 + self.table.slice_size);
             match oracle.read_ranges.last_mut() {
                 Some(last) if read.0 <= last.1 => last.1 = last.1.max(read.1),
                 _ => oracle.read_ranges.push(read),
@@ -452,8 +452,8 @@ impl RollingBlockScanner<'_> {
         file: &File,
         selectable: SelectableCrcs<'_>,
         baseline: &[SourceBlock],
-        start: usize,
-        end: usize,
+        start: u64,
+        end: u64,
         buffer: &mut Vec<u8>,
         scratch: &mut Vec<u32>,
         budget: &OrderedScanMatchBudget,
@@ -461,7 +461,9 @@ impl RollingBlockScanner<'_> {
         cancel: Option<&CancellationToken>,
     ) -> std::result::Result<SegmentFacts, GapOracleError> {
         let slice_size = self.table.slice_size as usize;
-        let offsets = end - start;
+        // A segment is at most the admitted segment size, which is a buffer
+        // length.
+        let offsets = usize::try_from(end - start).map_err(|_| GapOracleError::Refused)?;
         let read_len = offsets + slice_size - 1;
         if buffer.len() < read_len {
             buffer
@@ -470,7 +472,7 @@ impl RollingBlockScanner<'_> {
             buffer.resize(read_len, 0);
         }
         let data = &mut buffer[..read_len];
-        read_exact_file_at(file, data, start as u64).map_err(|_| GapOracleError::Refused)?;
+        read_exact_file_at(file, data, start).map_err(|_| GapOracleError::Refused)?;
         let data = &buffer[..read_len];
 
         // Real displaced slices sit a slice apart; random CRC collisions are
@@ -520,7 +522,7 @@ impl RollingBlockScanner<'_> {
                 return Err(GapOracleError::Refused);
             }
             hits.push(GapHit {
-                offset: start + index,
+                offset: start + index as u64,
                 crc,
                 matches,
             });
@@ -563,6 +565,19 @@ mod tests {
         assert_eq!(gap_regions(&[(0, 4), (8, 12)], 16), vec![(4, 8), (12, 17)]);
         assert_eq!(gap_regions(&[(0, 4), (4, 17)], 16), Vec::new());
         assert_eq!(gap_regions(&[(4, 8)], 6), vec![(0, 4)]);
+    }
+
+    #[test]
+    fn gap_regions_keep_positions_past_four_gib() {
+        let four_gib = 1u64 << 32;
+        assert_eq!(
+            gap_regions(&[(0, four_gib)], four_gib + 99),
+            vec![(four_gib, four_gib + 100)]
+        );
+        assert_eq!(
+            gap_regions(&[(0, 64), (four_gib, 2 * four_gib)], 3 * four_gib),
+            vec![(64, four_gib), (2 * four_gib, 3 * four_gib + 1)]
+        );
     }
 
     #[test]

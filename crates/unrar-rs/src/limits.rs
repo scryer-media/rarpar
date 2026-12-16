@@ -196,7 +196,8 @@ impl Limits {
     }
 
     /// Largest dictionary these limits admit: [`Self::max_dict_size`], or
-    /// with an allocator also [`Self::max_allocated_dict_size`].
+    /// with an allocator also [`Self::max_allocated_dict_size`], never more
+    /// than `isize::MAX` (see [`WindowSource::max_dict_size`]).
     pub(crate) fn dict_size_ceiling(&self) -> u64 {
         self.window_source().max_dict_size()
     }
@@ -231,6 +232,29 @@ mod tests {
         assert_eq!(limits.max_heap_ppmd_arena_size, RAR_PPMD_MAX_ARENA_SIZE);
         // Without an allocator the allocator ceiling admits nothing more.
         assert_eq!(limits.dict_size_ceiling(), limits.max_dict_size);
+    }
+
+    #[test]
+    fn dict_size_ceiling_fits_one_allocation_on_every_target() {
+        struct NoWindows;
+        impl WindowAllocator for NoWindows {
+            fn allocate(
+                &self,
+                _len: usize,
+            ) -> std::io::Result<Box<dyn crate::window_memory::WindowMemory>> {
+                Err(std::io::ErrorKind::Unsupported.into())
+            }
+        }
+        let limits = Limits::default()
+            .with_window_allocator(Arc::new(NoWindows))
+            .with_max_allocated_dict_size(RAR_UNPACK_MAX_DICT_SIZE);
+        let ceiling = limits.dict_size_ceiling();
+        assert!(ceiling <= isize::MAX as u64);
+        assert_eq!(
+            ceiling,
+            RAR_UNPACK_MAX_DICT_SIZE.min(isize::MAX as u64),
+            "the allocator ceiling is kept where the target can hold it"
+        );
     }
 
     #[test]

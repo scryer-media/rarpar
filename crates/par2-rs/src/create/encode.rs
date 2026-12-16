@@ -4669,7 +4669,6 @@ mod tests {
 
     /// The transform arm the automatic policy admits for one create shape,
     /// resolved against the default transform budget.
-    #[cfg(target_pointer_width = "64")]
     fn auto_transform_for(
         slice_size: usize,
         source_count: usize,
@@ -4700,9 +4699,14 @@ mod tests {
 
     /// Default limit on a 64 GiB host, the machine the shapes below were
     /// measured on; a fixed figure keeps the pins independent of the test host.
-    /// A 32-bit address space cannot express it.
-    #[cfg(target_pointer_width = "64")]
-    const MEASURED_HOST_LIMIT: usize = 8 * 1024 * 1024 * 1024;
+    /// A 32-bit target takes its largest limit instead: the automatic transform
+    /// reads the limit only through the 192 MiB default budget, so its
+    /// decisions are the same.
+    const MEASURED_HOST_LIMIT: usize = if usize::BITS >= 64 {
+        (8u64 * 1024 * 1024 * 1024) as usize
+    } else {
+        usize::MAX
+    };
 
     #[test]
     fn transform_budget_and_plan_peak_follow_explicit_limits() {
@@ -4773,7 +4777,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn narrow_band_shapes_fit_the_default_transform_budget() {
         // 10 x 100 MiB at 32,008-byte slices: 32,760 sources and 3,277
         // recovery blocks (10%), whose dense reservation buys a ~2.9 KiB band.
@@ -4820,7 +4823,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_pointer_width = "64")]
     fn shapes_the_fold_margin_rules_out_stay_dense() {
         // The measured losing shape: n = 5600 at 768,000-byte slices with 32
         // recovery blocks, where the plan performs MORE folds than the dense

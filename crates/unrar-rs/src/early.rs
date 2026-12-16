@@ -154,7 +154,7 @@ fn detect_rar5_encryption(data: &[u8]) -> EncryptionStatus {
             Ok(header) => header,
             Err(need) => {
                 return EncryptionStatus::Insufficient {
-                    min_bytes: 8 + need,
+                    min_bytes: need.saturating_add(8),
                 };
             }
         };
@@ -183,6 +183,13 @@ struct ParsedRar5Header {
     next_header_offset: usize,
 }
 
+/// A size read from a header as a byte count, saturated at `usize::MAX`: a
+/// size this target cannot address never fits the buffer, so it reads as
+/// more bytes than are held rather than wrapping onto a smaller count.
+fn saturating_len(size: u64) -> usize {
+    usize::try_from(size).unwrap_or(usize::MAX)
+}
+
 /// Parse a RAR5 header starting at `offset`.
 fn parse_rar5_header(data: &[u8], offset: usize) -> Result<ParsedRar5Header, usize> {
     let remaining = &data[offset..];
@@ -197,9 +204,9 @@ fn parse_rar5_header(data: &[u8], offset: usize) -> Result<ParsedRar5Header, usi
     pos += n;
 
     let body_start = pos;
-    let total = body_start + header_size as usize;
+    let total = body_start.saturating_add(saturating_len(header_size));
     if remaining.len() < total {
-        return Err(offset + total);
+        return Err(offset.saturating_add(total));
     }
 
     let body = remaining[body_start..total].to_vec();
@@ -214,12 +221,12 @@ fn parse_rar5_header(data: &[u8], offset: usize) -> Result<ParsedRar5Header, usi
     }
     let data_area_size = if header_flags & 0x0002 != 0 {
         let (value, _) = vint::read_vint(&body[body_pos..]).map_err(|_| offset + total)?;
-        value as usize
+        saturating_len(value)
     } else {
         0
     };
 
-    let next_header_offset = offset + total + data_area_size;
+    let next_header_offset = (offset + total).saturating_add(data_area_size);
     if data.len() < next_header_offset {
         return Err(next_header_offset);
     }
@@ -267,7 +274,7 @@ fn has_rar5_encryption_extra(header_flags: u64, body: &[u8]) -> bool {
     };
 
     // Extra area is the last `extra_area_size` bytes of the body.
-    let ea_size = extra_area_size as usize;
+    let ea_size = saturating_len(extra_area_size);
     if ea_size > body.len() {
         return false;
     }
@@ -281,7 +288,7 @@ fn has_rar5_encryption_extra(header_flags: u64, body: &[u8]) -> bool {
         };
         ea_pos += n;
 
-        let record_end = ea_pos + record_size as usize;
+        let record_end = ea_pos.saturating_add(saturating_len(record_size));
         if record_end > extra_area.len() {
             break;
         }
@@ -509,6 +516,59 @@ mod tests {
         type_body.extend_from_slice(name);
 
         build_rar5_header(2, 0, &type_body)
+    }
+
+    #[test]
+    fn rar5_header_size_past_usize_asks_for_more_than_any_buffer() {
+        for header_size in [u64::MAX - 2, u64::MAX >> 1, (1 << 32) | 3] {
+            let mut data = RAR5_SIGNATURE.to_vec();
+            data.extend_from_slice(&[0; 4]);
+            data.extend_from_slice(&encode_vint(header_size));
+            data.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]);
+            let status = detect_encryption(&data);
+            let fits = usize::try_from(header_size).is_ok_and(|size| size < usize::MAX - 64);
+            match status {
+                EncryptionStatus::Insufficient { min_bytes } if !fits => {
+                    assert_eq!(min_bytes, usize::MAX);
+                }
+                EncryptionStatus::Insufficient { min_bytes } => {
+                    assert!(min_bytes as u64 > header_size);
+                }
+                other => panic!("{header_size}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rar5_data_area_past_usize_asks_for_more_than_any_buffer() {
+        let mut data = RAR5_SIGNATURE.to_vec();
+        let mut type_body = encode_vint(u64::MAX - 2);
+        type_body.extend_from_slice(&[0; 4]);
+        data.extend_from_slice(&build_rar5_header(1, 0x0002, &type_body));
+        assert_eq!(
+            detect_encryption(&data),
+            EncryptionStatus::Insufficient {
+                min_bytes: usize::MAX
+            }
+        );
+    }
+
+    #[test]
+    fn rar5_extra_area_size_is_read_at_full_width() {
+        // An encryption record at the end of the body, under an extra area
+        // size whose low 32 bits name exactly that record.
+        let record = [2u8, 1, 0];
+        let mut body = encode_vint(2);
+        body.extend_from_slice(&encode_vint(0x0001));
+        body.extend_from_slice(&encode_vint((1 << 32) | record.len() as u64));
+        body.extend_from_slice(&record);
+        assert!(!has_rar5_encryption_extra(0x0001, &body));
+
+        let mut body = encode_vint(2);
+        body.extend_from_slice(&encode_vint(0x0001));
+        body.extend_from_slice(&encode_vint(record.len() as u64));
+        body.extend_from_slice(&record);
+        assert!(has_rar5_encryption_extra(0x0001, &body));
     }
 
     #[test]

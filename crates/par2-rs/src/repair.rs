@@ -207,6 +207,7 @@ pub fn plan_repair_with_memory_limit(
         }
         Repairability::Repairable { .. } => {}
     }
+    crate::par2_set::checked_slice_len(par2_set.slice_size)?;
 
     // Verification is over and the repair workspace is not allocated yet.
     release_freed_memory();
@@ -7463,6 +7464,26 @@ pub(crate) mod tests {
             },
         };
 
+        let err = plan_repair(&par2_set, &result).unwrap_err();
+        assert!(matches!(err, Par2Error::ResourceLimitExceeded { .. }));
+    }
+
+    #[test]
+    fn plan_repair_refuses_a_slice_size_no_buffer_can_hold() {
+        let slice_size = 64u64;
+        let file_data = vec![0xABu8; 128];
+        let (mut par2_set, file_id) = setup_repairable_set(&file_data, slice_size, 1);
+        let mut damaged = file_data.clone();
+        damaged[..64].fill(0);
+        let mut access = MemoryFileAccess::new();
+        access.add_file(file_id, damaged);
+        let result = verify::verify_all(&par2_set, &access);
+        assert!(matches!(
+            result.repairable,
+            Repairability::Repairable { .. }
+        ));
+        // A set built field by field skips the loader's check.
+        par2_set.slice_size = !3u64;
         let err = plan_repair(&par2_set, &result).unwrap_err();
         assert!(matches!(err, Par2Error::ResourceLimitExceeded { .. }));
     }

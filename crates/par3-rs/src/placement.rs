@@ -524,21 +524,29 @@ pub(crate) struct CrcFilter {
 
 const BITS_PER_VALUE: usize = 64;
 
+/// The filter's bit count for `values` values: a power of two of at least 64,
+/// with `BITS_PER_VALUE` bits per value. `None` when its words do not fit one
+/// allocation on this target.
+fn table_bits(values: usize) -> Option<u64> {
+    let bits = (values.max(1) as u64)
+        .checked_mul(BITS_PER_VALUE as u64)?
+        .checked_next_power_of_two()?
+        .max(64);
+    let words = usize::try_from(bits / 64).ok()?;
+    (words <= isize::MAX as usize / size_of::<u64>()).then_some(bits)
+}
+
 impl CrcFilter {
-    pub(crate) fn new(values: impl ExactSizeIterator<Item = u64>) -> Self {
-        let bits = values
-            .len()
-            .max(1)
-            .saturating_mul(BITS_PER_VALUE)
-            .next_power_of_two()
-            .max(64);
+    pub(crate) fn new(values: impl ExactSizeIterator<Item = u64>) -> EngineResult<Self> {
+        let bits = table_bits(values.len()).ok_or(EngineError::resource_limit("CRC filter"))?;
         let mut filter = Self {
-            words: vec![0; bits / 64],
+            // `table_bits` checked that the word count fits one allocation.
+            words: vec![0; (bits / 64) as usize],
             shift: 64 - bits.trailing_zeros(),
             len: 0,
         };
         values.for_each(|value| filter.set(value));
-        filter
+        Ok(filter)
     }
     fn set(&mut self, value: u64) {
         let bit = (value >> self.shift) as usize;
@@ -547,7 +555,8 @@ impl CrcFilter {
     }
     /// Add one value, or report that the caller must rebuild a larger filter.
     pub(crate) fn insert(&mut self, value: u64) -> bool {
-        if (self.len + 1).saturating_mul(BITS_PER_VALUE) > self.words.len() * 64 {
+        let wanted = (self.len as u64 + 1).saturating_mul(BITS_PER_VALUE as u64);
+        if wanted > self.words.len() as u64 * 64 {
             return false;
         }
         self.set(value);
@@ -642,14 +651,42 @@ mod tests {
     }
 
     #[test]
+    fn crc_filter_size_is_computed_past_u32_without_overflow() {
+        assert_eq!(table_bits(0), Some(64));
+        assert_eq!(table_bits(3), Some(256));
+        let values = 1usize.checked_shl(33).unwrap_or(usize::MAX);
+        let expected = (usize::BITS >= 64).then_some(1u64 << 39);
+        assert_eq!(table_bits(values), expected);
+        assert_eq!(table_bits(usize::MAX), None);
+        assert!(matches!(
+            CrcFilter::new(EmptyClaimingLen(usize::MAX)),
+            Err(EngineError::ResourceLimit(_))
+        ));
+    }
+
+    /// An iterator that yields nothing but reports `len` values, so a size
+    /// refusal can be checked without allocating them.
+    struct EmptyClaimingLen(usize);
+    impl Iterator for EmptyClaimingLen {
+        type Item = u64;
+        fn next(&mut self) -> Option<u64> {
+            None
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.0, Some(self.0))
+        }
+    }
+    impl ExactSizeIterator for EmptyClaimingLen {}
+
+    #[test]
     fn crc_filter_never_misses_and_grows() {
         let values: Vec<u64> = (0..5000u64)
             .map(|index| index.wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .collect();
-        let mut filter = CrcFilter::new(std::iter::empty());
+        let mut filter = CrcFilter::new(std::iter::empty()).unwrap();
         for (count, &value) in values.iter().enumerate() {
             if !filter.insert(value) {
-                filter = CrcFilter::new(values[..=count].iter().copied());
+                filter = CrcFilter::new(values[..=count].iter().copied()).unwrap();
             }
             assert!(values[..=count].iter().all(|value| filter.contains(*value)));
         }
@@ -734,7 +771,8 @@ mod tests {
         });
         let filter = CrcFilter::new(
             (0..1024u32).map(|value| u64::from(value).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
-        );
+        )
+        .unwrap();
         run("slice, filtered 1024", &bytes, &roll, old_raw, |value| {
             filter.contains(value)
         });

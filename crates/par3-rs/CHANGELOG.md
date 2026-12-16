@@ -2,10 +2,18 @@
 
 ## 0.9.2
 
-- The crate's tests compile and pass on 32-bit targets. The library is
-  unchanged.
+- The crate's tests compile and pass on 32-bit targets.
 - Raise the crc-turbo requirement to 1.13, whose CRC-32 uses the CRC32 and
   PMULL instructions on 32-bit ARM.
+- Counts and sizes that do not fit `usize` on the target are refused, not
+  truncated: `BlockLayout::new` refuses extent counts whose sum does not
+  fit, and creation refuses a CRC filter too large to allocate, both with
+  `EngineError::ResourceLimit`; derived carrier execution refuses FFT
+  recovery rows past `usize` with `EngineError::InvalidState`.
+- A derived carrier's manifest cost saturates instead of wrapping, so an
+  oversized one is refused against `retained_bytes`.
+- Creation reads a block size of 4 GiB and more at its full width when it
+  sizes the Cauchy encoding stripe.
 
 ## 0.9.1
 

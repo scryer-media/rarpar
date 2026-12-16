@@ -3979,7 +3979,9 @@ impl Rar4LzDecoder {
                     reader.consume_byte_span(offered);
                     // What the coder wrote before the marker is the front of
                     // the span it was given, and never more than that span.
-                    let written = err.at.output.saturating_sub(self.ppm_block_symbols) as usize;
+                    let written =
+                        usize::try_from(err.at.output.saturating_sub(self.ppm_block_symbols))
+                            .unwrap_or(usize::MAX);
                     let span = &literals[..room];
                     let kept = span.get(..written).unwrap_or(span);
                     self.window.put_bytes(kept);

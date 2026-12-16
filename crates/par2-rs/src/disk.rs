@@ -81,6 +81,20 @@ pub(crate) fn read_filled<R: Read + ?Sized>(reader: &mut R, dst: &mut [u8]) -> i
     Ok(filled)
 }
 
+/// The buffer length for a read range of `len` bytes. A length no buffer on
+/// this target can hold (above `isize::MAX`) is refused rather than truncated.
+pub(crate) fn read_range_len(len: u64) -> io::Result<usize> {
+    usize::try_from(len)
+        .ok()
+        .filter(|len| isize::try_from(*len).is_ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("read range of {len} bytes is too large for this target"),
+            )
+        })
+}
+
 /// [`read_filled`] at `offset` through a positioned read, which moves no
 /// cursor another reader of the same handle depends on.
 #[cfg(any(unix, windows))]
@@ -917,7 +931,7 @@ impl FileAccess for DiskFileAccess {
     }
 
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; read_range_len(len)?];
         let n = self.read_file_range_into(file_id, offset, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
@@ -1073,7 +1087,7 @@ impl FileAccess for PlacementFileAccess {
     }
 
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u8; read_range_len(len)?];
         let n = self.read_file_range_into(file_id, offset, &mut buf)?;
         buf.truncate(n);
         Ok(buf)
@@ -1596,6 +1610,22 @@ mod tests {
         assert_eq!(access.file_length(&file_id), Some(file_data.len() as u64));
         assert!(access.reads.open.lock().unwrap().is_empty());
         assert_eq!(access.read_file_range(&file_id, 0, 5).unwrap(), b"HELLO");
+    }
+
+    #[test]
+    fn read_range_refuses_a_length_no_buffer_can_hold() {
+        let dir = TempDir::new().unwrap();
+        let filename = "test.dat";
+        std::fs::write(dir.path().join(filename), b"data").unwrap();
+        let (par2_set, file_id) = setup_par2_set(b"data", 1024, filename);
+        let access = DiskFileAccess::new(dir.path().to_path_buf(), &par2_set);
+        let error = access.read_file_range(&file_id, 0, u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(read_range_len(4096).unwrap(), 4096);
+        assert_eq!(
+            read_range_len(u64::from(u32::MAX) + 1).is_ok(),
+            cfg!(target_pointer_width = "64")
+        );
     }
 
     /// A file replaced while it is read: reads already under way keep reading

@@ -2814,18 +2814,17 @@ impl RarArchive {
     }
 
     fn preallocate_stored_output_file(file: &std::fs::File, bytes: u64) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
             // KEEP_SIZE reserves blocks without changing the logical file size.
-            let _ = unsafe {
-                libc::fallocate(
-                    file.as_raw_fd(),
-                    libc::FALLOC_FL_KEEP_SIZE,
-                    0,
-                    bytes as libc::off_t,
-                )
-            };
+            // The 64-bit call takes the whole length on 32-bit targets too; a
+            // length past its range reserves nothing.
+            if let Ok(len) = libc::off64_t::try_from(bytes) {
+                let _ = unsafe {
+                    libc::fallocate64(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, len)
+                };
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -2843,7 +2842,7 @@ impl RarArchive {
                 let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) };
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
         let _ = (file, bytes);
     }
 
@@ -7013,6 +7012,7 @@ impl RarArchive {
             });
         }
 
+        // The ceiling is at most `isize::MAX`, so the size fits a `usize`.
         let dict_size = dict_size as usize;
         if fh.compression.format.is_rar4_family() {
             // Per-file dispatch: `fh.compression.solid` is already the
@@ -7070,6 +7070,7 @@ impl RarArchive {
             });
         }
 
+        // The ceiling is at most `isize::MAX`, so the size fits a `usize`.
         let dict_size = dict_size as usize;
         let mut writer_factory = writer_factory;
 
@@ -11369,7 +11370,7 @@ mod tests {
             MAX_COMMENT_BYTES as usize
         );
         assert_eq!(
-            service_packed_reserve(400usize << 30),
+            service_packed_reserve(usize::MAX),
             MAX_COMMENT_BYTES as usize
         );
     }
@@ -11378,7 +11379,8 @@ mod tests {
     fn forged_compressed_service_packed_size_fails_without_reserving_it() {
         // 400 GiB declared, under the default 500 GiB data-segment limit, with
         // 32 bytes behind it. Reserving the declared size aborted the process;
-        // now the segment reader's short read is reported.
+        // now the segment reader's short read is reported. A target whose
+        // address space cannot hold the declared size refuses it before reading.
         let declared = 400u64 << 30;
         assert!(declared <= Limits::default().max_data_segment);
         let mut archive = archive_with_single_volume(&[0x5a; 32]);
@@ -11387,10 +11389,24 @@ mod tests {
         let err = archive
             .read_service_subdata_to_memory(&service)
             .unwrap_err();
-        assert!(
-            matches!(&err, RarError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
-            "{err:?}"
-        );
+        if usize::try_from(declared).is_ok() {
+            assert!(
+                matches!(&err, RarError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof),
+                "{err:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    &err,
+                    RarError::ResourceLimit {
+                        kind: crate::error::LimitKind::AddressSpace,
+                        requested,
+                        ..
+                    } if *requested == declared
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
