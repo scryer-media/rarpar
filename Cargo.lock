@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "blake3-scryer-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "libc",
@@ -766,9 +766,9 @@ checksum = "b83f46d2bed8db39aaca16b85570e4da8f1e4b6ecf7df77bd18cf4452b42b014"
 
 [[package]]
 name = "crc-turbo"
-version = "1.11.2"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbcde4e0db1258357b16be023e12dcdf7ce42c8b7aa5d6d52134943002e0bcd1"
+checksum = "6d123053a59431af3d9961f14b3227b11a9ea45f352beea66a030910e9a0432f"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "par2-rs"
-version = "0.15.2"
+version = "0.15.3"
 dependencies = [
  "blake3",
  "blake3-scryer-media",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "par3-rs"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "blake3",
  "blake3-scryer-media",
@@ -2368,7 +2368,7 @@ dependencies = [
 
 [[package]]
 name = "reedsolomon-rs"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "criterion",
  "memmap2",
@@ -2994,7 +2994,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unrar-rs"
-version = "0.16.12"
+version = "0.16.13"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -4090,7 +4090,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "blake3",
  "clap",

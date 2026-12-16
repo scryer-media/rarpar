@@ -163,6 +163,10 @@ impl LinearBackend {
             if std::arch::is_aarch64_feature_detected!("neon") {
                 return LinearKernel::Neon;
             }
+            #[cfg(all(target_arch = "arm", target_endian = "little"))]
+            if crate::arm::neon() {
+                return LinearKernel::Neon;
+            }
             #[cfg(target_arch = "x86_64")]
             {
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
@@ -247,6 +251,29 @@ impl LinearMap16 {
             }
             return;
         }
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        if maps.iter().all(|m| m.kernel == LinearKernel::Neon) {
+            let blocks = dst.len() / 16;
+            for i in [0, 2] {
+                let args = crate::arm::PairArgs {
+                    tables: [
+                        maps[i].tables.tables.as_ptr().cast(),
+                        maps[i + 1].tables.tables.as_ptr().cast(),
+                    ],
+                    src: [src[i].as_ptr().cast(), src[i + 1].as_ptr().cast()],
+                    dst: dst.as_mut_ptr().cast(),
+                    blocks,
+                };
+                // SAFETY: the maps selected NEON, the lengths were checked and
+                // the sources are shared borrows distinct from `dst`.
+                unsafe { crate::arm::gf16_accumulate_pair(&args) };
+                let end = blocks * 16;
+                for j in i..i + 2 {
+                    maps[j].accumulate(&src[j][end..], &mut dst[end..]);
+                }
+            }
+            return;
+        }
         for (m, s) in maps.iter().zip(src) {
             m.accumulate(s, dst);
         }
@@ -275,7 +302,8 @@ impl LinearMap16 {
         // AVX2 may hand its final 32-byte block to SSSE3, also without a tail.
         #[cfg(any(
             target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "arm", target_endian = "little")
         ))]
         if self.kernel != LinearKernel::Scalar {
             let symbols = source.len() / 16 * 16;
@@ -299,6 +327,13 @@ impl LinearMap16 {
                     LinearKernel::Ssse3 => mul_acc_region_ssse3(&self.tables, source, destination),
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     LinearKernel::Neon => mul_acc_region_neon(&self.tables, source, destination),
+                    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+                    LinearKernel::Neon => crate::arm::gf16_mul_acc(
+                        self.tables.tables.as_ptr().cast(),
+                        source.as_ptr(),
+                        destination.as_mut_ptr(),
+                        symbols / 16,
+                    ),
                     _ => return 0,
                 }
             }
@@ -387,6 +422,8 @@ impl LinearMap8 {
             },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             LinearKernel::Neon => unsafe { self.plan.neon(source, destination) },
+            #[cfg(all(target_arch = "arm", target_endian = "little"))]
+            LinearKernel::Neon => unsafe { self.plan.arm_neon(source, destination) },
             #[cfg(target_arch = "x86_64")]
             LinearKernel::Avx2 => match (self.affine, self.wide) {
                 (Some(affine), _) => unsafe {
@@ -425,6 +462,8 @@ impl LinearMap8 {
             },
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             LinearKernel::Neon => unsafe { self.plan.butterfly_neon::<INVERSE>(left, right) },
+            #[cfg(all(target_arch = "arm", target_endian = "little"))]
+            LinearKernel::Neon => unsafe { self.plan.butterfly_arm::<INVERSE>(left, right) },
             #[cfg(target_arch = "x86_64")]
             LinearKernel::Avx2 => match (self.affine, self.wide) {
                 (Some(affine), _) => unsafe {
@@ -470,6 +509,13 @@ impl LinearMap8 {
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             LinearKernel::Neon => unsafe {
                 crate::gf8::MulPlan::radix4_neon::<INVERSE>(
+                    plans,
+                    [&mut *a, &mut *b, &mut *c, &mut *d],
+                )
+            },
+            #[cfg(all(target_arch = "arm", target_endian = "little"))]
+            LinearKernel::Neon => unsafe {
+                crate::gf8::MulPlan::radix4_arm::<INVERSE>(
                     plans,
                     [&mut *a, &mut *b, &mut *c, &mut *d],
                 )
@@ -532,6 +578,8 @@ impl LinearMap8 {
             // was built, and each kernel bounds its loads and stores by the row.
             #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
             LinearKernel::Neon => unsafe { self.plan.map_neon(row) },
+            #[cfg(all(target_arch = "arm", target_endian = "little"))]
+            LinearKernel::Neon => unsafe { self.plan.map_arm(row) },
             #[cfg(target_arch = "x86_64")]
             LinearKernel::Avx2 => match (self.affine, self.wide) {
                 (Some(affine), _) => unsafe { self.plan.map_gfni(affine, row) },
@@ -621,6 +669,7 @@ impl LinearMap16 {
             not(any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "arm", target_endian = "little"),
                 all(target_arch = "wasm32", target_feature = "simd128")
             )),
             allow(unused_mut)
@@ -628,7 +677,8 @@ impl LinearMap16 {
         let mut done = 0;
         #[cfg(any(
             target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "arm", target_endian = "little")
         ))]
         if self.kernel != LinearKernel::Scalar {
             let bytes = left.len() * 2;
@@ -651,6 +701,27 @@ impl LinearMap16 {
                     }
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     LinearKernel::Neon => fused16_neon::butterfly::<INVERSE>(&self.tables, l, r),
+                    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+                    LinearKernel::Neon => {
+                        let blocks = bytes / 32;
+                        let tables = self.tables.tables.as_ptr().cast();
+                        if INVERSE {
+                            crate::arm::gf16_butterfly_inv(
+                                tables,
+                                l.as_mut_ptr(),
+                                r.as_mut_ptr(),
+                                blocks,
+                            );
+                        } else {
+                            crate::arm::gf16_butterfly_fwd(
+                                tables,
+                                l.as_mut_ptr(),
+                                r.as_mut_ptr(),
+                                blocks,
+                            );
+                        }
+                        blocks * 32
+                    }
                     _ => 0,
                 }
             } / 2;
@@ -697,6 +768,7 @@ impl LinearMap16 {
             not(any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "arm", target_endian = "little"),
                 all(target_arch = "wasm32", target_feature = "simd128")
             )),
             allow(unused_mut)
@@ -704,7 +776,8 @@ impl LinearMap16 {
         let mut done = 0;
         #[cfg(any(
             target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "arm", target_endian = "little")
         ))]
         if outer.kernel != LinearKernel::Scalar {
             let bytes = a.len() * 2;
@@ -728,6 +801,21 @@ impl LinearMap16 {
                     LinearKernel::Ssse3 => fused16_x86::radix4_ssse3::<INVERSE>(tables, rows),
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     LinearKernel::Neon => fused16_neon::radix4::<INVERSE>(tables, rows),
+                    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+                    LinearKernel::Neon => {
+                        let [ra, rb, rc, rd] = rows;
+                        let args = crate::arm::Radix4Args {
+                            tables: tables.map(|t| t.tables.as_ptr().cast()),
+                            rows: [ra, rb, rc, rd].map(<[u8]>::as_mut_ptr),
+                            blocks: bytes / 32,
+                        };
+                        if INVERSE {
+                            crate::arm::gf16_radix4_inv(&args);
+                        } else {
+                            crate::arm::gf16_radix4_fwd(&args);
+                        }
+                        args.blocks * 32
+                    }
                     _ => 0,
                 }
             } / 2;
@@ -802,7 +890,8 @@ impl LinearMap16 {
     unsafe fn map_prefix(&self, source: *const u8, destination: *mut u8, symbols: usize) -> usize {
         #[cfg(any(
             target_arch = "x86_64",
-            all(target_arch = "aarch64", target_endian = "little")
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "arm", target_endian = "little")
         ))]
         if self.kernel != LinearKernel::Scalar {
             let bytes = symbols * 2;
@@ -829,6 +918,17 @@ impl LinearMap16 {
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     LinearKernel::Neon => {
                         fused16_neon::map_region(&self.tables, source, destination, bytes)
+                    }
+                    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+                    LinearKernel::Neon => {
+                        let blocks = bytes / 32;
+                        crate::arm::gf16_map(
+                            self.tables.tables.as_ptr().cast(),
+                            source,
+                            destination,
+                            blocks,
+                        );
+                        blocks * 32
                     }
                     _ => 0,
                 }
@@ -1794,6 +1894,7 @@ mod fused_tests {
             not(any(
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little"),
+                all(target_arch = "arm", target_endian = "little"),
                 all(target_arch = "wasm32", target_feature = "simd128")
             )),
             allow(unused_mut)
@@ -1803,6 +1904,10 @@ mod fused_tests {
         kernels.push((LinearKernel::Scalar, true, false));
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         if std::arch::is_aarch64_feature_detected!("neon") {
+            kernels.push((LinearKernel::Neon, false, false));
+        }
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        if crate::arm::detected() {
             kernels.push((LinearKernel::Neon, false, false));
         }
         #[cfg(target_arch = "x86_64")]
@@ -2626,6 +2731,12 @@ pub fn mul_acc_region(factor: u16, src: &[u8], dst: &mut [u8]) {
     }
 
     if factor == 1 {
+        #[cfg(all(target_arch = "arm", target_endian = "little"))]
+        if crate::arm::neon() {
+            // SAFETY: NEON was detected; the slices are distinct and equally long.
+            unsafe { xor_acc_blocked_arm(dst, src.as_ptr(), INPUT_BATCH_BLOCK_BYTES) };
+            return;
+        }
         // factor=1 is just XOR.
         for (d, s) in dst.iter_mut().zip(src.iter()) {
             *d ^= *s;
@@ -2699,6 +2810,13 @@ pub fn mul_acc_region(factor: u16, src: &[u8], dst: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { mul_acc_region_neon(&tables, src, dst) };
+        return;
+    }
+
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        // SAFETY: NEON was detected; the slices are distinct and equally long.
+        unsafe { mul_acc_region_arm(&tables, src, dst) };
         return;
     }
 
@@ -2785,6 +2903,19 @@ pub fn mul_acc_multi_region(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) 
         return;
     }
 
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        // Same rule as aarch64: CLMUL above two non-trivial factors.
+        let nonzero_count = factors_and_dsts
+            .iter()
+            .filter(|fd| fd.factor != 0 && fd.factor != 1)
+            .count();
+        // SAFETY: NEON was detected; every destination has the source's
+        // length and is a distinct borrow.
+        unsafe { mul_acc_multi_region_arm(factors_and_dsts, src, nonzero_count > 2) };
+        return;
+    }
+
     // Fallback: call single-region for each factor.
     #[allow(unreachable_code)]
     for fd in factors_and_dsts.iter_mut() {
@@ -2825,11 +2956,11 @@ pub struct PreparedInputFactor {
     /// time. Building eagerly cost 64 `gf::mul` calls plus a 128-byte stack
     /// zero per factor per output row on the CLMUL path, for tables nothing
     /// read.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
     tables: std::sync::OnceLock<MulTables>,
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 impl PreparedInputFactor {
     /// The nibble tables for this factor, computed on first call.
     ///
@@ -2871,7 +3002,7 @@ pub fn prepare_input_factor(factor: u16) -> PreparedInputFactor {
         // Deliberately left empty: see `PreparedInputFactor::tables`. The NEON
         // kernel fills it through `arm_tables()` on the first batch that
         // actually shuffles; the CLMUL kernels never ask.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         tables: std::sync::OnceLock::new(),
     }
 }
@@ -2949,6 +3080,23 @@ pub fn mul_acc_input_batch(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
             return;
         }
         unsafe { mul_acc_input_batch_neon(dst, factors_and_srcs) };
+        return;
+    }
+
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        // SAFETY: NEON was detected; every source has the destination's
+        // length and is a shared borrow distinct from it.
+        unsafe {
+            mul_acc_input_batch_arm(
+                dst,
+                factors_and_srcs
+                    .iter()
+                    .map(|fs| (fs.factor, None, fs.src.as_ptr())),
+                factors_and_srcs.len(),
+                INPUT_BATCH_BLOCK_BYTES,
+            )
+        };
         return;
     }
 
@@ -4494,9 +4642,15 @@ pub const INPUT_BATCH_BLOCK_BYTES: usize = 32;
 /// else the grouped-input kernels walk one source region at a time and a
 /// lane-major layout is what they want, so the advertised width is 1 (no
 /// interleave).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 pub const INPUT_BATCH_INTERLEAVE_LANES: usize = CLMUL_SRC_GROUP_WIDE;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+)))]
 pub const INPUT_BATCH_INTERLEAVE_LANES: usize = 1;
 
 /// How many sources a caller should fold per [`mul_acc_input_batch`] call on
@@ -4529,6 +4683,13 @@ pub fn input_batch_width() -> usize {
     #[cfg(target_arch = "aarch64")]
     {
         if clmul_batch_enabled() {
+            return 2 * CLMUL_SRC_GROUP_WIDE;
+        }
+        return 1;
+    }
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    {
+        if crate::arm::neon() && clmul_batch_enabled() {
             return 2 * CLMUL_SRC_GROUP_WIDE;
         }
         return 1;
@@ -4607,6 +4768,22 @@ pub fn mul_acc_input_batch_prepared(dst: &mut [u8], factors_and_srcs: &[Prepared
         return;
     }
 
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        // SAFETY: as in `mul_acc_input_batch`.
+        unsafe {
+            mul_acc_input_batch_arm(
+                dst,
+                factors_and_srcs
+                    .iter()
+                    .map(|fs| (fs.prepared.factor, Some(fs.prepared), fs.src.as_ptr())),
+                factors_and_srcs.len(),
+                INPUT_BATCH_BLOCK_BYTES,
+            )
+        };
+        return;
+    }
+
     #[allow(unreachable_code)]
     {
         let mut fallback_inputs = KernelBatch::<FactorSrc<'_>>::new();
@@ -4677,6 +4854,28 @@ pub fn mul_acc_input_batch_prepared_interleaved(
             return;
         }
         unsafe { mul_acc_input_batch_neon_prepared_interleaved(dst, factors, stream, lanes) };
+        return;
+    }
+
+    #[cfg(all(target_arch = "arm", target_endian = "little"))]
+    if crate::arm::neon() {
+        let base = stream.as_ptr();
+        // SAFETY: lane `i` starts `i` blocks into `stream` and advances by
+        // `lanes` blocks, which the asserts above keep inside `stream`.
+        unsafe {
+            mul_acc_input_batch_arm(
+                dst,
+                factors.iter().enumerate().map(|(lane, prepared)| {
+                    (
+                        prepared.factor,
+                        Some(prepared),
+                        base.add(lane * INPUT_BATCH_BLOCK_BYTES),
+                    )
+                }),
+                factors.len(),
+                lanes * INPUT_BATCH_BLOCK_BYTES,
+            )
+        };
         return;
     }
 
@@ -5273,6 +5472,290 @@ unsafe fn mul_acc_region_neon(tables: &MulTables, src: &[u8], dst: &mut [u8]) {
     // Scalar tail (< one 32-byte block; lengths 16..=31 land here too).
     if offset < len {
         mul_acc_region_scalar(tables.factor, &src[offset..], &mut dst[offset..]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 32-bit ARM NEON glue: the aarch64 NEON and CLMUL kernels above as whole-loop
+// assembly routines in `crate::arm`, with the same scalar tails.
+// ---------------------------------------------------------------------------
+
+/// [`mul_acc_region_neon`] on 32-bit ARM.
+///
+/// # Safety
+/// NEON must be available; the slices have equal lengths.
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn mul_acc_region_arm(tables: &MulTables, src: &[u8], dst: &mut [u8]) {
+    let blocks = src.len() / 32;
+    // SAFETY: the caller's contract; `blocks` whole blocks lie in both slices.
+    unsafe {
+        crate::arm::gf16_mul_acc(
+            tables.tables.as_ptr().cast(),
+            src.as_ptr(),
+            dst.as_mut_ptr(),
+            blocks,
+        )
+    };
+    let offset = blocks * 32;
+    if offset < src.len() {
+        mul_acc_region_scalar(tables.factor, &src[offset..], &mut dst[offset..]);
+    }
+}
+
+/// [`xor_acc_blocked`] on 32-bit ARM: `dst ^= src`, the source's 32-byte
+/// blocks `src_block_stride` bytes apart.
+///
+/// # Safety
+/// NEON must be available; the source-readability contract of
+/// [`mul_acc_input_batch_clmul_body`].
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn xor_acc_blocked_arm(dst: &mut [u8], src: *const u8, src_block_stride: usize) {
+    let len = dst.len();
+    let blocks = len / INPUT_BATCH_BLOCK_BYTES;
+    // SAFETY: the caller's contract.
+    unsafe { crate::arm::xor_blocks(dst.as_mut_ptr(), src, blocks, src_block_stride) };
+    let offset = blocks * INPUT_BATCH_BLOCK_BYTES;
+    if offset < len {
+        // SAFETY: the tail lies inside the last block, contiguous in either
+        // layout.
+        let tail =
+            unsafe { std::slice::from_raw_parts(src.add(blocks * src_block_stride), len - offset) };
+        for (d, s) in dst[offset..].iter_mut().zip(tail) {
+            *d ^= *s;
+        }
+    }
+}
+
+/// [`mul_acc_multi_region_neon`] (`clmul == false`) or
+/// [`mul_acc_multi_region_clmul`] (`clmul == true`) on 32-bit ARM.
+///
+/// # Safety
+/// NEON must be available; every destination has the source's length.
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn mul_acc_multi_region_arm(
+    factors_and_dsts: &mut [FactorDst<'_>],
+    src: &[u8],
+    clmul: bool,
+) {
+    let len = src.len();
+    for fd in factors_and_dsts.iter_mut() {
+        if fd.factor == 1 {
+            // SAFETY: NEON; equal lengths, distinct borrows.
+            unsafe { xor_acc_blocked_arm(fd.dst, src.as_ptr(), INPUT_BATCH_BLOCK_BYTES) };
+        }
+    }
+    let blocks = len / 32;
+    if blocks > 0 && factors_and_dsts.iter().any(|fd| fd.factor > 1) {
+        if clmul {
+            let mut entries = KernelBatch::<crate::arm::ClmulEntry>::new();
+            entries.fill(
+                factors_and_dsts
+                    .iter_mut()
+                    .filter(|fd| fd.factor > 1)
+                    .map(|fd| crate::arm::ClmulEntry::new(fd.dst.as_mut_ptr(), fd.factor)),
+            );
+            // SAFETY: every entry's destination holds `blocks` whole blocks
+            // and is distinct from the source and the others.
+            unsafe {
+                crate::arm::gf16_clmul_multi(src.as_ptr(), entries.as_ptr(), entries.len(), blocks)
+            };
+        } else {
+            let mut tables = KernelBatch::<MulTables>::new();
+            tables.fill(
+                factors_and_dsts
+                    .iter()
+                    .filter(|fd| fd.factor > 1)
+                    .map(|fd| precompute_mul_tables(fd.factor)),
+            );
+            let mut entries = KernelBatch::<crate::arm::TableEntry>::new();
+            entries.fill(
+                factors_and_dsts
+                    .iter_mut()
+                    .filter(|fd| fd.factor > 1)
+                    .zip(tables.iter())
+                    .map(|(fd, t)| crate::arm::TableEntry {
+                        region: fd.dst.as_mut_ptr(),
+                        tables: t.tables.as_ptr().cast(),
+                    }),
+            );
+            // SAFETY: as above; every entry's tables are 128 bytes.
+            unsafe {
+                crate::arm::gf16_multi(src.as_ptr(), entries.as_ptr(), entries.len(), blocks)
+            };
+        }
+    }
+    let vec_len = blocks * 32;
+    if vec_len < len {
+        for fd in factors_and_dsts.iter_mut().filter(|fd| fd.factor > 1) {
+            mul_acc_region_scalar(fd.factor, &src[vec_len..], &mut fd.dst[vec_len..]);
+        }
+    }
+}
+
+/// The grouped-input kernels on 32-bit ARM, with the aarch64 dispatch rule:
+/// the CLMUL kernel ([`mul_acc_input_batch_clmul_body`]) above three inputs
+/// unless `RARPAR_GF16_CLMUL_BATCH=0`, else the table kernel
+/// ([`mul_acc_input_batch_neon_prepared_blocked`]). A prepared factor lends
+/// its cached tables.
+///
+/// # Safety
+/// NEON must be available; the source-readability contract of
+/// [`mul_acc_input_batch_clmul_body`].
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn mul_acc_input_batch_arm<'a>(
+    dst: &mut [u8],
+    inputs: impl Iterator<Item = (u16, Option<&'a PreparedInputFactor>, *const u8)> + Clone,
+    count: usize,
+    src_block_stride: usize,
+) {
+    if count > 3 && clmul_batch_enabled() {
+        // SAFETY: the caller's contract.
+        unsafe { mul_acc_input_batch_clmul_arm(dst, inputs, src_block_stride) };
+    } else {
+        // SAFETY: the caller's contract.
+        unsafe { mul_acc_input_batch_tables_arm(dst, inputs, src_block_stride) };
+    }
+}
+
+/// [`mul_acc_input_batch_clmul_body`] on 32-bit ARM: the same factor-1 fold,
+/// the same groups and passes, the same tails.
+///
+/// # Safety
+/// As [`mul_acc_input_batch_arm`].
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn mul_acc_input_batch_clmul_arm<'a>(
+    dst: &mut [u8],
+    inputs: impl Iterator<Item = (u16, Option<&'a PreparedInputFactor>, *const u8)> + Clone,
+    src_block_stride: usize,
+) {
+    use crate::arm::{BatchArgs, ClmulEntry};
+    let len = dst.len();
+    let blocks = len / INPUT_BATCH_BLOCK_BYTES;
+    let vec_len = blocks * INPUT_BATCH_BLOCK_BYTES;
+    let tail_offset = blocks * src_block_stride;
+    for (factor, _, src) in inputs.clone() {
+        if factor == 1 {
+            // SAFETY: the caller's contract.
+            unsafe { xor_acc_blocked_arm(dst, src, src_block_stride) };
+        }
+    }
+    let mut it = inputs.filter(|&(factor, _, _)| factor > 1);
+    loop {
+        let mut group = [(0u16, ClmulEntry::new(std::ptr::null(), 0)); CLMUL_SRC_GROUP_WIDE];
+        let mut n = 0;
+        for (factor, _, src) in it.by_ref().take(CLMUL_SRC_GROUP_WIDE) {
+            group[n] = (factor, ClmulEntry::new(src, factor));
+            n += 1;
+        }
+        if n == 0 {
+            return;
+        }
+        let entries: [ClmulEntry; CLMUL_SRC_GROUP_WIDE] = std::array::from_fn(|i| group[i].1);
+        // The aarch64 passes: sixteen at once, else eight and the rest.
+        let split = if n == CLMUL_SRC_GROUP_WIDE || n <= CLMUL_SRC_GROUP {
+            n
+        } else {
+            CLMUL_SRC_GROUP
+        };
+        if blocks > 0 {
+            for pass in [&entries[..split], &entries[split..n]] {
+                if pass.is_empty() {
+                    continue;
+                }
+                let args = BatchArgs {
+                    dst: dst.as_mut_ptr(),
+                    blocks,
+                    stride: src_block_stride,
+                    entries: pass.as_ptr(),
+                    count: pass.len(),
+                };
+                // SAFETY: the caller's contract, for every source of the pass.
+                unsafe { crate::arm::gf16_clmul_batch(&args) };
+            }
+        }
+        if vec_len < len {
+            for &(factor, entry) in &group[..n] {
+                // SAFETY: the tail lies inside the last block, contiguous in
+                // either layout.
+                let s = unsafe {
+                    std::slice::from_raw_parts(entry.region.add(tail_offset), len - vec_len)
+                };
+                mul_acc_region_scalar(factor, s, &mut dst[vec_len..]);
+            }
+        }
+    }
+}
+
+/// [`mul_acc_input_batch_neon_prepared_blocked`] on 32-bit ARM: one pass
+/// over the destination for every input, XOR inputs included.
+///
+/// # Safety
+/// As [`mul_acc_input_batch_arm`].
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+unsafe fn mul_acc_input_batch_tables_arm<'a>(
+    dst: &mut [u8],
+    inputs: impl Iterator<Item = (u16, Option<&'a PreparedInputFactor>, *const u8)> + Clone,
+    src_block_stride: usize,
+) {
+    use crate::arm::{BatchArgs, TableEntry};
+    let len = dst.len();
+    let blocks = len / INPUT_BATCH_BLOCK_BYTES;
+    let vec_len = blocks * INPUT_BATCH_BLOCK_BYTES;
+    let tail_offset = blocks * src_block_stride;
+    let mut owned = KernelBatch::<MulTables>::new();
+    owned.fill(
+        inputs
+            .clone()
+            .filter(|&(factor, prepared, _)| factor > 1 && prepared.is_none())
+            .map(|(factor, _, _)| precompute_mul_tables(factor)),
+    );
+    let mut owned_tables = owned.iter();
+    let mut entries = KernelBatch::<TableEntry>::new();
+    entries.fill(inputs.clone().filter(|&(factor, _, _)| factor != 0).map(
+        |(factor, prepared, src)| {
+            TableEntry {
+                region: src,
+                tables: match (factor, prepared) {
+                    (1, _) => std::ptr::null(),
+                    (_, Some(prepared)) => prepared.arm_tables().tables.as_ptr().cast(),
+                    (_, None) => owned_tables
+                        .next()
+                        .expect("one owned table set per unprepared factor")
+                        .tables
+                        .as_ptr()
+                        .cast(),
+                },
+            }
+        },
+    ));
+    if entries.is_empty() {
+        return;
+    }
+    if blocks > 0 {
+        let args = BatchArgs {
+            dst: dst.as_mut_ptr(),
+            blocks,
+            stride: src_block_stride,
+            entries: entries.as_ptr(),
+            count: entries.len(),
+        };
+        // SAFETY: the caller's contract; every table pointer addresses 128
+        // bytes that outlive the call.
+        unsafe { crate::arm::gf16_batch(&args) };
+    }
+    if vec_len < len {
+        for (factor, _, src) in inputs.filter(|&(factor, _, _)| factor != 0) {
+            // SAFETY: the tail lies inside the last block, contiguous in
+            // either layout.
+            let s = unsafe { std::slice::from_raw_parts(src.add(tail_offset), len - vec_len) };
+            if factor == 1 {
+                for (d, s) in dst[vec_len..].iter_mut().zip(s) {
+                    *d ^= *s;
+                }
+            } else {
+                mul_acc_region_scalar(factor, s, &mut dst[vec_len..]);
+            }
+        }
     }
 }
 
@@ -7150,7 +7633,10 @@ const CLMUL_APPLE_FUSION: bool = cfg!(target_vendor = "apple");
 
 /// Sources processed per narrow CLMUL pass on aarch64 — the reference
 /// encoder's `CLMUL_NUM_REGIONS`, and still the shape every partial group runs.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 const CLMUL_SRC_GROUP: usize = 8;
 
 /// Sources processed per *wide* CLMUL pass on aarch64.
@@ -7172,14 +7658,20 @@ const CLMUL_SRC_GROUP: usize = 8;
 /// costs no vector slot at all, so the trade pays in the resource that is not
 /// binding. Partial groups keep using [`CLMUL_SRC_GROUP`], so the widths this
 /// kernel already generated are untouched.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 const CLMUL_SRC_GROUP_WIDE: usize = 16;
 
 /// Whether the input-batch dispatch may pick the CLMUL kernels. Setting
 /// `RARPAR_GF16_CLMUL_BATCH=0` pins the VTBL shuffle path so the two can be
 /// A/B'd without a rebuild (same escape-hatch pattern as
 /// `RARPAR_GF16_FOLDED_AVX512`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "arm", target_endian = "little")
+))]
 fn clmul_batch_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("RARPAR_GF16_CLMUL_BATCH").is_none_or(|v| v != "0"))
@@ -10944,6 +11436,730 @@ mod tests {
                 dst_dispatched, dst_scalar,
                 "non-aligned size mismatch for size={size}"
             );
+        }
+    }
+}
+
+/// Every 32-bit ARM routine against the scalar field definition: lengths
+/// through two blocks past each loop boundary, every source and destination
+/// alignment 0..15, factors 0, 1, generator powers, edges and random words.
+#[cfg(all(test, target_arch = "arm", target_endian = "little"))]
+pub(crate) mod arm_tests {
+    use super::*;
+    use crate::gf;
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| self.next() as u8).collect()
+        }
+    }
+
+    /// Factors: the trivial ones, generator powers, edge words and random.
+    fn factors(rng: &mut Rng) -> Vec<u16> {
+        let mut out = vec![0, 1, 2, 3, 0x8000, 0xFFFF, 0x100B];
+        out.extend([7u32, 15, 16, 100, 1000, 65534].map(|e| gf::pow(2, e)));
+        out.extend((0..3).map(|_| rng.next() as u16));
+        out
+    }
+
+    /// (length, source alignment, destination alignment) cases: every even
+    /// length up to 7 blocks at four alignment pairs, and the lengths around
+    /// each block boundary at all 256 pairs.
+    fn cases() -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for len in (0..=224).step_by(2) {
+            for (s, d) in [(0, 0), (1, 2), (15, 15), (7, 0)] {
+                out.push((len, s, d));
+            }
+        }
+        for len in [0usize, 2, 30, 32, 34, 62, 64, 66, 96, 130] {
+            for s in 0..16 {
+                for d in 0..16 {
+                    out.push((len, s, d));
+                }
+            }
+        }
+        out
+    }
+
+    /// `len` bytes at `align` past a 16-byte boundary, inside a padded
+    /// buffer whose padding is checked by [`Placed::check`].
+    struct Placed {
+        buf: Vec<u8>,
+        at: usize,
+        len: usize,
+    }
+
+    const PAD: u8 = 0xC3;
+
+    impl Placed {
+        fn new(data: &[u8], align: usize) -> Self {
+            let mut buf = vec![PAD; data.len() + 64];
+            let base = buf.as_ptr() as usize;
+            let at = (16 - base % 16) % 16 + align;
+            buf[at..at + data.len()].copy_from_slice(data);
+            Self {
+                buf,
+                at,
+                len: data.len(),
+            }
+        }
+
+        fn get(&self) -> &[u8] {
+            &self.buf[self.at..self.at + self.len]
+        }
+
+        fn get_mut(&mut self) -> &mut [u8] {
+            &mut self.buf[self.at..self.at + self.len]
+        }
+
+        /// The padding around the region is untouched.
+        fn check(&self, what: &str) {
+            let outside = self.buf[..self.at]
+                .iter()
+                .chain(&self.buf[self.at + self.len..]);
+            assert!(
+                outside.into_iter().all(|&b| b == PAD),
+                "{what}: wrote outside"
+            );
+        }
+    }
+
+    fn word(bytes: &[u8], i: usize) -> u16 {
+        u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])
+    }
+
+    /// `f * x` over the whole blocks of `x` (the routines' reach); the tail
+    /// is left as it was.
+    fn scaled_blocks(f: u16, x: &[u8]) -> Vec<u8> {
+        let mut out = x.to_vec();
+        for i in 0..x.len() / 32 * 16 {
+            out[2 * i..2 * i + 2].copy_from_slice(&gf::mul(f, word(x, i)).to_le_bytes());
+        }
+        out
+    }
+
+    fn xor(a: &[u8], b: &[u8]) -> Vec<u8> {
+        a.iter().zip(b).map(|(x, y)| x ^ y).collect()
+    }
+
+    /// Only whole blocks of `full` replace `base`.
+    fn blocks_of(base: &[u8], full: &[u8]) -> Vec<u8> {
+        let end = base.len() / 32 * 32;
+        let mut out = base.to_vec();
+        out[..end].copy_from_slice(&full[..end]);
+        out
+    }
+
+    #[test]
+    fn arm_host_runs_the_neon_routines() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        if crate::arm::pinned_off() {
+            assert!(!crate::arm::neon());
+            assert_eq!(LinearBackend::Auto.kernel(), LinearKernel::Scalar);
+            assert_ne!(crate::gf8::kernel_name(), "neon");
+            assert_eq!(input_batch_width(), 1);
+            eprintln!(
+                "arm: NEON pinned off, scalar selected (gf8 {})",
+                crate::gf8::kernel_name()
+            );
+        } else {
+            assert_eq!(LinearBackend::Auto.kernel(), LinearKernel::Neon);
+            assert_eq!(crate::gf8::kernel_name(), "neon");
+            eprintln!("arm: NEON routines selected");
+        }
+    }
+
+    #[test]
+    fn arm_mul_acc_region_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for f in factors(&mut rng) {
+            let tables = precompute_mul_tables(f);
+            for (len, sa, da) in cases() {
+                let src = rng.bytes(len);
+                let dst = rng.bytes(len);
+                let mut want = dst.clone();
+                mul_acc_region_scalar(f, &src, &mut want);
+                let s = Placed::new(&src, sa);
+                let mut d = Placed::new(&dst, da);
+                unsafe { mul_acc_region_arm(&tables, s.get(), d.get_mut()) };
+                assert_eq!(d.get(), &want[..], "f={f:#x} len={len} sa={sa} da={da}");
+                d.check("mul_acc");
+                // The public entry, factor 1 through the XOR routine.
+                let mut d = Placed::new(&dst, da);
+                mul_acc_region(f, s.get(), d.get_mut());
+                assert_eq!(d.get(), &want[..], "dispatch f={f:#x} len={len}");
+                d.check("mul_acc_region");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_map_matches_scalar_in_place_and_apart() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0xB5AD_4ECE_DA1C_E2A9);
+        for f in factors(&mut rng) {
+            let tables = precompute_mul_tables(f);
+            for (len, sa, da) in cases() {
+                let src = rng.bytes(len);
+                let dst = rng.bytes(len);
+                let blocks = len / 32;
+                let want = blocks_of(&dst, &scaled_blocks(f, &src));
+                let s = Placed::new(&src, sa);
+                let mut d = Placed::new(&dst, da);
+                let t = tables.tables.as_ptr().cast();
+                unsafe {
+                    crate::arm::gf16_map(t, s.get().as_ptr(), d.get_mut().as_mut_ptr(), blocks)
+                };
+                assert_eq!(d.get(), &want[..], "map f={f:#x} len={len} sa={sa} da={da}");
+                d.check("map");
+                let mut row = Placed::new(&src, sa);
+                let p = row.get_mut().as_mut_ptr();
+                unsafe { crate::arm::gf16_map(t, p, p, blocks) };
+                assert_eq!(row.get(), &blocks_of(&src, &scaled_blocks(f, &src))[..]);
+                row.check("map in place");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_butterflies_match_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for f in factors(&mut rng) {
+            let tables = precompute_mul_tables(f);
+            let t = tables.tables.as_ptr().cast();
+            for (len, la, ra) in cases() {
+                let left = rng.bytes(len);
+                let right = rng.bytes(len);
+                let blocks = len / 32;
+                // Forward: l ^= f*r; r ^= l.
+                let l1 = blocks_of(&left, &xor(&left, &scaled_blocks(f, &right)));
+                let r1 = blocks_of(&right, &xor(&right, &l1));
+                let mut l = Placed::new(&left, la);
+                let mut r = Placed::new(&right, ra);
+                unsafe {
+                    crate::arm::gf16_butterfly_fwd(
+                        t,
+                        l.get_mut().as_mut_ptr(),
+                        r.get_mut().as_mut_ptr(),
+                        blocks,
+                    )
+                };
+                assert_eq!(
+                    (l.get(), r.get()),
+                    (&l1[..], &r1[..]),
+                    "fwd f={f:#x} len={len}"
+                );
+                l.check("fwd l");
+                r.check("fwd r");
+                // Inverse undoes it.
+                unsafe {
+                    crate::arm::gf16_butterfly_inv(
+                        t,
+                        l.get_mut().as_mut_ptr(),
+                        r.get_mut().as_mut_ptr(),
+                        blocks,
+                    )
+                };
+                assert_eq!(
+                    (l.get(), r.get()),
+                    (&left[..], &right[..]),
+                    "inv f={f:#x} len={len}"
+                );
+                l.check("inv l");
+                r.check("inv r");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_radix4_matches_two_butterfly_stages() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0x0123_4567_89AB_CDEF);
+        let fs = factors(&mut rng);
+        for (round, (len, sa, da)) in cases().into_iter().enumerate().step_by(3) {
+            let [fo, fa, fb] = [0, 1, 2].map(|k| fs[(round + 5 * k) % fs.len()]);
+            let tables = [fo, fa, fb].map(precompute_mul_tables);
+            let rows: [Vec<u8>; 4] = std::array::from_fn(|_| rng.bytes(len));
+            let fwd = |l: &mut Vec<u8>, r: &mut Vec<u8>, f: u16| {
+                *l = blocks_of(l, &xor(l, &scaled_blocks(f, r)));
+                *r = blocks_of(r, &xor(r, l));
+            };
+            let [mut a, mut b, mut c, mut d] = rows.clone();
+            fwd(&mut a, &mut c, fo);
+            fwd(&mut b, &mut d, fo);
+            fwd(&mut a, &mut b, fa);
+            fwd(&mut c, &mut d, fb);
+            let aligns = [sa, da, (sa + 5) % 16, (da + 9) % 16];
+            let mut placed: [Placed; 4] = std::array::from_fn(|k| Placed::new(&rows[k], aligns[k]));
+            let [pa, pb, pc, pd] = &mut placed;
+            let mut args = crate::arm::Radix4Args {
+                tables: tables.each_ref().map(|t| t.tables.as_ptr().cast()),
+                rows: [pa.get_mut(), pb.get_mut(), pc.get_mut(), pd.get_mut()]
+                    .map(<[u8]>::as_mut_ptr),
+                blocks: len / 32,
+            };
+            unsafe { crate::arm::gf16_radix4_fwd(&args) };
+            for (k, want) in [&a, &b, &c, &d].into_iter().enumerate() {
+                assert_eq!(placed[k].get(), &want[..], "radix4 fwd row {k} len={len}");
+                placed[k].check("radix4 fwd");
+            }
+            let [pa, pb, pc, pd] = &mut placed;
+            args.rows =
+                [pa.get_mut(), pb.get_mut(), pc.get_mut(), pd.get_mut()].map(<[u8]>::as_mut_ptr);
+            unsafe { crate::arm::gf16_radix4_inv(&args) };
+            for (k, want) in rows.iter().enumerate() {
+                assert_eq!(placed[k].get(), &want[..], "radix4 inv row {k} len={len}");
+                placed[k].check("radix4 inv");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_accumulate_pair_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let fs = factors(&mut rng);
+        for (round, (len, sa, da)) in cases().into_iter().enumerate() {
+            let (fa, fb) = (fs[round % fs.len()], fs[(round / 3 + 4) % fs.len()]);
+            let tables = [fa, fb].map(precompute_mul_tables);
+            let (x, y, dst) = (rng.bytes(len), rng.bytes(len), rng.bytes(len));
+            let want = blocks_of(
+                &dst,
+                &xor(&xor(&dst, &scaled_blocks(fa, &x)), &scaled_blocks(fb, &y)),
+            );
+            let (px, py) = (Placed::new(&x, sa), Placed::new(&y, (sa + 3) % 16));
+            let mut pd = Placed::new(&dst, da);
+            let args = crate::arm::PairArgs {
+                tables: tables.each_ref().map(|t| t.tables.as_ptr().cast()),
+                src: [px.get().as_ptr(), py.get().as_ptr()],
+                dst: pd.get_mut().as_mut_ptr(),
+                blocks: len / 32,
+            };
+            unsafe { crate::arm::gf16_accumulate_pair(&args) };
+            assert_eq!(pd.get(), &want[..], "pair fa={fa:#x} fb={fb:#x} len={len}");
+            pd.check("pair");
+        }
+    }
+
+    #[test]
+    fn arm_xor_blocks_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0x94D0_49BB_1331_11EB);
+        for (len, sa, da) in cases() {
+            let (src, dst) = (rng.bytes(len), rng.bytes(len));
+            let want = xor(&dst, &src);
+            let s = Placed::new(&src, sa);
+            let mut d = Placed::new(&dst, da);
+            unsafe { xor_acc_blocked_arm(d.get_mut(), s.get().as_ptr(), INPUT_BATCH_BLOCK_BYTES) };
+            assert_eq!(d.get(), &want[..], "xor len={len} sa={sa} da={da}");
+            d.check("xor");
+        }
+    }
+
+    /// Source counts that walk every narrow CLMUL width, the wide pass, each
+    /// wide-plus-narrow split and a second wide group.
+    const COUNTS: [usize; 23] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 24, 26, 34,
+    ];
+    const BATCH_LENS: [usize; 9] = [0, 2, 30, 32, 34, 64, 98, 130, 4094];
+
+    #[test]
+    fn arm_multi_region_matches_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0xBF58_476D_1CE4_E5B9);
+        let fs = factors(&mut rng);
+        for clmul in [false, true] {
+            for count in COUNTS {
+                for (round, len) in BATCH_LENS.into_iter().enumerate() {
+                    let src = rng.bytes(len);
+                    let factor_of = |k: usize| fs[(round + 7 * k) % fs.len()];
+                    let dsts: Vec<Vec<u8>> = (0..count).map(|_| rng.bytes(len)).collect();
+                    let mut placed: Vec<Placed> = dsts
+                        .iter()
+                        .enumerate()
+                        .map(|(k, d)| Placed::new(d, (k * 5 + round) % 16))
+                        .collect();
+                    let s = Placed::new(&src, round % 16);
+                    let mut pairs: Vec<FactorDst<'_>> = placed
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(k, p)| FactorDst {
+                            factor: factor_of(k),
+                            dst: p.get_mut(),
+                        })
+                        .collect();
+                    unsafe { mul_acc_multi_region_arm(&mut pairs, s.get(), clmul) };
+                    drop(pairs);
+                    for (k, (p, d)) in placed.iter().zip(&dsts).enumerate() {
+                        let mut want = d.clone();
+                        mul_acc_region_scalar(factor_of(k), &src, &mut want);
+                        assert_eq!(
+                            p.get(),
+                            &want[..],
+                            "multi clmul={clmul} count={count} len={len} k={k}"
+                        );
+                        p.check("multi");
+                    }
+                }
+            }
+        }
+    }
+
+    /// This thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`), so time the
+    /// scheduler gives other threads is not counted.
+    pub(crate) fn thread_cpu() -> std::time::Duration {
+        #[repr(C)]
+        struct Timespec {
+            sec: core::ffi::c_long,
+            nsec: core::ffi::c_long,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(clock: core::ffi::c_int, ts: *mut Timespec) -> core::ffi::c_int;
+        }
+        const CLOCK_THREAD_CPUTIME_ID: core::ffi::c_int = 3;
+        let mut ts = Timespec { sec: 0, nsec: 0 };
+        // SAFETY: `ts` is a valid, writable timespec for the call.
+        let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+        std::time::Duration::new(ts.sec as u64, ts.nsec as u32)
+    }
+
+    /// Rounds of the NEON/scalar alternation in [`pair`].
+    const ROUNDS: usize = 6;
+
+    /// NEON (`call(true)`) and scalar (`call(false)`) rates in MB/s (10^6
+    /// bytes of `bytes` per call) by thread CPU time. Each side is calibrated
+    /// to at least 50 ms a run; the rounds then alternate NEON and scalar and
+    /// keep each side's fastest run. Also returns the lowest CPU/wall share
+    /// seen, as a check on how loaded the host was.
+    pub(crate) fn pair(bytes: usize, mut call: impl FnMut(bool)) -> (f64, f64, f64) {
+        use std::time::{Duration, Instant};
+        let calls = [true, false].map(|neon| {
+            call(neon);
+            let mut calls = 1usize;
+            loop {
+                let start = thread_cpu();
+                for _ in 0..calls {
+                    call(neon);
+                }
+                if thread_cpu() - start >= Duration::from_millis(50) {
+                    break calls;
+                }
+                calls *= 2;
+            }
+        });
+        let mut best = [Duration::MAX; 2];
+        let mut share = 1.0f64;
+        for _ in 0..ROUNDS {
+            for (side, neon) in [true, false].into_iter().enumerate() {
+                let wall = Instant::now();
+                let start = thread_cpu();
+                for _ in 0..calls[side] {
+                    call(neon);
+                }
+                let cpu = thread_cpu() - start;
+                share = share.min(cpu.as_secs_f64() / wall.elapsed().as_secs_f64());
+                best[side] = best[side].min(cpu);
+            }
+        }
+        let rate = |side: usize| bytes as f64 * calls[side] as f64 / best[side].as_secs_f64() / 1e6;
+        (rate(0), rate(1), share)
+    }
+
+    pub(crate) fn report(family: &str, name: &str, (neon, scalar, share): (f64, f64, f64)) {
+        eprintln!(
+            "arm {family} {name:<34} neon {neon:>9.1} MB/s  scalar {scalar:>8.1} MB/s  x{:>5.2}  cpu/wall {:.0}%",
+            neon / scalar,
+            share * 100.0
+        );
+    }
+
+    /// One line per GF(2^16) routine: NEON against the scalar path it
+    /// replaces, 1 MiB regions, one thread, thread CPU time. Run in release
+    /// with `--ignored --nocapture`; it asserts nothing about time.
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn arm_gf16_throughput_vs_scalar() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        use std::hint::black_box;
+        const LEN: usize = 1 << 20;
+        let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+        let srcs: Vec<Vec<u8>> = (0..16).map(|_| rng.bytes(LEN)).collect();
+        let mut dsts: Vec<Vec<u8>> = (0..16).map(|_| rng.bytes(LEN)).collect();
+        let factor = |k: usize| 0x1234u16.wrapping_add(0x0f1d * k as u16) | 2;
+        let tables = precompute_mul_tables(factor(0));
+        let line = |name: &str, rates| report("gf16", name, rates);
+        {
+            let (src, dst) = (&srcs[0], &mut dsts[0]);
+            line(
+                "mul_acc_region",
+                pair(LEN, |neon| unsafe {
+                    if neon {
+                        mul_acc_region_arm(&tables, black_box(src), dst)
+                    } else {
+                        mul_acc_region_scalar(factor(0), black_box(src), dst)
+                    }
+                }),
+            );
+            line(
+                "xor (factor 1)",
+                pair(LEN, |neon| unsafe {
+                    if neon {
+                        xor_acc_blocked_arm(dst, black_box(src).as_ptr(), 32)
+                    } else {
+                        for (d, x) in dst.iter_mut().zip(black_box(src)) {
+                            *d ^= x;
+                        }
+                    }
+                }),
+            );
+        }
+
+        // LinearMap16 rows: Auto selects the NEON routines, Scalar the
+        // portable loops.
+        let basis: [u16; 16] = std::array::from_fn(|bit| gf::mul(1 << bit, 0x1234));
+        let basis2: [u16; 16] = std::array::from_fn(|bit| gf::mul(1 << bit, 0x0f1d));
+        let maps = |backend| [basis, basis2, basis, basis2].map(|b| LinearMap16::new(b, backend));
+        let both = [maps(LinearBackend::Auto), maps(LinearBackend::Scalar)];
+        let words = |b: &[u8]| -> Vec<u16> {
+            b.chunks(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .collect()
+        };
+        let mut rows: Vec<Vec<u16>> = (0..4).map(|k| words(&srcs[k])).collect();
+        let (a, b, c) = (rows[1].clone(), rows[2].clone(), rows[3].clone());
+        for (name, bytes, run) in [
+            ("map", LEN, 0),
+            ("butterfly fwd", 2 * LEN, 1),
+            ("radix4 fwd", 4 * LEN, 2),
+            ("accumulate_four", 4 * LEN, 3),
+        ] {
+            let [r0, r1, r2, r3] = &mut rows[..] else {
+                unreachable!()
+            };
+            line(
+                name,
+                pair(bytes, |neon| {
+                    let m = &both[usize::from(!neon)];
+                    match run {
+                        0 => m[0].map_in_place(black_box(&mut r0[..])),
+                        1 => m[0].butterfly(&mut r0[..], &mut r1[..], false),
+                        2 => LinearMap16::radix4(
+                            &m[0],
+                            [&m[1], &m[0]],
+                            [&mut r0[..], &mut r1[..], &mut r2[..], &mut r3[..]],
+                            false,
+                        ),
+                        _ => LinearMap16::accumulate_four(m, [&a, &b, &c, &a], &mut r0[..]),
+                    }
+                }),
+            );
+        }
+
+        // Grouped kernels: 16 destinations, 3 and 16 sources, both layouts.
+        for clmul in [false, true] {
+            let name = if clmul {
+                "multi_region clmul 1->16"
+            } else {
+                "multi_region tables 1->16"
+            };
+            line(
+                name,
+                pair(16 * LEN, |neon| {
+                    if neon {
+                        let mut fan: Vec<FactorDst<'_>> = dsts
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(k, d)| FactorDst {
+                                factor: factor(k),
+                                dst: d,
+                            })
+                            .collect();
+                        unsafe { mul_acc_multi_region_arm(&mut fan, black_box(&srcs[0]), clmul) };
+                    } else {
+                        for (k, d) in dsts.iter_mut().enumerate() {
+                            mul_acc_region_scalar(factor(k), black_box(&srcs[0]), d);
+                        }
+                    }
+                }),
+            );
+        }
+        let prepared: Vec<PreparedInputFactor> =
+            (0..16).map(|k| prepare_input_factor(factor(k))).collect();
+        let stream = interleave(&srcs, 16, LEN);
+        for (count, clmul, interleaved) in [
+            (3usize, false, false),
+            (16, false, false),
+            (3, true, false),
+            (16, true, false),
+            (16, true, true),
+        ] {
+            let list: Vec<(u16, Option<&PreparedInputFactor>, *const u8)> = (0..count)
+                .map(|k| {
+                    let src = if interleaved {
+                        stream[k * 32..].as_ptr()
+                    } else {
+                        srcs[k].as_ptr()
+                    };
+                    (factor(k), Some(&prepared[k]), src)
+                })
+                .collect();
+            let stride = if interleaved { 16 * 32 } else { 32 };
+            let dst = &mut dsts[0];
+            let name = format!(
+                "input_batch {} x{count}{}",
+                if clmul { "clmul" } else { "tables" },
+                if interleaved { " interleaved" } else { "" }
+            );
+            line(
+                &name,
+                pair(count * LEN, |neon| unsafe {
+                    if !neon {
+                        for (k, src) in srcs.iter().enumerate().take(count) {
+                            mul_acc_region_scalar(factor(k), black_box(src), dst);
+                        }
+                    } else if clmul {
+                        mul_acc_input_batch_clmul_arm(dst, list.iter().copied(), stride)
+                    } else {
+                        mul_acc_input_batch_tables_arm(dst, list.iter().copied(), stride)
+                    }
+                }),
+            );
+        }
+    }
+
+    /// Lane `l`'s block `b` at `(b * lanes + l) * INPUT_BATCH_BLOCK_BYTES`,
+    /// the last block short when `len` is not a whole number of blocks.
+    fn interleave(inputs: &[Vec<u8>], lanes: usize, len: usize) -> Vec<u8> {
+        let mut stream =
+            vec![0u8; len.div_ceil(INPUT_BATCH_BLOCK_BYTES) * lanes * INPUT_BATCH_BLOCK_BYTES];
+        for (lane, input) in inputs.iter().enumerate() {
+            for (block, chunk) in input.chunks(INPUT_BATCH_BLOCK_BYTES).enumerate() {
+                let start = (block * lanes + lane) * INPUT_BATCH_BLOCK_BYTES;
+                stream[start..start + chunk.len()].copy_from_slice(chunk);
+            }
+        }
+        stream
+    }
+
+    #[test]
+    fn arm_input_batch_matches_scalar_in_both_layouts() {
+        if !crate::arm::detected() {
+            eprintln!("SKIP: this CPU has no NEON");
+            return;
+        }
+        let mut rng = Rng(0x6A09_E667_F3BC_C908);
+        let fs = factors(&mut rng);
+        for clmul in [false, true] {
+            for count in COUNTS {
+                for (round, len) in BATCH_LENS.into_iter().enumerate() {
+                    let factor: Vec<u16> =
+                        (0..count).map(|k| fs[(round + 3 * k) % fs.len()]).collect();
+                    let inputs: Vec<Vec<u8>> = (0..count).map(|_| rng.bytes(len)).collect();
+                    let dst = rng.bytes(len);
+                    let mut want = dst.clone();
+                    for (f, x) in factor.iter().zip(&inputs) {
+                        mul_acc_region_scalar(*f, x, &mut want);
+                    }
+                    let prepared: Vec<PreparedInputFactor> =
+                        factor.iter().map(|&f| prepare_input_factor(f)).collect();
+                    let run = |d: &mut [u8],
+                               inputs: Vec<(u16, Option<&PreparedInputFactor>, *const u8)>,
+                               stride: usize| unsafe {
+                        if clmul {
+                            mul_acc_input_batch_clmul_arm(d, inputs.into_iter(), stride)
+                        } else {
+                            mul_acc_input_batch_tables_arm(d, inputs.into_iter(), stride)
+                        }
+                    };
+                    // Lane-major, every source at its own alignment, raw and
+                    // prepared factors alternating.
+                    let placed: Vec<Placed> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(k, x)| Placed::new(x, (k * 7 + round) % 16))
+                        .collect();
+                    let mut pd = Placed::new(&dst, (round * 3) % 16);
+                    let list = placed
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| {
+                            (
+                                factor[k],
+                                (k % 2 == 1).then(|| &prepared[k]),
+                                p.get().as_ptr(),
+                            )
+                        })
+                        .collect();
+                    run(pd.get_mut(), list, INPUT_BATCH_BLOCK_BYTES);
+                    assert_eq!(
+                        pd.get(),
+                        &want[..],
+                        "lane-major clmul={clmul} count={count} len={len}"
+                    );
+                    pd.check("lane-major");
+                    // Block-interleaved, `lanes` at least the source count.
+                    let lanes = count.max(INPUT_BATCH_INTERLEAVE_LANES);
+                    let stream = Placed::new(&interleave(&inputs, lanes, len), round % 16);
+                    let mut pd = Placed::new(&dst, (round * 5) % 16);
+                    let base = stream.get().as_ptr();
+                    let list = (0..count)
+                        .map(|k| {
+                            (
+                                factor[k],
+                                Some(&prepared[k]),
+                                base.wrapping_add(k * INPUT_BATCH_BLOCK_BYTES),
+                            )
+                        })
+                        .collect();
+                    run(pd.get_mut(), list, lanes * INPUT_BATCH_BLOCK_BYTES);
+                    assert_eq!(
+                        pd.get(),
+                        &want[..],
+                        "interleaved clmul={clmul} count={count} len={len}"
+                    );
+                    pd.check("interleaved");
+                }
+            }
         }
     }
 }

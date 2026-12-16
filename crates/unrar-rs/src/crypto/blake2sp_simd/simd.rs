@@ -60,6 +60,11 @@ pub(super) trait Simd: Copy {
     /// The backend's native 4-lane vector.
     type Vec: Copy;
 
+    /// Whether whole compressions go to the ARMv7 NEON assembly instead of
+    /// these operations, when the CPU has NEON (see [`arm`]).
+    #[cfg(unrar_arm_kernel)]
+    const ARM_ASM: bool = false;
+
     /// Broadcast one `u32` into all four lanes.
     unsafe fn splat(x: u32) -> Self::Vec;
 
@@ -354,15 +359,15 @@ pub(super) unsafe fn compress4_transposed<S: Simd, const FINAL: bool>(
 // Backend: portable scalar (arch-independent ground-truth oracle)
 // ===========================================================================
 
-/// Portable four-lane vector: a plain `[u32; 4]`. On the targets this module
-/// compiles for (aarch64 / wasm-simd128) a real SIMD backend is always
-/// selected, so `Scalar` exists purely as the arch-independent correctness
-/// oracle exercised by the differential tests.
-#[cfg(test)]
+/// Portable four-lane vector: a plain `[u32; 4]`. On aarch64 and wasm-simd128
+/// a real SIMD backend is always selected, so there `Scalar` exists purely as
+/// the arch-independent correctness oracle exercised by the differential
+/// tests. On ARMv7 it also carries [`arm::Arm`] on a CPU without NEON.
+#[cfg(any(test, unrar_arm_kernel))]
 #[derive(Clone, Copy)]
 pub(super) struct Scalar;
 
-#[cfg(test)]
+#[cfg(any(test, unrar_arm_kernel))]
 impl Simd for Scalar {
     type Vec = [u32; 4];
 
@@ -456,6 +461,167 @@ impl Simd for Scalar {
     unsafe fn store(a: Self::Vec, out: &mut [u32; 4]) {
         *out = a;
     }
+}
+
+// ===========================================================================
+// Backend: ARMv7 NEON assembly
+// ===========================================================================
+
+#[cfg(unrar_arm_kernel)]
+pub(super) mod arm {
+    use super::{Scalar, Simd};
+
+    /// The ARMv7 backend. With NEON, every compression runs in
+    /// `blake2s_arm.inc` through [`compress`]; without it, the operations
+    /// below are [`Scalar`]'s.
+    #[derive(Clone, Copy)]
+    pub(in crate::crypto::blake2sp_simd) struct Arm;
+
+    // SAFETY (whole impl): each method is `Scalar`'s, which uses no
+    // intrinsics.
+    impl Simd for Arm {
+        type Vec = [u32; 4];
+        const ARM_ASM: bool = true;
+
+        #[inline(always)]
+        unsafe fn splat(x: u32) -> Self::Vec {
+            unsafe { Scalar::splat(x) }
+        }
+
+        #[inline(always)]
+        unsafe fn set(a: u32, b: u32, c: u32, d: u32) -> Self::Vec {
+            unsafe { Scalar::set(a, b, c, d) }
+        }
+
+        #[inline(always)]
+        unsafe fn load(bytes: &[u8; 16]) -> Self::Vec {
+            unsafe { Scalar::load(bytes) }
+        }
+
+        #[inline(always)]
+        unsafe fn transpose4(
+            a: Self::Vec,
+            b: Self::Vec,
+            c: Self::Vec,
+            d: Self::Vec,
+        ) -> [Self::Vec; 4] {
+            unsafe { Scalar::transpose4(a, b, c, d) }
+        }
+
+        #[inline(always)]
+        unsafe fn add(a: Self::Vec, b: Self::Vec) -> Self::Vec {
+            unsafe { Scalar::add(a, b) }
+        }
+
+        #[inline(always)]
+        unsafe fn xor(a: Self::Vec, b: Self::Vec) -> Self::Vec {
+            unsafe { Scalar::xor(a, b) }
+        }
+
+        #[inline(always)]
+        unsafe fn rotr16(a: Self::Vec) -> Self::Vec {
+            unsafe { Scalar::rotr16(a) }
+        }
+
+        #[inline(always)]
+        unsafe fn rotr12(a: Self::Vec) -> Self::Vec {
+            unsafe { Scalar::rotr12(a) }
+        }
+
+        #[inline(always)]
+        unsafe fn rotr8(a: Self::Vec) -> Self::Vec {
+            unsafe { Scalar::rotr8(a) }
+        }
+
+        #[inline(always)]
+        unsafe fn rotr7(a: Self::Vec) -> Self::Vec {
+            unsafe { Scalar::rotr7(a) }
+        }
+
+        #[inline(always)]
+        unsafe fn store(a: Self::Vec, out: &mut [u32; 4]) {
+            unsafe { Scalar::store(a, out) }
+        }
+    }
+
+    /// Whether the assembly runs: the CPU has NEON (`AT_HWCAP` bit 12) and
+    /// `RARPAR_ARM_NEON=0` does not pin the scalar operations. Read once.
+    /// Other operating systems take the scalar operations.
+    pub(in crate::crypto::blake2sp_simd) fn neon() -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            static NEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            const HWCAP_NEON: libc::c_ulong = 1 << 12;
+            *NEON.get_or_init(|| {
+                if std::env::var_os("RARPAR_ARM_NEON").is_some_and(|v| v == "0") {
+                    return false;
+                }
+                // SAFETY: `getauxval` only reads the auxiliary vector.
+                unsafe { libc::getauxval(libc::AT_HWCAP) & HWCAP_NEON != 0 }
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        false
+    }
+
+    /// One call of the assembly: four leaves advanced by `nblocks` blocks
+    /// each. Leaf `i`'s first block is at `lanes[i]` and each later one
+    /// `step` bytes after the one before. Its first block's counter is
+    /// `t0`/`t1` (low and high words, per leaf), and each later block adds
+    /// 64. `f0`/`f1` go into every block.
+    #[repr(C)]
+    pub(in crate::crypto::blake2sp_simd) struct Job {
+        pub lanes: [*const u8; 4],
+        pub step: usize,
+        pub nblocks: usize,
+        pub t0: [u32; 4],
+        pub t1: [u32; 4],
+        pub f0: [u32; 4],
+        pub f1: [u32; 4],
+    }
+
+    /// Calls of [`compress`], so the tests can tell the assembly ran.
+    #[cfg(test)]
+    pub(in crate::crypto) static CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Run `job` over the transposed leaf state `h` (`h[j]` lane `i` is leaf
+    /// `i`'s word `j`).
+    ///
+    /// # Safety
+    ///
+    /// The CPU has NEON ([`neon`]), and every lane pointer is readable for
+    /// `nblocks` blocks of 64 bytes at its stride.
+    #[inline]
+    pub(in crate::crypto::blake2sp_simd) unsafe fn compress(h: &mut [[u32; 4]; 8], job: &Job) {
+        #[cfg(test)]
+        CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the caller's contract.
+        unsafe { blake2s4_arm(h, job) }
+    }
+
+    /// `r0` the state, `r1` the [`Job`]. The message of each block is read
+    /// into the frame before its rounds; the state is written once, at the
+    /// end. A `nblocks` of zero leaves the state as it is.
+    #[unsafe(naked)]
+    unsafe extern "C" fn blake2s4_arm(_h: *mut [[u32; 4]; 8], _job: *const Job) {
+        core::arch::naked_asm!(include_str!("blake2s_arm.inc"), fpu_restore!())
+    }
+
+    /// The target's own `.fpu`, restored after the assembly selects NEON.
+    #[cfg(unrar_arm_neon_target)]
+    macro_rules! fpu_restore {
+        () => {
+            ".fpu neon"
+        };
+    }
+    #[cfg(not(unrar_arm_neon_target))]
+    macro_rules! fpu_restore {
+        () => {
+            ".fpu vfpv3-d16"
+        };
+    }
+    use fpu_restore;
 }
 
 // ===========================================================================

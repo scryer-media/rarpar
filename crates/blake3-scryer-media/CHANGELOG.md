@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- On 32-bit ARM Linux and Android, inputs of several chunks run a 4-lane NEON
+  kernel when the CPU reports NEON, and the `blake3` crate otherwise.
+  `RARPAR_ARM_NEON=0` pins the `blake3` crate.
+
 ## 0.1.0
 
 - `hash`, `subtree` and `Hasher`: BLAKE3 of a whole buffer, the chaining

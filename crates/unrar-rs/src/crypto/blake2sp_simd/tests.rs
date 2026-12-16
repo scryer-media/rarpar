@@ -291,3 +291,176 @@ fn known_answer_foo() {
     let got_scalar_hex: String = got_scalar.iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(got_scalar_hex, expected_hex);
 }
+
+/// The ARMv7 assembly against [`compress4`](super::simd::compress4) over the
+/// scalar operations, called directly: 1 to 5 blocks per lane at both
+/// strides, every source alignment `0..16`, counters that carry into the high
+/// word, and the final-block flags. `UNRAR_EXPECT_NEON` makes a CPU without
+/// NEON a failure rather than a skip.
+#[cfg(unrar_arm_kernel)]
+#[test]
+fn arm_kernel_matches_scalar() {
+    use super::simd::{Scalar, arm, compress4};
+    use super::{Blake2spState, arm_blocks, compress4_final};
+    use std::sync::atomic::Ordering;
+
+    if !arm::neon() {
+        assert!(
+            std::env::var_os("UNRAR_EXPECT_NEON").is_none(),
+            "UNRAR_EXPECT_NEON is set but the CPU reports no NEON"
+        );
+        eprintln!("SKIP: NEON not selected (not reported, or RARPAR_ARM_NEON=0)");
+        return;
+    }
+    let calls = arm::CALLS.load(Ordering::Relaxed);
+    let mut rng = SplitMix64::new(0x5eed_a12e);
+    let reference =
+        |h: &[[u32; 4]; 8], blocks: [&[u8; 64]; 4], count: [u64; 4], f0: [u32; 4], f1: [u32; 4]| {
+            let mut out = [[0u32; 4]; 8];
+            // SAFETY: the Scalar backend uses no intrinsics.
+            unsafe {
+                let mut hg = Blake2spState::load_group::<Scalar>(h);
+                compress4::<Scalar, true>(&mut hg, &blocks, count, f0, f1);
+                Blake2spState::store_group::<Scalar>(&hg, &mut out);
+            }
+            out
+        };
+    let counts = [0u64, 64, (1 << 32) - 64, (1 << 32) - 128, u64::MAX - 63];
+    for &step in &[256usize, 512] {
+        for nblocks in 1..=5usize {
+            for offset in 0..16usize {
+                for &count in &counts {
+                    let len = offset + (nblocks - 1) * step + 4 * 64;
+                    let mut buf = vec![0u8; len];
+                    rng.fill(&mut buf);
+                    let data = &buf[offset..];
+                    let mut h = [[0u32; 4]; 8];
+                    for row in &mut h {
+                        for word in row {
+                            *word = rng.next_u32();
+                        }
+                    }
+                    let mut expected = h;
+                    for block in 0..nblocks {
+                        let base = block * step;
+                        let lane = |i: usize| -> &[u8; 64] {
+                            data[base + i * 64..base + i * 64 + 64].try_into().unwrap()
+                        };
+                        let c = count.wrapping_add(64 * (block as u64 + 1));
+                        expected = reference(
+                            &expected,
+                            [lane(0), lane(1), lane(2), lane(3)],
+                            [c; 4],
+                            [0; 4],
+                            [0; 4],
+                        );
+                    }
+                    let mut got = h;
+                    // SAFETY: NEON is present; `data` holds the blocks read.
+                    unsafe { arm_blocks(&mut got, data.as_ptr(), nblocks, step, count) };
+                    assert_eq!(
+                        got, expected,
+                        "step {step}, {nblocks} blocks, offset {offset}, count {count:#x}"
+                    );
+                }
+            }
+        }
+    }
+    // The final-block path: per-lane counters and flags.
+    for offset in 0..16usize {
+        let mut buf = vec![0u8; offset + 4 * 64];
+        rng.fill(&mut buf);
+        let data = &buf[offset..];
+        let lane = |i: usize| -> &[u8; 64] { data[i * 64..i * 64 + 64].try_into().unwrap() };
+        let blocks = [lane(0), lane(1), lane(2), lane(3)];
+        let mut h = [[0u32; 4]; 8];
+        for row in &mut h {
+            for word in row {
+                *word = rng.next_u32();
+            }
+        }
+        let count = [1, (1 << 32) - 1, 1 << 32, rng.next_u64()];
+        let f0 = [u32::MAX, 0, u32::MAX, 0];
+        let f1 = [u32::MAX, u32::MAX, 0, 0];
+        let expected = reference(&h, blocks, count, f0, f1);
+        let mut got = [[0u32; 4]; 8];
+        // SAFETY: the backend contract of `compress4_final`.
+        unsafe { compress4_final::<super::Backend>(&h, &mut got, &blocks, count, f0, f1) };
+        assert_eq!(got, expected, "final block, offset {offset}");
+    }
+    assert!(
+        arm::CALLS.load(Ordering::Relaxed) > calls,
+        "the assembly did not run"
+    );
+}
+
+/// On ARMv7 the hash runs the assembly exactly when NEON is selected, and
+/// says which path ran.
+#[cfg(unrar_arm_kernel)]
+#[test]
+fn arm_hash_takes_the_selected_path() {
+    use super::simd::arm;
+    use std::sync::atomic::Ordering;
+
+    let mut data = vec![0u8; 64 * 1024];
+    SplitMix64::new(11).fill(&mut data);
+    let calls = arm::CALLS.load(Ordering::Relaxed);
+    assert_eq!(super::hash(&data), oracle_oneshot(&data));
+    let ran = arm::CALLS.load(Ordering::Relaxed) > calls;
+    assert_eq!(ran, arm::neon());
+    eprintln!(
+        "blake2sp arm path: {}",
+        if ran {
+            "NEON assembly"
+        } else {
+            "scalar operations"
+        }
+    );
+}
+
+/// Throughput of the whole-tree hash with the ARMv7 assembly, the scalar
+/// operations and the `blake2s_simd` crate, over 4 MiB, by thread CPU time,
+/// the three alternating within each of six rounds.
+#[cfg(all(unrar_arm_kernel, any(target_os = "linux", target_os = "android")))]
+#[test]
+#[ignore = "benchmark"]
+fn arm_kernel_throughput() {
+    use std::hint::black_box;
+    const ROUNDS: usize = 6;
+
+    assert!(super::simd::arm::neon(), "the kernel must be selected");
+    let mut data = vec![0u8; 4 << 20];
+    SplitMix64::new(7).fill(&mut data);
+    let thread_cpu = || {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` is a valid out-pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+        ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+    };
+    type Route<'a> = &'a dyn Fn(&[u8]) -> [u8; 32];
+    let routes: [(&str, Route<'_>); 3] = [
+        ("kernel", &|d| super::hash(d)),
+        ("scalar ops", &|d| ours_oneshot_scalar(d)),
+        ("blake2s_simd", &|d| oracle_oneshot(d)),
+    ];
+    let mut times = vec![Vec::with_capacity(ROUNDS); routes.len()];
+    for _ in 0..ROUNDS {
+        for ((_, run), samples) in routes.iter().zip(times.iter_mut()) {
+            let start = thread_cpu();
+            black_box(run(black_box(&data)));
+            samples.push(thread_cpu() - start);
+        }
+    }
+    for ((name, _), samples) in routes.iter().zip(times.iter_mut()) {
+        samples.sort_by(f64::total_cmp);
+        let rate = |secs: f64| data.len() as f64 / secs / 1e6;
+        println!(
+            "blake2sp arm {name}: best {:.0} median {:.0} MB/s (cpu)",
+            rate(samples[0]),
+            rate(samples[ROUNDS / 2])
+        );
+    }
+}

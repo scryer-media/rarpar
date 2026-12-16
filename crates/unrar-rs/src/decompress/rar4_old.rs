@@ -347,6 +347,7 @@ pub(crate) fn decompress_rar4_to_writer<W: Write>(
     max_ppmd_arena_size: u64,
     window: &WindowSource,
 ) -> RarResult<u64> {
+    // Checked against the RAR4 maximum of 256 MiB, so it fits a `usize`.
     check_dict_size(dict_size)?;
     let mut decoder = Rar4Decoder::new_in(version, dict_size as usize, method, window)?;
     decoder.set_ppmd_arena_limit(max_ppmd_arena_size);
@@ -370,6 +371,7 @@ pub(crate) fn decompress_rar4_reader_to_writer<R: Read, W: Write>(
     max_ppmd_arena_size: u64,
     window: &WindowSource,
 ) -> RarResult<u64> {
+    // Checked against the RAR4 maximum of 256 MiB, so it fits a `usize`.
     check_dict_size(dict_size)?;
     let mut decoder = Rar4Decoder::new_in(version, dict_size as usize, method, window)?;
     decoder.set_ppmd_arena_limit(max_ppmd_arena_size);
@@ -393,6 +395,7 @@ where
     W: Write,
     F: FnMut(usize) -> RarResult<W>,
 {
+    // Checked against the RAR4 maximum of 256 MiB, so it fits a `usize`.
     check_dict_size(dict_size)?;
     let mut decoder = Rar4Decoder::new_in(version, dict_size as usize, method, window)?;
     decoder.set_ppmd_arena_limit(max_ppmd_arena_size);

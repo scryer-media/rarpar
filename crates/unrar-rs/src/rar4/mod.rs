@@ -1208,16 +1208,17 @@ fn local_datetime_to_system_time(
 ///
 /// `data` is the packed data, `unpacked_size` is the expected size.
 pub fn extract_store(data: &[u8], unpacked_size: u64) -> RarResult<Vec<u8>> {
-    let size = unpacked_size as usize;
-    if data.len() < size {
+    let Some(size) = usize::try_from(unpacked_size)
+        .ok()
+        .filter(|size| *size <= data.len())
+    else {
         return Err(RarError::CorruptArchive {
             detail: format!(
-                "RAR4 stored data too short: have {} bytes, need {}",
-                data.len(),
-                size
+                "RAR4 stored data too short: have {} bytes, need {unpacked_size}",
+                data.len()
             ),
         });
-    }
+    };
     Ok(data[..size].to_vec())
 }
 
@@ -1674,6 +1675,17 @@ mod tests {
         let data = b"stored content here";
         let result = extract_store(data, data.len() as u64).unwrap();
         assert_eq!(&result, data);
+    }
+
+    #[test]
+    fn extract_store_refuses_a_size_past_four_gib_as_short_data() {
+        let data = b"stored content here";
+        let unpacked_size = u64::from(u32::MAX) + 1 + data.len() as u64;
+        let error = extract_store(data, unpacked_size).unwrap_err();
+        assert!(
+            matches!(&error, RarError::CorruptArchive { detail } if detail.contains("too short")),
+            "{error:?}"
+        );
     }
 
     #[test]

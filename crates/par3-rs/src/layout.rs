@@ -749,8 +749,7 @@ impl BlockLayout {
                                     count: whole,
                                 },
                             });
-                            extents.count += usize::try_from(whole)
-                                .map_err(|_| EngineError::resource_limit("layout extents"))?;
+                            extents.count = add_extents(extents.count, whole)?;
                             at += whole * result.block_size;
                         }
                         let remainder = length % result.block_size;
@@ -916,6 +915,16 @@ impl Plan {
 /// protected chunk is one run for its whole blocks and one more for a tail, so
 /// a chunk that is an exact number of blocks is one run and not two. The two
 /// must agree, or the per-file vector allocates capacity the budget never saw.
+/// `count` extents and `whole` more, refused when the sum does not fit
+/// `usize`: chunks may name the same blocks, so the sum is not bounded by
+/// the block count.
+fn add_extents(count: usize, whole: u64) -> EngineResult<usize> {
+    usize::try_from(whole)
+        .ok()
+        .and_then(|whole| count.checked_add(whole))
+        .ok_or(EngineError::resource_limit("layout extents"))
+}
+
 fn runs_of(file: &crate::Par3File, block_size: u64) -> usize {
     file.chunks()
         .iter()
@@ -1131,6 +1140,20 @@ fn push_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extent_count_is_summed_without_overflow() {
+        assert_eq!(add_extents(5, 3).unwrap(), 8);
+        assert!(matches!(
+            add_extents(usize::MAX - 1, 2),
+            Err(EngineError::ResourceLimit(_))
+        ));
+        let past_u32 = add_extents(0, 1 << 32);
+        match usize::try_from(1u64 << 32) {
+            Ok(whole) => assert_eq!(past_u32.unwrap(), whole),
+            Err(_) => assert!(matches!(past_u32, Err(EngineError::ResourceLimit(_)))),
+        }
+    }
 
     /// PR #73 round 2, finding 1. `runs_of` sized the per-file run vector at two
     /// runs for every protected chunk while `Plan::measure` charged one for a

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.16.13
+
+- On 32-bit ARM Linux and Android, BLAKE2sp runs NEON assembly when the CPU reports NEON and RAR29 SHA-1 runs on the SHA-1 instructions when the CPU reports them, and the portable code runs otherwise. `RARPAR_ARM_NEON=0` and `RARPAR_ARM_SHA=0` pin the portable code.
+- On 32-bit ARM with `crypto-aws-lc`, the RAR5 key derivation's SHA-256 runs on AWS-LC's block function, which uses the SHA-256 instructions when the CPU reports them.
+- Raise the crc-turbo requirement to 1.13, whose CRC-32 and CRC-64 use the CRC32 and PMULL instructions on 32-bit ARM.
+- On 32-bit targets, a RAR5 match distance past the address space is treated as a distance beyond the dictionary, as in unrar, instead of failing with `RarError::CorruptArchive`.
+- A dictionary larger than one allocation can hold fails with `RarError::DictionaryTooLarge`, whose `max` is now `isize::MAX`; the window allocator's ceiling is capped the same way.
+- RAR5 header, extra-area and data-area sizes past `usize` no longer wrap: encryption detection asks for more bytes (`EncryptionStatus::Insufficient`), and `probe_volume` no longer takes a volume number past `u32` for the first volume.
+- RAR4 stored extraction of a member whose size does not fit `usize` fails with `RarError::CorruptArchive` instead of truncating the size.
+- Stored-member output preallocation also runs on Android, and on 32-bit Linux and Android it reserves the full length.
+
 ## 0.16.12
 
 - The crate builds for 32-bit Android (`armv7-linux-androideabi`).

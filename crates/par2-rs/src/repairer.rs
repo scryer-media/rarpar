@@ -70,59 +70,183 @@ const ORDERED_SCAN_DEFAULT_SKIP_LEEWAY: u64 = 64;
 const SCANNER_SLOW_WARN_STEPS: u64 = 5_000_000;
 const SCANNER_SLOW_WARN_DURATION: Duration = Duration::from_secs(5);
 
-/// Read-only view over a whole file, used by the block scanner.
+/// Bytes mapped at once when the target cannot map the whole file.
+const MAP_WINDOW_BYTES: u64 = 256 << 20;
+/// A window starts at a multiple of this, which every page size divides.
+const MAP_WINDOW_ALIGN: u64 = 64 << 10;
+
+/// Read-only view over a file, used by the block scanner: one window
+/// `[base, base + len)` of the file, moved forward as the scan asks for later
+/// bytes.
 ///
-/// On native targets this is a real memory map (`memmap2`), preserving the
-/// existing zero-copy scan behaviour and performance byte-for-byte. On wasm
-/// targets — where `mmap` does not exist under wasip1 — it is a compile-time
-/// fallback that reads the file into an owned `Vec<u8>`. Both variants
-/// `Deref` to `&[u8]`, so every scan call site is identical across targets.
+/// A file the target can map in one piece is mapped whole, once, so on a
+/// 64-bit target the window is always the whole file and never moves. On a
+/// narrower target a larger file is mapped `window` bytes at a time.
 ///
-/// The selection is purely `#[cfg(target_family = "wasm")]`, so native
-/// codegen is unchanged: the `Vec` variant does not exist in the native build
-/// and the mmap variant does not exist in the wasm build.
+/// On wasm targets, where `mmap` does not exist under wasip1, the whole file
+/// is read into an owned `Vec<u8>` instead; its window is the whole file.
+///
+/// A window is shared, so a reader can keep the bytes of a window it was
+/// handed while the file moves on to the next one.
 struct MappedFile {
+    inner: Arc<MapBytes>,
+    /// File position of the window's first byte.
+    base: u64,
+    /// File length.
+    len: u64,
+    /// Bytes a window spans: the file length when the file is mapped whole.
+    window: u64,
+    /// The handle later windows are mapped from; `None` when the file is
+    /// mapped whole.
     #[cfg(not(target_family = "wasm"))]
-    inner: memmap2::Mmap,
-    #[cfg(target_family = "wasm")]
-    inner: Vec<u8>,
+    file: Option<File>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+type MapBytes = memmap2::Mmap;
+#[cfg(target_family = "wasm")]
+type MapBytes = Vec<u8>;
+
+/// Bytes each window of a `len`-byte file spans, for a caller whose largest
+/// single request is `largest` bytes. `forced` sets the window size instead
+/// of the target's limit.
+fn map_window_bytes(len: u64, largest: usize, forced: Option<u64>) -> u64 {
+    let window = match forced {
+        Some(window) => window,
+        None if len <= isize::MAX as u64 => return len,
+        None => MAP_WINDOW_BYTES,
+    };
+    // A window starts up to one alignment below the first byte asked for.
+    window.max((largest as u64).saturating_add(MAP_WINDOW_ALIGN))
 }
 
 impl MappedFile {
-    /// Map (native) or fully read (wasm) an already-opened file.
-    ///
-    /// `#[inline]` so the native wrapper collapses into the call site, leaving
-    /// the exact `MmapOptions::new().map(&file)` codegen the scanner had before.
+    /// Map the `len`-byte file `file` for a caller whose largest single
+    /// request is `largest` bytes. `forced` sets the window size; see
+    /// [`map_window_bytes`].
     #[cfg(not(target_family = "wasm"))]
-    #[inline]
-    fn map(file: &File) -> io::Result<Self> {
-        // SAFETY: identical to the prior inline `MmapOptions::new().map(&file)`
-        // call. The scanner only reads through the returned slice and drops the
-        // map before the file is truncated or rewritten.
-        let inner = unsafe { memmap2::MmapOptions::new().map(file)? };
-        Ok(Self { inner })
+    fn open(file: &File, len: u64, largest: usize, forced: Option<u64>) -> io::Result<Self> {
+        let window = map_window_bytes(len, largest, forced);
+        if window >= len {
+            // SAFETY: the scanner only reads through the returned slice and
+            // drops the map before the file is truncated or rewritten.
+            let inner = unsafe { memmap2::MmapOptions::new().map(file)? };
+            return Ok(Self {
+                inner: Arc::new(inner),
+                base: 0,
+                len,
+                window: len,
+                file: None,
+            });
+        }
+        let file = file.try_clone()?;
+        let inner = Self::map_window(&file, 0, len.min(window))?;
+        Ok(Self {
+            inner: Arc::new(inner),
+            base: 0,
+            len,
+            window,
+            file: Some(file),
+        })
     }
 
     /// wasip1 has no `mmap`; buffer the whole file into memory instead. The
     /// scanner treats the result as an immutable `&[u8]`, so behaviour matches
     /// the native mmap path (only the backing storage differs).
     #[cfg(target_family = "wasm")]
-    fn map(file: &File) -> io::Result<Self> {
+    fn open(file: &File, len: u64, largest: usize, forced: Option<u64>) -> io::Result<Self> {
+        if map_window_bytes(len, largest, forced) < len {
+            return Err(too_large_to_map());
+        }
         let mut inner = Vec::new();
         // Clone the handle so this read does not disturb any cursor the caller
         // holds, mirroring mmap's independence from the file position.
         (&mut &*file).read_to_end(&mut inner)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+            base: 0,
+            len,
+            window: len,
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn map_window(file: &File, base: u64, len: u64) -> io::Result<memmap2::Mmap> {
+        let len = usize::try_from(len).map_err(|_| too_large_to_map())?;
+        // SAFETY: as in `open`; the window lies inside the file.
+        unsafe { memmap2::MmapOptions::new().offset(base).len(len).map(file) }
+    }
+
+    /// File position of the window's first byte.
+    #[inline]
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// The window's bytes.
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        &self.inner
+    }
+
+    /// Make the window hold file bytes `[pos, pos + need)`, mapping a new
+    /// window that starts at the alignment boundary at or below `pos` when the
+    /// current one does not.
+    #[inline]
+    fn ensure(&mut self, pos: u64, need: usize) -> io::Result<()> {
+        let end = pos.checked_add(need as u64).filter(|end| *end <= self.len);
+        let Some(end) = end else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "mapped range is past the end of the file",
+            ));
+        };
+        if pos >= self.base && end <= self.base + self.inner.len() as u64 {
+            return Ok(());
+        }
+        self.remap(pos, need)
+    }
+
+    #[cold]
+    fn remap(&mut self, pos: u64, need: usize) -> io::Result<()> {
+        if need as u64 > self.window {
+            return Err(too_large_to_map());
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(file) = &self.file {
+            let base = pos / MAP_WINDOW_ALIGN * MAP_WINDOW_ALIGN;
+            let span = self.window.max(pos - base + need as u64);
+            let end = self.len.min(base.saturating_add(span));
+            self.inner = Arc::new(Self::map_window(file, base, end - base)?);
+            self.base = base;
+            return Ok(());
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = pos;
+        // The whole file is mapped, and `ensure` checked the range is in it.
+        unreachable!("a whole-file mapping holds every range of the file")
+    }
+
+    /// A window holding at least `[pos, pos + need)`, and the file position
+    /// of its first byte. The window stays readable after the file moves on.
+    fn shared(&mut self, pos: u64, need: usize) -> io::Result<(Arc<MapBytes>, u64)> {
+        self.ensure(pos, need)?;
+        Ok((Arc::clone(&self.inner), self.base))
+    }
+
+    /// The file's bytes from `pos` to the end of a window holding at least
+    /// `[pos, pos + need)`.
+    fn range(&mut self, pos: u64, need: usize) -> io::Result<&[u8]> {
+        self.ensure(pos, need)?;
+        Ok(&self.inner[(pos - self.base) as usize..])
     }
 }
 
-impl std::ops::Deref for MappedFile {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.inner
-    }
+fn too_large_to_map() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "file is too large to map on this target",
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -842,13 +966,13 @@ fn evidence_settled_slices(
 /// range would run past the file on disk is dropped: the file is shorter than
 /// the set describes, which is a discrepancy for the scan to find, not one to
 /// seek over.
-fn settled_byte_runs(settled: &[bool], slice_size: usize, len: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+fn settled_byte_runs(settled: &[bool], slice_size: u64, len: u64) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
     if slice_size == 0 {
         return runs;
     }
     for (local, _) in settled.iter().enumerate().filter(|(_, set)| **set) {
-        let start = local * slice_size;
+        let start = local as u64 * slice_size;
         let end = start + slice_size;
         if end > len {
             continue;
@@ -2624,8 +2748,7 @@ impl crate::verify::FileAccess for RepairExecutionAccess {
                 return Ok(buf);
             }
         }
-        let requested = usize::try_from(len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "read range too large"))?;
+        let requested = crate::disk::read_range_len(len)?;
         let mut buf = Vec::with_capacity(requested);
         let mut current_offset = offset;
         while buf.len() < requested {
@@ -3013,8 +3136,8 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         let path = self.path_for(file_id)?;
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
+        let mut buf = vec![0u8; crate::disk::read_range_len(len)?];
         file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; len as usize];
         let read_len = crate::disk::read_filled(&mut file, &mut buf)?;
         crate::file_cache::drop_touched_file_cache(&file, path, file_len, offset, read_len as u64);
         buf.truncate(read_len);
@@ -3200,6 +3323,7 @@ impl RepairState {
         mut set: Par2FileSet,
         source_access: Option<Arc<dyn FileAccess + Send + Sync>>,
     ) -> Result<Self> {
+        crate::par2_set::checked_slice_len(set.slice_size)?;
         let mut discarded_recovery_blocks = 0;
         let slice_size = set.slice_size;
         set.recovery_slices.retain(|_, recovery| {
@@ -3858,7 +3982,6 @@ impl RepairState {
         if candidates.is_empty() {
             return Ok(());
         }
-
         let baseline_blocks = &self.blocks;
         let files = &self.files;
         let file_index_by_id = &self.file_index_by_id;
@@ -4012,8 +4135,9 @@ impl RepairState {
                         unexplained: &unexplained,
                         blocks: &mut blocks,
                         stats: &mut stats,
+                        map_window: None,
                     };
-                    scan_shifted_short_blocks_from_file(&mut scan, target.len as usize)
+                    scan_shifted_short_blocks_from_file(&mut scan, target.len)
                 };
                 let attempted = match attempted {
                     Ok(attempted) => attempted,
@@ -5295,6 +5419,9 @@ struct RollingBlockScanner<'a> {
     window_table: [u32; 256],
     /// How the ordered canonical scan reads one file across workers.
     reads: verify::Reads<'a>,
+    /// The window size of the mapped scans, when set; see
+    /// [`map_window_bytes`].
+    map_window: Option<u64>,
     #[cfg(test)]
     after_ordered_facts: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -5520,6 +5647,49 @@ impl From<io::Error> for WindowFactsError {
     }
 }
 
+/// A resync cursor's position as the aligned window at or before it and the
+/// distance past that window's start. It moves with the cursor, so no step
+/// divides a file position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AlignedPosition {
+    window: usize,
+    phase: usize,
+}
+
+impl AlignedPosition {
+    /// The position of file offset `start` in a file of `window_count`
+    /// aligned windows. A start past the last window clamps to the count,
+    /// which indexes no window.
+    fn new(start: u64, slice_size: u64, window_count: usize) -> Self {
+        Self {
+            window: (start / slice_size).min(window_count as u64) as usize,
+            // The remainder is below the slice size.
+            phase: (start % slice_size) as usize,
+        }
+    }
+
+    /// The aligned window starting exactly here, if the position is aligned.
+    #[inline]
+    fn aligned_window(self) -> Option<usize> {
+        (self.phase == 0).then_some(self.window)
+    }
+
+    /// One byte forward.
+    #[inline]
+    fn step(&mut self, slice_size: usize) {
+        self.phase += 1;
+        if self.phase == slice_size {
+            self.phase = 0;
+            self.window += 1;
+        }
+    }
+
+    /// One slice forward.
+    fn jump_slice(&mut self) {
+        self.window += 1;
+    }
+}
+
 /// How a gap resync hands control back to the aligned merge loop.
 enum ResyncOutcome {
     Realigned {
@@ -5531,7 +5701,7 @@ enum ResyncOutcome {
 
 /// Shared read-only inputs for the gap resync loop.
 struct OrderedResync<'a> {
-    file_len: usize,
+    file_len: u64,
     facts: &'a [AlignedWindowFacts],
     ordered_full_blocks: &'a [usize],
     path: &'a Path,
@@ -5542,12 +5712,12 @@ struct OrderedResync<'a> {
 struct OrderedWindowCursor<'a> {
     file: File,
     path: PathBuf,
-    len: usize,
+    len: u64,
     block_size: usize,
     buffer: Vec<u8>,
-    first_offset: usize,
-    read_offset: usize,
-    current_offset: usize,
+    first_offset: u64,
+    read_offset: u64,
+    current_offset: u64,
     out_index: usize,
     in_index: usize,
     tail_index: usize,
@@ -5566,7 +5736,7 @@ struct OrderedWindowCursor<'a> {
     parked: bool,
     /// Byte range the gap pre-pass read through this file, evicted alongside
     /// the cursor's own range when it drops.
-    pre_pass_extent: Option<(usize, usize)>,
+    pre_pass_extent: Option<(u64, u64)>,
     window_table: &'a [u32; 256],
 }
 
@@ -5578,14 +5748,14 @@ impl<'a> OrderedWindowCursor<'a> {
     fn new_parked(
         mut file: File,
         path: &Path,
-        len: usize,
+        len: u64,
         block_size: usize,
         window_table: &'a [u32; 256],
-        start: usize,
+        start: u64,
     ) -> io::Result<Self> {
         // `read_offset` mirrors the handle's position, which positioned reads
         // through it never moved.
-        file.seek(SeekFrom::Start(start as u64))?;
+        file.seek(SeekFrom::Start(start))?;
         let buffer_len = block_size.checked_mul(2).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "scanner buffer overflow")
         })?;
@@ -5612,7 +5782,7 @@ impl<'a> OrderedWindowCursor<'a> {
 
     /// Move to `start` without reading anything. Callers guarantee a full
     /// window fits there.
-    fn park(&mut self, start: usize) {
+    fn park(&mut self, start: u64) {
         debug_assert!(start <= self.last_full_offset());
         self.current_offset = start;
         self.parked = true;
@@ -5627,7 +5797,7 @@ impl<'a> OrderedWindowCursor<'a> {
         self.parked = false;
         let start = self.current_offset;
         if self.read_offset != start {
-            self.file.seek(SeekFrom::Start(start as u64))?;
+            self.file.seek(SeekFrom::Start(start))?;
             self.read_offset = start;
         }
         self.out_index = 0;
@@ -5646,7 +5816,7 @@ impl<'a> OrderedWindowCursor<'a> {
         &self.read_ranges
     }
 
-    fn set_pre_pass_extent(&mut self, extent: (usize, usize)) {
+    fn set_pre_pass_extent(&mut self, extent: (u64, u64)) {
         self.pre_pass_extent = Some(extent);
     }
 
@@ -5657,19 +5827,14 @@ impl<'a> OrderedWindowCursor<'a> {
         path: &Path,
         block_size: usize,
         window_table: &'a [u32; 256],
-        start: usize,
+        start: u64,
     ) -> io::Result<Self> {
         let mut file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
+        let len = file.metadata()?.len();
         if start > 0 {
-            file.seek(SeekFrom::Start(start as u64))?;
+            file.seek(SeekFrom::Start(start))?;
         }
-        crate::file_cache::advise_range_sequential(
-            &file,
-            path,
-            start as u64,
-            len.saturating_sub(start) as u64,
-        );
+        crate::file_cache::advise_range_sequential(&file, path, start, len.saturating_sub(start));
         let buffer_len = block_size.checked_mul(2).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "scanner buffer overflow")
         })?;
@@ -5697,11 +5862,11 @@ impl<'a> OrderedWindowCursor<'a> {
         Ok(cursor)
     }
 
-    fn last_full_offset(&self) -> usize {
-        self.len - self.block_size
+    fn last_full_offset(&self) -> u64 {
+        self.len - self.block_size as u64
     }
 
-    fn offset(&self) -> usize {
+    fn offset(&self) -> u64 {
         self.current_offset
     }
 
@@ -5755,7 +5920,7 @@ impl<'a> OrderedWindowCursor<'a> {
         debug_assert!(!self.parked, "a parked window has no buffered bytes");
         distance = distance.min(self.block_size);
 
-        let next_offset = self.current_offset.saturating_add(distance);
+        let next_offset = self.current_offset.saturating_add(distance as u64);
         if next_offset > self.last_full_offset() {
             self.current_offset = self.last_full_offset().saturating_add(1);
             return Ok(false);
@@ -5785,7 +5950,7 @@ impl<'a> OrderedWindowCursor<'a> {
     ///
     /// Returns `false` when `start` leaves no room for a full window, which
     /// ends the aligned walk.
-    fn seek_to(&mut self, start: usize) -> io::Result<bool> {
+    fn seek_to(&mut self, start: u64) -> io::Result<bool> {
         if start > self.last_full_offset() {
             self.current_offset = self.last_full_offset().saturating_add(1);
             return Ok(false);
@@ -5795,7 +5960,7 @@ impl<'a> OrderedWindowCursor<'a> {
         }
         self.parked = false;
         if self.read_offset != start {
-            self.file.seek(SeekFrom::Start(start as u64))?;
+            self.file.seek(SeekFrom::Start(start))?;
             self.read_offset = start;
         }
         self.current_offset = start;
@@ -5825,7 +5990,8 @@ impl<'a> OrderedWindowCursor<'a> {
 
         let first = self.read_offset;
         while self.tail_index < target && self.read_offset < self.len {
-            let want = (target - self.tail_index).min(self.len - self.read_offset);
+            let want =
+                (self.len - self.read_offset).min((target - self.tail_index) as u64) as usize;
             let read = self
                 .file
                 .read(&mut self.buffer[self.tail_index..self.tail_index + want])?;
@@ -5833,11 +5999,11 @@ impl<'a> OrderedWindowCursor<'a> {
                 break;
             }
             self.tail_index += read;
-            self.read_offset += read;
+            self.read_offset += read as u64;
             self.bytes_read = self.bytes_read.saturating_add(read as u64);
         }
         if self.read_offset > first {
-            let (start, end) = (first as u64, self.read_offset as u64);
+            let (start, end) = (first, self.read_offset);
             match self.read_ranges.last_mut() {
                 Some(last) if last.1 == start => last.1 = end,
                 _ => self.read_ranges.push((start, end)),
@@ -5859,7 +6025,7 @@ impl Drop for OrderedWindowCursor<'_> {
         let mut end = self
             .read_ranges
             .iter()
-            .fold(self.read_offset, |end, range| end.max(range.1 as usize));
+            .fold(self.read_offset, |end, range| end.max(range.1));
         if let Some((extent_start, extent_end)) = self.pre_pass_extent {
             start = start.min(extent_start);
             end = end.max(extent_end);
@@ -5867,9 +6033,9 @@ impl Drop for OrderedWindowCursor<'_> {
         crate::file_cache::drop_touched_file_cache(
             &self.file,
             &self.path,
-            self.len as u64,
-            start as u64,
-            end.saturating_sub(start) as u64,
+            self.len,
+            start,
+            end.saturating_sub(start),
         );
     }
 }
@@ -5910,8 +6076,9 @@ impl<'a> OrderedWalkCursor<'a> {
         path: &Path,
         block_size: usize,
         window_table: &'a [u32; 256],
-        start: usize,
+        start: u64,
         cancel: Option<&'a CancellationToken>,
+        map_window: Option<u64>,
     ) -> Result<Self> {
         match kind {
             WalkCursorKind::Ring => Ok(Self::Ring(OrderedWindowCursor::new_at(
@@ -5939,13 +6106,14 @@ impl<'a> OrderedWalkCursor<'a> {
                     window_table,
                     start,
                     cancel,
+                    map_window,
                 )?))
             }
         }
     }
 
     #[inline]
-    fn last_full_offset(&self) -> usize {
+    fn last_full_offset(&self) -> u64 {
         match self {
             Self::Ring(cursor) => cursor.last_full_offset(),
             Self::Mapped(cursor) => cursor.last_full_offset(),
@@ -5953,7 +6121,7 @@ impl<'a> OrderedWalkCursor<'a> {
     }
 
     #[inline]
-    fn offset(&self) -> usize {
+    fn offset(&self) -> u64 {
         match self {
             Self::Ring(cursor) => cursor.offset(),
             Self::Mapped(cursor) => cursor.offset(),
@@ -5987,7 +6155,7 @@ impl<'a> OrderedWalkCursor<'a> {
     fn step(&mut self) -> Result<bool> {
         match self {
             Self::Ring(cursor) => Ok(cursor.step()?),
-            Self::Mapped(cursor) => Ok(cursor.step()),
+            Self::Mapped(cursor) => cursor.step(),
         }
     }
 
@@ -5998,7 +6166,7 @@ impl<'a> OrderedWalkCursor<'a> {
         }
     }
 
-    fn seek_to(&mut self, start: usize) -> Result<bool> {
+    fn seek_to(&mut self, start: u64) -> Result<bool> {
         match self {
             Self::Ring(cursor) => Ok(cursor.seek_to(start)?),
             Self::Mapped(cursor) => cursor.seek_to(start),
@@ -6007,7 +6175,7 @@ impl<'a> OrderedWalkCursor<'a> {
 
     /// Move to `start` without reading its window; see
     /// [`OrderedWindowCursor::park`].
-    fn park(&mut self, start: usize) {
+    fn park(&mut self, start: u64) {
         match self {
             Self::Ring(cursor) => cursor.park(start),
             Self::Mapped(cursor) => cursor.park(start),
@@ -6039,17 +6207,21 @@ impl<'a> OrderedWalkCursor<'a> {
 /// any window has covered since the last seek, summed across seeks, so the
 /// walk's "what the skips saved" arithmetic holds here too — measured, and
 /// never more than the ring would have streamed for the same walk.
+///
+/// Offsets inside the cursor are file positions. The mapping holds a window
+/// of the file that always covers the window at the current offset, and the
+/// byte a step slides in.
 struct MappedWindowCursor<'a> {
     file: File,
     path: PathBuf,
     map: MappedFile,
-    len: usize,
+    len: u64,
     block_size: usize,
-    first_offset: usize,
-    current_offset: usize,
+    first_offset: u64,
+    current_offset: u64,
     /// One past the highest byte a window has covered. Bytes a seek passes
     /// over never move it.
-    touched_end: usize,
+    touched_end: u64,
     crc: u32,
     bytes_read: u64,
     /// As [`OrderedWindowCursor`]'s: the window at `current_offset` has not
@@ -6064,18 +6236,16 @@ impl<'a> MappedWindowCursor<'a> {
         path: &Path,
         block_size: usize,
         window_table: &'a [u32; 256],
-        start: usize,
+        start: u64,
         cancel: Option<&'a CancellationToken>,
+        map_window: Option<u64>,
     ) -> Result<Self> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        crate::file_cache::advise_range_sequential(
-            &file,
-            path,
-            start as u64,
-            len.saturating_sub(start) as u64,
-        );
-        let map = MappedFile::map(&file)?;
+        let len = file.metadata()?.len();
+        crate::file_cache::advise_range_sequential(&file, path, start, len.saturating_sub(start));
+        let map = MappedFile::open(&file, len, block_size.saturating_mul(2), map_window)?;
+        // Callers guarantee a full window at `start`, so it lies in the file.
+        let start = start.min(len);
         let mut cursor = Self {
             file,
             path: path.to_path_buf(),
@@ -6095,17 +6265,23 @@ impl<'a> MappedWindowCursor<'a> {
         Ok(cursor)
     }
 
-    fn last_full_offset(&self) -> usize {
-        self.len - self.block_size
+    /// File position of the last full window.
+    #[inline]
+    fn last_full_offset(&self) -> u64 {
+        self.len - self.block_size as u64
     }
 
-    fn offset(&self) -> usize {
+    fn offset(&self) -> u64 {
         self.current_offset
     }
 
+    /// The window at the current offset, which the mapping holds unless the
+    /// cursor is parked.
     #[inline]
     fn data(&self) -> &[u8] {
-        &self.map[self.current_offset..self.current_offset + self.block_size]
+        debug_assert!(!self.parked);
+        let at = (self.current_offset - self.map.base()) as usize;
+        &self.map.bytes()[at..at + self.block_size]
     }
 
     fn crc(&self) -> u32 {
@@ -6118,44 +6294,47 @@ impl<'a> MappedWindowCursor<'a> {
 
     /// Account for the window at the current offset having been read.
     fn touch_window(&mut self) {
-        let end = self.current_offset + self.block_size;
+        let end = self.current_offset + self.block_size as u64;
         if end > self.touched_end {
-            self.bytes_read = self
-                .bytes_read
-                .saturating_add((end - self.touched_end) as u64);
+            self.bytes_read = self.bytes_read.saturating_add(end - self.touched_end);
             self.touched_end = end;
         }
     }
 
     /// Hash the window at the current offset, polling cancellation as it goes.
     fn window_crc(&mut self) -> Result<u32> {
+        self.map.ensure(self.current_offset, self.block_size)?;
         let crc = crc32_polled(self.data(), self.cancel)?;
         self.touch_window();
         Ok(crc)
     }
 
     #[inline]
-    fn step(&mut self) -> bool {
+    fn step(&mut self) -> Result<bool> {
         if self.current_offset >= self.last_full_offset() {
             self.current_offset = self.last_full_offset().saturating_add(1);
-            return false;
+            return Ok(false);
         }
-        let outgoing = self.map[self.current_offset];
-        let incoming = self.map[self.current_offset + self.block_size];
+        // The window and the byte after it.
+        self.map.ensure(self.current_offset, self.block_size + 1)?;
+        let at = (self.current_offset - self.map.base()) as usize;
+        let bytes = self.map.bytes();
+        let outgoing = bytes[at];
+        let incoming = bytes[at + self.block_size];
         self.current_offset += 1;
         self.crc = crc_slide_char(self.crc, incoming, outgoing, self.window_table);
         self.touch_window();
-        true
+        Ok(true)
     }
 
-    fn jump(&mut self, mut distance: usize) -> Result<bool> {
+    fn jump(&mut self, distance: usize) -> Result<bool> {
         if distance == 0 {
             return Ok(self.current_offset <= self.last_full_offset());
         }
         if distance == 1 {
-            return Ok(self.step());
+            return self.step();
         }
-        distance = distance.min(self.block_size);
+        let distance = distance.min(self.block_size) as u64;
         let next_offset = self.current_offset.saturating_add(distance);
         if next_offset > self.last_full_offset() {
             self.current_offset = self.last_full_offset().saturating_add(1);
@@ -6169,7 +6348,8 @@ impl<'a> MappedWindowCursor<'a> {
     /// Restart the window at `start`, touching nothing in between. The same
     /// contract as the ring's seek: sound only where something else already
     /// explains the bytes passed over.
-    fn seek_to(&mut self, start: usize) -> Result<bool> {
+    fn seek_to(&mut self, start: u64) -> Result<bool> {
+        let start = start.min(self.len);
         if start > self.last_full_offset() {
             self.current_offset = self.last_full_offset().saturating_add(1);
             return Ok(false);
@@ -6183,9 +6363,9 @@ impl<'a> MappedWindowCursor<'a> {
         Ok(true)
     }
 
-    fn park(&mut self, start: usize) {
+    fn park(&mut self, start: u64) {
         debug_assert!(start <= self.last_full_offset());
-        self.current_offset = start;
+        self.current_offset = start.min(self.len);
         self.parked = true;
     }
 
@@ -6203,9 +6383,9 @@ impl Drop for MappedWindowCursor<'_> {
         crate::file_cache::drop_touched_file_cache(
             &self.file,
             &self.path,
-            self.len as u64,
-            self.first_offset as u64,
-            self.touched_end.saturating_sub(self.first_offset) as u64,
+            self.len,
+            self.first_offset,
+            self.touched_end.saturating_sub(self.first_offset),
         );
     }
 }
@@ -6216,6 +6396,7 @@ impl<'a> RollingBlockScanner<'a> {
             table,
             window_table: generate_window_table(slice_size),
             reads: verify::Reads::standard(),
+            map_window: None,
             #[cfg(test)]
             after_ordered_facts: std::sync::Mutex::new(None),
         }
@@ -6224,6 +6405,13 @@ impl<'a> RollingBlockScanner<'a> {
     /// Read in the shape `reads` names instead of the default.
     fn with_reads(mut self, reads: verify::Reads<'a>) -> Self {
         self.reads = reads;
+        self
+    }
+
+    /// Map files `window` bytes at a time in the mapped scans.
+    #[cfg(test)]
+    fn with_map_window(mut self, window: u64) -> Self {
+        self.map_window = Some(window);
         self
     }
 
@@ -6494,18 +6682,19 @@ impl<'a> RollingBlockScanner<'a> {
         // is the plain walk.
         gap_oracle: Option<GapOracleConfig>,
     ) -> Result<FileScanStats> {
-        let len = fs::metadata(path)?.len() as usize;
+        let len = fs::metadata(path)?.len();
         let mode = match cursor_kind {
             WalkCursorKind::Ring => FileScanMode::OrderedCanonical,
             WalkCursorKind::Mapped => FileScanMode::OrderedCanonicalMapped,
         };
-        let mut stats = FileScanStats::new(mode, len as u64);
+        let mut stats = FileScanStats::new(mode, len);
         check_cancel_token(cancel)?;
-        let slice_size = self.table.slice_size as usize;
+        let slice_len = self.table.slice_size;
+        let slice_size = slice_len as usize;
         if len == 0 || slice_size == 0 {
             return Ok(stats);
         }
-        if len < slice_size {
+        if len < slice_len {
             scan_short_blocks_from_file(
                 self.table,
                 path,
@@ -6521,26 +6710,26 @@ impl<'a> RollingBlockScanner<'a> {
             .map(|local| target_file.first_block + local)
             .filter(|block_index| blocks.block(*block_index).expected_len == self.table.slice_size)
             .collect();
-        let settled_runs = settled_byte_runs(settled, slice_size, len);
+        let settled_runs = settled_byte_runs(settled, slice_len, len);
         let mut next_run = 0usize;
         let mut settled_slices = 0u32;
         // Enter the file at its first unsettled byte rather than at zero. The
         // cursor fills its buffer as it is constructed, so opening at zero only
         // to seek away would read exactly the bytes this policy exists to
         // avoid.
-        let mut entry_offset = 0usize;
+        let mut entry_offset = 0u64;
         if let Some(&(start, end)) = settled_runs.first()
             && start == 0
         {
             entry_offset = end;
             next_run = 1;
-            settled_slices += ((end - start) / slice_size) as u32;
+            settled_slices += ((end - start) / slice_len) as u32;
         }
-        if entry_offset > len - slice_size {
+        if entry_offset > len - slice_len {
             // Every aligned window in the file belongs to a settled slice.
             // There is no walk left to run, only the short tail.
             stats.slices_settled_by_evidence = settled_slices;
-            stats.bytes_skipped_by_evidence = entry_offset.min(len) as u64;
+            stats.bytes_skipped_by_evidence = entry_offset.min(len);
             scan_short_blocks_from_file(
                 self.table,
                 path,
@@ -6558,7 +6747,7 @@ impl<'a> RollingBlockScanner<'a> {
         } else {
             0
         };
-        let last_full_offset = len - slice_size;
+        let last_full_offset = len - slice_len;
         // The pre-pass reads the gaps through the same handle the cursor then
         // takes over, so the assisted walk opens the file once.
         let mut oracle = None;
@@ -6591,6 +6780,7 @@ impl<'a> RollingBlockScanner<'a> {
                         &self.window_table,
                         entry_offset,
                         cancel,
+                        self.map_window,
                     )?
                 }
             }
@@ -6601,15 +6791,16 @@ impl<'a> RollingBlockScanner<'a> {
                 &self.window_table,
                 entry_offset,
                 cancel,
+                self.map_window,
             )?,
         };
         let mut oracle_walk = oracle.as_ref().map(gap_oracle::GapOracle::walk);
-        let entry_local = entry_offset / slice_size;
-        let mut preferred_next = ordered_full_blocks
-            .iter()
-            .position(|block_index| *block_index >= target_file.first_block + entry_local);
+        let entry_local = slice_index(entry_offset, slice_len);
+        let mut preferred_next = ordered_full_blocks.iter().position(|block_index| {
+            *block_index >= target_file.first_block.saturating_add(entry_local)
+        });
         let mut current_step_run = 0u64;
-        let mut steps_since_poll = 0usize;
+        let mut steps_since_poll = 0u64;
         let mut scan_offset = scan_distance / 2;
 
         while cursor.offset() <= cursor.last_full_offset() {
@@ -6625,7 +6816,7 @@ impl<'a> RollingBlockScanner<'a> {
             if let Some(&(start, end)) = settled_runs.get(next_run)
                 && cursor.offset() == start
             {
-                settled_slices = settled_slices.saturating_add(((end - start) / slice_size) as u32);
+                settled_slices = settled_slices.saturating_add(((end - start) / slice_len) as u32);
                 stats.jumps_taken += 1;
                 stats.max_consecutive_steps = stats.max_consecutive_steps.max(current_step_run);
                 current_step_run = 0;
@@ -6634,10 +6825,10 @@ impl<'a> RollingBlockScanner<'a> {
                 // Resume the ordered expectation at the first full block that
                 // starts at or after the run, exactly as a match-driven jump
                 // would have left it.
-                let next_local = end / slice_size;
-                preferred_next = ordered_full_blocks
-                    .iter()
-                    .position(|block_index| *block_index >= target_file.first_block + next_local);
+                let next_local = slice_index(end, slice_len);
+                preferred_next = ordered_full_blocks.iter().position(|block_index| {
+                    *block_index >= target_file.first_block.saturating_add(next_local)
+                });
                 if oracle_walk.is_some() {
                     // Whatever follows the run is read only if the pre-pass
                     // does not vouch for it.
@@ -6666,12 +6857,12 @@ impl<'a> RollingBlockScanner<'a> {
                         // Past the last window the walk's final step fails
                         // there, uncounted, exactly as a byte-stepped walk's
                         // does.
-                        let stepped = (stop.min(last_full_offset) - offset) as u64;
+                        let stepped = stop.min(last_full_offset) - offset;
                         preferred_next = None;
                         stats.windows_stepped += stepped;
                         current_step_run += stepped;
-                        steps_since_poll = steps_since_poll.saturating_add(stepped as usize);
-                        if steps_since_poll >= SCANNER_CANCEL_CHECK_BYTES {
+                        steps_since_poll = steps_since_poll.saturating_add(stepped);
+                        if steps_since_poll >= SCANNER_CANCEL_CHECK_BYTES as u64 {
                             steps_since_poll = 0;
                             check_cancel_token(cancel)?;
                         }
@@ -6700,7 +6891,7 @@ impl<'a> RollingBlockScanner<'a> {
                 stats.windows_hashed += 1;
                 // A hash is a slice of work the step count does not see, so
                 // it counts towards the cancellation poll at its own size.
-                steps_since_poll = steps_since_poll.saturating_add(slice_size);
+                steps_since_poll = steps_since_poll.saturating_add(slice_len);
                 match hit {
                     // The pre-pass hashed this window already; its match set
                     // is the one `scan_ordered_window` would compute.
@@ -6710,7 +6901,7 @@ impl<'a> RollingBlockScanner<'a> {
                             kind,
                             target_file_id: &target_file.file_id,
                             expected_block,
-                            offset: cursor.offset() as u64,
+                            offset: cursor.offset(),
                         },
                         &recorded.matches,
                         blocks,
@@ -6723,7 +6914,7 @@ impl<'a> RollingBlockScanner<'a> {
                             expected_block,
                             data: cursor.data(),
                             crc,
-                            offset: cursor.offset() as u64,
+                            offset: cursor.offset(),
                         },
                         blocks,
                     ),
@@ -6749,18 +6940,19 @@ impl<'a> RollingBlockScanner<'a> {
                 current_step_run = 0;
                 scan_offset = scan_distance / 2;
 
-                let distance = blocks.block(selected).expected_len as usize;
+                // A selected block is at most a slice long.
+                let distance = blocks.block(selected).expected_len.min(slice_len);
                 if oracle_walk.is_some() {
                     // Land without reading; the next pass of the loop reads
                     // the window only if the pre-pass does not vouch for it.
-                    let next = cursor.offset().saturating_add(distance.min(slice_size));
+                    let next = cursor.offset().saturating_add(distance);
                     if next > last_full_offset {
                         break;
                     }
                     cursor.park(next);
                     continue;
                 }
-                if !cursor.jump(distance)? {
+                if !cursor.jump(distance as usize)? {
                     break;
                 }
                 continue;
@@ -6781,7 +6973,7 @@ impl<'a> RollingBlockScanner<'a> {
             stats.windows_stepped += 1;
             current_step_run += 1;
             steps_since_poll += 1;
-            if steps_since_poll >= SCANNER_CANCEL_CHECK_BYTES {
+            if steps_since_poll >= SCANNER_CANCEL_CHECK_BYTES as u64 {
                 steps_since_poll = 0;
                 check_cancel_token(cancel)?;
             }
@@ -6817,7 +7009,7 @@ impl<'a> RollingBlockScanner<'a> {
                 }
                 _ => cursor.bytes_read(),
             };
-            stats.bytes_skipped_by_evidence = (len as u64).saturating_sub(bytes_read);
+            stats.bytes_skipped_by_evidence = len.saturating_sub(bytes_read);
         }
 
         scan_short_blocks_from_file(
@@ -6999,9 +7191,15 @@ impl<'a> RollingBlockScanner<'a> {
         cancel: Option<&CancellationToken>,
     ) -> Result<FileScanStats> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        let slice_size = self.table.slice_size as usize;
-        if len == 0 || slice_size == 0 || len < slice_size {
+        let len = file.metadata()?.len();
+        let slice_len = self.table.slice_size;
+        let slice_size = slice_len as usize;
+        // Phase A holds one fact per aligned window, so a window count that
+        // `usize` cannot hold goes to the serial scanner as well.
+        let window_count = (slice_len > 0 && len >= slice_len)
+            .then(|| usize::try_from((len - slice_len) / slice_len + 1).ok())
+            .flatten();
+        let Some(window_count) = window_count else {
             // Close the handle before the serial scan reopens `path`. Only
             // wasm targets lint here: their `std::fs::File` is an unsupported
             // stub holding nothing droppable, whereas on unix/windows it owns
@@ -7022,9 +7220,8 @@ impl<'a> RollingBlockScanner<'a> {
                 cancel,
                 None,
             );
-        }
-        let last_full_offset = len - slice_size;
-        let window_count = last_full_offset / slice_size + 1;
+        };
+        let last_full_offset = len - slice_len;
         let segment_windows = segment_windows.max(1);
         let mut facts: Vec<AlignedWindowFacts> = Vec::new();
         let workers = ordered_scan_workers(window_count, segment_windows)
@@ -7050,7 +7247,7 @@ impl<'a> RollingBlockScanner<'a> {
                 segment_bytes,
                 0,
                 0,
-                len as u64,
+                len,
                 self.reads.diagnostics,
                 advise,
             )),
@@ -7078,8 +7275,8 @@ impl<'a> RollingBlockScanner<'a> {
             );
         };
 
-        crate::file_cache::advise_sequential(&file, path, len as u64);
-        let mut stats = FileScanStats::new(FileScanMode::OrderedCanonicalParallel, len as u64);
+        crate::file_cache::advise_sequential(&file, path, len);
+        let mut stats = FileScanStats::new(FileScanMode::OrderedCanonicalParallel, len);
         facts.resize_with(window_count, AlignedWindowFacts::default);
         let baseline = blocks.baseline();
         let shared_file = &file;
@@ -7101,8 +7298,8 @@ impl<'a> RollingBlockScanner<'a> {
                 };
                 let first_window = segment_index * segment_windows;
                 if let Some(prefetch) = &prefetch {
-                    let end = ((first_window + segment.len()) * slice_size).min(len) as u64;
-                    prefetch.before(0, end, len as u64, advise);
+                    let end = ((first_window + segment.len()) as u64 * slice_len).min(len);
+                    prefetch.before(0, end, len, advise);
                 }
                 let result = self.compute_aligned_window_facts(
                     shared_file,
@@ -7177,14 +7374,14 @@ impl<'a> RollingBlockScanner<'a> {
             let expected_block = preferred_next
                 .and_then(|position| ordered_full_blocks.get(position))
                 .copied();
-            let offset = window_index * slice_size;
+            let offset = window_index as u64 * slice_len;
             let selected = self.select_ordered_match(
                 OrderedSelection {
                     path,
                     kind,
                     target_file_id: &target_file.file_id,
                     expected_block,
-                    offset: offset as u64,
+                    offset,
                 },
                 &facts[window_index].matches,
                 blocks,
@@ -7242,7 +7439,7 @@ impl<'a> RollingBlockScanner<'a> {
             blocks,
             len,
         );
-        crate::file_cache::drop_file_cache(&file, path, 0, len as u64);
+        crate::file_cache::drop_file_cache(&file, path, 0, len);
         short_result?;
 
         Ok(stats)
@@ -7293,7 +7490,7 @@ impl<'a> RollingBlockScanner<'a> {
                     .map_err(|_| WindowFactsError::Refused)?;
                 read_buffer.resize(read_len, 0);
             }
-            let read_offset = ((first_window + slot) * slice_size) as u64;
+            let read_offset = (first_window + slot) as u64 * self.table.slice_size;
             read_exact_file_at(file, &mut read_buffer[..read_len], read_offset)?;
             for (index, window) in read_buffer[..read_len].chunks_exact(slice_size).enumerate() {
                 let crc = checksum::crc32(window);
@@ -7329,12 +7526,13 @@ impl<'a> RollingBlockScanner<'a> {
     fn rolling_resync_ordered(
         &self,
         resync: &OrderedResync<'_>,
-        start: usize,
+        start: u64,
         blocks: &mut ScanBlockState<'_>,
         stats: &mut FileScanStats,
         current_step_run: &mut u64,
     ) -> Result<ResyncOutcome> {
-        let slice_size = self.table.slice_size as usize;
+        let slice_len = self.table.slice_size;
+        let slice_size = slice_len as usize;
         let mut preferred_next: Option<usize> = None;
         let mut cursor =
             OrderedWindowCursor::new_at(resync.path, slice_size, &self.window_table, start)?;
@@ -7343,6 +7541,7 @@ impl<'a> RollingBlockScanner<'a> {
         if cursor.len != resync.file_len {
             return Err(source_changed_io(resync.path).into());
         }
+        let mut position = AlignedPosition::new(start, slice_len, resync.facts.len());
 
         loop {
             let expected_block = preferred_next
@@ -7354,11 +7553,9 @@ impl<'a> RollingBlockScanner<'a> {
                 kind: resync.kind,
                 target_file_id: resync.target_file_id,
                 expected_block,
-                offset: offset as u64,
+                offset,
             };
-            let aligned_window = offset
-                .is_multiple_of(slice_size)
-                .then(|| offset / slice_size);
+            let aligned_window = position.aligned_window();
             let selected = if let Some(window_index) = aligned_window {
                 self.select_ordered_match(selection, &resync.facts[window_index].matches, blocks)
             } else if self.ordered_window_selectable(
@@ -7397,6 +7594,7 @@ impl<'a> RollingBlockScanner<'a> {
                 if !cursor.jump(slice_size)? {
                     return Ok(ResyncOutcome::End);
                 }
+                position.jump_slice();
                 continue;
             }
 
@@ -7404,6 +7602,7 @@ impl<'a> RollingBlockScanner<'a> {
             if !cursor.step()? {
                 return Ok(ResyncOutcome::End);
             }
+            position.step(slice_size);
             stats.windows_stepped += 1;
             *current_step_run += 1;
         }
@@ -7467,16 +7666,16 @@ impl<'a> RollingBlockScanner<'a> {
         scan_options: ScanSkipOptions,
     ) -> Result<FileScanStats> {
         let mut file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        crate::file_cache::advise_sequential(&file, path, len as u64);
-        let mut stats = FileScanStats::new(FileScanMode::RollingGeneric, len as u64);
+        let len = file.metadata()?.len();
+        crate::file_cache::advise_sequential(&file, path, len);
+        let mut stats = FileScanStats::new(FileScanMode::RollingGeneric, len);
         if len == 0 {
             return Ok(stats);
         }
 
-        let mut total_read = 0usize;
+        let mut total_read = 0u64;
         let slice_size = self.table.slice_size as usize;
-        if slice_size > 0 && len >= slice_size {
+        if slice_size > 0 && len >= self.table.slice_size {
             let overlap = slice_size - 1;
             let fresh_read_target = slice_size.max(read_target);
             let buffer_len = overlap.checked_add(fresh_read_target).ok_or_else(|| {
@@ -7484,8 +7683,8 @@ impl<'a> RollingBlockScanner<'a> {
             })?;
             let mut buffer = vec![0u8; buffer_len];
             let mut valid_len = 0usize;
-            let mut base_offset = 0usize;
-            let mut next_unscanned_offset = 0usize;
+            let mut base_offset = 0u64;
+            let mut next_unscanned_offset = 0u64;
             let mut scan_progress = RollingScanProgress::new(scan_options, slice_size);
             let mut scan_context = BufferedWindowScan {
                 scanner: self,
@@ -7501,12 +7700,12 @@ impl<'a> RollingBlockScanner<'a> {
                 if valid_len == buffer.len() {
                     let keep = overlap.min(valid_len);
                     buffer.copy_within(valid_len - keep..valid_len, 0);
-                    base_offset += valid_len - keep;
+                    base_offset += (valid_len - keep) as u64;
                     valid_len = keep;
                 }
 
                 let read_len = file.read(&mut buffer[valid_len..])?;
-                total_read += read_len;
+                total_read += read_len as u64;
                 valid_len += read_len;
 
                 scan_buffered_windows(
@@ -7534,7 +7733,7 @@ impl<'a> RollingBlockScanner<'a> {
             blocks,
             len,
         );
-        crate::file_cache::drop_touched_file_cache(&file, path, len as u64, 0, total_read as u64);
+        crate::file_cache::drop_touched_file_cache(&file, path, len, 0, total_read);
         short_result?;
 
         Ok(stats)
@@ -7623,20 +7822,28 @@ impl<'a> RollingBlockScanner<'a> {
         cancel: Option<&CancellationToken>,
     ) -> Result<FileScanStats> {
         let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        crate::file_cache::advise_sequential(&file, path, len as u64);
-        let mut stats = FileScanStats::new(FileScanMode::RollingGeneric, len as u64);
-        if len == 0 {
+        let file_len = file.metadata()?.len();
+        crate::file_cache::advise_sequential(&file, path, file_len);
+        let mut stats = FileScanStats::new(FileScanMode::RollingGeneric, file_len);
+        if file_len == 0 {
             return Ok(stats);
         }
         check_cancel_token(cancel)?;
 
-        let map = MappedFile::map(&file)?;
         let slice_size = self.table.slice_size as usize;
-        if slice_size > 0 && len >= slice_size {
-            let last = len - slice_size;
-            let mut offset = 0usize;
-            let mut crc = crc32_polled(&map[..slice_size], cancel)?;
+        // The largest request is a window and the byte a step slides in.
+        let mut map = MappedFile::open(
+            &file,
+            file_len,
+            slice_size.saturating_add(1),
+            self.map_window,
+        )?;
+        if slice_size > 0 && file_len >= slice_size as u64 {
+            let last = file_len - slice_size as u64;
+            let mut offset = 0u64;
+            let mut crc = 0u32;
+            // The window at `offset` is hashed afresh rather than slid into.
+            let mut rehash = true;
             let scan_distance = scan_options.scan_distance(slice_size);
             let scan_skip = if scan_distance > 0 {
                 slice_size.saturating_sub(scan_distance)
@@ -7645,56 +7852,74 @@ impl<'a> RollingBlockScanner<'a> {
             };
             let mut scan_progress = RollingScanProgress::new(scan_options, slice_size);
             let scanner_batch_lanes = scanner_md5_batch_lanes(slice_size);
-            let mut pending = Vec::with_capacity(scanner_batch_lanes);
-            let mut next_cancel_offset = SCANNER_CANCEL_CHECK_BYTES;
-            while offset <= last {
-                let mut saw_crc_candidate = false;
-                if let Some(candidates) = self.table.candidates(crc) {
-                    for block_index in candidates {
-                        let block = blocks.block(*block_index);
-                        if block.expected_len != self.table.slice_size {
-                            continue;
-                        }
-                        if !can_record_block_location(blocks, *block_index, path, kind) {
-                            continue;
-                        }
-                        saw_crc_candidate = true;
-                        let data = &map[offset..offset + slice_size];
-                        if scanner_batch_lanes < 2 {
-                            record_matching_md5_block(
-                                blocks,
-                                *block_index,
-                                data,
-                                path,
-                                offset as u64,
-                                block.expected_len,
+            let mut next_cancel_offset = SCANNER_CANCEL_CHECK_BYTES as u64;
+            // A batched candidate keeps the window it was read from, so a
+            // move to the next window never changes when the batch is hashed.
+            let mut pending: Vec<MappedMd5Check> = Vec::with_capacity(scanner_batch_lanes);
+            // One run per mapped window, from `base`: the walk moves to the
+            // next window when the window at `offset` or the byte it slides
+            // in is past the end of this one.
+            'runs: while offset <= last {
+                let wanted = slice_size + usize::from(offset < last);
+                let (window, base) = map.shared(offset, wanted)?;
+                let run: &[u8] = &window;
+                loop {
+                    let at = (offset - base) as usize;
+                    let wanted = slice_size + usize::from(offset < last);
+                    if at + wanted > run.len() {
+                        continue 'runs;
+                    }
+                    if rehash {
+                        crc = crc32_polled(&run[at..at + slice_size], cancel)?;
+                        rehash = false;
+                    }
+                    let mut saw_crc_candidate = false;
+                    if let Some(candidates) = self.table.candidates(crc) {
+                        for block_index in candidates {
+                            let block = blocks.block(*block_index);
+                            if block.expected_len != self.table.slice_size {
+                                continue;
+                            }
+                            if !can_record_block_location(blocks, *block_index, path, kind) {
+                                continue;
+                            }
+                            saw_crc_candidate = true;
+                            let data = &run[at..at + slice_size];
+                            if scanner_batch_lanes < 2 {
+                                record_matching_md5_block(
+                                    blocks,
+                                    *block_index,
+                                    data,
+                                    path,
+                                    offset,
+                                    block.expected_len,
+                                    kind,
+                                );
+                                continue;
+                            }
+                            pending.push(MappedMd5Check {
+                                window: Arc::clone(&window),
+                                at,
+                                block_index: *block_index,
+                                offset,
+                                len: block.expected_len,
                                 kind,
-                            );
-                            continue;
-                        }
-                        pending.push(PendingMd5Check {
-                            block_index: *block_index,
-                            data,
-                            offset: offset as u64,
-                            len: block.expected_len,
-                            kind,
-                        });
-                        if pending.len() == scanner_batch_lanes {
-                            flush_pending_md5_checks(&mut pending, blocks, path);
+                            });
+                            if pending.len() == scanner_batch_lanes {
+                                flush_mapped_md5_checks(&mut pending, slice_size, blocks, path);
+                            }
                         }
                     }
-                }
-                if offset < last {
-                    crc = crc_slide_char(
-                        crc,
-                        map[offset + slice_size],
-                        map[offset],
-                        &self.window_table,
-                    );
+                    if offset >= last {
+                        flush_mapped_md5_checks(&mut pending, slice_size, blocks, path);
+                        break 'runs;
+                    }
+                    crc = crc_slide_char(crc, run[at + slice_size], run[at], &self.window_table);
                     offset += 1;
                     scan_progress.record_step(&mut stats);
                     if offset >= next_cancel_offset {
-                        next_cancel_offset = offset.saturating_add(SCANNER_CANCEL_CHECK_BYTES);
+                        next_cancel_offset =
+                            offset.saturating_add(SCANNER_CANCEL_CHECK_BYTES as u64);
                         check_cancel_token(cancel)?;
                     }
 
@@ -7706,16 +7931,13 @@ impl<'a> RollingBlockScanner<'a> {
                             if scan_progress.scan_offset >= scan_distance && offset < last {
                                 scan_progress.record_jump(&mut stats);
                                 scan_progress.scan_offset = 0;
-                                offset = offset.saturating_add(scan_skip).min(last);
-                                crc = crc32_polled(&map[offset..offset + slice_size], cancel)?;
+                                offset = offset.saturating_add(scan_skip as u64).min(last);
+                                rehash = true;
                             }
                         }
                     }
-                } else {
-                    break;
                 }
             }
-            flush_pending_md5_checks(&mut pending, blocks, path);
             stats.max_consecutive_steps = stats
                 .max_consecutive_steps
                 .max(scan_progress.current_step_run);
@@ -7730,7 +7952,7 @@ impl<'a> RollingBlockScanner<'a> {
             }
             let block = blocks.block(*block_index);
             let short_len = block.expected_len as usize;
-            if short_len == 0 || short_len > len {
+            if short_len == 0 || short_len as u64 > file_len {
                 continue;
             }
             if let Some(file) = file_index_by_id
@@ -7739,32 +7961,31 @@ impl<'a> RollingBlockScanner<'a> {
                 && file.safe_path == path
             {
                 let offset = block.local_index as u64 * self.table.slice_size;
-                if offset <= usize::MAX as u64 {
-                    let offset = offset as usize;
-                    if offset.checked_add(short_len).is_some_and(|end| end <= len)
-                        && short_block_matches(
-                            &map[offset..offset + short_len],
-                            self.table.slice_size,
-                            block,
-                        )
-                    {
-                        record_block_location(
-                            blocks,
-                            *block_index,
-                            BlockLocation {
-                                source: SourceLocation::Path(path.to_path_buf()),
-                                offset: offset as u64,
-                                len: block.expected_len,
-                                kind,
-                            },
-                        );
-                        continue;
-                    }
+                if offset
+                    .checked_add(short_len as u64)
+                    .is_some_and(|end| end <= file_len)
+                    && short_block_matches(
+                        &map.range(offset, short_len)?[..short_len],
+                        self.table.slice_size,
+                        block,
+                    )
+                {
+                    record_block_location(
+                        blocks,
+                        *block_index,
+                        BlockLocation {
+                            source: SourceLocation::Path(path.to_path_buf()),
+                            offset,
+                            len: block.expected_len,
+                            kind,
+                        },
+                    );
+                    continue;
                 }
             }
-            let tail_offset = len - short_len;
+            let tail_offset = file_len - short_len as u64;
             if short_block_matches(
-                &map[tail_offset..tail_offset + short_len],
+                &map.range(tail_offset, short_len)?[..short_len],
                 self.table.slice_size,
                 block,
             ) {
@@ -7773,7 +7994,7 @@ impl<'a> RollingBlockScanner<'a> {
                     *block_index,
                     BlockLocation {
                         source: SourceLocation::Path(path.to_path_buf()),
-                        offset: tail_offset as u64,
+                        offset: tail_offset,
                         len: block.expected_len,
                         kind,
                     },
@@ -7782,7 +8003,7 @@ impl<'a> RollingBlockScanner<'a> {
         }
 
         drop(map);
-        crate::file_cache::drop_file_cache(&file, path, 0, len as u64);
+        crate::file_cache::drop_file_cache(&file, path, 0, file_len);
         Ok(stats)
     }
 
@@ -7802,14 +8023,14 @@ impl<'a> RollingBlockScanner<'a> {
         let Ok(metadata) = fs::metadata(path) else {
             return Ok(stats);
         };
-        let len = metadata.len() as usize;
+        let len = metadata.len();
         if len == 0 {
             return Ok(stats);
         }
         let open = open_short_blocks(self.table, blocks, self.table.slice_size);
         // No merged state to consult here: the whole candidate is unexplained.
-        let unexplained = [(0u64, len as u64)];
-        stats.bytes_unexplained = len as u64;
+        let unexplained = [(0u64, len)];
+        stats.bytes_unexplained = len;
         let mut scan = ShortRelocationScan {
             table: self.table,
             path,
@@ -7818,6 +8039,7 @@ impl<'a> RollingBlockScanner<'a> {
             unexplained: &unexplained,
             blocks,
             stats: &mut stats,
+            map_window: self.map_window,
         };
         scan_shifted_short_blocks_from_file(&mut scan, len)?;
         Ok(stats)
@@ -8035,8 +8257,8 @@ fn log_short_relocation_pass(
 fn scan_buffered_windows(
     scan: &mut BufferedWindowScan<'_, '_, '_>,
     buffer: &[u8],
-    base_offset: usize,
-    next_unscanned_offset: &mut usize,
+    base_offset: u64,
+    next_unscanned_offset: &mut u64,
 ) {
     let scanner = scan.scanner;
     let path = scan.path;
@@ -8048,7 +8270,9 @@ fn scan_buffered_windows(
     }
 
     let last_local_offset = buffer.len() - slice_size;
-    let mut local_offset = next_unscanned_offset.saturating_sub(base_offset);
+    let mut local_offset = next_unscanned_offset
+        .saturating_sub(base_offset)
+        .min(buffer.len() as u64) as usize;
     if local_offset > last_local_offset {
         return;
     }
@@ -8076,7 +8300,7 @@ fn scan_buffered_windows(
                 }
                 saw_crc_candidate = true;
                 let data = &buffer[local_offset..local_offset + slice_size];
-                let absolute_offset = (base_offset + local_offset) as u64;
+                let absolute_offset = base_offset + local_offset as u64;
                 if scanner_batch_lanes < 2 {
                     record_matching_md5_block(
                         scan.blocks,
@@ -8114,7 +8338,7 @@ fn scan_buffered_windows(
         );
         local_offset += 1;
         scan.progress.record_step(scan.stats);
-        *next_unscanned_offset = base_offset + local_offset;
+        *next_unscanned_offset = base_offset + local_offset as u64;
 
         if scan_skip > 0 {
             if saw_crc_candidate {
@@ -8122,11 +8346,12 @@ fn scan_buffered_windows(
             } else {
                 scan.progress.scan_offset = scan.progress.scan_offset.saturating_add(1);
                 if scan.progress.scan_offset >= scan_distance && local_offset < last_local_offset {
-                    let jump_offset = (base_offset + local_offset).saturating_add(scan_skip);
+                    let jump_offset =
+                        (base_offset + local_offset as u64).saturating_add(scan_skip as u64);
                     scan.progress.record_jump(scan.stats);
                     scan.progress.scan_offset = 0;
 
-                    if jump_offset > base_offset + last_local_offset {
+                    if jump_offset > base_offset + last_local_offset as u64 {
                         *next_unscanned_offset = jump_offset;
                         flush_pending_md5_checks(&mut pending, scan.blocks, path);
                         scan.stats.max_consecutive_steps = scan
@@ -8136,7 +8361,8 @@ fn scan_buffered_windows(
                         return;
                     }
 
-                    local_offset = jump_offset - base_offset;
+                    // Inside the buffer: at most `last_local_offset` past its start.
+                    local_offset = (jump_offset - base_offset) as usize;
                     *next_unscanned_offset = jump_offset;
                     crc = checksum::crc32(&buffer[local_offset..local_offset + slice_size]);
                 }
@@ -8145,7 +8371,7 @@ fn scan_buffered_windows(
     }
 
     flush_pending_md5_checks(&mut pending, scan.blocks, path);
-    *next_unscanned_offset = base_offset + last_local_offset + 1;
+    *next_unscanned_offset = base_offset + (last_local_offset + 1) as u64;
     scan.stats.max_consecutive_steps = scan
         .stats
         .max_consecutive_steps
@@ -8159,22 +8385,23 @@ fn scan_short_blocks_from_file(
     files: &[SourceFileEntry],
     file_index_by_id: &HashMap<FileId, usize>,
     blocks: &mut ScanBlockState<'_>,
-    len: usize,
+    len: u64,
 ) -> Result<()> {
+    // A short block is shorter than a slice, so its length is a buffer length.
     let max_tail_len = table
         .short_blocks
         .iter()
         .filter_map(|block_index| {
             let block = blocks.block(*block_index);
             let short_len = block.expected_len as usize;
-            (blocks.location(*block_index).is_none() && short_len > 0 && short_len <= len)
+            (blocks.location(*block_index).is_none() && short_len > 0 && short_len as u64 <= len)
                 .then_some(short_len)
         })
         .max()
         .unwrap_or(0);
 
     let tail = if max_tail_len > 0 {
-        read_exact_file_range(path, (len - max_tail_len) as u64, max_tail_len)?
+        read_exact_file_range(path, len - max_tail_len as u64, max_tail_len)?
     } else {
         Vec::new()
     };
@@ -8185,7 +8412,7 @@ fn scan_short_blocks_from_file(
         }
         let block = blocks.block(*block_index);
         let short_len = block.expected_len as usize;
-        if short_len == 0 || short_len > len {
+        if short_len == 0 || short_len as u64 > len {
             continue;
         }
         if let Some(file) = file_index_by_id
@@ -8194,28 +8421,28 @@ fn scan_short_blocks_from_file(
             && file.safe_path == path
         {
             let offset = block.local_index as u64 * table.slice_size;
-            if offset <= usize::MAX as u64 {
-                let offset = offset as usize;
-                if offset.checked_add(short_len).is_some_and(|end| end <= len) {
-                    let data = read_exact_file_range(path, offset as u64, short_len)?;
-                    if short_block_matches(&data, table.slice_size, block) {
-                        record_block_location(
-                            blocks,
-                            *block_index,
-                            BlockLocation {
-                                source: SourceLocation::Path(path.to_path_buf()),
-                                offset: offset as u64,
-                                len: block.expected_len,
-                                kind,
-                            },
-                        );
-                        continue;
-                    }
+            if offset
+                .checked_add(short_len as u64)
+                .is_some_and(|end| end <= len)
+            {
+                let data = read_exact_file_range(path, offset, short_len)?;
+                if short_block_matches(&data, table.slice_size, block) {
+                    record_block_location(
+                        blocks,
+                        *block_index,
+                        BlockLocation {
+                            source: SourceLocation::Path(path.to_path_buf()),
+                            offset,
+                            len: block.expected_len,
+                            kind,
+                        },
+                    );
+                    continue;
                 }
             }
         }
 
-        let tail_offset = len - short_len;
+        let tail_offset = len - short_len as u64;
         let tail_start = tail.len() - short_len;
         if short_block_matches(&tail[tail_start..], table.slice_size, block) {
             record_block_location(
@@ -8223,7 +8450,7 @@ fn scan_short_blocks_from_file(
                 *block_index,
                 BlockLocation {
                     source: SourceLocation::Path(path.to_path_buf()),
-                    offset: tail_offset as u64,
+                    offset: tail_offset,
                     len: block.expected_len,
                     kind,
                 },
@@ -8250,6 +8477,9 @@ struct ShortRelocationScan<'a, 'blocks> {
     unexplained: &'a [(u64, u64)],
     blocks: &'a mut ScanBlockState<'blocks>,
     stats: &'a mut ShortRelocationStats,
+    /// The window size of the mapped sweep, when set; see
+    /// [`map_window_bytes`].
+    map_window: Option<u64>,
 }
 
 /// The per-length constants of one relocation sweep, hoisted out of the
@@ -8291,7 +8521,7 @@ impl ShortWindowTargets {
             .copied()
             .filter(|block_index| {
                 open.get(*block_index).copied().unwrap_or(false)
-                    && blocks.block(*block_index).expected_len as usize == short_len
+                    && blocks.block(*block_index).expected_len == short_len as u64
             })
             .map(|block_index| {
                 let padded = blocks.block(block_index).checksum.crc32;
@@ -8321,7 +8551,7 @@ impl ShortWindowTargets {
 /// Returns the lengths it attempted, for logging.
 fn scan_shifted_short_blocks_from_file(
     scan: &mut ShortRelocationScan<'_, '_>,
-    len: usize,
+    len: u64,
 ) -> Result<Vec<usize>> {
     let lengths = open_short_lengths(scan.table, scan.blocks, scan.open, len);
     for short_len in &lengths {
@@ -8395,16 +8625,13 @@ fn unexplained_byte_ranges(spans: &mut [(u64, u64)], len: u64) -> Vec<(u64, u64)
 /// and dropped when too small to hold a window. A window whose start lies in
 /// a region and whose end fits inside it is exactly a window that overlaps
 /// the range the region came from.
-fn short_sweep_regions(
-    unexplained: &[(u64, u64)],
-    len: usize,
-    short_len: usize,
-) -> Vec<(usize, usize)> {
+fn short_sweep_regions(unexplained: &[(u64, u64)], len: u64, short_len: usize) -> Vec<(u64, u64)> {
+    let short_len = short_len as u64;
     let reach = short_len.saturating_sub(1);
-    let mut regions: Vec<(usize, usize)> = Vec::new();
+    let mut regions: Vec<(u64, u64)> = Vec::new();
     for (start, end) in unexplained {
-        let start = usize::try_from(*start).unwrap_or(usize::MAX).min(len);
-        let end = usize::try_from(*end).unwrap_or(usize::MAX).min(len);
+        let start = (*start).min(len);
+        let end = (*end).min(len);
         if start >= end {
             continue;
         }
@@ -8428,15 +8655,18 @@ fn open_short_lengths(
     table: &VerificationHashTable,
     blocks: &ScanBlockState<'_>,
     open: &[bool],
-    len: usize,
+    len: u64,
 ) -> Vec<usize> {
+    // A short block is shorter than a slice, so its length is a buffer length.
     let mut lengths: Vec<usize> = table
         .short_blocks
         .iter()
         .filter_map(|block_index| {
             let block = blocks.block(*block_index);
             let short_len = block.expected_len as usize;
-            (open.get(*block_index).copied().unwrap_or(false) && short_len > 0 && short_len <= len)
+            (open.get(*block_index).copied().unwrap_or(false)
+                && short_len > 0
+                && short_len as u64 <= len)
                 .then_some(short_len)
         })
         .collect();
@@ -8447,10 +8677,10 @@ fn open_short_lengths(
 
 fn scan_shifted_short_len_from_file(
     scan: &mut ShortRelocationScan<'_, '_>,
-    len: usize,
+    len: u64,
     short_len: usize,
 ) -> Result<()> {
-    if short_len == 0 || short_len > len {
+    if short_len == 0 || short_len as u64 > len {
         return Ok(());
     }
     let targets = ShortWindowTargets::new(scan.table, scan.blocks, scan.open, short_len);
@@ -8471,24 +8701,33 @@ fn scan_shifted_short_len_from_file(
 
     if short_len > SCANNER_IO_TARGET_BYTES {
         let file = File::open(path)?;
-        let map = MappedFile::map(&file)?;
+        let mut map = MappedFile::open(&file, len, short_len, scan.map_window)?;
         for (start, end) in regions {
-            let end = end.min(map.len());
-            if end.saturating_sub(start) < short_len {
+            let start = start.min(len);
+            let end = end.min(len);
+            if end.saturating_sub(start) < short_len as u64 {
                 continue;
             }
-            scan.stats.bytes_read = scan.stats.bytes_read.saturating_add((end - start) as u64);
+            scan.stats.bytes_read = scan.stats.bytes_read.saturating_add(end - start);
+            // One run per mapped window; each run resumes at the first window
+            // the last one did not hold whole.
             let mut next_unscanned_offset = start;
-            scan_shifted_short_windows(
-                scan,
-                &params,
-                &map[start..end],
-                start,
-                &mut next_unscanned_offset,
-            );
+            while next_unscanned_offset + short_len as u64 <= end {
+                let base = next_unscanned_offset;
+                if base > start {
+                    // The run's first window is the step from the last
+                    // window of the run before it.
+                    scan.stats.windows_stepped = scan.stats.windows_stepped.saturating_add(1);
+                }
+                let run = map.range(base, short_len)?;
+                let held =
+                    usize::try_from(end - base).map_or(run.len(), |rest| rest.min(run.len()));
+                let run = &run[..held];
+                scan_shifted_short_windows(scan, &params, run, base, &mut next_unscanned_offset);
+            }
         }
         drop(map);
-        crate::file_cache::drop_file_cache(&file, path, 0, len as u64);
+        crate::file_cache::drop_file_cache(&file, path, 0, len);
         return Ok(());
     }
 
@@ -8501,29 +8740,29 @@ fn scan_shifted_short_len_from_file(
     let mut buffer = vec![0u8; buffer_len];
 
     for (region_start, region_end) in regions {
-        file.seek(SeekFrom::Start(region_start as u64))?;
+        file.seek(SeekFrom::Start(region_start))?;
         let mut valid_len = 0usize;
         let mut base_offset = region_start;
         let mut next_unscanned_offset = region_start;
         let mut remaining = region_end - region_start;
-        let mut region_read = 0usize;
+        let mut region_read = 0u64;
 
         loop {
             if valid_len == buffer.len() {
                 let keep = overlap.min(valid_len);
                 buffer.copy_within(valid_len - keep..valid_len, 0);
-                base_offset += valid_len - keep;
+                base_offset += (valid_len - keep) as u64;
                 valid_len = keep;
             }
 
-            let want = (buffer.len() - valid_len).min(remaining);
+            let want = remaining.min((buffer.len() - valid_len) as u64) as usize;
             let read_len = if want == 0 {
                 0
             } else {
                 file.read(&mut buffer[valid_len..valid_len + want])?
             };
-            remaining -= read_len;
-            region_read += read_len;
+            remaining -= read_len as u64;
+            region_read += read_len as u64;
             valid_len += read_len;
             scan.stats.bytes_read = scan.stats.bytes_read.saturating_add(read_len as u64);
 
@@ -8540,13 +8779,7 @@ fn scan_shifted_short_len_from_file(
             }
         }
 
-        crate::file_cache::drop_touched_file_cache(
-            &file,
-            path,
-            len as u64,
-            region_start as u64,
-            region_read as u64,
-        );
+        crate::file_cache::drop_touched_file_cache(&file, path, len, region_start, region_read);
     }
 
     Ok(())
@@ -8556,8 +8789,8 @@ fn scan_shifted_short_windows(
     scan: &mut ShortRelocationScan<'_, '_>,
     params: &ShortWindowParams<'_>,
     buffer: &[u8],
-    base_offset: usize,
-    next_unscanned_offset: &mut usize,
+    base_offset: u64,
+    next_unscanned_offset: &mut u64,
 ) {
     let ShortWindowParams {
         short_len,
@@ -8572,7 +8805,9 @@ fn scan_shifted_short_windows(
     }
 
     let last_local_offset = buffer.len() - short_len;
-    let mut local_offset = next_unscanned_offset.saturating_sub(base_offset);
+    let mut local_offset = next_unscanned_offset
+        .saturating_sub(base_offset)
+        .min(buffer.len() as u64) as usize;
     if local_offset > last_local_offset {
         return;
     }
@@ -8582,7 +8817,7 @@ fn scan_shifted_short_windows(
     loop {
         for block_index in targets.candidates(crc) {
             let data = &buffer[local_offset..local_offset + short_len];
-            let absolute_offset = (base_offset + local_offset) as u64;
+            let absolute_offset = base_offset + local_offset as u64;
             // `targets` holds only open blocks of this length. Gating on the
             // recording guard as well keeps the sweep from taking a hold it is
             // not allowed to displace — an access-backed one above all — and
@@ -8621,7 +8856,7 @@ fn scan_shifted_short_windows(
     }
 
     scan.stats.windows_stepped = scan.stats.windows_stepped.saturating_add(windows_stepped);
-    *next_unscanned_offset = base_offset + last_local_offset + 1;
+    *next_unscanned_offset = base_offset + (last_local_offset + 1) as u64;
 }
 
 fn read_exact_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -8632,6 +8867,13 @@ fn read_exact_file_range(path: &Path, offset: u64, len: usize) -> io::Result<Vec
     file.read_exact(&mut data)?;
     crate::file_cache::drop_touched_file_cache(&file, path, file_len, offset, len as u64);
     Ok(data)
+}
+
+/// The index of the slice holding file position `offset`. Positions inside a
+/// file the set describes have a slice index that fits `usize`; a larger one
+/// saturates, past every block index.
+fn slice_index(offset: u64, slice_size: u64) -> usize {
+    usize::try_from(offset / slice_size).unwrap_or(usize::MAX)
 }
 
 fn scanner_uses_mmap_fallback(slice_size: u64) -> bool {
@@ -8662,6 +8904,12 @@ fn record_block_location(
     block_index: usize,
     location: BlockLocation,
 ) {
+    #[cfg(test)]
+    tests::RECORDED_LOCATIONS.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            log.push((block_index, location.offset));
+        }
+    });
     blocks.record_location(block_index, location);
 }
 
@@ -8719,6 +8967,41 @@ fn record_matching_md5_block(
     }
 }
 
+/// A batched candidate of the mapped scan: the slice at `at` in `window`.
+struct MappedMd5Check {
+    window: Arc<MapBytes>,
+    at: usize,
+    block_index: usize,
+    offset: u64,
+    len: u64,
+    kind: BlockLocationKind,
+}
+
+/// [`flush_pending_md5_checks`] over mapped candidates, which then release
+/// the windows they held.
+fn flush_mapped_md5_checks(
+    pending: &mut Vec<MappedMd5Check>,
+    slice_size: usize,
+    blocks: &mut ScanBlockState<'_>,
+    path: &Path,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut checks = pending
+        .iter()
+        .map(|check| PendingMd5Check {
+            block_index: check.block_index,
+            data: &check.window[check.at..check.at + slice_size],
+            offset: check.offset,
+            len: check.len,
+            kind: check.kind,
+        })
+        .collect();
+    flush_pending_md5_checks(&mut checks, blocks, path);
+    pending.clear();
+}
+
 fn flush_pending_md5_checks(
     pending: &mut Vec<PendingMd5Check<'_>>,
     blocks: &mut ScanBlockState<'_>,
@@ -8755,7 +9038,41 @@ fn short_block_matches(data: &[u8], slice_size: u64, block: &SourceBlock) -> boo
         && padded_md5(data, slice_size) == block.checksum.md5
 }
 
+/// Tokens a test has armed to cancel themselves at a later poll, each with
+/// the polls still to pass first. A test names its own token, so tests
+/// running beside it are not touched.
+#[cfg(test)]
+static CANCEL_AT_A_LATER_POLL: std::sync::Mutex<Vec<(usize, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Cancels `cancel` at the poll after `polls` more have passed.
+#[cfg(test)]
+fn cancel_after_polls(cancel: &CancellationToken, polls: u32) {
+    CANCEL_AT_A_LATER_POLL
+        .lock()
+        .unwrap()
+        .push((cancel.identity(), polls));
+}
+
+#[cfg(test)]
+fn count_cancel_poll(cancel: &CancellationToken) {
+    let mut armed = CANCEL_AT_A_LATER_POLL.lock().unwrap();
+    let identity = cancel.identity();
+    if let Some(at) = armed.iter().position(|(armed, _)| *armed == identity) {
+        if armed[at].1 == 0 {
+            armed.swap_remove(at);
+            cancel.cancel();
+        } else {
+            armed[at].1 -= 1;
+        }
+    }
+}
+
 fn check_cancel_token(cancel: Option<&CancellationToken>) -> Result<()> {
+    #[cfg(test)]
+    if let Some(cancel) = cancel {
+        count_cancel_poll(cancel);
+    }
     match cancel {
         Some(cancel) if cancel.is_cancelled() => Err(Par2Error::Cancelled),
         _ => Ok(()),
@@ -10940,6 +11257,135 @@ mod tests {
     }
 
     #[test]
+    fn settled_byte_runs_keep_positions_past_four_gib() {
+        let gib = 1u64 << 30;
+        assert_eq!(
+            settled_byte_runs(&[true; 5], gib, 5 * gib + 1),
+            vec![(0, 5 * gib)]
+        );
+        assert_eq!(
+            settled_byte_runs(&[false, false, false, false, true, true], gib, 6 * gib),
+            vec![(4 * gib, 6 * gib)]
+        );
+        assert_eq!(
+            settled_byte_runs(&[false, false, false, false, true, true], gib, 5 * gib),
+            vec![(4 * gib, 5 * gib)]
+        );
+    }
+
+    #[test]
+    fn repair_state_refuses_a_slice_size_no_buffer_can_hold() {
+        let dir = tempdir().unwrap();
+        let mut set = synthetic_set(&[("a.bin", b"abcd")], 4);
+        // A set built field by field skips the loader's check.
+        set.slice_size = !3u64;
+        assert!(matches!(
+            RepairState::from_set(dir.path(), set),
+            Err(Par2Error::ResourceLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn aligned_position_tracks_division_past_four_gib() {
+        let slice = 4096u64;
+        let start = (1u64 << 32) + 3 * slice + 7;
+        let mut position = AlignedPosition::new(start, slice, 1 << 21);
+        for step in 0..2 * slice {
+            let offset = start + step;
+            let expected = offset
+                .is_multiple_of(slice)
+                .then(|| usize::try_from(offset / slice).unwrap());
+            assert_eq!(position.aligned_window(), expected, "offset {offset}");
+            position.step(slice as usize);
+        }
+        let mut aligned = AlignedPosition::new(5 * (1u64 << 32), slice, 1 << 23);
+        assert_eq!(aligned.aligned_window(), Some(5 << 20));
+        aligned.jump_slice();
+        assert_eq!(aligned.aligned_window(), Some((5 << 20) + 1));
+        // A start past every window indexes none of them.
+        assert_eq!(AlignedPosition::new(u64::MAX, slice, 10).window, 10);
+    }
+
+    /// A set whose one file is `hole_slices` zero slices followed by `tail`,
+    /// described without reading the zeros.
+    #[cfg(target_pointer_width = "32")]
+    fn zero_prefixed_set(hole_slices: usize, tail: &[u8], slice_size: u64) -> Par2FileSet {
+        let file_id = FileId::from_bytes([0x5a; 16]);
+        let checksum_of = |chunk: &[u8]| {
+            let mut state = SliceChecksumState::new();
+            state.update(chunk);
+            let pad_to = ((chunk.len() as u64) < slice_size).then_some(slice_size);
+            let (crc32, md5) = state.finalize(pad_to);
+            SliceChecksum { crc32, md5 }
+        };
+        let zero = checksum_of(&vec![0u8; slice_size as usize]);
+        let mut checksums = vec![zero; hole_slices];
+        checksums.extend(tail.chunks(slice_size as usize).map(checksum_of));
+        let length = hole_slices as u64 * slice_size + tail.len() as u64;
+        Par2FileSet {
+            recovery_set_id: RecoverySetId::from_bytes([7; 16]),
+            slice_size,
+            recovery_file_ids: vec![file_id],
+            non_recovery_file_ids: Vec::new(),
+            files: HashMap::from([(
+                file_id,
+                crate::par2_set::FileDescription {
+                    file_id,
+                    // The block scan reads no whole-file hash.
+                    hash_full: [0; 16],
+                    hash_16k: [0; 16],
+                    length,
+                    par2_name: "target.bin".to_string(),
+                    filename: "target.bin".to_string(),
+                },
+            )]),
+            slice_checksums: HashMap::from([(file_id, checksums)]),
+            recovery_slices: BTreeMap::new(),
+            creator: None,
+            unicode_names: Default::default(),
+            extension: Default::default(),
+        }
+    }
+
+    /// A file of 4 GiB and more scans at its true length on a 32-bit target:
+    /// slices written past the 4 GiB mark are found where they lie.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn ordered_scan_finds_slices_past_four_gib_at_their_true_offsets() {
+        let dir = tempdir().unwrap();
+        let slice_size = 1024 * 1024usize;
+        let hole_slices = 4096usize;
+        let hole = hole_slices as u64 * slice_size as u64;
+        let tail = distinct_slices(4, slice_size);
+        let path = dir.path().join("target.bin");
+        let file = File::create(&path).unwrap();
+        file.set_len(hole + tail.len() as u64).unwrap();
+        write_all_file_at(&file, &tail, hole).unwrap();
+        drop(file);
+        let set = zero_prefixed_set(hole_slices, &tail, slice_size as u64);
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let settled: Vec<usize> = (0..hole_slices).collect();
+
+        let (summary, stats) = scan_with_settled_evidence(&state, &path, &settled, true);
+
+        for index in 0..4 {
+            let offset = hole + (index * slice_size) as u64;
+            assert_eq!(
+                summary[hole_slices + index],
+                Some((
+                    path.clone(),
+                    offset,
+                    slice_size as u64,
+                    BlockLocationKind::Canonical
+                )),
+                "slice {index} past the 4 GiB mark"
+            );
+        }
+        assert_eq!(stats.bytes_scanned, hole + tail.len() as u64);
+        assert_eq!(stats.bytes_skipped_by_evidence, hole);
+    }
+
+    #[test]
     fn evidence_skip_leaves_the_ordered_scan_locations_unchanged() {
         let dir = tempdir().unwrap();
         let slice_size = 64u64;
@@ -12130,7 +12576,7 @@ mod tests {
         fs::write(&candidate, vec![0xEE; changed_len]).unwrap();
         let ordered_full_blocks: Vec<_> = (0..state.blocks.len()).collect();
         let resync = OrderedResync {
-            file_len: initial_len,
+            file_len: initial_len as u64,
             facts: &facts,
             ordered_full_blocks: &ordered_full_blocks,
             path: &candidate,
@@ -13031,8 +13477,8 @@ mod tests {
         let result = scanner.build_gap_oracle(
             &file,
             &candidate,
-            damaged.len(),
-            &[(0, 3 * slice), (5 * slice, 8 * slice)],
+            damaged.len() as u64,
+            &[(0, 3 * slice as u64), (5 * slice as u64, 8 * slice as u64)],
             &blocks,
             GapOracleConfig {
                 memory_limit: default_repair_memory_limit(),
@@ -13164,12 +13610,10 @@ mod tests {
                 .expect("described file");
             let baseline = state.blocks.clone();
             let mut blocks = ScanBlockState::new(&baseline);
+            // Past the polls made before the walk, within the eight it
+            // makes over the file.
             let cancel = CancellationToken::new();
-            let watchdog = cancel.clone();
-            let handle = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(5));
-                watchdog.cancel();
-            });
+            cancel_after_polls(&cancel, 4);
 
             let error = scanner
                 .scan_file_ordered_canonical_serial(
@@ -13188,7 +13632,6 @@ mod tests {
                     None,
                 )
                 .expect_err("cancellation stops a walk already under way");
-            handle.join().unwrap();
 
             assert!(
                 matches!(error, Par2Error::Cancelled),
@@ -13260,12 +13703,10 @@ mod tests {
         let scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
         let baseline = state.blocks.clone();
         let mut blocks = ScanBlockState::new(&baseline);
+        // Past the polls made before the scan, within the eight it makes
+        // over the file.
         let cancel = CancellationToken::new();
-        let watchdog = cancel.clone();
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(5));
-            watchdog.cancel();
-        });
+        cancel_after_polls(&cancel, 4);
 
         let error = scanner
             .scan_file_mmap_state(
@@ -13278,7 +13719,6 @@ mod tests {
                 Some(&cancel),
             )
             .expect_err("cancellation stops a scan already under way");
-        handle.join().unwrap();
 
         assert!(matches!(error, Par2Error::Cancelled), "got {error:?}");
     }
@@ -14724,10 +15164,20 @@ mod tests {
         );
         // A region too small to hold a window is not read at all.
         assert_eq!(short_sweep_regions(&[(2, 3)], 3, 5), Vec::new());
+        // Ranges past 4 GiB keep their true positions.
+        let four_gib = 1u64 << 32;
+        assert_eq!(
+            short_sweep_regions(&[(four_gib + 10, four_gib + 20)], 2 * four_gib, 5),
+            vec![(four_gib + 6, four_gib + 24)]
+        );
+        assert_eq!(
+            short_sweep_regions(&[(four_gib - 2, four_gib)], four_gib, 5),
+            vec![(four_gib - 6, four_gib)]
+        );
         // Every window in a region overlaps the range it came from, and every
         // window overlapping the range lies in the region.
         let (start, end) = short_sweep_regions(&[(10, 20)], 100, 5)[0];
-        for window_start in 0..=95usize {
+        for window_start in 0..=95u64 {
             let overlaps = window_start < 20 && window_start + 5 > 10;
             let in_region = window_start >= start && window_start + 5 <= end;
             assert_eq!(overlaps, in_region, "window at {window_start}");
@@ -16140,6 +16590,453 @@ mod tests {
         assert!(
             fine.try_apply_carry(&carry).is_none(),
             "a carry from another set must not be installed"
+        );
+    }
+
+    std::thread_local! {
+        /// Every `(block, offset)` the scan records on this thread, in order,
+        /// while a test holds `Some`.
+        pub(super) static RECORDED_LOCATIONS: std::cell::RefCell<Option<Vec<(usize, u64)>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `scan` and return what it recorded, in order.
+    fn recording<T>(scan: impl FnOnce() -> T) -> (T, Vec<(usize, u64)>) {
+        RECORDED_LOCATIONS.set(Some(Vec::new()));
+        let result = scan();
+        (result, RECORDED_LOCATIONS.take().unwrap_or_default())
+    }
+
+    /// A set whose slices repeat one slice's bytes, and a candidate holding
+    /// it with extra copies of that slice, so one window is a CRC candidate
+    /// for many blocks and batched candidates straddle window boundaries.
+    #[test]
+    fn mapped_rolling_scan_in_small_windows_records_duplicates_as_the_whole_file_map() {
+        let dir = tempdir().unwrap();
+        let slice_size = 40_000usize;
+        let repeated = noise(11, slice_size);
+        let mut target = Vec::new();
+        for index in 0..30u64 {
+            if index % 3 == 0 {
+                target.extend_from_slice(&repeated);
+            } else {
+                target.extend_from_slice(&noise(100 + index, slice_size));
+            }
+        }
+        let set = synthetic_set(&[("target.bin", &target)], slice_size as u64);
+        let candidate = dir.path().join("target.bin");
+        let mut damaged = noise(12, 10);
+        damaged.extend_from_slice(&target[..12 * slice_size]);
+        damaged.extend_from_slice(&repeated);
+        damaged.extend_from_slice(&noise(13, 3));
+        damaged.extend_from_slice(&repeated);
+        damaged.extend_from_slice(&target[12 * slice_size..]);
+        damaged.extend_from_slice(&repeated);
+        fs::write(&candidate, damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        assert!(scanner_md5_batch_lanes(slice_size) >= 2 || md5_simd::max_lanes() == 1);
+
+        assert_rolling_scan_windows_record_as_the_whole_file_map(&state, &candidate);
+        // Every repeated block is placed, at a copy of the repeated bytes.
+        let (whole, _) =
+            mmap_scan_in_windows(&state, &candidate, ScanSkipOptions::disabled(), None);
+        for index in (0..30).step_by(3) {
+            assert!(whole[index].is_some(), "block {index}");
+        }
+    }
+
+    /// Sampling reaches a second copy of a slice whose first copy is still
+    /// batched, in a later window. The batch must not be hashed early because
+    /// the window moved: the copy then still counts as a candidate, and the
+    /// sampling phase, and so every later window the scan reads, stays the
+    /// whole-file map's.
+    #[test]
+    fn mapped_sampling_scan_keeps_a_batched_candidate_across_a_window_move() {
+        let dir = tempdir().unwrap();
+        let slice_size = 40_000usize;
+        let first = noise(21, slice_size);
+        let target = [first.clone(), noise(22, slice_size)].concat();
+        let set = synthetic_set(&[("target.bin", &target)], slice_size as u64);
+        let candidate = dir.path().join("target.bin");
+        // Sampling lands at 79,937 and checks 128 windows from there; the
+        // copy is the last of them, in the second 64 KiB window.
+        let mut damaged = first.clone();
+        damaged.extend_from_slice(&noise(23, 80_064 - slice_size));
+        damaged.extend_from_slice(&first);
+        damaged.extend_from_slice(&noise(24, 50_000));
+        fs::write(&candidate, damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        assert_rolling_scan_windows_record_as_the_whole_file_map(&state, &candidate);
+    }
+
+    fn assert_rolling_scan_windows_record_as_the_whole_file_map(
+        state: &RepairState,
+        candidate: &Path,
+    ) {
+        for options in [
+            ScanSkipOptions::disabled(),
+            ScanSkipOptions {
+                skip_data: true,
+                skip_leeway: 64,
+            },
+        ] {
+            let ((whole, whole_stats), whole_log) =
+                recording(|| mmap_scan_in_windows(state, candidate, options, None));
+            let ((windowed, windowed_stats), windowed_log) =
+                recording(|| mmap_scan_in_windows(state, candidate, options, Some(64 << 10)));
+            assert!(!whole_log.is_empty());
+            assert_eq!(windowed_log, whole_log, "{options:?}");
+            assert_eq!(windowed, whole, "{options:?}");
+            assert_eq!(
+                scan_stat_fields(&windowed_stats),
+                scan_stat_fields(&whole_stats),
+                "{options:?}"
+            );
+        }
+    }
+
+    /// Bytes no slice of another seed can match by chance.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    }
+
+    /// A set of 60 slices of 40,000 bytes and a short last slice, and a
+    /// candidate holding them shifted, with one slice lost and junk between,
+    /// so slices straddle 64 KiB window boundaries and the file ends in a
+    /// partial window.
+    fn windowed_scan_fixture(dir: &Path) -> (RepairState, PathBuf) {
+        let slice_size = 40_000usize;
+        let target = noise(1, slice_size * 60 + 12_345);
+        let set = synthetic_set(&[("target.bin", &target)], slice_size as u64);
+        let candidate = dir.join("target.bin");
+        let mut damaged = noise(2, 777);
+        damaged.extend_from_slice(&target[..20 * slice_size]);
+        damaged.extend_from_slice(&noise(3, 5_000));
+        damaged.extend_from_slice(&target[21 * slice_size..]);
+        damaged.extend_from_slice(&noise(4, 3_001));
+        fs::write(&candidate, damaged).unwrap();
+        (RepairState::from_set(dir, set).unwrap(), candidate)
+    }
+
+    fn mmap_scan_in_windows(
+        state: &RepairState,
+        path: &Path,
+        options: ScanSkipOptions,
+        window: Option<u64>,
+    ) -> (BlockLocationSummary, FileScanStats) {
+        let mut scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
+        if let Some(window) = window {
+            scanner = scanner.with_map_window(window);
+        }
+        let mut blocks = state.blocks.clone();
+        let stats = scanner
+            .scan_file_mmap_with_options(
+                path,
+                BlockLocationKind::Canonical,
+                &state.files,
+                &state.file_index_by_id,
+                &mut blocks,
+                options,
+            )
+            .unwrap();
+        (block_location_summary(&blocks), stats)
+    }
+
+    fn mapped_walk_in_windows(
+        state: &RepairState,
+        path: &Path,
+        window: Option<u64>,
+    ) -> (BlockLocationSummary, FileScanStats) {
+        let mut scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
+        if let Some(window) = window {
+            scanner = scanner.with_map_window(window);
+        }
+        let baseline = state.blocks.clone();
+        let mut blocks = baseline.clone();
+        let target = state
+            .files
+            .iter()
+            .find(|file| file.safe_path == path)
+            .unwrap()
+            .clone();
+        let settled = vec![false; target.block_count];
+        let mut scan_blocks = ScanBlockState::new(&baseline);
+        let stats = scanner
+            .scan_file_ordered_canonical_serial(
+                path,
+                BlockLocationKind::Canonical,
+                SourceFileScanLookup {
+                    files: &state.files,
+                    file_index_by_id: &state.file_index_by_id,
+                },
+                &target,
+                &mut scan_blocks,
+                ScanSkipOptions::disabled(),
+                &settled,
+                WalkCursorKind::Mapped,
+                None,
+                None,
+            )
+            .unwrap();
+        scan_blocks.apply_to_blocks(&mut blocks);
+        (block_location_summary(&blocks), stats)
+    }
+
+    fn scan_stat_fields(stats: &FileScanStats) -> [u64; 7] {
+        [
+            stats.bytes_scanned,
+            stats.windows_stepped,
+            stats.windows_hashed,
+            stats.jumps_taken,
+            stats.max_consecutive_steps,
+            stats.bytes_skipped_by_evidence,
+            u64::from(stats.slices_settled_by_evidence),
+        ]
+    }
+
+    #[test]
+    fn mapped_rolling_scan_in_small_windows_matches_the_whole_file_map() {
+        let dir = tempdir().unwrap();
+        let (state, candidate) = windowed_scan_fixture(dir.path());
+        for options in [
+            ScanSkipOptions::disabled(),
+            ScanSkipOptions {
+                skip_data: true,
+                skip_leeway: 64,
+            },
+        ] {
+            let (whole, whole_stats) = mmap_scan_in_windows(&state, &candidate, options, None);
+            let (windowed, windowed_stats) =
+                mmap_scan_in_windows(&state, &candidate, options, Some(64 << 10));
+            let (buffered, _) = scan_with_buffered_options(
+                &state,
+                &candidate,
+                BlockLocationKind::Canonical,
+                SCANNER_IO_TARGET_BYTES,
+                options,
+            );
+            assert_eq!(windowed, whole);
+            assert_eq!(whole, buffered, "{options:?}");
+            assert_eq!(
+                scan_stat_fields(&windowed_stats),
+                scan_stat_fields(&whole_stats)
+            );
+            // Sampling jumps over the shifted slices; only the short last
+            // slice, which the scan checks directly, is placed.
+            let full_slices_placed = whole[..60].iter().filter(|l| l.is_some()).count();
+            assert_eq!(full_slices_placed, if options.skip_data { 0 } else { 59 });
+            if !options.skip_data {
+                assert_eq!(
+                    whole[0],
+                    Some((candidate.clone(), 777, 40_000, BlockLocationKind::Canonical))
+                );
+                assert!(whole[20].is_none());
+                assert_eq!(whole_stats.windows_stepped, 2_341_123);
+            } else {
+                assert_eq!(whole_stats.jumps_taken, 59);
+            }
+            // The short last slice, found at its shifted offset.
+            assert_eq!(
+                whole[60],
+                Some((
+                    candidate.clone(),
+                    777 + 59 * 40_000 + 5_000,
+                    12_345,
+                    BlockLocationKind::Canonical
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_ordered_walk_in_small_windows_matches_the_whole_file_map() {
+        let dir = tempdir().unwrap();
+        let (state, candidate) = windowed_scan_fixture(dir.path());
+        let (whole, whole_stats) = mapped_walk_in_windows(&state, &candidate, None);
+        let (windowed, windowed_stats) = mapped_walk_in_windows(&state, &candidate, Some(64 << 10));
+        let (ring, _) = serial_walk_with_evidence(&state, &candidate, &[], WalkCursorKind::Ring);
+        assert_eq!(windowed, whole);
+        assert_eq!(whole, ring);
+        assert_eq!(
+            scan_stat_fields(&windowed_stats),
+            scan_stat_fields(&whole_stats)
+        );
+        assert_eq!(
+            whole[59],
+            Some((
+                candidate.clone(),
+                777 + 58 * 40_000 + 5_000,
+                40_000,
+                BlockLocationKind::Canonical
+            ))
+        );
+    }
+
+    #[test]
+    fn mapped_short_sweep_in_small_windows_matches_the_whole_file_map() {
+        let dir = tempdir().unwrap();
+        let short_len = SCANNER_IO_TARGET_BYTES + 1;
+        let target = noise(5, short_len);
+        let set = synthetic_set(&[("large-short.bin", &target)], short_len as u64 + 1024);
+        let candidate = dir.path().join("large-short.bin");
+        let at = (3 << 20) + 4_321;
+        let mut damaged = noise(6, at);
+        damaged.extend_from_slice(&target);
+        damaged.extend_from_slice(&noise(7, (2 << 20) + 17));
+        fs::write(&candidate, damaged).unwrap();
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+
+        let sweep = |window: Option<u64>| {
+            let mut scanner = RollingBlockScanner::new(&state.hash_table, state.set.slice_size);
+            if let Some(window) = window {
+                scanner = scanner.with_map_window(window);
+            }
+            let baseline = state.blocks.clone();
+            let mut blocks = ScanBlockState::new(&baseline);
+            let stats = scanner
+                .relocate_open_short_blocks_in(
+                    &candidate,
+                    BlockLocationKind::Canonical,
+                    &mut blocks,
+                )
+                .unwrap();
+            let mut placed = baseline.clone();
+            blocks.apply_to_blocks(&mut placed);
+            (block_location_summary(&placed), stats)
+        };
+        let (whole, whole_stats) = sweep(None);
+        let (windowed, windowed_stats) = sweep(Some(64 << 10));
+        assert_eq!(windowed, whole);
+        assert_eq!(
+            [
+                windowed_stats.windows_stepped,
+                windowed_stats.bytes_read,
+                windowed_stats.bytes_unexplained,
+                windowed_stats.blocks_placed,
+            ],
+            [
+                whole_stats.windows_stepped,
+                whole_stats.bytes_read,
+                whole_stats.bytes_unexplained,
+                whole_stats.blocks_placed,
+            ]
+        );
+        assert_eq!(
+            whole[0],
+            Some((
+                candidate.clone(),
+                at as u64,
+                short_len as u64,
+                BlockLocationKind::Canonical
+            ))
+        );
+    }
+
+    #[test]
+    fn mapped_file_moves_its_window_and_refuses_a_request_past_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("file.bin");
+        let bytes = noise(8, (1 << 20) + 999);
+        fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let len = bytes.len() as u64;
+
+        let mut whole = MappedFile::open(&file, len, 1, None).unwrap();
+        assert_eq!(whole.bytes(), &bytes[..]);
+
+        let mut map = MappedFile::open(&file, len, 1_000, Some(64 << 10)).unwrap();
+        for pos in [0u64, 65_535, 65_536, 300_001, len - 1_000, 7] {
+            let run = map.range(pos, 1_000).unwrap();
+            assert!(run.len() >= 1_000);
+            assert_eq!(run, &bytes[pos as usize..pos as usize + run.len()]);
+            assert_eq!(map.base() % MAP_WINDOW_ALIGN, 0);
+            assert_eq!(whole.range(pos, 1_000).unwrap(), &bytes[pos as usize..]);
+        }
+        // The last window ends at the end of the file.
+        let run = map.range(len - 1, 1).unwrap();
+        assert_eq!(run, &bytes[bytes.len() - 1..]);
+        let too_large = map.range(0, (128 << 10) + 1).unwrap_err();
+        assert_eq!(too_large.kind(), io::ErrorKind::InvalidInput);
+        let past_end = map.range(len - 1, 2).unwrap_err();
+        assert_eq!(past_end.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// A file past 4 GiB is scanned through the mapping on a 32-bit target,
+    /// and a slice written past the 4 GiB mark is found at its full offset.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn mapped_scan_finds_slices_past_four_gib_on_32_bit() {
+        let dir = tempdir().unwrap();
+        let slice_size = 1usize << 20;
+        let short_len = SCANNER_IO_TARGET_BYTES + 1;
+        let full = noise(9, slice_size);
+        let short = noise(10, short_len);
+        let full_set = synthetic_set(&[("full.bin", &full)], slice_size as u64);
+        let short_set = synthetic_set(&[("short.bin", &short)], short_len as u64 + 1024);
+        let candidate = dir.path().join("sparse.bin");
+        let full_at = (4u64 << 30) + 4_097;
+        let short_at = full_at + slice_size as u64 + 12_345;
+        {
+            let mut file = File::create(&candidate).unwrap();
+            file.seek(SeekFrom::Start(full_at)).unwrap();
+            file.write_all(&full).unwrap();
+            file.seek(SeekFrom::Start(short_at)).unwrap();
+            file.write_all(&short).unwrap();
+            file.write_all(&[0u8; 4_096]).unwrap();
+        }
+        let len = fs::metadata(&candidate).unwrap().len();
+        assert!(len > u32::MAX as u64);
+
+        // The ordered walk's mapped cursor, started past 4 GiB.
+        let state = RepairState::from_set(dir.path(), full_set).unwrap();
+        let window_table = generate_window_table(slice_size as u64);
+        let mut cursor = MappedWindowCursor::new_at(
+            &candidate,
+            slice_size,
+            &window_table,
+            full_at - 3,
+            None,
+            None,
+        )
+        .unwrap();
+        for _ in 0..3 {
+            assert!(cursor.step().unwrap());
+        }
+        assert_eq!(cursor.offset(), full_at);
+        assert_eq!(cursor.data(), &full[..]);
+        assert_eq!(cursor.crc(), state.blocks[0].checksum.crc32);
+
+        // The mapped short sweep over a region past 4 GiB.
+        let state = RepairState::from_set(dir.path(), short_set).unwrap();
+        let baseline = state.blocks.clone();
+        let mut blocks = ScanBlockState::new(&baseline);
+        let open = open_short_blocks(&state.hash_table, &blocks, state.set.slice_size);
+        let unexplained = [(full_at, len)];
+        let mut stats = ShortRelocationStats::default();
+        let mut scan = ShortRelocationScan {
+            table: &state.hash_table,
+            path: &candidate,
+            kind: BlockLocationKind::Canonical,
+            open: &open,
+            unexplained: &unexplained,
+            blocks: &mut blocks,
+            stats: &mut stats,
+            map_window: None,
+        };
+        scan_shifted_short_blocks_from_file(&mut scan, len).unwrap();
+        assert_eq!(stats.blocks_placed, 1);
+        assert_eq!(
+            blocks.location(0).map(|location| location.offset),
+            Some(short_at)
         );
     }
 }

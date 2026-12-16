@@ -1205,22 +1205,25 @@ fn a_carrier_that_aliases_deeply_is_refused_before_the_locations_exist() {
     let materialised = par3_rs::layout::BlockLayout::new(&wide, &roomy)
         .unwrap()
         .retained_bytes();
+    // A location is made of word-sized fields, so the set and the ceiling
+    // that refuses it both halve on a 32-bit target.
+    let ceiling = (1usize << 20) / (8 / std::mem::size_of::<usize>());
     assert!(
-        materialised > (1 << 20),
+        materialised > ceiling,
         "the refusal below is only interesting if this really exceeds the ceiling: {materialised}"
     );
 
     let mut tight = ExecutionOptions::default();
     tight.workers = 1;
     tight.memory = MemoryBudget::new(256 << 20);
-    tight.retained_bytes = 1 << 20;
+    tight.retained_bytes = ceiling;
     match par3_rs::layout::BlockLayout::new(&wide, &tight) {
         Err(EngineError::ResourceLimit(limit)) => {
             assert_eq!(limit.what, "retained layout aliases", "{limit}");
             assert_eq!(limit.cause(), LimitCause::ExceedsLimit, "{limit}");
             assert!(limit.need > limit.limit, "{limit}");
         }
-        other => panic!("a 1 MiB ceiling must refuse {materialised} bytes: {other:?}"),
+        other => panic!("a {ceiling} byte ceiling must refuse {materialised} bytes: {other:?}"),
     }
     assert_eq!(tight.memory.used(), 0, "the refusal left bytes behind");
     for (category, entry) in tight.memory.ledger().iter() {
@@ -1230,7 +1233,7 @@ fn a_carrier_that_aliases_deeply_is_refused_before_the_locations_exist() {
     // The same blocks at a quarter of the depth still fit: it is the number of
     // extents naming each block that the old charge missed, not the blocks.
     let shallow = par3_rs::layout::BlockLayout::new(&aliased_set(4, 2000, 64), &tight).unwrap();
-    assert!(shallow.retained_bytes() < (1 << 20));
+    assert!(shallow.retained_bytes() < ceiling);
     assert_eq!(shallow.aliased_blocks(), 251);
 }
 

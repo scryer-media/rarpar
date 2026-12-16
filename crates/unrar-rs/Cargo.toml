@@ -2,7 +2,7 @@
 name = "unrar-rs"
 description = "RAR archive reading, decompression, streaming extraction, and repair from recovery volumes and recovery records; no writer"
 readme = "README.md"
-version = "0.16.12"
+version = "0.16.13"
 edition.workspace = true
 rust-version = "1.97.1"
 license-file = "LICENSE"
@@ -24,7 +24,7 @@ exclude = ["tests/fixtures/**", "fuzz/**", "tests/fuzz_corpus_regressions.rs"]
 [features]
 default = ["crypto-aws-lc"]
 crypto-aws-lc = ["dep:aws-lc-rs"]
-crypto-rust = ["dep:hmac", "dep:aes", "dep:cbc"]
+crypto-rust = ["dep:hmac", "dep:aes", "dep:cbc", "dep:sha2"]
 # Delegate the bulk AES-CBC decrypt to an embedder-installed hook (see the
 # `hooks` module) while reusing the RustCrypto KDF primitives in-guest; it
 # therefore pulls in `crypto-rust`. Engaged on `wasm32` only: on a native
@@ -51,15 +51,15 @@ unstable-internals = []
 
 [dependencies]
 ppmd-turbo = "0.2.2"
-reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.6.0", default-features = false }
+reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.6.1", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 crc-turbo = { workspace = true }
 blake2s_simd = { workspace = true }
-# NOT optional and NOT part of a backend: the RAR5 KDF's HMAC-SHA256 runs on
-# `sha2` on every backend (see `crypto::kdf_hmac`) so the per-iteration path
-# never crosses FFI. `crypto-rust` additionally uses it for its whole seam.
-sha2 = { workspace = true }
+# `crypto-rust` uses `sha2` for its whole seam. Off 32-bit ARM the RAR5 KDF's
+# HMAC-SHA256 also runs on its compression whatever the backend (see
+# `crypto::kdf_hmac`), so it is not optional there.
+sha2 = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
 cbc = { workspace = true, optional = true }
@@ -77,6 +77,9 @@ libc = { workspace = true }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 aws-lc-rs = { workspace = true, optional = true }
 
+[target.'cfg(not(target_arch = "arm"))'.dependencies]
+sha2 = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
@@ -90,6 +93,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+sha2 = { workspace = true }
 tracing-subscriber.workspace = true
 
 # Criterion pulls in Rayon by default and hard-`compile_error!`s on wasm

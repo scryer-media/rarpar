@@ -74,8 +74,8 @@ fn measure(
     }];
     let mut execution = ExecutionOptions::for_creation();
     execution.workers = 1;
-    execution.memory = MemoryBudget::new(8 << 30);
-    execution.retained_bytes = 4 << 30;
+    execution.memory = MemoryBudget::new(budget(8 << 30));
+    execution.retained_bytes = budget(4 << 30);
     let options = CreationOptions {
         block_size: BLOCK,
         recovery_count: recovery,
@@ -102,6 +102,15 @@ fn measure(
 /// checksum) and 24 per recovery block (at most one carrier's range and
 /// size). What it holds must stay inside those, beside the source copy a
 /// plan keeps when it may (16 bytes per block here).
+/// A byte budget, held to the address space on a 32-bit target.
+const fn budget(bytes: u64) -> usize {
+    if bytes > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        bytes as usize
+    }
+}
+
 #[test]
 fn heap_per_input_and_recovery_block() {
     let (b1, b2, r) = (8_000u64, 16_000u64, 1_000u64);

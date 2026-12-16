@@ -1,11 +1,11 @@
 //! AWS-LC crypto backend.
 //!
 //! Every aws-lc-touching primitive lives here behind the minimal backend
-//! seam consumed by the shared code in [`crate::crypto`]. Adding a second
-//! backend later means providing another module with the same surface — the
-//! shared code never references aws-lc directly. Everything goes through
-//! `aws-lc-rs`; the crate names no `aws-lc-sys` symbol, so a consumer's graph
-//! carries the one AWS-LC its own `aws-lc-rs` links.
+//! seam consumed by the shared code in [`crate::crypto`], except the RAR5 key
+//! derivation's SHA-256 block function on 32-bit ARM (`crypto::kdf_hmac`).
+//! Adding a second backend later means providing another module with the same
+//! surface. The crate depends on `aws-lc-rs` only, never on `aws-lc-sys`, so a
+//! consumer's graph carries the one AWS-LC its own `aws-lc-rs` links.
 
 use aws_lc_rs::cipher::{
     AES_128, AES_256, Algorithm, DecryptingKey, DecryptionContext, EncryptingKey,

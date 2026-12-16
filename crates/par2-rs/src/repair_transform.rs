@@ -1212,7 +1212,7 @@ mod tests {
             64 * 1024 * 1024,
             256 * 1024 * 1024,
             1024 * 1024 * 1024,
-            4096 * 1024 * 1024,
+            usize::try_from(4096u64 * 1024 * 1024).unwrap_or(usize::MAX),
         ] {
             let Some(geometry) = plan_geometry(
                 262_144,

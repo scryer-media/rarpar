@@ -206,10 +206,10 @@ impl FileAccess for MemoryFileAccess {
             .files
             .get(file_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "file not found"))?;
-        let offset = offset as usize;
-        if offset >= data.len() {
+        // An offset no `usize` holds is past the end of any data in memory.
+        let Some(offset) = usize::try_from(offset).ok().filter(|o| *o < data.len()) else {
             return Ok(0);
-        }
+        };
         let end = (offset + dst.len()).min(data.len());
         let read_len = end - offset;
         dst[..read_len].copy_from_slice(&data[offset..end]);
@@ -405,7 +405,7 @@ fn slice_limit_reason(par2: &Par2FileSet, files: &[FileVerification]) -> Option<
         let desc = par2.file_description(&file.file_id)?;
         bounded_slice_count(par2, desc.length)
             .is_none()
-            .then(|| format!("file {} exceeds verifier slice limits", desc.filename))
+            .then(|| slice_limit_message(&desc.filename))
     })
 }
 
@@ -442,12 +442,19 @@ fn repairability_for_counts(
     }
 }
 
-fn bounded_slice_count(par2: &Par2FileSet, length: u64) -> Option<usize> {
+/// The resource-limit reason for a file past the verifier's slice limit.
+pub(crate) fn slice_limit_message(filename: &str) -> String {
+    format!("file {filename} exceeds verifier slice limits")
+}
+
+/// The slice count of a `length`-byte file, or `None` past the verifier's
+/// per-file slice limit.
+pub(crate) fn bounded_slice_count(par2: &Par2FileSet, length: u64) -> Option<usize> {
     let count = usize::try_from(par2.slice_count_for_file(length)).ok()?;
     (count <= MAX_SLICES_PER_FILE).then_some(count)
 }
 
-fn resource_limited_verification(file_id: FileId, filename: String) -> FileVerification {
+pub(crate) fn resource_limited_verification(file_id: FileId, filename: String) -> FileVerification {
     FileVerification {
         file_id,
         filename,
@@ -3264,9 +3271,7 @@ fn verify_selected_file_ids_resolved(
             None => continue,
         };
         let Some(slice_count) = bounded_slice_count(par2, desc.length) else {
-            resource_limit_reason.get_or_insert_with(|| {
-                format!("file {} exceeds verifier slice limits", desc.filename)
-            });
+            resource_limit_reason.get_or_insert_with(|| slice_limit_message(&desc.filename));
             files.push(resource_limited_verification(
                 *file_id,
                 desc.filename.clone(),
@@ -3867,6 +3872,32 @@ mod tests {
         access.add_file(file_id, file_data.to_vec());
 
         (set, access, file_id)
+    }
+
+    #[test]
+    fn memory_access_reads_nothing_at_an_offset_past_four_gib() {
+        let file_id = FileId::from_bytes([0x31; 16]);
+        let mut access = MemoryFileAccess::new();
+        access.add_file(file_id, b"0123456789".to_vec());
+        let offset = (1u64 << 32) + 2;
+        let mut dst = [0u8; 4];
+        assert_eq!(
+            access
+                .read_file_range_into(&file_id, offset, &mut dst)
+                .unwrap(),
+            0
+        );
+        assert!(
+            access
+                .read_file_range(&file_id, offset, 4)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            access.read_file_range_into(&file_id, 2, &mut dst).unwrap(),
+            4
+        );
+        assert_eq!(&dst, b"2345");
     }
 
     fn setup_test_set_multi(

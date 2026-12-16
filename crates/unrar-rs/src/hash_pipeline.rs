@@ -16,8 +16,8 @@
 //!   serial BLAKE2sp (verified against `blake2s_simd::blake2sp` in tests).
 //!
 //!   How many leaves one worker owns is a policy choice — see
-//!   [`LEAVES_PER_WORKER`]. On aarch64 each worker owns a 4-leaf group and
-//!   drives the in-crate NEON group kernel (2 vector workers). On x86 one
+//!   [`LEAVES_PER_WORKER`]. On aarch64 and ARMv7 each worker owns a 4-leaf
+//!   group and drives the in-crate NEON group kernel (2 vector workers). On x86 one
 //!   worker owns all eight leaves for runtime-dispatched cross-leaf SIMD.
 //!   Other targets retain one leaf per worker.
 //!
@@ -31,11 +31,16 @@ use std::io;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 use crate::crypto::GROUP_LEAVES;
 use crate::error::RarError;
 use blake2s_simd::Params as Blake2sParams;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    unrar_arm_kernel,
+    target_arch = "x86",
+    target_arch = "x86_64"
+)))]
 use blake2s_simd::State as Blake2sState;
 
 /// Chunk buffers cycled between the submitter and the hash workers, sized to
@@ -475,9 +480,14 @@ impl CrcShiftOp {
 /// eight worker wakeups per chunk.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const LEAVES_PER_WORKER: usize = 8;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 const LEAVES_PER_WORKER: usize = GROUP_LEAVES;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    unrar_arm_kernel,
+    target_arch = "x86",
+    target_arch = "x86_64"
+)))]
 const LEAVES_PER_WORKER: usize = 1;
 
 /// Number of BLAKE2sp workers: one x86 group, two NEON groups, or eight leaves.
@@ -489,28 +499,43 @@ const BLAKE_WORKER_SPAN: usize = LEAVES_PER_WORKER * BLAKE_BLOCK;
 
 /// The hash state one worker drives: a single BLAKE2s leaf, or this crate's
 /// 4-leaf NEON group. See [`LEAVES_PER_WORKER`].
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 type BlakeWorkerState = crate::crypto::Blake2spLeafGroup;
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    unrar_arm_kernel,
+    target_arch = "x86",
+    target_arch = "x86_64"
+)))]
 type BlakeWorkerState = Blake2sState;
 
 /// Build worker `worker`'s state, covering the `LEAVES_PER_WORKER` leaves that
 /// start at `worker * LEAVES_PER_WORKER`.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 fn new_worker_state(worker: usize) -> BlakeWorkerState {
     crate::crypto::Blake2spLeafGroup::new(worker)
 }
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    unrar_arm_kernel,
+    target_arch = "x86",
+    target_arch = "x86_64"
+)))]
 fn new_worker_state(worker: usize) -> BlakeWorkerState {
     blake2sp_leaf_params(worker).to_state()
 }
 
 /// Worker `worker`'s finished leaf digests, in leaf order.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 fn finish_worker_state(state: &BlakeWorkerState) -> [[u8; 32]; LEAVES_PER_WORKER] {
     state.finalize_leaves()
 }
-#[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(not(any(
+    target_arch = "aarch64",
+    unrar_arm_kernel,
+    target_arch = "x86",
+    target_arch = "x86_64"
+)))]
 fn finish_worker_state(state: &BlakeWorkerState) -> [[u8; 32]; LEAVES_PER_WORKER] {
     let mut digest = [0u8; 32];
     digest.copy_from_slice(state.finalize().as_bytes());
@@ -709,7 +734,12 @@ fn walk_spans(
 // reference implementations; dead only in aarch64 non-test builds.
 #[cfg_attr(
     all(
-        any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64"),
+        any(
+            target_arch = "aarch64",
+            unrar_arm_kernel,
+            target_arch = "x86",
+            target_arch = "x86_64"
+        ),
         not(test)
     ),
     allow(dead_code)
@@ -1167,7 +1197,7 @@ mod tests {
     /// no threads, over lengths that put 0, 1 and 2 blocks in each lane and
     /// straddle the group super-block boundary, and with randomized update
     /// splits so the group's buffering is exercised too.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
     #[test]
     fn neon_leaf_group_digests_match_external_leaf_states() {
         use crate::crypto::{Blake2spLeafGroup, GROUP_LEAVES};

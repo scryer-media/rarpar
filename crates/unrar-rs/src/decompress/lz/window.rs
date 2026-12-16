@@ -414,13 +414,16 @@ impl WindowSource {
     }
 
     /// Largest dictionary this source admits: the in-RAM limit, or with an
-    /// allocator the larger of it and the allocator's ceiling.
+    /// allocator the larger of it and the allocator's ceiling. Never more
+    /// than `isize::MAX`, so an admitted dictionary size fits a `usize` and
+    /// one allocation on every target.
     pub(crate) fn max_dict_size(&self) -> u64 {
-        if self.allocator.is_some() {
+        let limit = if self.allocator.is_some() {
             self.max_owned.max(self.max_allocated)
         } else {
             self.max_owned
-        }
+        };
+        limit.min(isize::MAX as u64)
     }
 }
 
@@ -1763,6 +1766,23 @@ mod tests {
     ) -> WindowSource {
         let allocator: Arc<dyn WindowAllocator> = allocator.clone();
         WindowSource::new(max_owned, Some(allocator), max_allocated)
+    }
+
+    #[test]
+    fn max_dict_size_fits_one_allocation_on_every_target() {
+        let allocator = Arc::new(JunkAllocator::default());
+        assert_eq!(
+            source_with(&allocator, u64::MAX, u64::MAX).max_dict_size(),
+            isize::MAX as u64
+        );
+        assert_eq!(
+            WindowSource::new(u64::MAX, None, 0).max_dict_size(),
+            isize::MAX as u64
+        );
+        assert_eq!(
+            source_with(&allocator, 32, 1 << 20).max_dict_size(),
+            1 << 20
+        );
     }
 
     #[test]

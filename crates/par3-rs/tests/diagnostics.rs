@@ -1549,7 +1549,9 @@ fn pooled_planning_hashes_blocks_shorter_than_an_inline_tail() {
             };
             options.execution.workers = workers;
             options.execution.retained_bytes = 2 << 30;
-            options.execution.memory = MemoryBudget::new(4 << 30);
+            // 4 GiB, or the whole address space on a 32-bit target.
+            options.execution.memory =
+                MemoryBudget::new(usize::try_from(4u64 << 30).unwrap_or(usize::MAX));
             let execution = options.execution.clone();
             let plan = CreationPlan::build(
                 Arc::new(inner),

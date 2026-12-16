@@ -19,8 +19,11 @@
 //! 12, 8 or 7 is one `XAR` instruction. Parent nodes go through the
 //! same kernel, and the few left at the top of the tree and any chunk that is
 //! not whole go to the `blake3` crate. Inputs shorter than sixteen chunks
-//! (16 KiB) go to the `blake3` crate whole. Every other target calls the
-//! `blake3` crate for everything.
+//! (16 KiB) go to the `blake3` crate whole. On little-endian ARMv7 (ARM or
+//! Thumb-2) whose CPU reports NEON, a four-lane NEON kernel in assembly takes
+//! the same place, one state at a time, with the same split; without NEON it
+//! calls the `blake3` crate. Every other target calls the `blake3` crate for
+//! everything.
 //!
 //! The output is BLAKE3. The tests compare every entry point with the
 //! `blake3` crate at every length to two chunks and around each batch, tree
@@ -48,8 +51,8 @@ pub use piece::{Assembler, Piece};
 /// BLAKE3 of `bytes` as one message.
 #[must_use]
 pub fn hash(bytes: &[u8]) -> blake3::Hash {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if bytes.len() >= neon::MIN_BYTES {
+    #[cfg(blake3_sm_kernel)]
+    if bytes.len() >= neon::MIN_BYTES && neon::available() {
         return blake3::Hash::from_bytes(neon::tree(bytes, 0, true));
     }
     blake3::hash(bytes)
@@ -60,8 +63,8 @@ pub fn hash(bytes: &[u8]) -> blake3::Hash {
 /// [`HasherExt::set_input_offset`] apply.
 #[must_use]
 pub fn subtree(start: u64, bytes: &[u8]) -> ChainingValue {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    if bytes.len() >= neon::MIN_BYTES {
+    #[cfg(blake3_sm_kernel)]
+    if bytes.len() >= neon::MIN_BYTES && neon::available() {
         return neon::tree(bytes, start, false);
     }
     let mut hasher = blake3::Hasher::new();
@@ -72,15 +75,16 @@ pub fn subtree(start: u64, bytes: &[u8]) -> ChainingValue {
 /// BLAKE3 fed a piece at a time, as one message or as the subtree at a byte
 /// offset of a longer one.
 ///
-/// On little-endian AArch64 it cuts the input into the complete subtrees of
-/// the BLAKE3 tree, hashes each with [`subtree`], and merges their chaining
-/// values, so input that arrives in large pieces runs on the wide kernel.
+/// On little-endian AArch64 and ARMv7 it cuts the input into the complete
+/// subtrees of the BLAKE3 tree, hashes each with [`subtree`], and merges their
+/// chaining values, so input that arrives in large pieces runs on the wide
+/// kernel.
 /// Every other target wraps the `blake3` crate's hasher.
 #[derive(Clone)]
 pub struct Hasher {
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(blake3_sm_kernel)]
     tree: stream::Tree,
-    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+    #[cfg(not(blake3_sm_kernel))]
     hasher: blake3::Hasher,
 }
 
@@ -101,13 +105,13 @@ impl Hasher {
     /// The same conditions as [`HasherExt::set_input_offset`] apply.
     #[must_use]
     pub fn with_input_offset(start: u64) -> Self {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(blake3_sm_kernel)]
         {
             Self {
                 tree: stream::Tree::new(start),
             }
         }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(blake3_sm_kernel))]
         {
             let mut hasher = blake3::Hasher::new();
             hasher.set_input_offset(start);
@@ -117,16 +121,16 @@ impl Hasher {
 
     /// Feed more bytes.
     pub fn update(&mut self, bytes: &[u8]) -> &mut Self {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(blake3_sm_kernel)]
         self.tree.update(bytes);
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(blake3_sm_kernel))]
         self.hasher.update(bytes);
         self
     }
 
     /// Feed more bytes, hashing them on the current Rayon pool.
     ///
-    /// On little-endian AArch64 the bytes are cut into complete subtrees no
+    /// On little-endian AArch64 and ARMv7 the bytes are cut into complete subtrees no
     /// larger than an even share of them per pool thread
     /// ([`rayon::current_num_threads`], and at least 64 KiB each). The
     /// subtrees are hashed side by side with [`subtree`], and their chaining
@@ -135,9 +139,9 @@ impl Hasher {
     ///
     /// Called outside a pool, this runs on Rayon's global pool.
     pub fn update_rayon(&mut self, bytes: &[u8]) -> &mut Self {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(blake3_sm_kernel)]
         self.tree.update_rayon(bytes);
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(blake3_sm_kernel))]
         self.hasher.update_rayon(bytes);
         self
     }
@@ -145,11 +149,11 @@ impl Hasher {
     /// The BLAKE3 hash of the bytes fed, as a whole message.
     #[must_use]
     pub fn finalize(&self) -> blake3::Hash {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(blake3_sm_kernel)]
         {
             blake3::Hash::from_bytes(self.tree.finalize(true))
         }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(blake3_sm_kernel))]
         {
             self.hasher.finalize()
         }
@@ -158,11 +162,11 @@ impl Hasher {
     /// The chaining value of the bytes fed, as a subtree of a longer message.
     #[must_use]
     pub fn finalize_non_root(&self) -> ChainingValue {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(blake3_sm_kernel)]
         {
             self.tree.finalize(false)
         }
-        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        #[cfg(not(blake3_sm_kernel))]
         {
             self.hasher.finalize_non_root()
         }
@@ -175,7 +179,7 @@ impl std::fmt::Debug for Hasher {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(blake3_sm_kernel)]
 mod stream {
     use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
 
@@ -326,8 +330,9 @@ mod stream {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(blake3_sm_kernel)]
 mod neon {
+    #[cfg(target_arch = "aarch64")]
     use core::arch::aarch64::*;
     use std::cell::RefCell;
 
@@ -345,6 +350,7 @@ mod neon {
     const CHUNK_END: u32 = 2;
     const PARENT: u32 = 4;
 
+    #[cfg(target_arch = "aarch64")]
     const IV: [u32; 8] = [
         0x6A09_E667,
         0xBB67_AE85,
@@ -356,6 +362,7 @@ mod neon {
         0x5BE0_CD19,
     ];
 
+    #[cfg(target_arch = "aarch64")]
     const SCHEDULE: [[usize; 16]; 7] = [
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
@@ -366,6 +373,7 @@ mod neon {
         [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
     ];
 
+    #[cfg(target_arch = "aarch64")]
     static ROT8: [u8; 16] = [1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12];
 
     thread_local! {
@@ -374,9 +382,11 @@ mod neon {
     }
 
     /// One state word of `W` interleaved four-lane states.
+    #[cfg(target_arch = "aarch64")]
     #[derive(Clone, Copy)]
     struct Word<const W: usize>([uint32x4_t; W]);
 
+    #[cfg(target_arch = "aarch64")]
     impl<const W: usize> Word<W> {
         #[inline(always)]
         fn splat(value: u32) -> Self {
@@ -468,6 +478,7 @@ mod neon {
     /// threads' stacks; out of line, each call's temporaries live only in
     /// its own small frame. Builds without debug assertions, release among
     /// them, inline it and produce the same code as before.
+    #[cfg(target_arch = "aarch64")]
     #[cfg_attr(debug_assertions, inline(never))]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
@@ -509,6 +520,7 @@ mod neon {
 
     /// Rows `r` of four lanes turned into four vectors of one word each, or
     /// back.
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn transpose(r: [uint32x4_t; 4]) -> [uint32x4_t; 4] {
         // SAFETY: NEON is part of the AArch64 baseline.
@@ -540,6 +552,7 @@ mod neon {
     /// writable for `4 * W * 32` bytes. The ranges may overlap: every input
     /// byte of a single-block call is read before any output byte is written.
     /// A call with more than one block must not overlap them.
+    #[cfg(target_arch = "aarch64")]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn hash_many<const W: usize>(
@@ -561,7 +574,7 @@ mod neon {
     /// # Safety
     ///
     /// As [`hash_many`], on a CPU with SVE2.
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(all(target_arch = "aarch64", not(target_vendor = "apple")))]
     #[inline(never)]
     #[target_feature(enable = "sve2")]
     #[allow(clippy::too_many_arguments)]
@@ -587,6 +600,7 @@ mod neon {
     /// As [`hash_many`]. `XAR` changes only the instruction selection, so it
     /// needs no CPU feature of its own: the SVE2 encoding comes from the
     /// caller's `target_feature`.
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn compress<const W: usize, const XAR: bool>(
@@ -708,6 +722,7 @@ mod neon {
 
     /// Whether the kernel runs its SVE2 build: on non-Apple targets, when the
     /// CPU has SVE2.
+    #[cfg(target_arch = "aarch64")]
     fn sve2() -> bool {
         #[cfg(test)]
         if NEON_ONLY.get() {
@@ -719,7 +734,7 @@ mod neon {
         false
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "aarch64"))]
     thread_local! {
         /// Keeps this thread on the NEON build, so the tests reach both.
         pub(super) static NEON_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -735,6 +750,7 @@ mod neon {
     ///
     /// As [`hash_many`], for `count` inputs and outputs; `sve2` only where
     /// [`sve2`] says so.
+    #[cfg(target_arch = "aarch64")]
     #[allow(clippy::too_many_arguments)]
     unsafe fn batches(
         sve2: bool,
@@ -790,6 +806,136 @@ mod neon {
             run!(4);
             run!(2);
             run!(1);
+        }
+        done
+    }
+
+    /// Whether the kernel can run: always on AArch64.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn available() -> bool {
+        true
+    }
+
+    /// Whether the kernel can run: when the CPU reports NEON (`AT_HWCAP`
+    /// bit 12, read once). `RARPAR_ARM_NEON=0` pins the `blake3` crate on a
+    /// NEON core, as do other operating systems.
+    #[cfg(target_arch = "arm")]
+    pub(super) fn available() -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            static NEON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *NEON.get_or_init(|| {
+                if std::env::var_os("RARPAR_ARM_NEON").is_some_and(|v| v == "0") {
+                    return false;
+                }
+                unsafe extern "C" {
+                    fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
+                }
+                const AT_HWCAP: core::ffi::c_ulong = 16;
+                const HWCAP_NEON: core::ffi::c_ulong = 1 << 12;
+                // SAFETY: `getauxval` only reads the auxiliary vector.
+                unsafe { getauxval(AT_HWCAP) & HWCAP_NEON != 0 }
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        false
+    }
+
+    /// There is no SVE2 on 32-bit ARM.
+    #[cfg(target_arch = "arm")]
+    fn sve2() -> bool {
+        false
+    }
+
+    /// Calls of [`hash_many_arm`], so the tests can tell the assembly ran.
+    #[cfg(all(test, target_arch = "arm"))]
+    pub(super) static ARM_CALLS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// `hash_many` with one four-lane state, for ARMv7 NEON: four inputs of
+    /// `blocks` 64-byte blocks, as [`batches`] describes them, in one
+    /// assembly loop. The message is read into the frame before the rounds
+    /// of each block, and the chaining values are written after the last.
+    ///
+    /// # Safety
+    ///
+    /// `blocks` is nonzero; `input` is readable for `4 * blocks * 64` bytes
+    /// and `out` writable for 128 bytes. They may overlap only when `blocks`
+    /// is one. The CPU has NEON.
+    #[cfg(target_arch = "arm")]
+    #[unsafe(naked)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe extern "C" fn hash_many_arm(
+        _input: *const u8,
+        _blocks: usize,
+        _counter: u64,
+        _count: bool,
+        _flags: u32,
+        _first: u32,
+        _last: u32,
+        _out: *mut u8,
+    ) {
+        core::arch::naked_asm!(include_str!("blake3_arm.inc"), fpu_restore!())
+    }
+
+    /// The target's own `.fpu`, restored after the kernel selects NEON.
+    #[cfg(all(target_arch = "arm", blake3_sm_neon_target))]
+    macro_rules! fpu_restore {
+        () => {
+            ".fpu neon"
+        };
+    }
+    #[cfg(all(target_arch = "arm", not(blake3_sm_neon_target)))]
+    macro_rules! fpu_restore {
+        () => {
+            ".fpu vfpv3-d16"
+        };
+    }
+    #[cfg(target_arch = "arm")]
+    use fpu_restore;
+
+    /// [`hash_many_arm`] over `count` inputs, four at a time, returning how
+    /// many were hashed; fewer than four are left. `sve2` is always false
+    /// here.
+    ///
+    /// # Safety
+    ///
+    /// As [`hash_many_arm`], for `count` inputs and outputs, on a CPU with
+    /// NEON.
+    #[cfg(target_arch = "arm")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn batches(
+        sve2: bool,
+        input: *const u8,
+        blocks: usize,
+        count: usize,
+        counter: Option<u64>,
+        flags: u32,
+        first: u32,
+        last: u32,
+        out: *mut u8,
+    ) -> usize {
+        let _ = sve2;
+        let stride = blocks * 64;
+        let mut done = 0;
+        while count - done >= 4 {
+            #[cfg(test)]
+            ARM_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: the call stays inside the caller's `count` inputs and
+            // outputs; `blocks` is nonzero in every caller.
+            unsafe {
+                hash_many_arm(
+                    input.add(done * stride),
+                    blocks,
+                    counter.map_or(0, |base| base + done as u64),
+                    counter.is_some(),
+                    flags,
+                    first,
+                    last,
+                    out.add(done * CV),
+                );
+            }
+            done += 4;
         }
         done
     }
@@ -1069,13 +1215,20 @@ mod tests {
         assert_eq!(stream.finalize_non_root(), expected, "stream {len}");
     }
 
-    /// On the targets with the kernel, `run` must go through it.
+    /// On the targets with the kernel, `run` must go through it; on ARMv7,
+    /// through the assembly, when the CPU has NEON.
     fn assert_kernel_ran(run: impl FnOnce()) {
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        #[cfg(blake3_sm_kernel)]
         let before = neon::CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(blake3_sm_kernel, target_arch = "arm"))]
+        let arm_before = neon::ARM_CALLS.load(std::sync::atomic::Ordering::Relaxed);
         run();
-        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        assert!(neon::CALLS.load(std::sync::atomic::Ordering::Relaxed) > before);
+        #[cfg(blake3_sm_kernel)]
+        if neon::available() {
+            assert!(neon::CALLS.load(std::sync::atomic::Ordering::Relaxed) > before);
+            #[cfg(target_arch = "arm")]
+            assert!(neon::ARM_CALLS.load(std::sync::atomic::Ordering::Relaxed) > arm_before);
+        }
     }
 
     /// Heap redzones give Memcheck and AddressSanitizer byte-exact bounds on
@@ -1190,6 +1343,288 @@ mod tests {
         }
         #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
         check();
+    }
+
+    /// The BLAKE3 compression function, written plainly from the
+    /// specification, for the ARMv7 kernel tests.
+    #[cfg(all(blake3_sm_kernel, target_arch = "arm"))]
+    fn compress_reference(cv: &mut [u32; 8], block: &[u8], counter: u64, flags: u32) {
+        const IV: [u32; 8] = [
+            0x6A09_E667,
+            0xBB67_AE85,
+            0x3C6E_F372,
+            0xA54F_F53A,
+            0x510E_527F,
+            0x9B05_688C,
+            0x1F83_D9AB,
+            0x5BE0_CD19,
+        ];
+        const PERMUTE: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+        fn g(v: &mut [u32; 16], [a, b, c, d]: [usize; 4], x: u32, y: u32) {
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+            v[d] = (v[d] ^ v[a]).rotate_right(16);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(12);
+            v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+            v[d] = (v[d] ^ v[a]).rotate_right(8);
+            v[c] = v[c].wrapping_add(v[d]);
+            v[b] = (v[b] ^ v[c]).rotate_right(7);
+        }
+        let mut m: [u32; 16] = core::array::from_fn(|i| {
+            u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
+        });
+        let mut v = [0u32; 16];
+        v[..8].copy_from_slice(cv);
+        v[8..12].copy_from_slice(&IV[..4]);
+        v[12] = counter as u32;
+        v[13] = (counter >> 32) as u32;
+        v[14] = 64;
+        v[15] = flags;
+        for round in 0..7 {
+            g(&mut v, [0, 4, 8, 12], m[0], m[1]);
+            g(&mut v, [1, 5, 9, 13], m[2], m[3]);
+            g(&mut v, [2, 6, 10, 14], m[4], m[5]);
+            g(&mut v, [3, 7, 11, 15], m[6], m[7]);
+            g(&mut v, [0, 5, 10, 15], m[8], m[9]);
+            g(&mut v, [1, 6, 11, 12], m[10], m[11]);
+            g(&mut v, [2, 7, 8, 13], m[12], m[13]);
+            g(&mut v, [3, 4, 9, 14], m[14], m[15]);
+            if round < 6 {
+                m = core::array::from_fn(|i| m[PERMUTE[i]]);
+            }
+        }
+        for i in 0..8 {
+            cv[i] = v[i] ^ v[i + 8];
+        }
+    }
+
+    /// Four inputs of `blocks` blocks at `input` through
+    /// [`compress_reference`], as `neon::hash_many_arm` hashes them.
+    #[cfg(all(blake3_sm_kernel, target_arch = "arm"))]
+    #[allow(clippy::too_many_arguments)]
+    fn hash_many_reference(
+        input: &[u8],
+        blocks: usize,
+        counter: u64,
+        count: bool,
+        flags: u32,
+        first: u32,
+        last: u32,
+    ) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        for lane in 0..4 {
+            let mut cv = [
+                0x6A09_E667,
+                0xBB67_AE85,
+                0x3C6E_F372,
+                0xA54F_F53A,
+                0x510E_527F,
+                0x9B05_688C,
+                0x1F83_D9AB,
+                0x5BE0_CD19,
+            ];
+            let counter = if count {
+                counter + lane as u64
+            } else {
+                counter
+            };
+            for block in 0..blocks {
+                let mut block_flags = flags;
+                if block == 0 {
+                    block_flags |= first;
+                }
+                if block + 1 == blocks {
+                    block_flags |= last;
+                }
+                let at = (lane * blocks + block) * 64;
+                compress_reference(&mut cv, &input[at..at + 64], counter, block_flags);
+            }
+            for (word, value) in cv.iter().enumerate() {
+                out[lane * 32 + word * 4..][..4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// The ARMv7 assembly against [`hash_many_reference`]: every block count
+    /// to seventeen, counters that carry into the high word between lanes,
+    /// counted and fixed counters, chunk, parent and other flags, every
+    /// input and output alignment 0 to 15, and a parent level hashed in
+    /// place. The reference is first checked against the `blake3` crate.
+    /// `BLAKE3_EXPECT_NEON` makes a host without NEON a failure.
+    #[cfg(all(blake3_sm_kernel, target_arch = "arm"))]
+    #[test]
+    fn arm_kernel_matches_the_reference() {
+        if !neon::available() {
+            assert!(
+                std::env::var_os("BLAKE3_EXPECT_NEON").is_none(),
+                "NEON expected but not reported"
+            );
+            eprintln!("SKIP: NEON not selected (not reported, or RARPAR_ARM_NEON=0)");
+            return;
+        }
+        let bytes = pattern(16 + 4 * 17 * 64 + 16);
+        // The reference agrees with the `blake3` crate on chunks and parents.
+        let chunks = &bytes[..4 * 1024];
+        let start = (1u64 << 32) - 2;
+        let reference = hash_many_reference(chunks, 16, start, true, 0, 1, 2);
+        for lane in 0..4 {
+            let mut hasher = blake3::Hasher::new();
+            hasher
+                .set_input_offset((start + lane as u64) * 1024)
+                .update(&chunks[lane * 1024..][..1024]);
+            assert_eq!(reference[lane * 32..][..32], hasher.finalize_non_root());
+        }
+        let parents = hash_many_reference(&bytes[..256], 1, 0, false, 4, 0, 0);
+        for lane in 0..4 {
+            let left: [u8; 32] = bytes[lane * 64..][..32].try_into().unwrap();
+            let right: [u8; 32] = bytes[lane * 64 + 32..][..32].try_into().unwrap();
+            let merged =
+                blake3::hazmat::merge_subtrees_non_root(&left, &right, blake3::hazmat::Mode::Hash);
+            assert_eq!(parents[lane * 32..][..32], merged);
+        }
+        let before = neon::ARM_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let run = |input: &[u8], blocks, counter, count, flags: (u32, u32, u32), out: &mut [u8]| {
+            neon::ARM_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // SAFETY: NEON checked above; `input` holds four inputs of
+            // `blocks` blocks and `out` 128 bytes.
+            unsafe {
+                neon::hash_many_arm(
+                    input.as_ptr(),
+                    blocks,
+                    counter,
+                    count,
+                    flags.0,
+                    flags.1,
+                    flags.2,
+                    out.as_mut_ptr(),
+                );
+            }
+        };
+        let counters = [0u64, 7, (1 << 32) - 3, (1 << 32) - 1, u64::MAX - 3];
+        let flag_sets = [
+            (0, 1, 2),
+            (4, 0, 0),
+            (0x10, 0x5a, 0x80),
+            (0xffff_ffff, 0, 0),
+        ];
+        for blocks in 1..=17 {
+            let input = &bytes[16..16 + 4 * blocks * 64];
+            for counter in counters {
+                for count in [true, false] {
+                    for flags in flag_sets {
+                        let expected = hash_many_reference(
+                            input, blocks, counter, count, flags.0, flags.1, flags.2,
+                        );
+                        let mut out = [0u8; 128];
+                        run(input, blocks, counter, count, flags, &mut out);
+                        assert_eq!(
+                            out, expected,
+                            "{blocks} blocks at {counter} {count} {flags:?}"
+                        );
+                    }
+                }
+            }
+        }
+        for blocks in [1usize, 2, 16] {
+            let expected = hash_many_reference(&bytes[..4 * blocks * 64], blocks, 3, true, 0, 1, 2);
+            for in_at in 0..16 {
+                let input = &bytes[in_at..in_at + 4 * blocks * 64];
+                let expected = if in_at == 0 {
+                    expected
+                } else {
+                    hash_many_reference(input, blocks, 3, true, 0, 1, 2)
+                };
+                for out_at in 0..16 {
+                    let mut out = vec![0xA5u8; out_at + 128 + 16];
+                    run(input, blocks, 3, true, (0, 1, 2), &mut out[out_at..]);
+                    assert_eq!(
+                        out[out_at..out_at + 128],
+                        expected,
+                        "{blocks} at {in_at}/{out_at}"
+                    );
+                    assert!(out[..out_at].iter().all(|&b| b == 0xA5), "wrote before");
+                    assert!(
+                        out[out_at + 128..].iter().all(|&b| b == 0xA5),
+                        "wrote after"
+                    );
+                }
+            }
+        }
+        // A parent level in place: the output overwrites the input's start.
+        let mut level = bytes[..256].to_vec();
+        let expected = hash_many_reference(&level, 1, 0, false, 4, 0, 0);
+        // SAFETY: NEON checked above; one block, so the ranges may overlap.
+        unsafe {
+            neon::hash_many_arm(level.as_ptr(), 1, 0, false, 4, 0, 0, level.as_mut_ptr());
+        }
+        assert_eq!(level[..128], expected);
+        assert_eq!(level[128..], bytes[128..256]);
+        assert!(neon::ARM_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before);
+    }
+
+    /// On ARMv7, [`hash`] runs the assembly exactly when NEON is selected,
+    /// and says which path ran.
+    #[cfg(all(blake3_sm_kernel, target_arch = "arm"))]
+    #[test]
+    fn arm_hash_takes_the_selected_path() {
+        let bytes = pattern(64 * 1024);
+        let before = neon::ARM_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(hash(&bytes), blake3::hash(&bytes));
+        let ran = neon::ARM_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before;
+        assert_eq!(ran, neon::available());
+        eprintln!(
+            "blake3 arm path: {}",
+            if ran { "NEON assembly" } else { "blake3 crate" }
+        );
+    }
+
+    /// The ARMv7 kernel's whole-buffer throughput against the `blake3`
+    /// crate's portable code, over 4 MiB, by thread CPU time, the two
+    /// alternating within each of six rounds. Run with `--ignored
+    /// --nocapture` on a release build.
+    #[cfg(all(
+        blake3_sm_kernel,
+        target_arch = "arm",
+        any(target_os = "linux", target_os = "android")
+    ))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn arm_kernel_throughput() {
+        const ROUNDS: usize = 6;
+        assert!(neon::available(), "the kernel must be selected");
+        let bytes = pattern(4 << 20);
+        assert_eq!(hash(&bytes), blake3::hash(&bytes));
+        let thread_cpu = || {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid out-pointer.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+        };
+        let routes: [(&str, &dyn Fn() -> blake3::Hash); 2] = [
+            ("kernel (hash)", &|| hash(&bytes)),
+            ("blake3 crate", &|| blake3::hash(&bytes)),
+        ];
+        let mut times = vec![Vec::with_capacity(ROUNDS); routes.len()];
+        for _ in 0..ROUNDS {
+            for ((_, run), samples) in routes.iter().zip(times.iter_mut()) {
+                let start = thread_cpu();
+                std::hint::black_box(run());
+                samples.push(thread_cpu() - start);
+            }
+        }
+        for ((name, _), samples) in routes.iter().zip(times.iter_mut()) {
+            samples.sort_by(f64::total_cmp);
+            let rate = |secs: f64| bytes.len() as f64 / secs / 1e6;
+            eprintln!(
+                "blake3 arm {name}: best {:.0} median {:.0} MB/s (cpu)",
+                rate(samples[0]),
+                rate(samples[ROUNDS / 2])
+            );
+        }
     }
 
     /// The stack of each thread in [`kernel_runs_on_a_small_stack`]: an

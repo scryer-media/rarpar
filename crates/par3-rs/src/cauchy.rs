@@ -1020,10 +1020,18 @@ mod tests {
         // A block size that would exhaust memory long before the limit.
         let error = Encoder::new(Gf8::default(), geometry(u64::MAX, 4, 2))
             .expect_err("an impossible block size");
-        assert!(
-            matches!(error, Par3Error::CodecLimitExceeded { .. }),
-            "unexpected error: {error}"
-        );
+        // A 32-bit target refuses the size itself, before it reads the budget.
+        if cfg!(target_pointer_width = "64") {
+            assert!(
+                matches!(error, Par3Error::CodecLimitExceeded { .. }),
+                "unexpected error: {error}"
+            );
+        } else {
+            assert!(
+                matches!(error, Par3Error::CodecGeometry { .. }),
+                "unexpected error: {error}"
+            );
+        }
 
         // Block counts no field can hold.
         assert!(Encoder::new(Gf8::default(), geometry(8, u64::MAX, 2)).is_err());

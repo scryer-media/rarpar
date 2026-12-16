@@ -15,7 +15,8 @@ use crate::packet::Packet;
 use crate::par2_set::Par2FileSet;
 use crate::types::{FileId, RecoverySetId, SliceChecksum};
 use crate::verify::{
-    FileStatus, FileVerification, Repairability, VerificationResult, with_missing_descriptions,
+    FileStatus, FileVerification, Repairability, VerificationResult, bounded_slice_count,
+    resource_limited_verification, slice_limit_message, with_missing_descriptions,
 };
 
 /// Recovery-set file IDs the Main packet lists that have no File Description
@@ -649,23 +650,23 @@ struct FileVerificationState {
     file_length: u64,
     /// PAR2 slice size.
     slice_size: u64,
+    /// The file has more slices than the verifier's limit, so it holds no
+    /// slice state and is reported as verification reports such a file.
+    resource_limited: bool,
 }
 
 impl FileVerificationState {
-    fn new(file_length: u64, slice_size: u64) -> Self {
-        let num_slices = if file_length == 0 || slice_size == 0 {
-            0
-        } else {
-            file_length.div_ceil(slice_size) as usize
-        };
+    fn new(par2_set: &Par2FileSet, file_length: u64) -> Self {
+        let num_slices = bounded_slice_count(par2_set, file_length);
 
         Self {
             partial_slices: HashMap::new(),
-            verified_slices: vec![None; num_slices],
-            fingerprints: vec![None; num_slices],
+            verified_slices: vec![None; num_slices.unwrap_or(0)],
+            fingerprints: vec![None; num_slices.unwrap_or(0)],
             bytes_received: 0,
             file_length,
-            slice_size,
+            slice_size: par2_set.slice_size,
+            resource_limited: num_slices.is_none(),
         }
     }
 
@@ -823,10 +824,8 @@ impl VerificationSession {
             if !self.file_states.contains_key(file_id)
                 && let Some(desc) = par2_set.file_description(file_id)
             {
-                self.file_states.insert(
-                    *file_id,
-                    FileVerificationState::new(desc.length, par2_set.slice_size),
-                );
+                self.file_states
+                    .insert(*file_id, FileVerificationState::new(par2_set, desc.length));
             }
         }
     }
@@ -891,6 +890,9 @@ impl VerificationSession {
         let Some(desc) = par2_set.file_description(file_id) else {
             return FeedOutcome::new(FeedDisposition::UnknownFile);
         };
+        if bounded_slice_count(&par2_set, desc.length).is_none() {
+            return FeedOutcome::new(FeedDisposition::OutOfRange);
+        }
         let Some(checksums) = par2_set.file_checksums(file_id) else {
             return FeedOutcome::new(FeedDisposition::MetadataPending);
         };
@@ -909,10 +911,8 @@ impl VerificationSession {
         // Ensure file state exists. This also supports non-recovery files for
         // callers that choose to verify their available IFSC metadata.
         if !self.file_states.contains_key(file_id) {
-            self.file_states.insert(
-                *file_id,
-                FileVerificationState::new(desc.length, par2_set.slice_size),
-            );
+            self.file_states
+                .insert(*file_id, FileVerificationState::new(&par2_set, desc.length));
         }
 
         let first_slice = usize::try_from(offset / par2_set.slice_size)
@@ -1148,6 +1148,9 @@ impl VerificationSession {
     pub fn file_status(&self, file_id: &FileId) -> Option<FileStatus> {
         let state = self.file_states.get(file_id)?;
 
+        if state.resource_limited {
+            return Some(FileStatus::Damaged(0));
+        }
         if state.total_slices() == 0 {
             return Some(FileStatus::Complete);
         }
@@ -1191,8 +1194,15 @@ impl VerificationSession {
 
         let mut total_damaged: u32 = 0;
         let mut total_missing: u32 = 0;
+        let mut resource_limit_reason = None;
 
         for file_id in &par2_set.recovery_file_ids {
+            if let Some(desc) = par2_set.file_description(file_id)
+                && bounded_slice_count(par2_set, desc.length).is_none()
+            {
+                resource_limit_reason.get_or_insert_with(|| slice_limit_message(&desc.filename));
+                continue;
+            }
             if let Some(state) = self.file_states.get(file_id) {
                 total_damaged += state.damaged_count() as u32;
                 // Files that haven't received any data are considered missing.
@@ -1210,7 +1220,9 @@ impl VerificationSession {
         let blocks_needed = total_damaged + total_missing;
         let blocks_available = par2_set.recovery_block_count();
 
-        let repairable = if blocks_needed == 0 {
+        let repairable = if let Some(reason) = resource_limit_reason {
+            Repairability::ResourceLimited { reason }
+        } else if blocks_needed == 0 {
             Repairability::NotNeeded
         } else if blocks_needed <= blocks_available {
             Repairability::Repairable {
@@ -1237,7 +1249,7 @@ impl VerificationSession {
         for file_id in &par2_set.recovery_file_ids {
             match self.file_states.get(file_id) {
                 Some(state) => {
-                    if state.verified_count() != state.total_slices() {
+                    if state.resource_limited || state.verified_count() != state.total_slices() {
                         return false;
                     }
                 }
@@ -1257,25 +1269,34 @@ impl VerificationSession {
 
         let mut files = Vec::new();
         let mut total_missing_blocks = 0u32;
+        let mut resource_limit_reason = None;
 
         for file_id in &par2_set.recovery_file_ids {
             let desc = match par2_set.file_description(file_id) {
                 Some(d) => d,
                 None => continue,
             };
+            let Some(slice_count) = bounded_slice_count(par2_set, desc.length) else {
+                resource_limit_reason.get_or_insert_with(|| slice_limit_message(&desc.filename));
+                files.push(resource_limited_verification(
+                    *file_id,
+                    desc.filename.clone(),
+                ));
+                continue;
+            };
 
             let state = match self.file_states.get(file_id) {
                 Some(s) => s,
                 None => {
-                    // No state at all: file is missing.
-                    let slice_count = par2_set.slice_count_for_file(desc.length);
-                    total_missing_blocks += slice_count;
+                    // No state at all: file is missing. The count is within
+                    // the slice limit, so it fits `u32`.
+                    total_missing_blocks += slice_count as u32;
                     files.push(FileVerification {
                         file_id: *file_id,
                         filename: desc.filename.clone(),
                         status: FileStatus::Missing,
-                        valid_slices: vec![false; slice_count as usize],
-                        missing_slice_count: slice_count,
+                        valid_slices: vec![false; slice_count],
+                        missing_slice_count: slice_count as u32,
                     });
                     continue;
                 }
@@ -1307,7 +1328,9 @@ impl VerificationSession {
         }
 
         let recovery_blocks_available = par2_set.recovery_block_count();
-        let repairable = if total_missing_blocks == 0 {
+        let repairable = if let Some(reason) = resource_limit_reason {
+            Repairability::ResourceLimited { reason }
+        } else if total_missing_blocks == 0 {
             Repairability::NotNeeded
         } else if total_missing_blocks <= recovery_blocks_available {
             Repairability::Repairable {
@@ -1351,13 +1374,17 @@ impl VerificationSession {
         // Ensure file state exists.
         if !self.file_states.contains_key(file_id) {
             let desc = par2_set.file_description(file_id)?;
-            self.file_states.insert(
-                *file_id,
-                FileVerificationState::new(desc.length, par2_set.slice_size),
-            );
+            self.file_states
+                .insert(*file_id, FileVerificationState::new(par2_set, desc.length));
         }
 
         let state = self.file_states.get_mut(file_id)?;
+        if state.resource_limited {
+            // No slice of the file is held, so none is verified.
+            return Some(Vec::new());
+        }
+        // A merged IFSC packet may list more entries than the file has slices.
+        let checksums = &checksums[..checksums.len().min(state.total_slices())];
         let mut results = Vec::with_capacity(checksums.len());
         for (i, expected) in checksums.iter().enumerate() {
             let valid = slice_crcs
@@ -1529,6 +1556,266 @@ mod tests {
         stream.extend_from_slice(&make_full_packet(header::TYPE_IFSC, &ifsc_body, rsid));
 
         (stream, file_id, rsid)
+    }
+
+    /// Main and File Description packets for one `file_length`-byte file.
+    fn oversized_file_packets(file_length: u64, slice_size: u64) -> (Vec<Packet>, FileId) {
+        let filename = b"huge.dat";
+        let mut id_input = Vec::new();
+        id_input.extend_from_slice(&[0u8; 16]);
+        id_input.extend_from_slice(&file_length.to_le_bytes());
+        id_input.extend_from_slice(filename);
+        let file_id_bytes: [u8; 16] = Md5::digest(&id_input).into();
+
+        let mut main_body = Vec::new();
+        main_body.extend_from_slice(&slice_size.to_le_bytes());
+        main_body.extend_from_slice(&1u32.to_le_bytes());
+        main_body.extend_from_slice(&file_id_bytes);
+        let rsid: [u8; 16] = Md5::digest(&main_body).into();
+
+        let mut fd_body = Vec::new();
+        fd_body.extend_from_slice(&file_id_bytes);
+        fd_body.extend_from_slice(&[0u8; 32]);
+        fd_body.extend_from_slice(&file_length.to_le_bytes());
+        fd_body.extend_from_slice(filename);
+        while fd_body.len() % 4 != 0 {
+            fd_body.push(0);
+        }
+
+        let mut stream = make_full_packet(header::TYPE_MAIN, &main_body, rsid);
+        stream.extend_from_slice(&make_full_packet(header::TYPE_FILE_DESC, &fd_body, rsid));
+        (parse_packets(&stream), FileId::from_bytes(file_id_bytes))
+    }
+
+    /// The parts of a verdict a caller acts on, comparable across results.
+    fn verdict_summary(result: &VerificationResult) -> String {
+        let files: Vec<_> = result
+            .files
+            .iter()
+            .map(|file| {
+                (
+                    file.file_id,
+                    file.status.clone(),
+                    file.valid_slices.clone(),
+                    file.missing_slice_count,
+                )
+            })
+            .collect();
+        format!(
+            "{files:?} {} {} {:?}",
+            result.total_missing_blocks, result.recovery_blocks_available, result.repairable
+        )
+    }
+
+    /// A file declaring more slices than the verifier's limit holds no slice
+    /// state, takes no data, and gets verification's resource-limited verdict,
+    /// on every pointer width. The second length would need an allocation
+    /// past any address space if slice state were sized from it.
+    #[test]
+    fn session_reports_a_file_past_the_slice_limit_as_verification_does() {
+        let slice_size = 4u64;
+        for file_length in [
+            (crate::types::MAX_SLICES_PER_FILE as u64 + 1) * slice_size,
+            u64::MAX / 2,
+        ] {
+            let (packets, file_id) = oversized_file_packets(file_length, slice_size);
+            let mut session = VerificationSession::new();
+            session.add_par2_data(&packets);
+            let set = session.par2_set().expect("the set is accepted").clone();
+
+            assert_eq!(session.file_states[&file_id].total_slices(), 0);
+            assert!(matches!(
+                session.file_status(&file_id),
+                Some(FileStatus::Damaged(0))
+            ));
+            assert!(!session.is_complete());
+            assert_eq!(
+                session.feed_range(&file_id, 0, &[0u8; 4]).disposition(),
+                FeedDisposition::OutOfRange
+            );
+            assert_eq!(session.verify_from_slice_crcs(&file_id, &[0]), None);
+            assert!(matches!(
+                session.repairability(),
+                Repairability::ResourceLimited { .. }
+            ));
+
+            let ours = session.verification_result().unwrap();
+            let theirs = crate::verify::verify_all(&set, &crate::verify::MemoryFileAccess::new());
+            assert!(matches!(
+                ours.repairable,
+                Repairability::ResourceLimited { .. }
+            ));
+            assert_eq!(verdict_summary(&ours), verdict_summary(&theirs));
+        }
+    }
+
+    /// The Main, File Description and IFSC packets of a 2500-byte file in
+    /// 1024-byte slices, and the file's slice CRCs.
+    fn three_slice_packets(file_data: &[u8]) -> ([Packet; 3], FileId, Vec<u32>) {
+        let (par2_bytes, file_id, _rsid) = build_par2_packets(file_data, 1024);
+        let [main, description, ifsc]: [Packet; 3] = parse_packets(&par2_bytes)
+            .try_into()
+            .expect("three packets");
+        let Packet::InputFileSliceChecksum(ref body) = ifsc else {
+            panic!("the last packet is the IFSC packet");
+        };
+        let crcs = body.checksums.iter().map(|c| c.crc32).collect();
+        ([main, description, ifsc], file_id, crcs)
+    }
+
+    fn with_extra_checksums(mut ifsc: Packet, extra: usize) -> Packet {
+        let Packet::InputFileSliceChecksum(ref mut body) = ifsc else {
+            panic!("an IFSC packet");
+        };
+        body.checksums.extend((0..extra).map(|i| SliceChecksum {
+            crc32: i as u32,
+            md5: [i as u8; 16],
+        }));
+        ifsc
+    }
+
+    /// An IFSC packet merged after the set exists that lists more checksums
+    /// than the file has slices is not held, as when the set is built with
+    /// it, so the file has no slice checksums to check against.
+    #[test]
+    fn a_merged_ifsc_listing_more_checksums_than_slices_is_not_held() {
+        let file_data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let ([main, description, ifsc], file_id, crcs) = three_slice_packets(&file_data);
+        assert_eq!(crcs.len(), 3);
+
+        let mut session = VerificationSession::new();
+        session.add_par2_data(&[main, description]);
+        session.add_par2_data(&[with_extra_checksums(ifsc, 2)]);
+
+        assert!(
+            session
+                .par2_set()
+                .unwrap()
+                .file_checksums(&file_id)
+                .is_none()
+        );
+        assert_eq!(session.verify_from_slice_crcs(&file_id, &crcs), None);
+        assert_eq!(
+            session
+                .feed_range(&file_id, 0, &file_data[..1024])
+                .disposition(),
+            FeedDisposition::MetadataPending
+        );
+    }
+
+    /// A file past the slice limit holds no slice state. An IFSC packet whose
+    /// count differs from the file's is not held; one whose count matches is,
+    /// and a slice CRC check then verifies nothing.
+    #[test]
+    fn slice_crcs_verify_nothing_for_a_file_past_the_slice_limit() {
+        let slice_size = 4u64;
+        let slice_count = crate::types::MAX_SLICES_PER_FILE + 1;
+        let file_length = slice_count as u64 * slice_size;
+        let (packets, file_id) = oversized_file_packets(file_length, slice_size);
+        let mut session = VerificationSession::new();
+        session.add_par2_data(&packets);
+        // A parsed IFSC packet holds at most the slice limit's entries, so the
+        // packet whose count matches is built as a value.
+        let ifsc_packets = |entries: usize| {
+            vec![Packet::InputFileSliceChecksum(crate::packet::IfscPacket {
+                file_id,
+                checksums: vec![
+                    SliceChecksum {
+                        crc32: 0,
+                        md5: [0; 16]
+                    };
+                    entries
+                ],
+            })]
+        };
+
+        session.add_par2_data(&ifsc_packets(1));
+        assert!(
+            session
+                .par2_set()
+                .unwrap()
+                .file_checksums(&file_id)
+                .is_none()
+        );
+        assert_eq!(session.verify_from_slice_crcs(&file_id, &[0]), None);
+        assert_eq!(
+            session.feed_range(&file_id, 0, &[0u8; 4]).disposition(),
+            FeedDisposition::OutOfRange
+        );
+
+        session.add_par2_data(&ifsc_packets(slice_count));
+        assert_eq!(
+            session
+                .par2_set()
+                .unwrap()
+                .file_checksums(&file_id)
+                .map(<[_]>::len),
+            Some(slice_count)
+        );
+        assert_eq!(
+            session.verify_from_slice_crcs(&file_id, &[0]),
+            Some(Vec::new())
+        );
+        assert_eq!(session.file_states[&file_id].total_slices(), 0);
+        assert!(matches!(
+            session.file_status(&file_id),
+            Some(FileStatus::Damaged(0))
+        ));
+    }
+
+    /// A set holds the same slice checksums whether its packets arrive in one
+    /// call or two, with the IFSC packet before or after its description, and
+    /// whether the IFSC count fits the file or not. For a fitting IFSC, the
+    /// session's verdict on fed data equals verification of the same data.
+    #[test]
+    fn a_set_holds_the_same_checksums_in_any_packet_order() {
+        let file_data: Vec<u8> = (0..2500u32).map(|i| (i % 251) as u8).collect();
+        let mut damaged = file_data.clone();
+        damaged[1500] ^= 1;
+        let ([main, description, ifsc], file_id, _crcs) = three_slice_packets(&file_data);
+
+        for extra in [0, 2] {
+            let ifsc = with_extra_checksums(ifsc.clone(), extra);
+            let orders: [Vec<Vec<Packet>>; 3] = [
+                vec![vec![main.clone(), description.clone(), ifsc.clone()]],
+                vec![vec![main.clone(), description.clone()], vec![ifsc.clone()]],
+                vec![vec![main.clone(), ifsc.clone()], vec![description.clone()]],
+            ];
+            let expected = (extra == 0).then(|| {
+                let Packet::InputFileSliceChecksum(ref body) = ifsc else {
+                    unreachable!()
+                };
+                body.checksums.clone()
+            });
+
+            for calls in orders {
+                for data in [&file_data, &damaged] {
+                    let mut session = VerificationSession::new();
+                    for packets in &calls {
+                        session.add_par2_data(packets);
+                    }
+                    let set = session.par2_set().expect("the set is accepted").clone();
+                    assert_eq!(
+                        set.file_checksums(&file_id).map(<[_]>::to_vec),
+                        expected,
+                        "extra {extra}, {} calls",
+                        calls.len()
+                    );
+                    if extra != 0 {
+                        continue;
+                    }
+                    for offset in (0..data.len()).step_by(1024) {
+                        let end = (offset + 1024).min(data.len());
+                        session.feed_range(&file_id, offset as u64, &data[offset..end]);
+                    }
+                    let mut access = crate::verify::MemoryFileAccess::new();
+                    access.add_file(file_id, data.clone());
+                    let ours = session.verification_result().unwrap();
+                    let theirs = crate::verify::verify_all(&set, &access);
+                    assert_eq!(verdict_summary(&ours), verdict_summary(&theirs));
+                }
+            }
+        }
     }
 
     fn parse_packets(data: &[u8]) -> Vec<Packet> {

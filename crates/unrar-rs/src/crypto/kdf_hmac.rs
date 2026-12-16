@@ -13,17 +13,15 @@
 //!   those. Per tag that is exactly two SHA-256 compressions — one inner, one
 //!   outer — with no allocation and no key re-derivation. That is what
 //!   [`KdfHmacKey`] holds.
-//! * **No FFI on the per-iteration path.** The compression itself goes through
-//!   the `sha2` crate's [`compress256`] on *every* backend, not through the
-//!   selected [`crate::crypto::backend`]. `sha2` picks a hardware SHA-256
-//!   backend at runtime (ARMv8 `sha256h`/`sha256h2`/`sha256su0`/`sha256su1` on
-//!   `aarch64`, SHA-NI on x86), so the compressions are the same instructions
-//!   aws-lc would issue — but each iteration is a plain call instead of two
-//!   `SHA256_Update` + two `SHA256_Final` crossings into C, and the resumable
-//!   state is a bare `[u32; 8]` instead of a 112-byte `SHA256_CTX`. On aarch64
-//!   the aws-lc-backed form measured ~62 ns/iter against ~47 ns/iter for the
-//!   RustCrypto one; routing only the KDF here removes that gap on every
-//!   backend at once.
+//! * **A bare block function.** The compression is a block function over a
+//!   bare `[u32; 8]` state, not the selected [`crate::crypto::backend`]'s
+//!   `SHA256_Update` + `SHA256_Final` on a 112-byte `SHA256_CTX`; on aarch64
+//!   that hashing form measured ~62 ns/iter against ~47 ns/iter for the block
+//!   form. On 32-bit ARM with `crypto-aws-lc` the block function is AWS-LC's
+//!   `SHA256_TransformBlocks`, which picks the SHA-256 instructions, NEON or
+//!   plain code at run time. Everywhere else it is the `sha2` crate's
+//!   `compress256`, which picks a hardware SHA-256 backend at run time (ARMv8
+//!   SHA-256 instructions on `aarch64`, SHA-NI on x86).
 //!
 //! Nothing else moves: AES, SHA-1, and the non-KDF SHA-256 / HMAC uses stay on
 //! whichever backend the target selected. This module is the *sole* HMAC used
@@ -31,7 +29,6 @@
 //! proven against the active backend's HMAC over a wide corpus in the tests
 //! below.
 
-use sha2::block_api::compress256;
 use zeroize::Zeroize;
 
 /// SHA-256 block size in bytes — the HMAC key-padding width (RFC 4868).
@@ -50,6 +47,45 @@ const SHA256_IV: [u32; 8] = [
     0x1f83_d9ab,
     0x5be0_cd19,
 ];
+
+// The prefix AWS-LC puts on every symbol it exports. It must match the
+// `aws-lc-sys` version `aws-lc-rs` links (`aws_lc_<major>_<minor>_<patch>`);
+// a test checks it against `Cargo.lock`.
+macro_rules! aws_lc_symbol_prefix {
+    () => {
+        "aws_lc_0_47_0"
+    };
+}
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const AWS_LC_SYMBOL_PREFIX: &str = aws_lc_symbol_prefix!();
+
+#[cfg(all(target_arch = "arm", feature = "crypto-aws-lc"))]
+unsafe extern "C" {
+    /// AWS-LC's SHA-256 block function, from the static library `aws-lc-rs`
+    /// links.
+    #[link_name = concat!(aws_lc_symbol_prefix!(), "_SHA256_TransformBlocks")]
+    fn SHA256_TransformBlocks(state: *mut u32, data: *const u8, num_blocks: usize);
+}
+
+/// SHA-256 compression of whole blocks into `state`: AWS-LC's block function.
+#[cfg(all(target_arch = "arm", feature = "crypto-aws-lc"))]
+#[inline(always)]
+fn compress(state: &mut [u32; 8], blocks: &[[u8; BLOCK]]) {
+    // AWS-LC's block loops run at least once: never pass zero blocks.
+    if blocks.is_empty() {
+        return;
+    }
+    // SAFETY: `state` is eight words and `blocks` holds `blocks.len()` whole
+    // 64-byte blocks, at least one.
+    unsafe { SHA256_TransformBlocks(state.as_mut_ptr(), blocks.as_ptr().cast(), blocks.len()) }
+}
+
+/// SHA-256 compression of whole blocks into `state`: `sha2`'s.
+#[cfg(not(all(target_arch = "arm", feature = "crypto-aws-lc")))]
+#[inline(always)]
+fn compress(state: &mut [u32; 8], blocks: &[[u8; BLOCK]]) {
+    sha2::block_api::compress256(state, blocks);
+}
 
 /// A key with its ipad/opad SHA-256 states already absorbed.
 ///
@@ -81,7 +117,7 @@ fn primed_state(pad_byte: u8, key: &[u8]) -> [u32; 8] {
         *slot ^= *byte;
     }
     let mut state = SHA256_IV;
-    compress256(&mut state, core::slice::from_ref(&pad));
+    compress(&mut state, core::slice::from_ref(&pad));
     pad.zeroize();
     state
 }
@@ -105,9 +141,7 @@ fn absorb_and_finish(mut state: [u32; 8], prefix: usize, data: &[u8]) -> [u8; OU
     let total_bits = (prefix as u64 + data.len() as u64) * 8;
 
     let (blocks, rest) = data.as_chunks::<BLOCK>();
-    for block in blocks {
-        compress256(&mut state, core::slice::from_ref(block));
-    }
+    compress(&mut state, blocks);
 
     // Padding: 0x80, zeros, then the 64-bit big-endian bit length. `block`
     // starts zeroed and only `rest` and the 0x80 are ever written into it, so
@@ -120,12 +154,12 @@ fn absorb_and_finish(mut state: [u32; 8], prefix: usize, data: &[u8]) -> [u8; OU
     block[rest.len()] = 0x80;
     if rest.len() + 1 + 8 <= BLOCK {
         block[BLOCK - 8..].copy_from_slice(&total_bits.to_be_bytes());
-        compress256(&mut state, core::slice::from_ref(&block));
+        compress(&mut state, core::slice::from_ref(&block));
     } else {
-        compress256(&mut state, core::slice::from_ref(&block));
+        compress(&mut state, core::slice::from_ref(&block));
         let mut last = [0u8; BLOCK];
         last[BLOCK - 8..].copy_from_slice(&total_bits.to_be_bytes());
-        compress256(&mut state, core::slice::from_ref(&last));
+        compress(&mut state, core::slice::from_ref(&last));
     }
 
     let mut out = [0u8; OUT];
@@ -139,6 +173,10 @@ impl KdfHmacKey {
     /// Build the key: precompute and retain the ipad/opad states. Called once
     /// per derivation, never inside its loop.
     pub(crate) fn new(secret: &[u8]) -> Self {
+        // AWS-LC reads the CPU's capabilities once; the block function picks
+        // its SHA-256 instructions from them.
+        #[cfg(all(target_arch = "arm", feature = "crypto-aws-lc"))]
+        aws_lc_rs::init();
         // RFC 2104 / UnRAR `crypt5.cpp:9-18`: over-long keys are replaced by
         // their own digest; shorter ones are zero-padded, which
         // `primed_state` does by XORing only over `secret.len()` bytes.
@@ -168,7 +206,7 @@ impl KdfHmacKey {
     }
 }
 
-/// SHA-256 over `data`, on the same `sha2` compression the KDF uses.
+/// SHA-256 over `data`, on the same compression the KDF uses.
 ///
 /// Only reachable from [`KdfHmacKey::new`]'s over-long-key branch (RAR5
 /// passwords are capped well under a block, so archives do not take it) — but
@@ -266,5 +304,99 @@ mod tests {
                 "sha256 mismatch at len {len}"
             );
         }
+    }
+
+    /// The KDF's SHA-256 on FIPS 180-4 examples and its HMAC on RFC 4231
+    /// cases 1, 2, 3, 4, 6 and 7 (6 and 7 hash their 131-byte key down).
+    #[test]
+    fn kdf_sha256_and_hmac_match_published_vectors() {
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+                .collect()
+        }
+        for (message, digest) in [
+            (
+                &b""[..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ] {
+            assert_eq!(sha256(message).to_vec(), unhex(digest));
+        }
+        let long_key = vec![0xaa; 131];
+        let cases: [(Vec<u8>, Vec<u8>, &str); 6] = [
+            (
+                vec![0x0b; 20],
+                b"Hi There".to_vec(),
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                b"Jefe".to_vec(),
+                b"what do ya want for nothing?".to_vec(),
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+            ),
+            (
+                vec![0xaa; 20],
+                vec![0xdd; 50],
+                "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe",
+            ),
+            (
+                (1..=25).collect(),
+                vec![0xcd; 50],
+                "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b",
+            ),
+            (
+                long_key.clone(),
+                b"Test Using Larger Than Block-Size Key - Hash Key First".to_vec(),
+                "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+            ),
+            (
+                long_key,
+                b"This is a test using a larger than block-size key and a larger than \
+block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+                    .to_vec(),
+                "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2",
+            ),
+        ];
+        for (key, data, mac) in cases {
+            assert_eq!(KdfHmacKey::new(&key).sign(&data).to_vec(), unhex(mac));
+        }
+    }
+
+    /// The AWS-LC symbol prefix names the one `aws-lc-sys` in the workspace
+    /// lock, so a version bump fails here on every target, not only at link
+    /// time on 32-bit ARM.
+    #[test]
+    fn aws_lc_symbol_prefix_matches_the_locked_aws_lc_sys() {
+        let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).expect("read the workspace Cargo.lock");
+        let versions: Vec<&str> = lock
+            .split("[[package]]")
+            .filter_map(|package| {
+                let mut lines = package.lines().map(str::trim);
+                lines.find(|line| *line == "name = \"aws-lc-sys\"")?;
+                package
+                    .lines()
+                    .map(str::trim)
+                    .find_map(|line| line.strip_prefix("version = \""))
+                    .map(|version| version.trim_end_matches('"'))
+            })
+            .collect();
+        assert_eq!(
+            versions.len(),
+            1,
+            "the lock must hold exactly one aws-lc-sys: {versions:?}"
+        );
+        let expected = format!("aws_lc_{}", versions[0].replace('.', "_"));
+        assert_eq!(AWS_LC_SYMBOL_PREFIX, expected);
     }
 }

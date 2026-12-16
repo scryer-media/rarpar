@@ -53,6 +53,8 @@
 //! Session admission can fail because of workload size, configuration, device,
 //! shape, or allocation constraints. Callers decide whether to remain on CPU.
 //!
+#[cfg(all(target_arch = "arm", target_endian = "little"))]
+mod arm;
 /// Additive Cantor transforms with SIMD butterflies and a scalar oracle;
 /// codec geometry belongs to callers.
 /// Striped, threaded application of a dense erasure-decode matrix, shared by

@@ -964,7 +964,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
             }
             let length_idx = (sym - 262) as usize;
             let length = slot_to_length_cursor(&mut cur, data, end, length_idx);
-            let distance = match decode_distance_cursor::<DIAGNOSTICS>(
+            let distance = decode_distance_cursor::<DIAGNOSTICS>(
                 &mut cur,
                 data,
                 end,
@@ -972,13 +972,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
                 &tables.ldc,
                 extra_dist,
                 counters,
-            ) {
-                Ok(distance) => distance,
-                Err(error) => {
-                    reader.import_cursor(cur);
-                    return Err(error);
-                }
-            };
+            );
             let length = adjust_length_for_distance(length, distance);
             items.push(DecodedItem::Match {
                 length: length as u32,
@@ -1038,7 +1032,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
 // the cursor never has to take an address the compiler must respect. Each is
 // the generic body verbatim with `reader.read_bits(n)?` replaced by the
 // infallible `block_reader::cursor_read_bits` — a bounded reader's reads cannot
-// fail, which is why only `decode_distance_cursor` still returns a result.
+// fail, so none of them returns a result.
 // Keep each in lockstep with the generic function it names.
 
 /// Cursor form of [`slot_to_length`].
@@ -1072,7 +1066,7 @@ fn decode_distance_cursor<const DIAGNOSTICS: bool>(
     ldc: &HuffmanTable,
     extra_dist: bool,
     counters: &mut WorkerCounters,
-) -> RarResult<usize> {
+) -> usize {
     let (dist_code, quick) = dc.decode_cursor(cur, data, end);
     if DIAGNOSTICS {
         if quick {
@@ -1088,11 +1082,11 @@ fn decode_distance_cursor<const DIAGNOSTICS: bool>(
     );
 
     if dist_code < 4 {
-        return Ok(dist_code + 1);
+        return dist_code + 1;
     }
 
     let num_bits = (dist_code >> 1) - 1;
-    let distance = if num_bits >= 4 {
+    if num_bits >= 4 {
         let high = if num_bits > 4 {
             block_reader::cursor_read_bits(cur, data, end, (num_bits - 4) as u8) << 4
         } else {
@@ -1107,13 +1101,11 @@ fn decode_distance_cursor<const DIAGNOSTICS: bool>(
             }
         }
         let low = u64::from(low);
-        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, high, low)?
+        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, high, low)
     } else {
         let extra = block_reader::cursor_read_bits(cur, data, end, num_bits as u8);
-        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, extra, 0)?
-    };
-
-    Ok(distance)
+        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, extra, 0)
+    }
 }
 
 /// Cursor form of [`read_filter_descriptor`].
@@ -1244,10 +1236,10 @@ fn decode_distance<R: DecodeBits, const DIAGNOSTICS: bool>(
             }
         }
         let low = u64::from(low);
-        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, high, low)?
+        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, high, low)
     } else {
         let extra = reader.read_bits64(num_bits as u8)?;
-        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, extra, 0)?
+        super::LzDecoder::distance_from_slot_parts(dist_code, num_bits, extra, 0)
     };
 
     Ok(distance)
@@ -3230,7 +3222,10 @@ mod tests {
         };
         let expected = (2u64 << 32) + 3 + 1;
         assert!(expected > u32::MAX as u64);
-        assert_eq!(distance, expected);
+        assert_eq!(
+            distance,
+            usize::try_from(expected).unwrap_or(usize::MAX) as u64
+        );
         // Base length 2, +3 from the distance-based length adjustment.
         assert_eq!(length, 5);
 

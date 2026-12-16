@@ -955,11 +955,11 @@ impl LzDecoder {
                 0
             };
             let low = ldc.decode(reader)? as u64;
-            Self::distance_from_slot_parts(dist_code, num_bits, high, low)?
+            Self::distance_from_slot_parts(dist_code, num_bits, high, low)
         } else {
             // All extra bits from bitstream.
             let extra = reader.read_bits64(num_bits as u8)?;
-            Self::distance_from_slot_parts(dist_code, num_bits, extra, 0)?
+            Self::distance_from_slot_parts(dist_code, num_bits, extra, 0)
         };
 
         Ok(distance)
@@ -970,16 +970,16 @@ impl LzDecoder {
         num_bits: usize,
         high_or_extra: u64,
         low: u64,
-    ) -> RarResult<usize> {
-        // Weaver is 64-bit only, so it accepts distances that would overflow
-        // a 32-bit size_t sentinel. The widest slot (RAR7 code 79) gives
+    ) -> usize {
+        // The widest slot (RAR7 code 79) gives
         // num_bits 38, so the terms are bounded by 3 << 38, (2^34 - 1) << 4,
         // 15 and 1 — u64 cannot overflow and no checked arithmetic is needed.
         debug_assert!(num_bits <= 38);
         let base = (2u64 | (dist_code as u64 & 1)) << num_bits;
         let distance = base + high_or_extra + low + 1;
-        // 32-bit targets (wasm32) still need the narrowing check.
-        usize::try_from(distance).map_err(|_| distance_out_of_range_error(distance))
+        // A distance past `usize` is past any dictionary this target can hold,
+        // so `usize::MAX` takes the same over-dictionary zero fill.
+        usize::try_from(distance).unwrap_or(usize::MAX)
     }
 
     /// Queue a pending filter, draining the queue first when it is full.
@@ -2030,15 +2030,6 @@ fn missing_table_error(what: &str) -> RarError {
     }
 }
 
-/// Error construction kept out of the per-symbol distance path.
-#[cold]
-#[inline(never)]
-pub(super) fn distance_out_of_range_error(distance: u64) -> RarError {
-    RarError::CorruptArchive {
-        detail: format!("RAR5 distance {distance} does not fit in usize"),
-    }
-}
-
 /// Decompress LZ-compressed data.
 ///
 /// `input` is the compressed data area.
@@ -2218,10 +2209,13 @@ pub(crate) fn checked_lz_dict_size(info: &CompressionInfo, max_dict_size: u64) -
         });
     }
 
-    usize::try_from(dict_size).map_err(|_| RarError::DictionaryTooLarge {
-        size: dict_size,
-        max: usize::MAX as u64,
-    })
+    usize::try_from(dict_size)
+        .ok()
+        .filter(|size| isize::try_from(*size).is_ok())
+        .ok_or(RarError::DictionaryTooLarge {
+            size: dict_size,
+            max: isize::MAX as u64,
+        })
 }
 
 #[cfg(test)]
@@ -2477,16 +2471,17 @@ mod tests {
 
     #[test]
     fn distance_slot_parts_compute_boundary_distances_exactly() {
-        let distance = LzDecoder::distance_from_slot_parts(61, 29, (1u64 << 29) - 16, 15).unwrap();
+        let distance = LzDecoder::distance_from_slot_parts(61, 29, (1u64 << 29) - 16, 15);
 
         assert_eq!(distance, 0x8000_0000);
     }
 
     #[test]
     fn distance_slot_parts_allow_rar7_extended_distance() {
-        let distance = LzDecoder::distance_from_slot_parts(79, 38, 0, 0).unwrap();
+        let expected = (3u64 << 38) + 1;
+        let distance = LzDecoder::distance_from_slot_parts(79, 38, 0, 0);
 
-        assert_eq!(distance, (3u64 << 38) as usize + 1);
+        assert_eq!(distance, usize::try_from(expected).unwrap_or(usize::MAX));
     }
 
     #[test]

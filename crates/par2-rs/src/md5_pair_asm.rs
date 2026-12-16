@@ -26,7 +26,12 @@
 //! chains in dwords 0 and 2, rotated with `pshufd` and `psrlq`, the eight
 //! message vectors held in `xmm8`-`xmm15` for rounds two to four. The AVX x2
 //! routine is not part of dispatch.
+//!
+//! ARMv7 (ARM and Thumb-2) runs `md5_pair_arm.inc`, two interleaved
+//! scalar-register chains over all blocks in one naked function, with the
+//! constants of [`K_ARM`].
 
+#[cfg(not(target_arch = "arm"))]
 use core::arch::asm;
 
 /// Equal whole-block streams, possibly unaligned or sharing immutable bytes.
@@ -58,6 +63,8 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
     unsafe {
         blocks_aarch64(left, right, x, y)
     };
+    #[cfg(target_arch = "arm")]
+    blocks_arm(left, right, x, y);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -150,7 +157,7 @@ fn vector_rotate_is_slow() -> bool {
 }
 
 /// MD5's sine constants in round order.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "arm"))]
 pub(crate) const K: [u32; 64] = [
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
     0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -356,6 +363,70 @@ unsafe fn blocks_aarch64(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y:
     }
     *left = [a1, b1, c1, d1];
     *right = [a2, b2, c2, d2];
+}
+
+/// [`K`] as the ARMv7 routines add it: the fourth round subtracts
+/// `(d & !b) ^ c`, the complement of its function, so its constants are one
+/// less.
+#[cfg(target_arch = "arm")]
+pub(crate) static K_ARM: [u32; 64] = {
+    let mut k = K;
+    let mut i = 48;
+    while i < 64 {
+        k[i] = k[i].wrapping_sub(1);
+        i += 1;
+    }
+    k
+};
+
+/// Both slices hold equally many complete blocks (checked by the caller).
+#[cfg(target_arch = "arm")]
+fn blocks_arm(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
+    #[cfg(test)]
+    if !x.is_empty() {
+        record_execution(0);
+    }
+    compress_lanes(left, right, x, y);
+}
+
+/// [`compress_pair`] for the ARMv7 multi-buffer MD5, which counts its runs
+/// under its own kernel name rather than as a paired stream.
+#[cfg(target_arch = "arm")]
+pub(crate) fn compress_lanes(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
+    assert_eq!(x.len(), y.len());
+    assert_eq!(x.len() % 64, 0);
+    let nblocks = x.len() / 64;
+    if nblocks == 0 {
+        return;
+    }
+    // SAFETY: `x` and `y` each hold `nblocks` complete blocks; the routine
+    // reads only those, the constants and the two states, and writes only the
+    // states, which cannot alias the shared input slices.
+    unsafe {
+        md5_pair_arm(
+            left.as_mut_ptr(),
+            right.as_mut_ptr(),
+            x.as_ptr(),
+            y.as_ptr(),
+            nblocks,
+            K_ARM.as_ptr(),
+        )
+    }
+}
+
+/// `r0`/`r1` states, `r2`/`r3` data, then block count and constants on the
+/// stack. Unaligned word loads of the message are valid on ARMv7.
+#[cfg(target_arch = "arm")]
+#[unsafe(naked)]
+unsafe extern "C" fn md5_pair_arm(
+    _left: *mut u32,
+    _right: *mut u32,
+    _x: *const u8,
+    _y: *const u8,
+    _nblocks: usize,
+    _k: *const u32,
+) {
+    core::arch::naked_asm!(include_str!("md5_pair_arm.inc"))
 }
 
 #[cfg(test)]

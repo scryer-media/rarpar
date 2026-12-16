@@ -29,11 +29,12 @@ mod backend;
 // AES / SHA-1 / the non-KDF SHA-256 uses. See the module docs for why.
 mod kdf_hmac;
 
-// Multi-way SIMD BLAKE2sp kernel (NEON + wasm simd128). Only compiled on the
-// targets where `blake2s_simd` itself lacks a vector BLAKE2sp backend and this
-// module is actually selected below.
+// Multi-way SIMD BLAKE2sp kernel (NEON, ARMv7 NEON assembly, wasm simd128).
+// Only compiled on the targets where `blake2s_simd` itself lacks a vector
+// BLAKE2sp backend and this module is actually selected below.
 #[cfg(any(
     target_arch = "aarch64",
+    unrar_arm_kernel,
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod blake2sp_simd;
@@ -64,6 +65,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
     target_arch = "x86",
     target_arch = "x86_64",
     target_arch = "aarch64",
+    unrar_arm_kernel,
     all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 use blake2s_simd::blake2sp;
@@ -183,9 +185,9 @@ pub fn derive_rar5_material(
     let count = 1u32 << kdf_count;
     let password = rar_password_compat(password);
     // The derivation's HMAC is `crypto::kdf_hmac`, not the backend seam: this
-    // loop runs up to 2^24 times, so it goes straight to `sha2`'s SHA-256
-    // compression on every backend rather than crossing FFI twice per
-    // iteration. Everything else in this module still uses the backend.
+    // loop runs up to 2^24 times, so each tag is two SHA-256 block-function
+    // calls on cached ipad/opad states rather than two full hashes. Everything
+    // else in this module still uses the backend.
     let password_mac = kdf_hmac::KdfHmacKey::new(password.as_bytes());
 
     let mut salt_block = [0u8; 20];
@@ -413,6 +415,7 @@ pub struct Blake2spHasher {
 type Blake2State = blake2sp_x86::State;
 #[cfg(any(
     target_arch = "aarch64",
+    unrar_arm_kernel,
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 type Blake2State = blake2sp_simd::Blake2spState;
@@ -420,6 +423,7 @@ type Blake2State = blake2sp_simd::Blake2spState;
     target_arch = "x86",
     target_arch = "x86_64",
     target_arch = "aarch64",
+    unrar_arm_kernel,
     all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 type Blake2State = blake2sp::State;
@@ -443,6 +447,7 @@ impl Blake2spHasher {
             target_arch = "x86",
             target_arch = "x86_64",
             target_arch = "aarch64",
+            unrar_arm_kernel,
             all(target_arch = "wasm32", target_feature = "simd128")
         ))]
         {
@@ -452,6 +457,7 @@ impl Blake2spHasher {
             target_arch = "x86",
             target_arch = "x86_64",
             target_arch = "aarch64",
+            unrar_arm_kernel,
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         {
@@ -472,15 +478,16 @@ pub fn blake2sp_hash(data: &[u8]) -> [u8; 32] {
 #[doc(hidden)]
 #[cfg(any(
     target_arch = "aarch64",
+    unrar_arm_kernel,
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 pub use blake2sp_simd::{CorpusReport, differential_corpus};
 
 /// The in-crate kernel's 4-leaf NEON group state, for the off-thread hash
-/// pipeline's aarch64 worker arrangement (see
+/// pipeline's aarch64 and ARMv7 worker arrangement (see
 /// `crate::hash_pipeline::LEAVES_PER_WORKER`). Not public API: the pipeline is
 /// the only caller, and `Blake2spHasher` remains the whole-tree entry point.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", unrar_arm_kernel))]
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use blake2sp_simd::{Blake2spLeafGroup, GROUP_LEAVES};
 
@@ -1224,7 +1231,7 @@ impl Rar29Sha1 {
     /// W[64..80) — `process_rar29` writes them back over the input to
     /// replicate WinRAR's buggy in-place RAR29 SHA-1.
     fn transform_block(&mut self, block: &[u8; 64]) -> [u32; 16] {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", unrar_arm_kernel))]
         {
             if sha1_hw_enabled() {
                 // SAFETY: the required target features were verified at runtime.
@@ -1490,6 +1497,35 @@ fn sha1_hw_enabled() -> bool {
     })
 }
 
+/// `RARPAR_ARM_SHA=0`: run the portable SHA-1 on a 32-bit ARM core that has
+/// the SHA-1 instructions.
+#[cfg(unrar_arm_kernel)]
+pub(crate) fn arm_sha_pinned_off() -> bool {
+    std::env::var_os("RARPAR_ARM_SHA").is_some_and(|v| v == "0")
+}
+
+/// Setting `UNRAR_RS_SHA1_HW=0` or `RARPAR_ARM_SHA=0` pins the scalar
+/// fallback so SHA-capable hardware can A/B the no-SHA-extension tier without
+/// a rebuild. The CPU's SHA-1 instructions are `AT_HWCAP2` bit 2; other
+/// operating systems take the scalar path.
+#[cfg(unrar_arm_kernel)]
+fn sha1_hw_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if std::env::var_os("UNRAR_RS_SHA1_HW").is_some_and(|v| v == "0") || arm_sha_pinned_off() {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            const HWCAP2_SHA1: libc::c_ulong = 1 << 2;
+            // SAFETY: `getauxval` only reads the auxiliary vector.
+            unsafe { libc::getauxval(libc::AT_HWCAP2) & HWCAP2_SHA1 != 0 }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        false
+    })
+}
+
 /// Setting `UNRAR_RS_SHA1_HW=0` pins the scalar fallback so SHA-capable
 /// hardware can A/B the no-SHA-NI tier without a rebuild. Setting
 /// `UNRAR_RS_SHA1_X86` to a tier name stands this path down too — without
@@ -1513,11 +1549,11 @@ fn sha1_hw_enabled() -> bool {
 }
 
 /// Portable fallback: no hardware SHA-1 block transform exists off x86_64 /
-/// aarch64 (e.g. wasm32), so the scalar path is always taken there. On such
-/// targets the sole caller in `transform_block` is `cfg`-compiled out, so this
-/// is a deliberately-unused portability placeholder that keeps the symbol
-/// defined for every architecture.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+/// aarch64 / ARMv7 (e.g. wasm32), so the scalar path is always taken there.
+/// On such targets the sole caller in `transform_block` is `cfg`-compiled
+/// out, so this is a deliberately-unused portability placeholder that keeps
+/// the symbol defined for every architecture.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", unrar_arm_kernel)))]
 #[allow(dead_code)]
 fn sha1_hw_enabled() -> bool {
     false
@@ -2413,6 +2449,65 @@ mod sha1_hw {
     }
 }
 
+/// ARMv8 AArch32 crypto-extension SHA-1 block transform: the aarch64 module's
+/// sequence, instruction for instruction, in `sha1_arm.inc`.
+#[cfg(unrar_arm_kernel)]
+mod sha1_hw {
+    #[cfg(test)]
+    std::thread_local! {
+        /// This thread's calls of [`transform_block`], so the tests can tell
+        /// the routine ran.
+        pub static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Process one 64-byte block, updating `state` and returning the final
+    /// 16 message-schedule words W[64..80).
+    ///
+    /// # Safety
+    ///
+    /// The CPU has the SHA-1 instructions (`AT_HWCAP2` bit 2).
+    pub unsafe fn transform_block(state: &mut [u32; 5], block: &[u8; 64]) -> [u32; 16] {
+        #[cfg(test)]
+        CALLS.set(CALLS.get() + 1);
+        // Left uninitialised: zeroing it is a library call on targets
+        // without a NEON baseline.
+        let mut workspace = core::mem::MaybeUninit::<[u32; 16]>::uninit();
+        // SAFETY: the caller's contract; the pointers cover 20, 64 and 64
+        // bytes, and the routine writes all 64 bytes of `workspace`.
+        unsafe {
+            sha1_block_arm(state, block, workspace.as_mut_ptr());
+            workspace.assume_init()
+        }
+    }
+
+    /// `r0` the state, `r1` the block, `r2` the schedule words out. NEON
+    /// registers only below `d8`, no stack.
+    #[unsafe(naked)]
+    unsafe extern "C" fn sha1_block_arm(
+        _state: *mut [u32; 5],
+        _block: *const [u8; 64],
+        _workspace: *mut [u32; 16],
+    ) {
+        core::arch::naked_asm!(include_str!("sha1_arm.inc"), fpu_restore!())
+    }
+
+    /// The target's own `.fpu`, restored after the routine selects the
+    /// crypto extension.
+    #[cfg(unrar_arm_neon_target)]
+    macro_rules! fpu_restore {
+        () => {
+            ".fpu neon"
+        };
+    }
+    #[cfg(not(unrar_arm_neon_target))]
+    macro_rules! fpu_restore {
+        () => {
+            ".fpu vfpv3-d16"
+        };
+    }
+    use fpu_restore;
+}
+
 /// Derive AES-128 key and IV from password and salt using RAR4's custom KDF.
 ///
 /// RAR4 KDF algorithm:
@@ -3100,11 +3195,16 @@ mod tests {
     /// The hardware SHA-1 path must match the scalar path exactly — both the
     /// digest state and the returned final schedule words that feed the
     /// RAR29 in-place corruption.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", unrar_arm_kernel))]
     #[test]
     fn rar29_sha1_hw_transform_matches_scalar() {
+        #[cfg(unrar_arm_kernel)]
+        assert!(
+            sha1_hw_enabled() || std::env::var_os("UNRAR_EXPECT_SHA1").is_none(),
+            "UNRAR_EXPECT_SHA1 is set but the SHA-1 path is off"
+        );
         if !sha1_hw_enabled() {
-            eprintln!("skipping: SHA extensions not available");
+            eprintln!("skipping: SHA extensions not selected");
             return;
         }
 
@@ -3137,6 +3237,77 @@ mod tests {
 
             assert_eq!(scalar.state, hw.state, "state diverged at round {round}");
             assert_eq!(ws_scalar, ws_hw, "schedule diverged at round {round}");
+        }
+    }
+
+    /// On ARMv7 the RAR29 SHA-1 runs the AArch32 routine exactly when it is
+    /// selected, and says which path ran.
+    #[cfg(unrar_arm_kernel)]
+    #[test]
+    fn arm_sha1_takes_the_selected_path() {
+        let before = sha1_hw::CALLS.get();
+        let mut sha = Rar29Sha1::new();
+        sha.process(&[0x5a; 256]);
+        let ran = sha1_hw::CALLS.get() > before;
+        assert_eq!(ran, sha1_hw_enabled());
+        eprintln!(
+            "sha1 arm path: {}",
+            if ran {
+                "AArch32 SHA-1 instructions"
+            } else {
+                "scalar"
+            }
+        );
+    }
+
+    /// Throughput of the ARMv7 SHA-1 block routine and the scalar transform
+    /// over 4 MiB of blocks, by thread CPU time, alternating within each of
+    /// six rounds.
+    #[cfg(all(unrar_arm_kernel, any(target_os = "linux", target_os = "android")))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn arm_sha1_throughput() {
+        use std::hint::black_box;
+        const ROUNDS: usize = 6;
+
+        assert!(sha1_hw_enabled(), "the routine must be selected");
+        let thread_cpu = || {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid out-pointer.
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+        };
+        let blocks = vec![[0x5au8; 64]; (4 << 20) / 64];
+        type Route<'a> = &'a dyn Fn(&mut Rar29Sha1, &[u8; 64]) -> [u32; 16];
+        let routes: [(&str, Route<'_>); 2] = [
+            // SAFETY: the SHA-1 instructions are present.
+            ("kernel", &|sha, block| unsafe {
+                sha1_hw::transform_block(&mut sha.state, block)
+            }),
+            ("scalar", &|sha, block| sha.transform_block_scalar(block)),
+        ];
+        let mut times = [Vec::with_capacity(ROUNDS), Vec::with_capacity(ROUNDS)];
+        for _ in 0..ROUNDS {
+            for ((_, run), samples) in routes.iter().zip(times.iter_mut()) {
+                let mut sha = Rar29Sha1::new();
+                let start = thread_cpu();
+                for block in &blocks {
+                    black_box(run(&mut sha, black_box(block)));
+                }
+                samples.push(thread_cpu() - start);
+            }
+        }
+        for ((name, _), samples) in routes.iter().zip(times.iter_mut()) {
+            samples.sort_by(f64::total_cmp);
+            let rate = |secs: f64| (blocks.len() * 64) as f64 / secs / 1e6;
+            println!(
+                "sha1 arm {name}: best {:.0} median {:.0} MB/s (cpu)",
+                rate(samples[0]),
+                rate(samples[ROUNDS / 2])
+            );
         }
     }
 

@@ -288,11 +288,7 @@ impl CarrierPlan {
             return Err(EngineError::Unsupported("derived carrier needs one matrix"));
         }
         let matrix = matrix.hash();
-        let cost = metadata
-            .iter()
-            .map(|packet| packet.len().saturating_mul(2).saturating_add(512))
-            .sum::<usize>()
-            .saturating_add((indices.end - indices.start) as usize * 512);
+        let cost = derived_manifest_cost(&metadata, &indices);
         if cost > session.options.retained_bytes {
             return Err(EngineError::budget_limit(
                 "retained derived carrier manifest",
@@ -585,12 +581,11 @@ impl CarrierPlan {
                     for (cohort, indices) in groups {
                         let first =
                             range.start + (cohort + cohorts - range.start % cohorts) % cohorts;
-                        let begin = *indices.first().expect("cohort indices") as usize;
-                        let end = *indices.last().expect("cohort indices") as usize + 1;
+                        let (begin, count) = cohort_rows(&indices)?;
                         codec.encode(
                             set.block_size(),
                             begin,
-                            end - begin,
+                            count,
                             |index, offset, out| {
                                 let block = first + index as u64 * cohorts;
                                 if block >= range.end {
@@ -743,6 +738,34 @@ impl CarrierPlan {
     }
 }
 
+/// What a derived carrier's manifest retains: each metadata packet twice
+/// plus an entry, and an entry per recovery index. Saturates rather than
+/// wraps, so a range no budget can hold is refused by the budget.
+fn derived_manifest_cost(metadata: &[Vec<u8>], indices: &std::ops::Range<u64>) -> usize {
+    let entries = usize::try_from(indices.end.saturating_sub(indices.start)).unwrap_or(usize::MAX);
+    metadata
+        .iter()
+        .map(|packet| packet.len().saturating_mul(2).saturating_add(512))
+        .fold(0usize, usize::saturating_add)
+        .saturating_add(entries.saturating_mul(512))
+}
+
+/// One cohort's recovery rows, ascending, as the codec's first row and row
+/// count. A row past `usize` is refused rather than narrowed onto a row the
+/// codec would accept.
+fn cohort_rows(rows: &[u64]) -> EngineResult<(usize, usize)> {
+    const REFUSED: EngineError = EngineError::InvalidState("FFT recovery range exceeds capacity");
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return Err(EngineError::InvalidState("empty cohort rows"));
+    };
+    let first = usize::try_from(first).map_err(|_| REFUSED)?;
+    let end = usize::try_from(last)
+        .ok()
+        .and_then(|last| last.checked_add(1))
+        .ok_or(REFUSED)?;
+    Ok((first, end - first))
+}
+
 fn encode_cauchy<F: Field>(
     session: &Par3RepairSession,
     matrix: Fingerprint,
@@ -834,4 +857,33 @@ fn encode_cauchy<F: Field>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derived_manifest_cost_saturates_for_a_range_past_usize() {
+        assert_eq!(
+            derived_manifest_cost(&[vec![0; 10]], &(0..2)),
+            20 + 512 + 1024
+        );
+        assert_eq!(derived_manifest_cost(&[], &(0..u64::MAX)), usize::MAX);
+        assert_eq!(
+            derived_manifest_cost(&[], &(0..(1 << 32) + 1)),
+            usize::try_from((1u64 << 32) + 1).map_or(usize::MAX, |n| n.saturating_mul(512))
+        );
+    }
+
+    #[test]
+    fn cohort_rows_refuse_a_row_past_usize() {
+        assert_eq!(cohort_rows(&[2, 3, 5]).unwrap(), (2, 4));
+        assert!(cohort_rows(&[0, u64::MAX]).is_err());
+        let wide = cohort_rows(&[(1 << 32) | 5]);
+        match usize::try_from((1u64 << 32) | 5) {
+            Ok(row) => assert_eq!(wide.unwrap(), (row, 1)),
+            Err(_) => assert!(wide.is_err()),
+        }
+    }
 }

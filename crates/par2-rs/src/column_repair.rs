@@ -364,6 +364,7 @@ fn layout(set: &Par2FileSet) -> Result<Layout> {
             reason: format!("slice size {slice} is not a positive multiple of 2"),
         });
     }
+    crate::par2_set::checked_slice_len(slice)?;
     let mut spans = Vec::new();
     let mut first = HashMap::new();
     for (file, id) in set.recovery_file_ids.iter().enumerate() {
@@ -3524,6 +3525,19 @@ mod tests {
             }
         }
         kernels
+    }
+
+    #[test]
+    fn column_repair_refuses_a_slice_size_no_buffer_can_hold() {
+        let (mut set, id, _) = fixture_of(2, 64, 1);
+        // A set built field by field skips the loader's check.
+        set.slice_size = !3u64;
+        let mut damage = DamageMap::new();
+        damage.add_slice(id, 0);
+        assert!(matches!(
+            column_repair_need(&set, &damage),
+            Err(Par2Error::ResourceLimitExceeded { .. })
+        ));
     }
 
     /// Every kernel this host can run rebuilds the same bytes.

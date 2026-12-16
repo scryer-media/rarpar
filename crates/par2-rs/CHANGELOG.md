@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.15.3
+
+- On 32-bit ARM Linux and Android, MD5 runs the crate's own assembly: a
+  single-stream routine, a paired routine, and an 8-lane NEON routine used
+  from 7 lanes up when the CPU reports NEON. The repair checksum fold runs
+  NEON assembly there too. `RARPAR_ARM_NEON=0` pins the code that needs no
+  NEON.
+- Raise the crc-turbo requirement to 1.13, whose CRC-32 uses the CRC32 and
+  PMULL instructions on 32-bit ARM.
+- Loading a recovery set whose slice size no single buffer on the target
+  can hold fails with `Par2Error::ResourceLimitExceeded`; `plan_repair` and
+  column repair refuse such a set the same way.
+- On 32-bit targets, repair scans files of 4 GiB and more at their full
+  length and finds slices past 4 GiB at their true offsets. A file larger
+  than the address space is mapped through a moving 256 MiB window.
+- `DiskFileAccess` reads of a range longer than one buffer can hold return
+  an `io::ErrorKind::InvalidInput` error instead of a truncated read.
+  `MemoryFileAccess` reads nothing at an offset past its data.
+- `VerificationSession` gives a file past the verifier's per-file slice
+  limit the verdict `verify_all` gives: `FileStatus::Damaged(0)` with
+  `Repairability::ResourceLimited`, and `feed_range` returns
+  `FeedDisposition::OutOfRange`.
+- An IFSC packet whose entry count does not match its file's slice count is
+  never held, including one merged later through `merge_packets` or
+  `VerificationSession::add_par2_data`; a later matching one is taken. An
+  IFSC packet that arrives before its file's description is kept and checked
+  when the description arrives. Loading packets at once and merging them in
+  the same order hold the same checksums.
+
 ## 0.15.2
 
 - Add `Par2Creator::with_source_names(options, names)`: `names[i]` is

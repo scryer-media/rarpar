@@ -2,7 +2,7 @@
 name = "par2-rs"
 description = "PAR2 parity verification and repair"
 readme = "README.md"
-version = "0.15.2"
+version = "0.15.3"
 edition.workspace = true
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -57,7 +57,7 @@ metal = ["reedsolomon-rs/metal"]
 wgpu = ["reedsolomon-rs/wgpu"]
 
 [dependencies]
-reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.6.0", default-features = false }
+reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.6.1", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytes = { workspace = true }
@@ -66,7 +66,7 @@ blake3 = { workspace = true, optional = true }
 rayon = { workspace = true, default-features = false }
 libc = { workspace = true }
 hostmem-scryer-media = { path = "../hostmem-scryer-media", version = "0.1.0" }
-blake3-scryer-media = { path = "../blake3-scryer-media", version = "0.1.0", optional = true }
+blake3-scryer-media = { path = "../blake3-scryer-media", version = "0.1.1", optional = true }
 
 # Native-only dependencies.
 #

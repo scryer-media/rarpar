@@ -932,6 +932,21 @@ pub struct CreationPlan {
     _reservation: Reservation,
 }
 
+/// The Cauchy encoder's stripe: the configured stripe, at most 64 KiB and at
+/// most one block, in whole field symbols of `unit` bytes.
+fn cauchy_stripe(stripe_bytes: usize, block_size: u64, unit: usize) -> EngineResult<usize> {
+    let stripe = stripe_bytes
+        .min(64 << 10)
+        .min(usize::try_from(block_size).unwrap_or(usize::MAX));
+    let stripe = stripe / unit * unit;
+    if stripe == 0 {
+        return Err(EngineError::resource_limit(
+            "minimum Cauchy encoding stripe",
+        ));
+    }
+    Ok(stripe)
+}
+
 impl CreationPlan {
     /// Read and hash explicit sources, then expose exact output and scratch
     /// requirements. Holes and changed generations are typed failures.
@@ -1226,7 +1241,7 @@ impl CreationPlan {
         let mut locators = BTreeMap::<u64, Vec<Fingerprint>>::new();
         // Sliding only: at most 16 bytes per block, inside
         // `DEDUPLICATED_BLOCK_BYTES`.
-        let mut filter = CrcFilter::new(std::iter::empty());
+        let mut filter = CrcFilter::new(std::iter::empty())?;
         let rolling = (options.deduplication == Deduplication::Sliding)
             .then(|| SlidingCrc::new(options.block_size));
         let mut tails = BTreeMap::<(u64, Fingerprint), (u64, u64)>::new();
@@ -1362,7 +1377,7 @@ impl CreationPlan {
                         if rolling.is_some() {
                             locators.entry(rolling_hash).or_default().push(hash);
                             if !filter.insert(rolling_hash) {
-                                filter = CrcFilter::new(locators.keys().copied());
+                                filter = CrcFilter::new(locators.keys().copied())?;
                             }
                         }
                         index
@@ -2644,18 +2659,11 @@ impl CreationPlan {
         let count = usize::try_from(self.options.recovery_count)
             .map_err(|_| EngineError::resource_limit("Cauchy output count"))?;
         let unit = F::SYMBOL_BYTES;
-        let stripe = self
-            .options
-            .execution
-            .stripe_bytes
-            .min(64 << 10)
-            .min(self.options.block_size as usize);
-        let stripe = stripe / unit * unit;
-        if stripe == 0 {
-            return Err(EngineError::resource_limit(
-                "minimum Cauchy encoding stripe",
-            ));
-        }
+        let stripe = cauchy_stripe(
+            self.options.execution.stripe_bytes,
+            self.options.block_size,
+            unit,
+        )?;
         // Rows and workers meet once per group of source stripes, so a worker
         // is only worth its fork and join with enough arithmetic behind it.
         const MIN_WORKER_BYTES: usize = 1 << 20;
@@ -4486,6 +4494,18 @@ impl PlanningReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cauchy_stripe_reads_the_block_size_at_full_width() {
+        // A block of 4 GiB or more is wider than any stripe, never narrower.
+        assert_eq!(cauchy_stripe(1 << 20, 1 << 32, 2).unwrap(), 64 << 10);
+        assert_eq!(cauchy_stripe(1 << 20, (1 << 32) + 6, 4).unwrap(), 64 << 10);
+        assert_eq!(cauchy_stripe(1 << 20, 6, 4).unwrap(), 4);
+        assert!(matches!(
+            cauchy_stripe(1 << 20, 2, 4),
+            Err(EngineError::ResourceLimit(_))
+        ));
+    }
 
     fn geometry(blocks: u64, first: u64, count: u64) -> (i8, u64, u64) {
         match fft_geometry_for(blocks, first, count).unwrap() {

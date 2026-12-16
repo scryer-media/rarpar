@@ -571,7 +571,6 @@ fn metal_runtime_error(reason: &'static str) -> Par2Error {
 mod auto_tests {
     use super::*;
 
-    #[cfg(target_pointer_width = "64")]
     #[test]
     fn creation_work_boundary_is_admitted() {
         let slice_size = 256 * 1024;
@@ -584,7 +583,6 @@ mod auto_tests {
         ));
     }
 
-    #[cfg(target_pointer_width = "64")]
     #[test]
     fn creation_work_below_boundary_is_not_admitted() {
         assert!(!auto_metal_work_admitted(256 * 1024, 1024, 63));
