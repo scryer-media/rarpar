@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "par3-rs"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "blake3",
  "blake3-scryer-media",
