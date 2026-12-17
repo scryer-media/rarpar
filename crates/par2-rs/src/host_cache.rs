@@ -13,8 +13,11 @@ pub(crate) fn last_level_cache_bytes() -> Option<usize> {
 
 /// The deterministic cache leaves: Intel's leaf 4 and AMD's `0x8000_001D`
 /// share one layout. The highest-level data or unified cache wins.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn probe() -> Option<usize> {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::{__cpuid, __cpuid_count};
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{__cpuid, __cpuid_count};
     let deterministic = |leaf: u32| {
         (0..32)
@@ -42,7 +45,10 @@ fn probe() -> Option<usize> {
     })
 }
 
-#[cfg(all(not(target_arch = "x86_64"), target_vendor = "apple"))]
+#[cfg(all(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    target_vendor = "apple"
+))]
 fn probe() -> Option<usize> {
     // Apple silicon has no L3; its last level is the cluster L2, reported per
     // performance level. The plain key answers on Intel Macs' successors too.
@@ -73,7 +79,7 @@ fn probe() -> Option<usize> {
 }
 
 #[cfg(all(
-    not(target_arch = "x86_64"),
+    not(any(target_arch = "x86", target_arch = "x86_64")),
     any(target_os = "linux", target_os = "android")
 ))]
 fn probe() -> Option<usize> {
@@ -98,6 +104,7 @@ fn probe() -> Option<usize> {
 }
 
 #[cfg(not(any(
+    target_arch = "x86",
     target_arch = "x86_64",
     target_vendor = "apple",
     target_os = "linux",
@@ -110,7 +117,7 @@ fn probe() -> Option<usize> {
 /// A sysfs cache size: a decimal count with an optional `K`, `M` or `G`.
 #[cfg_attr(
     not(all(
-        not(target_arch = "x86_64"),
+        not(any(target_arch = "x86", target_arch = "x86_64")),
         any(target_os = "linux", target_os = "android")
     )),
     allow(dead_code)

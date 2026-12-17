@@ -63,7 +63,7 @@ pub enum LinearKernel {
 /// without a rebuild. The variable is read once and cached; it never enables
 /// a kernel whose features are absent.
 pub fn linear_uses_gfni() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *ENABLED.get_or_init(|| {
@@ -79,13 +79,13 @@ pub fn linear_uses_gfni() -> bool {
 /// Whether the executing CPU reports the `AuthenticAMD` vendor string. Read
 /// once and cached; always false off x86-64.
 pub fn cpu_is_amd() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         static AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *AMD.get_or_init(|| {
             #[allow(unused_unsafe)]
             // SAFETY: CPUID leaf 0 exists on every x86-64 CPU.
-            let leaf = unsafe { std::arch::x86_64::__cpuid(0) };
+            let leaf = unsafe { crate::x86_arch::__cpuid(0) };
             let mut vendor = [0u8; 12];
             vendor[..4].copy_from_slice(&leaf.ebx.to_le_bytes());
             vendor[4..8].copy_from_slice(&leaf.edx.to_le_bytes());
@@ -167,7 +167,7 @@ impl LinearBackend {
             if crate::arm::neon() {
                 return LinearKernel::Neon;
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
                 if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
                     return LinearKernel::Avx2;
@@ -189,7 +189,7 @@ pub struct LinearMap16 {
     kernel: LinearKernel,
     /// `[m_ll, m_lh, m_hl, m_hh]` as in [`AffineMulMatrices`], present when
     /// the AVX2 kernel takes its GFNI form.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     affine: Option<[u64; 4]>,
     /// The wasm simd128 kernels run this map; see [`linear_uses_wasm_simd128`].
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -214,7 +214,7 @@ impl LinearMap16 {
         Self {
             tables: MulTables { tables, factor: 0 },
             kernel,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             affine: (kernel == LinearKernel::Avx2 && linear_uses_gfni())
                 .then(|| affine_matrices_from_images(&basis)),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -225,7 +225,7 @@ impl LinearMap16 {
     /// XOR four mapped sources into a destination. All slices have the same length.
     pub fn accumulate_four(maps: &[Self; 4], src: [&[u16]; 4], dst: &mut [u16]) {
         assert!(src.iter().all(|s| s.len() == dst.len()));
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if let [Some(a), Some(b), Some(c), Some(d)] = maps.each_ref().map(|m| m.affine.as_ref()) {
             // SAFETY: affine maps are constructed only on GFNI+AVX2 hosts.
             let end = unsafe { fused16_x86::accumulate_four([a, b, c, d], src, dst) };
@@ -301,6 +301,7 @@ impl LinearMap16 {
         // Full 32-byte blocks keep all calls out of polynomial-field tails.
         // AVX2 may hand its final 32-byte block to SSSE3, also without a tail.
         #[cfg(any(
+            target_arch = "x86",
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little")
@@ -316,14 +317,14 @@ impl LinearMap16 {
                 let destination =
                     std::slice::from_raw_parts_mut(destination.as_mut_ptr().cast::<u8>(), bytes);
                 match self.kernel {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Avx2 => match &self.affine {
                         Some(affine) => {
                             fused16_x86::accumulate_gfni(affine, &self.tables, source, destination)
                         }
                         None => mul_acc_region_avx2(&self.tables, source, destination),
                     },
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Ssse3 => mul_acc_region_ssse3(&self.tables, source, destination),
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     LinearKernel::Neon => mul_acc_region_neon(&self.tables, source, destination),
@@ -367,7 +368,7 @@ pub struct LinearMap8 {
     kernel: LinearKernel,
     /// The plan's `gf2p8affineqb` matrix, present when the AVX2 kernel takes
     /// its GFNI form.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     affine: Option<u64>,
     /// The wasm simd128 kernels run this map; see [`linear_uses_wasm_simd128`].
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -394,7 +395,7 @@ impl LinearMap8 {
         let plan = crate::gf8::MulPlan::from_tables(table(0), table(1));
         let kernel = backend.kernel();
         Self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             affine: (kernel == LinearKernel::Avx2 && linear_uses_gfni()).then(|| plan.affine()),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             simd: backend == LinearBackend::Auto,
@@ -424,16 +425,15 @@ impl LinearMap8 {
             LinearKernel::Neon => unsafe { self.plan.neon(source, destination) },
             #[cfg(all(target_arch = "arm", target_endian = "little"))]
             LinearKernel::Neon => unsafe { self.plan.arm_neon(source, destination) },
-            #[cfg(target_arch = "x86_64")]
-            LinearKernel::Avx2 => match (self.affine, self.wide) {
-                (Some(affine), _) => unsafe {
-                    self.plan.accumulate_gfni(affine, source, destination)
-                },
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            LinearKernel::Avx2 => match self.affine {
+                Some(affine) => unsafe { self.plan.accumulate_gfni(affine, source, destination) },
                 // SAFETY: `wide` is set only after detecting AVX512BW/VL.
-                (None, true) => unsafe { self.plan.avx512(source, destination) },
-                (None, false) => unsafe { self.plan.avx2(source, destination) },
+                #[cfg(target_arch = "x86_64")]
+                None if self.wide => unsafe { self.plan.avx512(source, destination) },
+                None => unsafe { self.plan.avx2(source, destination) },
             },
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             LinearKernel::Ssse3 => unsafe { self.plan.ssse3(source, destination) },
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             _ if self.simd => self.plan.wasm_simd128(source, destination),
@@ -464,15 +464,14 @@ impl LinearMap8 {
             LinearKernel::Neon => unsafe { self.plan.butterfly_neon::<INVERSE>(left, right) },
             #[cfg(all(target_arch = "arm", target_endian = "little"))]
             LinearKernel::Neon => unsafe { self.plan.butterfly_arm::<INVERSE>(left, right) },
-            #[cfg(target_arch = "x86_64")]
-            LinearKernel::Avx2 => match (self.affine, self.wide) {
-                (Some(affine), _) => unsafe {
-                    self.plan.butterfly_gfni::<INVERSE>(affine, left, right)
-                },
-                (None, true) => unsafe { self.plan.butterfly_avx512::<INVERSE>(left, right) },
-                (None, false) => unsafe { self.plan.butterfly_avx2::<INVERSE>(left, right) },
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            LinearKernel::Avx2 => match self.affine {
+                Some(affine) => unsafe { self.plan.butterfly_gfni::<INVERSE>(affine, left, right) },
+                #[cfg(target_arch = "x86_64")]
+                None if self.wide => unsafe { self.plan.butterfly_avx512::<INVERSE>(left, right) },
+                None => unsafe { self.plan.butterfly_avx2::<INVERSE>(left, right) },
             },
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             LinearKernel::Ssse3 => unsafe { self.plan.butterfly_ssse3::<INVERSE>(left, right) },
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             _ if self.simd => self.plan.butterfly_wasm::<INVERSE>(left, right),
@@ -546,7 +545,23 @@ impl LinearMap8 {
                     },
                 }
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(target_arch = "x86")]
+            LinearKernel::Avx2 => match [outer.affine, inner[0].affine, inner[1].affine] {
+                [Some(o), Some(x), Some(y)] => unsafe {
+                    crate::gf8::MulPlan::radix4_gfni::<INVERSE>(
+                        plans,
+                        [o, x, y],
+                        [&mut *a, &mut *b, &mut *c, &mut *d],
+                    )
+                },
+                _ => unsafe {
+                    crate::gf8::MulPlan::radix4_avx2::<INVERSE>(
+                        plans,
+                        [&mut *a, &mut *b, &mut *c, &mut *d],
+                    )
+                },
+            },
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             LinearKernel::Ssse3 => unsafe {
                 crate::gf8::MulPlan::radix4_ssse3::<INVERSE>(
                     plans,
@@ -580,13 +595,14 @@ impl LinearMap8 {
             LinearKernel::Neon => unsafe { self.plan.map_neon(row) },
             #[cfg(all(target_arch = "arm", target_endian = "little"))]
             LinearKernel::Neon => unsafe { self.plan.map_arm(row) },
-            #[cfg(target_arch = "x86_64")]
-            LinearKernel::Avx2 => match (self.affine, self.wide) {
-                (Some(affine), _) => unsafe { self.plan.map_gfni(affine, row) },
-                (None, true) => unsafe { self.plan.map_avx512(row) },
-                (None, false) => unsafe { self.plan.map_avx2(row) },
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            LinearKernel::Avx2 => match self.affine {
+                Some(affine) => unsafe { self.plan.map_gfni(affine, row) },
+                #[cfg(target_arch = "x86_64")]
+                None if self.wide => unsafe { self.plan.map_avx512(row) },
+                None => unsafe { self.plan.map_avx2(row) },
             },
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             LinearKernel::Ssse3 => unsafe { self.plan.map_ssse3(row) },
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             _ if self.simd => self.plan.map_wasm(row),
@@ -667,6 +683,7 @@ impl LinearMap16 {
     fn butterfly_in<const INVERSE: bool>(&self, left: &mut [u16], right: &mut [u16]) {
         #[cfg_attr(
             not(any(
+                target_arch = "x86",
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little"),
                 all(target_arch = "arm", target_endian = "little"),
@@ -676,6 +693,7 @@ impl LinearMap16 {
         )]
         let mut done = 0;
         #[cfg(any(
+            target_arch = "x86",
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little")
@@ -688,14 +706,14 @@ impl LinearMap16 {
                 let l = std::slice::from_raw_parts_mut(left.as_mut_ptr().cast::<u8>(), bytes);
                 let r = std::slice::from_raw_parts_mut(right.as_mut_ptr().cast::<u8>(), bytes);
                 match self.kernel {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Avx2 => match &self.affine {
                         Some(affine) => {
                             fused16_x86::butterfly_gfni::<INVERSE>(affine, &self.tables, l, r)
                         }
                         None => fused16_x86::butterfly_avx2::<INVERSE>(&self.tables, l, r),
                     },
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Ssse3 => {
                         fused16_x86::butterfly_ssse3::<INVERSE>(&self.tables, l, r)
                     }
@@ -766,6 +784,7 @@ impl LinearMap16 {
         let [a, b, c, d] = rows;
         #[cfg_attr(
             not(any(
+                target_arch = "x86",
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little"),
                 all(target_arch = "arm", target_endian = "little"),
@@ -775,6 +794,7 @@ impl LinearMap16 {
         )]
         let mut done = 0;
         #[cfg(any(
+            target_arch = "x86",
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little")
@@ -790,14 +810,14 @@ impl LinearMap16 {
                 };
                 let rows = [view(a), view(b), view(c), view(d)];
                 match outer.kernel {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Avx2 => match [&outer.affine, &inner_a.affine, &inner_b.affine] {
                         [Some(o), Some(a), Some(b)] => {
                             fused16_x86::radix4_gfni::<INVERSE>([o, a, b], tables, rows)
                         }
                         _ => fused16_x86::radix4_avx2::<INVERSE>(tables, rows),
                     },
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Ssse3 => fused16_x86::radix4_ssse3::<INVERSE>(tables, rows),
                     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
                     LinearKernel::Neon => fused16_neon::radix4::<INVERSE>(tables, rows),
@@ -889,6 +909,7 @@ impl LinearMap16 {
     /// respectively, and be either equal or non-overlapping.
     unsafe fn map_prefix(&self, source: *const u8, destination: *mut u8, symbols: usize) -> usize {
         #[cfg(any(
+            target_arch = "x86",
             target_arch = "x86_64",
             all(target_arch = "aarch64", target_endian = "little"),
             all(target_arch = "arm", target_endian = "little")
@@ -898,7 +919,7 @@ impl LinearMap16 {
             // SAFETY: the caller's bounds; only the detected ISA is invoked.
             return unsafe {
                 match self.kernel {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Avx2 => match &self.affine {
                         Some(affine) => fused16_x86::map_region_gfni(
                             affine,
@@ -911,7 +932,7 @@ impl LinearMap16 {
                             fused16_x86::map_region_avx2(&self.tables, source, destination, bytes)
                         }
                     },
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                     LinearKernel::Ssse3 => {
                         fused16_x86::map_region_ssse3(&self.tables, source, destination, bytes)
                     }
@@ -1297,10 +1318,10 @@ mod fused16_wasm {
 /// Fused transform kernels for 16-bit symbols on x86: the same byte-plane
 /// split as `mul_acc_region_avx2`/`_ssse3` on load, its exact inverse on
 /// store, and the butterflies on the planes in between.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod fused16_x86 {
     use super::MulTables;
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     type Planes256 = (__m256i, __m256i);
     type Planes128 = (__m128i, __m128i);
@@ -1892,6 +1913,7 @@ mod fused_tests {
     fn kernels() -> Vec<(LinearKernel, bool, bool)> {
         #[cfg_attr(
             not(any(
+                target_arch = "x86",
                 target_arch = "x86_64",
                 all(target_arch = "aarch64", target_endian = "little"),
                 all(target_arch = "arm", target_endian = "little"),
@@ -1910,7 +1932,7 @@ mod fused_tests {
         if crate::arm::detected() {
             kernels.push((LinearKernel::Neon, false, false));
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if is_x86_feature_detected!("ssse3") {
                 kernels.push((LinearKernel::Ssse3, false, false));
@@ -1921,6 +1943,7 @@ mod fused_tests {
                 if gfni {
                     kernels.push((LinearKernel::Avx2, true, false));
                 }
+                #[cfg(target_arch = "x86_64")]
                 if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
                     kernels.push((LinearKernel::Avx2, false, true));
                 } else {
@@ -1940,7 +1963,7 @@ mod fused_tests {
         let _ = gfni;
         LinearMap16 {
             kernel,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             affine: gfni.then(|| affine_matrices_from_images(&basis)),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             simd: gfni,
@@ -1954,7 +1977,7 @@ mod fused_tests {
         let map = LinearMap8::new(basis, LinearBackend::Scalar);
         LinearMap8 {
             kernel,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             affine: gfni.then(|| map.plan.affine()),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             simd: gfni,
@@ -2049,7 +2072,7 @@ mod fused_tests {
     /// the 16-bit quad without `inner_b`'s matrix, the 8-bit one without
     /// `inner_a`'s. Production builds every map of a process with or without
     /// its matrix, so only a test reaches this state.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn a_radix4_quad_missing_one_affine_matrix_matches_the_scalar_tier() {
         let (gfni, shuffle) = (
@@ -2359,7 +2382,7 @@ mod fused_tests {
 /// do not issue per-cacheline software prefetches by default.
 /// The aarch64 kernels have a separate source-stream prefetch experiment,
 /// disabled by default pending measurement.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const SRC_STREAM_GROUP: usize = 8;
 
 /// A short list a multiply kernel builds once per call.
@@ -2744,16 +2767,18 @@ pub fn mul_acc_region(factor: u16, src: &[u8], dst: &mut [u8]) {
         return;
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         // Top of the ladder once it exists: a native 16x16 GF(2) matrix
         // multiply is a closer fit for GF(2^16) than GFNI's four 8x8 affine
         // pieces. The gate is hard-wired off — see `mul_acc_region_avx512bmm`,
         // which is still a stub.
+        #[cfg(target_arch = "x86_64")]
         if avx512bmm_enabled() {
             mul_acc_region_avx512bmm(factor, src, dst);
             return;
         }
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("gfni")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
@@ -2781,8 +2806,9 @@ pub fn mul_acc_region(factor: u16, src: &[u8], dst: &mut [u8]) {
         return;
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
             unsafe { mul_acc_region_avx512(&tables, src, dst) };
             return;
@@ -2860,8 +2886,9 @@ pub fn mul_acc_multi_region(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) 
     // Same four-arm ladder as `mul_acc_input_batch`: widest available kernel
     // first, GFNI preferred over table lookups at each width. Dispatch is
     // feature detection only — no per-microarchitecture selection.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("gfni")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
@@ -2874,6 +2901,7 @@ pub fn mul_acc_multi_region(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) 
             return;
         }
         // Non-GFNI implied: execution fell past the GFNI arms above.
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
             unsafe { mul_acc_multi_region_avx512(factors_and_dsts, src) };
             return;
@@ -2941,7 +2969,7 @@ pub struct FactorSrc<'a> {
 #[derive(Clone)]
 pub struct PreparedInputFactor {
     pub factor: u16,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     x86: Option<PreparedX86Factor>,
     /// aarch64 nibble tables, built on first use.
     ///
@@ -2973,7 +3001,7 @@ impl PreparedInputFactor {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone)]
 enum PreparedX86Factor {
     Gfni(AffineMulMatrices),
@@ -2989,7 +3017,7 @@ pub struct PreparedFactorSrc<'a> {
 pub fn prepare_input_factor(factor: u16) -> PreparedInputFactor {
     PreparedInputFactor {
         factor,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         x86: if factor == 0 || factor == 1 {
             None
         } else if is_x86_feature_detected!("gfni") && is_x86_feature_detected!("avx2") {
@@ -3025,8 +3053,9 @@ pub fn mul_acc_input_batch(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
         assert_eq!(fs.src.len(), len, "all src slices must match dst length");
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("gfni")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
@@ -3039,6 +3068,7 @@ pub fn mul_acc_input_batch(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
             return;
         }
         // Non-GFNI implied: execution fell past the GFNI arms above.
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
             unsafe { mul_acc_input_batch_avx512(dst, factors_and_srcs) };
             return;
@@ -3125,7 +3155,7 @@ pub fn mul_acc_input_batch(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
 /// `punpckq`. Widening this gate to SSSE3 therefore admits no-AVX x86 to the
 /// existing folded controller without changing anything an AVX2+ host does.
 pub fn altmap_supported() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         return is_x86_feature_detected!("avx2") || is_x86_feature_detected!("ssse3");
     }
@@ -3142,7 +3172,7 @@ pub fn altmap_supported() -> bool {
 /// is read once and cached; it never *enables* a kernel whose features are
 /// absent.
 pub fn altmap_uses_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         return *AVX2.get_or_init(|| {
@@ -3172,7 +3202,7 @@ pub fn folded_wide_shuffle_available() -> bool {
 }
 
 pub fn folded_uses_gfni() -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         return is_x86_feature_detected!("gfni")
             && is_x86_feature_detected!("avx2")
@@ -3318,10 +3348,10 @@ pub fn avx512bmm_detected() -> bool {
             // `__cpuid` is a safe intrinsic here: CPUID is baseline on x86_64,
             // so there is no target-feature precondition for a caller to
             // uphold and no unsafe block to justify.
-            if std::arch::x86_64::__cpuid(0x8000_0000).eax < AVX512BMM_CPUID_LEAF {
+            if crate::x86_arch::__cpuid(0x8000_0000).eax < AVX512BMM_CPUID_LEAF {
                 return false;
             }
-            std::arch::x86_64::__cpuid(AVX512BMM_CPUID_LEAF).eax & (1u32 << AVX512BMM_CPUID_EAX_BIT)
+            crate::x86_arch::__cpuid(AVX512BMM_CPUID_LEAF).eax & (1u32 << AVX512BMM_CPUID_EAX_BIT)
                 != 0
         });
     }
@@ -3390,7 +3420,7 @@ pub const FOLDED_GROUP: usize = 6;
 /// first 16 bytes and the high bytes in the second 16. The tail past the
 /// aligned prefix keeps the normal interleaved layout.
 pub fn altmap_encode(buf: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if altmap_supported() {
         if altmap_uses_avx2() {
             unsafe { split_encode_avx2(buf) };
@@ -3398,13 +3428,13 @@ pub fn altmap_encode(buf: &mut [u8]) {
             unsafe { split_encode_ssse3(buf) };
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let _ = buf;
 }
 
 /// Inverse of [`altmap_encode`].
 pub fn altmap_decode(buf: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if altmap_supported() {
         if altmap_uses_avx2() {
             unsafe { split_decode_avx2(buf) };
@@ -3412,7 +3442,7 @@ pub fn altmap_decode(buf: &mut [u8]) {
             unsafe { split_decode_ssse3(buf) };
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let _ = buf;
 }
 
@@ -3444,7 +3474,7 @@ pub fn split_encode_scatter(src: &[u8], staging: &mut [u8], lane: usize) {
         "split_encode_scatter staging holds {} bytes, needs {needed}",
         staging.len()
     );
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if altmap_supported() {
         if altmap_uses_avx2() {
             unsafe { split_encode_scatter_avx2(src, staging, lane, vec_len) };
@@ -3457,10 +3487,10 @@ pub fn split_encode_scatter(src: &[u8], staging: &mut [u8], lane: usize) {
     unreachable!("split staging requires x86_64 AVX2 support");
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn split_block_avx2(data: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::*;
+unsafe fn split_block_avx2(data: crate::x86_arch::__m256i) -> crate::x86_arch::__m256i {
+    use crate::x86_arch::*;
     // Per 128-bit lane: even (low) bytes to the lower 8 bytes, odd (high)
     // bytes to the upper 8; then swap the middle 64-bit quarters so the
     // register reads [16 low bytes | 16 high bytes].
@@ -3470,10 +3500,10 @@ unsafe fn split_block_avx2(data: std::arch::x86_64::__m256i) -> std::arch::x86_6
     _mm256_permute4x64_epi64::<0b1101_1000>(lanes)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-unsafe fn unsplit_block_avx2(data: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::*;
+unsafe fn unsplit_block_avx2(data: crate::x86_arch::__m256i) -> crate::x86_arch::__m256i {
+    use crate::x86_arch::*;
     // Inverse of `split_block_avx2`: un-swap the middle quarters, then
     // re-interleave low/high bytes within each lane.
     let int_128 = _mm_set_epi8(15, 7, 14, 6, 13, 5, 12, 4, 11, 3, 10, 2, 9, 1, 8, 0);
@@ -3482,10 +3512,10 @@ unsafe fn unsplit_block_avx2(data: std::arch::x86_64::__m256i) -> std::arch::x86
     _mm256_shuffle_epi8(lanes, inter)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn split_encode_avx2(buf: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let vec_len = buf.len() & !(SPLIT_BLOCK_BYTES - 1);
         let mut offset = 0usize;
@@ -3498,10 +3528,10 @@ unsafe fn split_encode_avx2(buf: &mut [u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn split_decode_avx2(buf: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let vec_len = buf.len() & !(SPLIT_BLOCK_BYTES - 1);
         let mut offset = 0usize;
@@ -3514,10 +3544,10 @@ unsafe fn split_decode_avx2(buf: &mut [u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn split_encode_scatter_avx2(src: &[u8], staging: &mut [u8], lane: usize, vec_len: usize) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let mut offset = 0usize;
         let mut out = lane * SPLIT_BLOCK_BYTES;
@@ -3549,23 +3579,23 @@ unsafe fn split_encode_scatter_avx2(src: &[u8], staging: &mut [u8], lane: usize,
 /// oracle's `separate_low_high` (`gf16_shuffle_x86_common.h:69-81`) at
 /// MWORD_SIZE=16, whose shuffle constant is the same byte order rarpar already
 /// uses in `split_block_avx2` and `mul_acc_region_ssse3`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
-unsafe fn separate_low_high_ssse3(data: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
-    use std::arch::x86_64::*;
+unsafe fn separate_low_high_ssse3(data: crate::x86_arch::__m128i) -> crate::x86_arch::__m128i {
+    use crate::x86_arch::*;
     let deint = _mm_set_epi8(15, 13, 11, 9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2, 0);
     _mm_shuffle_epi8(data, deint)
 }
 
 /// Split one 32-byte block (two 128-bit loads) into `[16 low | 16 high]`.
 /// Byte-for-byte identical to `split_block_avx2` on the same input.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn split_block_ssse3(
-    s0: std::arch::x86_64::__m128i,
-    s1: std::arch::x86_64::__m128i,
-) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
-    use std::arch::x86_64::*;
+    s0: crate::x86_arch::__m128i,
+    s1: crate::x86_arch::__m128i,
+) -> (crate::x86_arch::__m128i, crate::x86_arch::__m128i) {
+    use crate::x86_arch::*;
     unsafe {
         let a = separate_low_high_ssse3(s0);
         let b = separate_low_high_ssse3(s1);
@@ -3577,20 +3607,20 @@ unsafe fn split_block_ssse3(
 /// Inverse of [`split_block_ssse3`] — the oracle's `gf16_shuffle_finish_block`
 /// (`gf16_shuffle_x86_prepare.h:44-50`) with the plane roles swapped to match
 /// rarpar's `[low | high]` order.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn unsplit_block_ssse3(
-    lo: std::arch::x86_64::__m128i,
-    hi: std::arch::x86_64::__m128i,
-) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
-    use std::arch::x86_64::*;
+    lo: crate::x86_arch::__m128i,
+    hi: crate::x86_arch::__m128i,
+) -> (crate::x86_arch::__m128i, crate::x86_arch::__m128i) {
+    use crate::x86_arch::*;
     (_mm_unpacklo_epi8(lo, hi), _mm_unpackhi_epi8(lo, hi))
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn split_encode_ssse3(buf: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let vec_len = buf.len() & !(SPLIT_BLOCK_BYTES - 1);
         let mut offset = 0usize;
@@ -3607,10 +3637,10 @@ unsafe fn split_encode_ssse3(buf: &mut [u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn split_decode_ssse3(buf: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let vec_len = buf.len() & !(SPLIT_BLOCK_BYTES - 1);
         let mut offset = 0usize;
@@ -3627,10 +3657,10 @@ unsafe fn split_decode_ssse3(buf: &mut [u8]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn split_encode_scatter_ssse3(src: &[u8], staging: &mut [u8], lane: usize, vec_len: usize) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let mut offset = 0usize;
         let mut out = lane * SPLIT_BLOCK_BYTES;
@@ -3774,7 +3804,7 @@ pub fn mul_acc_shuffle2x_batch(
     tables: &[[&Shuffle2xTables; FOLDED_GROUP]],
 ) {
     assert_eq!(stagings.len(), tables.len(), "one table set per group");
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         let len = dst.len();
         assert!(
@@ -3789,6 +3819,7 @@ pub fn mul_acc_shuffle2x_batch(
         }
         debug_assert!(altmap_supported());
         if altmap_uses_avx2() {
+            #[cfg(target_arch = "x86_64")]
             if shuffle2x_avx512_enabled() {
                 // Adjacent groups run fused twelve sources at a time: lane
                 // pairing frees enough table registers to hold both groups, so
@@ -3814,10 +3845,10 @@ pub fn mul_acc_shuffle2x_batch(
                 {
                     unsafe { mul_acc_shuffle2x_group_avx512(dst, staging, group_tables) };
                 }
-            } else {
-                for (staging, group_tables) in stagings.iter().zip(tables.iter()) {
-                    unsafe { mul_acc_shuffle2x_group_avx2(dst, staging, group_tables) };
-                }
+                return;
+            }
+            for (staging, group_tables) in stagings.iter().zip(tables.iter()) {
+                unsafe { mul_acc_shuffle2x_group_avx2(dst, staging, group_tables) };
             }
         } else {
             for (staging, group_tables) in stagings.iter().zip(tables.iter()) {
@@ -3865,7 +3896,7 @@ pub fn mul_acc_folded_group(
         "staging must cover the full group"
     );
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         debug_assert!(folded_uses_gfni());
         unsafe { mul_acc_folded_group_gfni_avx2(dst, staging, matrices) };
@@ -3879,14 +3910,14 @@ pub fn mul_acc_folded_group(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "gfni,avx2")]
 unsafe fn mul_acc_folded_group_gfni_avx2(
     dst: &mut [u8],
     staging: &[u8],
     matrices: &[&AffineMulMatrices; FOLDED_GROUP],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     unsafe {
         // norm = [ll | hh], swap = [hl | lh]: affine(data, norm) yields the
@@ -3968,14 +3999,14 @@ unsafe fn mul_acc_folded_group_gfni_avx2(
 ///
 /// `tables[l]` are lane `l`'s shuffle2x tables (see [`Shuffle2xTables`]);
 /// padding lanes use [`ZERO_SHUFFLE2X`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn mul_acc_shuffle2x_group_avx2(
     dst: &mut [u8],
     staging: &[u8],
     tables: &[&Shuffle2xTables; FOLDED_GROUP],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     unsafe {
         let mask = _mm256_set1_epi8(0x0f);
@@ -4055,7 +4086,7 @@ unsafe fn mul_acc_shuffle2x_group_avx512(
     staging: &[u8],
     tables: &[&Shuffle2xTables; FOLDED_GROUP],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     unsafe {
         // Duplicate a 32-byte [low | high] table pair into both zmm halves.
@@ -4185,7 +4216,7 @@ unsafe fn mul_acc_shuffle2x_pair_avx512(
     tables_a: &[&Shuffle2xTables; FOLDED_GROUP],
     tables_b: &[&Shuffle2xTables; FOLDED_GROUP],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     debug_assert!(dst.len().is_multiple_of(SPLIT_BLOCK_BYTES));
     debug_assert!(staging_a.len() >= dst.len() * FOLDED_GROUP);
@@ -4298,18 +4329,18 @@ unsafe fn mul_acc_shuffle2x_pair_avx512(
 /// so every table the 128-bit kernel wants is already present and merely needs
 /// addressing by half. Reading them back costs no new GF arithmetic and lets
 /// the SSSE3 tier reuse the controller's existing table cache untouched.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
 struct ShuffleTables128 {
     /// `[n0lo, n0hi, n1lo, n1hi, n2lo, n2hi, n3lo, n3hi]` — the `t[0..8]`
     /// order of [`MulTables`].
-    t: [std::arch::x86_64::__m128i; 8],
+    t: [crate::x86_arch::__m128i; 8],
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn load_shuffle_tables_128(tables: &Shuffle2xTables) -> ShuffleTables128 {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     unsafe {
         let half = |src: &[u8; 32], upper: bool| {
             _mm_loadu_si128(src.as_ptr().add(if upper { 16 } else { 0 }) as *const __m128i)
@@ -4375,14 +4406,14 @@ unsafe fn load_shuffle_tables_128(tables: &Shuffle2xTables) -> ShuffleTables128 
 /// prefetch here matches `mul_acc_shuffle2x_group_avx2`, whose access pattern
 /// this kernel now shares. Zero-factor padding lanes carry
 /// [`ZERO_SHUFFLE2X`], whose all-zero tables contribute nothing.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 unsafe fn mul_acc_shuffle_group_ssse3(
     dst: &mut [u8],
     staging: &[u8],
     tables: &[&Shuffle2xTables; FOLDED_GROUP],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     unsafe {
         let mask = _mm_set1_epi8(0x0f);
@@ -4473,7 +4504,7 @@ unsafe fn mul_acc_folded_pair_gfni_avx512(
     matrices_a: &[&AffineMulMatrices; FOLDED_GROUP],
     matrices_b: &[&AffineMulMatrices; FOLDED_GROUP],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     unsafe {
         // Fold two sources' matrices into one register pair: lanes 0-1 serve
@@ -4673,7 +4704,7 @@ pub const INPUT_BATCH_INTERLEAVE_LANES: usize = 1;
 /// wider group and fold it one source at a time when this returns `1`.
 #[must_use]
 pub fn input_batch_width() -> usize {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if is_x86_feature_detected!("gfni") && is_x86_feature_detected!("avx2") {
             return 2 * SRC_STREAM_GROUP;
@@ -4712,8 +4743,9 @@ pub fn mul_acc_input_batch_prepared(dst: &mut [u8], factors_and_srcs: &[Prepared
         assert_eq!(fs.src.len(), len, "all src slices must match dst length");
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("gfni")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
@@ -4728,6 +4760,7 @@ pub fn mul_acc_input_batch_prepared(dst: &mut [u8], factors_and_srcs: &[Prepared
         // Non-GFNI implied: execution fell past the GFNI arms above, so
         // `prepare_input_factor` built Avx2-table-flavored factors on this
         // machine — exactly what the 512-bit shuffle kernel consumes.
+        #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
             unsafe { mul_acc_input_batch_avx512_prepared(dst, factors_and_srcs) };
             return;
@@ -4934,10 +4967,10 @@ fn mul_acc_region_scalar(factor: u16, src: &[u8], dst: &mut [u8]) {
 // wasting half of each affine).
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "gfni,avx2")]
 unsafe fn mul_acc_region_gfni_avx2(matrices: &AffineMulMatrices, src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
     let mut offset = 0usize;
@@ -5016,7 +5049,7 @@ unsafe fn mul_acc_region_gfni_avx2(matrices: &AffineMulMatrices, src: &[u8], dst
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "gfni,avx512bw,avx512vl")]
 unsafe fn mul_acc_region_gfni_avx512(matrices: &AffineMulMatrices, src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
     let mut offset = 0usize;
@@ -5091,7 +5124,7 @@ unsafe fn mul_acc_region_gfni_avx512(matrices: &AffineMulMatrices, src: &[u8], d
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
 unsafe fn mul_acc_region_avx512(tables: &MulTables, src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
     let mut offset = 0usize;
@@ -5201,10 +5234,10 @@ unsafe fn mul_acc_region_avx512(tables: &MulTables, src: &[u8], dst: &mut [u8]) 
 //   6. XOR-accumulate into dst
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "ssse3")]
 pub(crate) unsafe fn mul_acc_region_ssse3(tables: &MulTables, src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
     let mut offset = 0usize;
@@ -5293,10 +5326,10 @@ pub(crate) unsafe fn mul_acc_region_ssse3(tables: &MulTables, src: &[u8], dst: &
 // the high qwords — full lane utilization with no cross-lane permutes.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn mul_acc_region_avx2(tables: &MulTables, src: &[u8], dst: &mut [u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
     let mut offset = 0usize;
@@ -5794,10 +5827,10 @@ fn mul_acc_region_wasm_simd128(tables: &MulTables, src: &[u8], dst: &mut [u8]) {
 // unpack/XOR/store.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "gfni,avx2")]
 unsafe fn mul_acc_multi_region_gfni_avx2(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
 
@@ -5919,7 +5952,7 @@ unsafe fn mul_acc_multi_region_gfni_avx2(factors_and_dsts: &mut [FactorDst<'_>],
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "gfni,avx512bw,avx512vl")]
 unsafe fn mul_acc_multi_region_gfni_avx512(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
 
@@ -6032,10 +6065,10 @@ unsafe fn mul_acc_multi_region_gfni_avx512(factors_and_dsts: &mut [FactorDst<'_>
 /// deinterleave and nibble split for every destination. Hoisting both out of
 /// the factor loop leaves eight `vpshufb` plus the destination
 /// read-modify-write per factor per 64-byte strip.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn mul_acc_multi_region_avx2(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
 
@@ -6171,7 +6204,7 @@ unsafe fn mul_acc_multi_region_avx2(factors_and_dsts: &mut [FactorDst<'_>], src:
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512bw,avx512vl")]
 unsafe fn mul_acc_multi_region_avx512(factors_and_dsts: &mut [FactorDst<'_>], src: &[u8]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = src.len();
 
@@ -6303,10 +6336,10 @@ unsafe fn mul_acc_multi_region_avx512(factors_and_dsts: &mut [FactorDst<'_>], sr
 // against the same destination buffer.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "gfni,avx2")]
 unsafe fn mul_acc_input_batch_gfni_avx2(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -6443,13 +6476,13 @@ unsafe fn mul_acc_input_batch_gfni_avx2(dst: &mut [u8], factors_and_srcs: &[Fact
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "gfni,avx2")]
 unsafe fn mul_acc_input_batch_gfni_avx2_prepared(
     dst: &mut [u8],
     factors_and_srcs: &[PreparedFactorSrc<'_>],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -6601,7 +6634,7 @@ unsafe fn mul_acc_input_batch_gfni_avx512_prepared(
     dst: &mut [u8],
     factors_and_srcs: &[PreparedFactorSrc<'_>],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -6808,7 +6841,7 @@ unsafe fn mul_acc_input_batch_gfni_avx512vbmi_prepared<const PREFETCH: usize>(
     dst: &mut [u8],
     factors_and_srcs: &[PreparedFactorSrc<'_>],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -6981,7 +7014,7 @@ unsafe fn mul_acc_input_batch_gfni_avx512_best(
 /// A GFNI-forced prepared factor for the unprepared 512-bit entry: inside a
 /// `gfni`-gated kernel the affine variant is always the right one, so skip
 /// `prepare_input_factor`'s runtime feature probe.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "x86", test)))]
 fn prepare_input_factor_gfni(factor: u16) -> PreparedInputFactor {
     PreparedInputFactor {
         factor,
@@ -7026,10 +7059,10 @@ unsafe fn mul_acc_input_batch_gfni_avx512(dst: &mut [u8], factors_and_srcs: &[Fa
 // per source serve all 32 words of a 64-byte destination strip.
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn mul_acc_input_batch_avx2(dst: &mut [u8], factors_and_srcs: &[FactorSrc<'_>]) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -7171,13 +7204,13 @@ unsafe fn mul_acc_input_batch_avx2(dst: &mut [u8], factors_and_srcs: &[FactorSrc
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn mul_acc_input_batch_avx2_prepared(
     dst: &mut [u8],
     factors_and_srcs: &[PreparedFactorSrc<'_>],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -7336,7 +7369,7 @@ unsafe fn mul_acc_input_batch_avx512_prepared(
     dst: &mut [u8],
     factors_and_srcs: &[PreparedFactorSrc<'_>],
 ) {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
 
     let len = dst.len();
 
@@ -7492,7 +7525,7 @@ unsafe fn mul_acc_input_batch_avx512_prepared(
 /// always the right flavor, so skip `prepare_input_factor`'s runtime feature
 /// probe (which would build GFNI matrices on GFNI hardware and starve this
 /// kernel — it consumes only the Avx2 table flavor).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", all(target_arch = "x86", test)))]
 fn prepare_input_factor_shuffle(factor: u16) -> PreparedInputFactor {
     PreparedInputFactor {
         factor,
@@ -9758,7 +9791,7 @@ mod tests {
     /// prepared twin (runs on any GFNI+AVX2 hardware; no-ops elsewhere). Same
     /// source counts and factor mix as the VBMI test; lengths straddle the
     /// 64-byte chunk and the scalar tail.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn input_batch_gfni_avx2_matches_scalar() {
         if !is_x86_feature_detected!("gfni") || !is_x86_feature_detected!("avx2") {
@@ -9818,6 +9851,109 @@ mod tests {
                 assert_eq!(
                     got, reference,
                     "gfni avx2 prepared batch count={count} len={len}"
+                );
+            }
+        }
+    }
+
+    /// The one-source GF(2^16) region kernels and the non-GFNI AVX2
+    /// grouped-input kernels, called directly so a GFNI host also runs them,
+    /// against the scalar reference: lengths straddle every block step and the
+    /// scalar tail, and the source and destination start at different odd
+    /// byte offsets.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn region_and_shuffle_batch_x86_arms_match_scalar() {
+        let has_ssse3 = is_x86_feature_detected!("ssse3");
+        let has_avx2 = is_x86_feature_detected!("avx2");
+        let has_gfni = has_avx2 && is_x86_feature_detected!("gfni");
+        if !has_ssse3 {
+            eprintln!("SKIP region_and_shuffle_batch_x86_arms_match_scalar: host lacks ssse3");
+            return;
+        }
+        let factors = [2u16, 0x8000, 0xFFFF, 0x1234, 0xABCD];
+        for &len in &[2usize, 14, 30, 34, 62, 66, 126, 130, 254, 4094] {
+            let src_buf: Vec<u8> = (0..len + 3).map(|b| ((b * 29 + 7) % 251) as u8).collect();
+            let seed_buf: Vec<u8> = (0..len + 1).map(|b| ((b * 13 + 5) % 253) as u8).collect();
+            let src = &src_buf[3..];
+            for &factor in &factors {
+                let mut reference = seed_buf.clone();
+                mul_acc_region_scalar(factor, src, &mut reference[1..]);
+                let tables = precompute_mul_tables(factor);
+                let matrices = precompute_affine_matrices(factor);
+                let run = |name: &str, kernel: &dyn Fn(&mut [u8])| {
+                    let mut got = seed_buf.clone();
+                    kernel(&mut got[1..]);
+                    assert_eq!(got, reference, "{name} factor={factor:#06x} len={len}");
+                };
+                // SAFETY (every call): the kernel's features were detected
+                // above and the slices have equal, even lengths.
+                run("ssse3", &|d| unsafe {
+                    mul_acc_region_ssse3(&tables, src, d)
+                });
+                if has_avx2 {
+                    run("avx2", &|d| unsafe { mul_acc_region_avx2(&tables, src, d) });
+                }
+                if has_gfni {
+                    run("gfni avx2", &|d| unsafe {
+                        mul_acc_region_gfni_avx2(&matrices, src, d)
+                    });
+                }
+            }
+            if !has_avx2 {
+                continue;
+            }
+            for &count in &[1usize, 7, 19] {
+                let srcs: Vec<Vec<u8>> = (0..count)
+                    .map(|i| {
+                        (0..len + 1)
+                            .map(|b| ((b * (i + 3) + 17 * i) % 251) as u8)
+                            .collect()
+                    })
+                    .collect();
+                let batch_factors: Vec<u16> = (0..count)
+                    .map(|i| match i {
+                        0 => 1,
+                        1 => 0,
+                        _ => factors[i % factors.len()].wrapping_add(i as u16),
+                    })
+                    .collect();
+                let mut reference = seed_buf.clone();
+                for (&factor, src) in batch_factors.iter().zip(&srcs) {
+                    mul_acc_region_scalar(factor, &src[1..], &mut reference[1..]);
+                }
+                let pairs: Vec<FactorSrc<'_>> = batch_factors
+                    .iter()
+                    .zip(&srcs)
+                    .map(|(&factor, src)| FactorSrc {
+                        factor,
+                        src: &src[1..],
+                    })
+                    .collect();
+                let mut got = seed_buf.clone();
+                // SAFETY: AVX2 was detected; every source has the
+                // destination's length.
+                unsafe { mul_acc_input_batch_avx2(&mut got[1..], &pairs) };
+                assert_eq!(got, reference, "avx2 batch count={count} len={len}");
+
+                let prepared: Vec<PreparedInputFactor> = batch_factors
+                    .iter()
+                    .map(|&f| prepare_input_factor_shuffle(f))
+                    .collect();
+                let prepared_pairs: Vec<PreparedFactorSrc<'_>> = prepared
+                    .iter()
+                    .zip(&srcs)
+                    .map(|(prepared, src)| PreparedFactorSrc {
+                        prepared,
+                        src: &src[1..],
+                    })
+                    .collect();
+                let mut got = seed_buf.clone();
+                // SAFETY: as above, with table-flavoured prepared factors.
+                unsafe { mul_acc_input_batch_avx2_prepared(&mut got[1..], &prepared_pairs) };
+                assert_eq!(
+                    got, reference,
+                    "avx2 prepared batch count={count} len={len}"
                 );
             }
         }
@@ -10456,7 +10592,10 @@ mod tests {
     /// from the seed printed on failure. Its only callers are x86-gated
     /// sweeps, so non-x86 test builds see it as dead.
     #[cfg(test)]
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_arch = "x86", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
     fn test_rng(seed: u64) -> impl FnMut() -> u64 {
         let mut s = seed | 1;
         move || {
@@ -10590,7 +10729,7 @@ mod tests {
     /// scalar reference. Each arm is invoked directly and gated on its own
     /// features, so a GFNI+AVX-512 host exercises all four and an AVX2-only
     /// host exercises the two it can run. Skips loudly per arm.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn multi_region_x86_arms_match_scalar() {
         let has_avx2 = is_x86_feature_detected!("avx2");
@@ -10659,12 +10798,14 @@ mod tests {
                         mul_acc_multi_region_gfni_avx2(p, s)
                     });
                 }
+                #[cfg(target_arch = "x86_64")]
                 if has_gfni && has_avx512 {
                     run("gfni_avx512", &|p, s| unsafe {
                         mul_acc_multi_region_gfni_avx512(p, s)
                     });
                 }
                 run("avx2", &|p, s| unsafe { mul_acc_multi_region_avx2(p, s) });
+                #[cfg(target_arch = "x86_64")]
                 if has_avx512 {
                     run("avx512", &|p, s| unsafe {
                         mul_acc_multi_region_avx512(p, s)
@@ -10823,7 +10964,7 @@ mod tests {
     /// needed — so a future change to the interleave granularity or lane order
     /// fails here rather than silently corrupting the twelve-source arm on
     /// hardware nobody in the loop owns.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn split_staging_pairs_adjacent_lanes() {
         if !altmap_supported() {
@@ -10967,7 +11108,7 @@ mod tests {
 
     /// An exact-size staging area for a large source still passes the check:
     /// it is the length every caller already allocates.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn split_encode_scatter_accepts_exact_staging_for_a_large_source() {
         if !altmap_supported() {
@@ -10991,7 +11132,7 @@ mod tests {
     /// The 128-bit split layout must be *byte-identical* to the 256-bit one:
     /// one staging area has to feed either kernel, and the par2 controller
     /// mixes `altmap_encode` with `split_encode_scatter` freely.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn ssse3_split_layout_matches_avx2_bytes() {
         if !is_x86_feature_detected!("ssse3") {
@@ -11035,7 +11176,7 @@ mod tests {
 
     /// The ported kernel against the scalar reference, over the same matrix the
     /// AVX2 shuffle2x kernel is held to.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn ssse3_shuffle_group_matches_scalar() {
         if !is_x86_feature_detected!("ssse3") {
@@ -11087,7 +11228,7 @@ mod tests {
     /// Byte-identity against the AVX2 shuffle2x kernel it stands in for: same
     /// staging, same tables, same destination — the two must agree bit for bit,
     /// not merely both agree with scalar.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn ssse3_shuffle_group_matches_avx2_kernel() {
         if !is_x86_feature_detected!("ssse3") || !is_x86_feature_detected!("avx2") {
@@ -11158,7 +11299,7 @@ mod tests {
 
     /// The eight tables the 128-bit kernel reads back out of `Shuffle2xTables`
     /// must be exactly `precompute_mul_tables`' `t[0..8]`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn ssse3_table_recovery_matches_nibble_tables() {
         if !is_x86_feature_detected!("ssse3") {
@@ -11171,8 +11312,8 @@ mod tests {
             for (idx, want) in expected.iter().enumerate() {
                 let mut got = [0u8; 16];
                 unsafe {
-                    std::arch::x86_64::_mm_storeu_si128(
-                        got.as_mut_ptr() as *mut std::arch::x86_64::__m128i,
+                    crate::x86_arch::_mm_storeu_si128(
+                        got.as_mut_ptr() as *mut crate::x86_arch::__m128i,
                         loaded.t[idx],
                     )
                 };

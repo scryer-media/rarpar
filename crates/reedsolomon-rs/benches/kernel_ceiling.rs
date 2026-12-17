@@ -145,7 +145,7 @@ mod imp {
                 std::env::var("RARPAR_GF16_CLMUL_BATCH").unwrap_or_else(|_| "unset".into())
             ));
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             for (name, present) in [
                 ("ssse3", is_x86_feature_detected!("ssse3")),

@@ -1909,7 +1909,7 @@ fn gf16_mul2_x4(v: u64) -> u64 {
 ///
 /// Previously: [`CpuKernelKind::Folded`] was the only contract with a
 /// 16-byte-multiple checksum width, and it is gated on
-/// `gf_simd::altmap_supported()`, which is `#[cfg(target_arch = "x86_64")]`-only
+/// `gf_simd::altmap_supported()`, which is x86-only
 /// (`gf_simd.rs:498-505`) because the split/altmap staging kernels exist only
 /// for SSSE3/AVX2 (`gf_simd.rs:589-620`). aarch64 therefore selected
 /// [`CpuKernelKind::Plain`] (`stride == 2`, `checksum_width == 2`), and tracing

@@ -2467,7 +2467,7 @@ fn derivative_views<S: Lane>(
 
 /// Add `from` into `into`, as long: the AVX2 form where it runs.
 fn add_into<S: Lane>(into: &mut [S], from: &[S]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was detected.
         unsafe { xor_into_avx2(into, from) };
@@ -2525,7 +2525,7 @@ fn xor_into<S: Lane>(into: &mut [S], from: &[S]) {
 ///
 /// # Safety
 /// AVX2 must be available.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn xor_into_avx2<S: Lane>(into: &mut [S], from: &[S]) {
     xor_into(into, from)
@@ -3120,7 +3120,7 @@ impl<S> SharedRows<S> {
 /// the portable fold, which also finishes the AVX2 remainder and takes any
 /// longer list, folds two sources per pass. Sources must be as long as `out`.
 fn xor_sum<S: Lane>(out: &mut [S], sources: &[&[S]]) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if (2..=16).contains(&sources.len()) && is_x86_feature_detected!("avx2") {
         assert!(sources.iter().all(|source| source.len() == out.len()));
         let bytes = |values: &[S]| {
@@ -3157,10 +3157,10 @@ fn xor_sum<S: Lane>(out: &mut [S], sources: &[&[S]]) {
 ///
 /// # Safety
 /// AVX2 must be available and every source must be as long as `out`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn xor_sum_avx2(out: &mut [u8], sources: &[&[u8]]) -> usize {
-    use std::arch::x86_64::*;
+    use crate::x86_arch::*;
     let [first, rest @ ..] = sources else {
         return 0;
     };
