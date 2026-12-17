@@ -812,7 +812,7 @@ fn decode_block_symbols_inner<R: DecodeBits, const DIAGNOSTICS: bool>(
 /// * literals append to a byte-native tape; only run boundaries emit operations,
 ///   avoiding packed-item expansion and a replay dispatch per eight bytes.
 ///
-/// On x86-64 the loop body is compiled twice from the same source: once at the
+/// On x86 the loop body is compiled twice from the same source: once at the
 /// crate's shipped baseline and once as the [`x86_v3`] clone, selected here on
 /// a cached CPU probe. The body is bit-field extraction over a register-resident
 /// cursor, which is what `shrx`/`bzhi`/`lzcnt` exist for, and the baseline
@@ -825,7 +825,7 @@ fn decode_block_symbols_fast<'a, const DIAGNOSTICS: bool>(
     items: &mut DecodedItems,
     counters: &mut WorkerCounters,
 ) -> RarResult<()> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if x86_v3::available() {
         // SAFETY: `available` proved every feature the clone is compiled with.
         return unsafe {
@@ -864,7 +864,7 @@ fn decode_block_symbols_fast<'a, const DIAGNOSTICS: bool>(
 /// 80% this loop, 2.7% on the streaming shape, and no bench slower. The PPMd
 /// decode loop was cloned the same way and *regressed* 3.2% on one workload,
 /// so it deliberately is not.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86_v3 {
     use super::{BlockReader, DecodedItems, RarResult, TableSet, WorkerCounters};
     use std::sync::OnceLock;
@@ -3382,7 +3382,7 @@ mod tests {
             // Both x86-64 entry points over the same block: the shipped baseline
             // body and the v3 clone, bypassing the runtime probe so the pair is
             // compared on every capable host regardless of the override knob.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
             if is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("bmi1")
                 && is_x86_feature_detected!("bmi2")

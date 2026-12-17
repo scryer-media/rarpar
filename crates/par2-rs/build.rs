@@ -1,7 +1,7 @@
 //! Names the MD5 backends the crate compiles, so the source says it once.
 //!
-//! - `par2_md5_asm`: the in-crate assembly MD5 (`md5_asm`), on x86-64,
-//!   little-endian AArch64 and ARMv7 with `crypto-native` on.
+//! - `par2_md5_asm`: the in-crate assembly MD5 (`md5_asm`), on x86-64, 32-bit
+//!   x86, little-endian AArch64 and ARMv7 with `crypto-native` on.
 //! - `par2_md5_rustcrypto`: the RustCrypto `md-5` backend, with `crypto-rust`
 //!   on or on any target the assembly does not cover.
 //! - `par2_arm_neon_target`: a 32-bit ARM target built with NEON as its
@@ -27,6 +27,7 @@ fn main() {
     let target = env::var("TARGET").unwrap_or_default();
     let armv7 = target.starts_with("armv7") || target.starts_with("thumbv7");
     let asm_target = arch == "x86_64"
+        || arch == "x86"
         || (arch == "aarch64" && endian == "little")
         || (arch == "arm" && endian == "little" && armv7);
     if arch == "arm" && target.starts_with("thumbv7neon") {

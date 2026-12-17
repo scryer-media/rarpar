@@ -2,6 +2,9 @@
 
 ## 0.15.3
 
+- On 32-bit x86, MD5 runs the crate's own assembly: a single-stream routine
+  and an SSE2 paired routine. One- and two-message batches take the stream
+  path, as on x86-64.
 - On 32-bit x86, creation and repair use the folded GF(2^16) kernels, and the
   cache-size probe reads CPUID.
 - On 32-bit ARM Linux and Android, MD5 runs the crate's own assembly: a

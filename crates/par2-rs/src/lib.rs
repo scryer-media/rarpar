@@ -92,7 +92,8 @@
 //!
 //! - `crypto-native` *(default)*: AWS-LC single-stream MD5 and ParPar paired
 //!   and AVX-512VL single-stream MD5 assembly on x86-64 and little-endian
-//!   AArch64, carried into `asm!`; see `md5_asm.rs`, `md5_pair_asm.rs` and
+//!   AArch64, carried into `asm!`, and 32-bit x86 versions of the
+//!   single-stream and SSE2 paired routines; see `md5_asm.rs`, `md5_pair_asm.rs` and
 //!   `md5_avx512_asm.rs` for origin and licences. Paired x86 BMI1 rounds and
 //!   the AVX-512VL two-chain and single-stream routines require runtime
 //!   detection; baseline x86 and ARM rounds use no optional instructions. No C toolchain or crypto library is

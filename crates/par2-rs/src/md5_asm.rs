@@ -37,11 +37,17 @@
 //! scalar-register loop over whole blocks in a naked function, with the round
 //! constants of [`crate::md5_pair_asm::K_ARM`].
 //!
+//! On 32-bit x86 the block function is `md5_x86.inc`, the x86-64 instruction
+//! stream in a naked function: the state in `eax`, `ebx`, `ecx` and `edx`, the
+//! two temporaries in `edi` and `ebp`, each message word added from memory
+//! with its constant as an immediate, and the feed-forward through the state
+//! in memory, since seven registers cannot also hold the saved state.
+//!
 //! On x86-64 hosts where the AVX-512VL paired routine is selected, the block
 //! function is the AVX-512VL single-stream routine in `md5_avx512_asm.rs`
 //! instead.
 
-#[cfg(not(target_arch = "arm"))]
+#[cfg(not(any(target_arch = "arm", target_arch = "x86")))]
 use core::arch::asm;
 
 const INIT: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
@@ -1550,6 +1556,27 @@ unsafe fn block_data_order(state: &mut [u32; 4], data: *const u8, nblocks: usize
             options(nostack),
         );
     }
+}
+
+/// # Safety
+///
+/// `data` must be valid for reads of `nblocks * 64` bytes, and `nblocks` must
+/// be nonzero (the loop tests at the bottom).
+#[cfg(target_arch = "x86")]
+#[inline]
+unsafe fn block_data_order(state: &mut [u32; 4], data: *const u8, nblocks: usize) {
+    // SAFETY: the caller's bounds; the routine reads `nblocks` blocks at
+    // `data` and the four state words, and writes only the state.
+    unsafe { md5_blocks_x86(state.as_mut_ptr(), data, nblocks) }
+}
+
+/// cdecl: state, data and block count on the stack. The routine saves the
+/// callee-saved `ebx`, `esi`, `edi` and `ebp`, keeps the end pointer in one
+/// stack word of its own and calls nothing.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+unsafe extern "C" fn md5_blocks_x86(_state: *mut u32, _data: *const u8, _nblocks: usize) {
+    core::arch::naked_asm!(include_str!("md5_x86.inc"), options(att_syntax))
 }
 
 /// # Safety
