@@ -2,6 +2,7 @@
 
 ## 0.9.2
 
+- The grouped matrix decode batching applies on 32-bit x86.
 - The crate's tests compile and pass on 32-bit targets.
 - Raise the crc-turbo requirement to 1.13, whose CRC-32 uses the CRC32 and
   PMULL instructions on 32-bit ARM.

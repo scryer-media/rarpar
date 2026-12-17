@@ -2,6 +2,7 @@
 
 ## 0.16.13
 
+- On 32-bit x86, RAR29 SHA-1 uses the SHA-NI and SSSE3/AVX2 transforms and the LZ symbol loop uses its x86-64-v3 clone, under the same selection and environment pins as x86-64.
 - On 32-bit ARM Linux and Android, BLAKE2sp runs NEON assembly when the CPU reports NEON and RAR29 SHA-1 runs on the SHA-1 instructions when the CPU reports them, and the portable code runs otherwise. `RARPAR_ARM_NEON=0` and `RARPAR_ARM_SHA=0` pin the portable code.
 - On 32-bit ARM with `crypto-aws-lc`, the RAR5 key derivation's SHA-256 runs on AWS-LC's block function, which uses the SHA-256 instructions when the CPU reports them.
 - Raise the crc-turbo requirement to 1.13, whose CRC-32 and CRC-64 use the CRC32 and PMULL instructions on 32-bit ARM.

@@ -1231,14 +1231,19 @@ impl Rar29Sha1 {
     /// W[64..80) — `process_rar29` writes them back over the input to
     /// replicate WinRAR's buggy in-place RAR29 SHA-1.
     fn transform_block(&mut self, block: &[u8; 64]) -> [u32; 16] {
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", unrar_arm_kernel))]
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "x86",
+            unrar_arm_kernel
+        ))]
         {
             if sha1_hw_enabled() {
                 // SAFETY: the required target features were verified at runtime.
                 return unsafe { sha1_hw::transform_block(&mut self.state, block) };
             }
         }
-        // Below the SHA-extension line x86-64 gets the interleaved vector
+        // Below the SHA-extension line x86 gets the interleaved vector
         // schedule ported from AWS-LC (see `sha1_x86_vec`). The shape is
         // load-bearing: an earlier SSSE3 variant with the schedule computed
         // 4-wide *up front* lost to this unrolled scalar on native x86 —
@@ -1247,7 +1252,7 @@ impl Rar29Sha1 {
         // rides in the round chain's ILP slack, so hoisting it into vector
         // registers only added domain-crossing overhead with nothing to
         // overlap. Do not rebuild that shape.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         {
             match sha1_x86_vec::tier() {
                 // SAFETY: `tier()` proved the CPU carries the exact feature
@@ -1532,7 +1537,7 @@ fn sha1_hw_enabled() -> bool {
 /// that, the vector tiers below would be unmeasurable end to end on exactly
 /// the hosts most likely to be doing the measuring, since SHA-NI would always
 /// take the block first.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn sha1_hw_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1548,12 +1553,17 @@ fn sha1_hw_enabled() -> bool {
     })
 }
 
-/// Portable fallback: no hardware SHA-1 block transform exists off x86_64 /
+/// Portable fallback: no hardware SHA-1 block transform exists off x86 /
 /// aarch64 / ARMv7 (e.g. wasm32), so the scalar path is always taken there.
 /// On such targets the sole caller in `transform_block` is `cfg`-compiled
 /// out, so this is a deliberately-unused portability placeholder that keeps
 /// the symbol defined for every architecture.
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", unrar_arm_kernel)))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "aarch64",
+    unrar_arm_kernel
+)))]
 #[allow(dead_code)]
 fn sha1_hw_enabled() -> bool {
     false
@@ -1561,8 +1571,11 @@ fn sha1_hw_enabled() -> bool {
 
 /// x86 SHA-extension (SHA-NI) SHA-1 block transform — the x86 twin of the
 /// aarch64 module below; see its docs for the schedule-writeback contract.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod sha1_hw {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
     /// Process one 64-byte block, updating `state` and returning the final
@@ -1736,7 +1749,7 @@ mod sha1_hw {
     }
 }
 
-/// SSSE3 / AVX2 SHA-1 block transform for x86-64 hosts below the
+/// SSSE3 / AVX2 SHA-1 block transform for x86 hosts below the
 /// SHA-extension line.
 ///
 /// # Provenance
@@ -1830,7 +1843,7 @@ mod sha1_hw {
 /// overridden by it. The ISA probe is never bypassed in either direction —
 /// forcing a tier the CPU cannot execute would be an undefined opcode, so the
 /// override widens the *policy* and leaves the *capability* check intact.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod sha1_x86_vec {
     // Each kernel is one contiguous unsafe region under a single precondition
     // (the target features proved by `tier`). Per-intrinsic `unsafe` blocks
@@ -1840,6 +1853,9 @@ mod sha1_x86_vec {
     // instead.
     #![allow(unsafe_op_in_unsafe_fn)]
 
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
     use std::sync::OnceLock;
 
@@ -3195,7 +3211,12 @@ mod tests {
     /// The hardware SHA-1 path must match the scalar path exactly — both the
     /// digest state and the returned final schedule words that feed the
     /// RAR29 in-place corruption.
-    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", unrar_arm_kernel))]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "x86",
+        unrar_arm_kernel
+    ))]
     #[test]
     fn rar29_sha1_hw_transform_matches_scalar() {
         #[cfg(unrar_arm_kernel)]
@@ -3320,7 +3341,7 @@ mod tests {
     /// process-wide tier pin cannot silently reduce this to one arm. The tier
     /// the dispatch would actually pick is asserted alongside, so a gate that
     /// drifts from the kernels it selects fails here too.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn rar29_sha1_x86_vector_transforms_match_scalar() {
         let ssse3 = is_x86_feature_detected!("ssse3");
@@ -3409,7 +3430,7 @@ mod tests {
     /// scalar; run explicitly with `--ignored` on a real x86 host. Prints
     /// NOTE lines rather than asserting ratios — timings belong to bench
     /// hosts, and an emulated or shared host will lie about them.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     #[ignore = "timing probe; run explicitly"]
     fn rar29_sha1_scalar_vs_x86_vector_throughput() {

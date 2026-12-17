@@ -2,6 +2,7 @@
 
 ## 0.6.1
 
+- On 32-bit x86, the GF(2^8) and GF(2^16) SSSE3, AVX2 and GFNI kernels, the split-layout folded and shuffle kernels, and the FFT XOR kernels run when the CPU reports them. AVX-512 tiers and the XOR JIT remain x86-64 only.
 - On 32-bit ARM Linux and Android, the GF(2^16) and GF(2^8) multiply, accumulate, butterfly and batch routines run NEON assembly when the CPU reports NEON, and the scalar code otherwise. `RARPAR_ARM_NEON=0` pins the scalar code.
 
 ## 0.6.0

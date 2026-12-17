@@ -182,7 +182,7 @@ fn transfer_group_lanes() -> usize {
 /// reference tables in `accumulate_band`. The folded family's
 /// [`KernelContract`] always uses [`DEFAULT_INPUT_GROUPING`], so this is the
 /// exact group count, not a worst case; the arm still checks before slicing.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const MAX_FOLDED_GROUPS: usize = DEFAULT_INPUT_GROUPING / gf_simd::FOLDED_GROUP;
 
 /// Worker bands used by forward accumulation. `RARPAR_PAR2_CREATE_THREADS=N`
@@ -403,7 +403,7 @@ pub enum ForwardKernel {
     /// Direct grouped GF(2^16) SIMD dispatch.
     Simd,
     /// AVX2 split-layout folded dispatch (GFNI, 512/256-bit shuffle2x).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Folded,
     /// Packed AVX2 XOR-JIT dispatch (fast-JIT CPUs without GFNI).
     #[cfg(target_arch = "x86_64")]
@@ -688,7 +688,15 @@ impl ForwardEncoder {
             }
             kernels
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86")]
+        {
+            let mut kernels = kernels;
+            if runtime_kernel_capabilities().folded {
+                kernels.push(ForwardKernel::Folded);
+            }
+            kernels
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         kernels
     }
 
@@ -1737,7 +1745,7 @@ fn hash_batch_if_owned(
 enum ResolvedKernel {
     Portable,
     Simd,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Folded,
     #[cfg(target_arch = "x86_64")]
     XorJitAvx2,
@@ -1748,7 +1756,7 @@ fn public_kernel(kernel: ResolvedKernel) -> ForwardKernel {
     match kernel {
         ResolvedKernel::Portable => ForwardKernel::Portable,
         ResolvedKernel::Simd => ForwardKernel::Simd,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ResolvedKernel::Folded => ForwardKernel::Folded,
         #[cfg(target_arch = "x86_64")]
         ResolvedKernel::XorJitAvx2 => ForwardKernel::XorJitAvx2,
@@ -1759,13 +1767,13 @@ fn resolve_kernel_with_capabilities(
     requested: ForwardKernel,
     capabilities: KernelCapabilities,
 ) -> Result<ResolvedKernel> {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let _ = capabilities;
 
     match requested {
         ForwardKernel::Portable => Ok(ResolvedKernel::Portable),
         ForwardKernel::Simd => Ok(ResolvedKernel::Simd),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ForwardKernel::Folded => {
             if capabilities.folded {
                 return Ok(ResolvedKernel::Folded);
@@ -1806,16 +1814,16 @@ fn resolve_kernel_with_capabilities(
             // SSSE3 shuffle; the packed family runs in its SSE2 width there
             // ([`packed_jit_width`]), so it leads the ladder on those hosts.
             #[cfg(target_arch = "x86_64")]
-            {
-                if capabilities.sse2_jit {
-                    return Ok(ResolvedKernel::XorJitAvx2);
-                }
-                if capabilities.folded {
-                    return Ok(ResolvedKernel::Folded);
-                }
-                if capabilities.avx2_jit {
-                    return Ok(ResolvedKernel::XorJitAvx2);
-                }
+            if capabilities.sse2_jit {
+                return Ok(ResolvedKernel::XorJitAvx2);
+            }
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if capabilities.folded {
+                return Ok(ResolvedKernel::Folded);
+            }
+            #[cfg(target_arch = "x86_64")]
+            if capabilities.avx2_jit {
+                return Ok(ResolvedKernel::XorJitAvx2);
             }
             Ok(ResolvedKernel::Simd)
         }
@@ -1918,7 +1926,16 @@ fn runtime_kernel_capabilities() -> KernelCapabilities {
             sse2_jit: reedsolomon_rs::xor_jit::JitWidth::detect_sse2().is_some(),
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86")]
+    {
+        KernelCapabilities {
+            folded: gf_simd::altmap_supported(),
+            folded_wide: gf_simd::folded_wide_shuffle_available(),
+            avx2_jit: false,
+            sse2_jit: false,
+        }
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     KernelCapabilities {
         folded: false,
         folded_wide: false,
@@ -1944,7 +1961,10 @@ fn runtime_kernel_capabilities() -> KernelCapabilities {
 /// kernel-availability fact, exactly like the tier ladder itself. They are
 /// deliberately not per-microarchitecture and carry no topology probe.
 /// Only the folded family selects this tile, and that family is x86-only.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    allow(dead_code)
+)]
 const AFFINE_TILE_BYTES: usize = 4 * 1024;
 const TABLE_TILE_BYTES: usize = 8 * 1024;
 /// Sentinel for a family that consumes the whole stripe in one call. Only the
@@ -2312,7 +2332,7 @@ impl KernelContract {
                 stripe_columns: false,
                 packed_round_len: 0,
             },
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             ResolvedKernel::Folded => Self {
                 stride: gf_simd::SPLIT_BLOCK_BYTES,
                 input_grouping: DEFAULT_INPUT_GROUPING,
@@ -2405,7 +2425,7 @@ fn factor_workspace_bytes(
             )?,
             "prepared factor allocation overflow",
         )?,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ResolvedKernel::Folded => {
             let groups = DEFAULT_INPUT_GROUPING / gf_simd::FOLDED_GROUP;
             // One row chunk's tables, not one row's; see the SIMD arm above.
@@ -2512,7 +2532,7 @@ fn parse_kernel_override(value: &str) -> Result<ForwardKernel> {
         "auto" => Ok(ForwardKernel::Auto),
         "portable" => Ok(ForwardKernel::Portable),
         "simd" => Ok(ForwardKernel::Simd),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         "folded" => Ok(ForwardKernel::Folded),
         #[cfg(target_arch = "x86_64")]
         "xor-jit-avx2" => Ok(ForwardKernel::XorJitAvx2),
@@ -3106,15 +3126,12 @@ fn auto_kernel_candidates(capabilities: KernelCapabilities) -> Vec<ResolvedKerne
         .expect("automatic forward kernel selection cannot fail");
     kernels.push(preferred);
     #[cfg(target_arch = "x86_64")]
-    {
-        if (capabilities.avx2_jit || capabilities.sse2_jit)
-            && preferred != ResolvedKernel::XorJitAvx2
-        {
-            kernels.push(ResolvedKernel::XorJitAvx2);
-        }
-        if capabilities.folded && preferred != ResolvedKernel::Folded {
-            kernels.push(ResolvedKernel::Folded);
-        }
+    if (capabilities.avx2_jit || capabilities.sse2_jit) && preferred != ResolvedKernel::XorJitAvx2 {
+        kernels.push(ResolvedKernel::XorJitAvx2);
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if capabilities.folded && preferred != ResolvedKernel::Folded {
+        kernels.push(ResolvedKernel::Folded);
     }
     let simd = resolve_kernel_with_capabilities(ForwardKernel::Simd, capabilities)
         .expect("direct grouped SIMD selection cannot fail");
@@ -3734,7 +3751,7 @@ fn fill_staging_lanes<P: ForwardSourceProvider + ?Sized>(
         ResolvedKernel::Portable | ResolvedKernel::Simd => {
             layout.interleave == 1 || aligned_len.is_multiple_of(gf_simd::INPUT_BATCH_BLOCK_BYTES)
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ResolvedKernel::Folded => {
             aligned_len.is_multiple_of(gf_simd::SPLIT_BLOCK_BYTES)
                 && contract
@@ -3795,7 +3812,7 @@ fn fill_staging_lanes<P: ForwardSourceProvider + ?Sized>(
                     }
                 }
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             ResolvedKernel::Folded => {
                 let fold_group = lane / gf_simd::FOLDED_GROUP;
                 let group_lane = lane % gf_simd::FOLDED_GROUP;
@@ -4126,7 +4143,7 @@ fn accumulate_band(
                 }
             }
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         ResolvedKernel::Folded => {
             debug_assert_eq!(contract.input_grouping, DEFAULT_INPUT_GROUPING);
             let groups = contract.input_grouping / gf_simd::FOLDED_GROUP;
@@ -4462,12 +4479,12 @@ fn finish_band_rows(
     aligned_len: usize,
     output_count: usize,
 ) -> Result<()> {
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
         let _ = (kernel, output, output_stride, aligned_len, output_count);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if matches!(kernel, ResolvedKernel::Portable | ResolvedKernel::Simd) {
             return Ok(());
@@ -4478,7 +4495,7 @@ fn finish_band_rows(
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn finish_band(
     kernel: ResolvedKernel,
     output: &mut [u8],
@@ -4500,6 +4517,7 @@ fn finish_band(
             ResolvedKernel::Folded => {
                 gf_simd::altmap_decode(dst);
             }
+            #[cfg(target_arch = "x86_64")]
             ResolvedKernel::XorJitAvx2 => {
                 let width = packed_jit_width();
                 let block = width.block_bytes();
@@ -4649,7 +4667,7 @@ fn resource_limit(reason: impl Into<String>) -> Par2Error {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn unavailable_kernel(name: &'static str) -> Par2Error {
     Par2Error::ReedSolomonError {
         reason: format!("forward arithmetic kernel unavailable: {name}"),
@@ -4895,12 +4913,13 @@ mod tests {
             parse_kernel_override("SIMD"),
             Ok(ForwardKernel::Simd)
         ));
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        assert!(matches!(
+            parse_kernel_override("folded"),
+            Ok(ForwardKernel::Folded)
+        ));
         #[cfg(target_arch = "x86_64")]
         {
-            assert!(matches!(
-                parse_kernel_override("folded"),
-                Ok(ForwardKernel::Folded)
-            ));
             assert!(matches!(
                 parse_kernel_override("xor-jit-avx2"),
                 Ok(ForwardKernel::XorJitAvx2)
@@ -5397,7 +5416,7 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn advertised_kernels_use_the_production_capability_resolver() {
         let capabilities = runtime_kernel_capabilities();

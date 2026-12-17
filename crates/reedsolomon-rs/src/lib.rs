@@ -55,6 +55,12 @@
 //!
 #[cfg(all(target_arch = "arm", target_endian = "little"))]
 mod arm;
+/// The x86 intrinsics of the build target; the 32- and 64-bit kernels share
+/// one source.
+#[cfg(target_arch = "x86")]
+use core::arch::x86 as x86_arch;
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64 as x86_arch;
 /// Additive Cantor transforms with SIMD butterflies and a scalar oracle;
 /// codec geometry belongs to callers.
 /// Striped, threaded application of a dense erasure-decode matrix, shared by

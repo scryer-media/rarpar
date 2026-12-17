@@ -27,6 +27,10 @@
 //! message vectors held in `xmm8`-`xmm15` for rounds two to four. The AVX x2
 //! routine is not part of dispatch.
 //!
+//! 32-bit x86 runs the SSE2 routine rewritten for `xmm0`-`xmm7`
+//! (`md5_pair_x86_sse2_32.inc`): the eight message vectors are stored to an
+//! aligned buffer in round one and read back as memory operands.
+//!
 //! ARMv7 (ARM and Thumb-2) runs `md5_pair_arm.inc`, two interleaved
 //! scalar-register chains over all blocks in one naked function, with the
 //! constants of [`K_ARM`].
@@ -65,6 +69,15 @@ pub(crate) fn compress_pair(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8],
     };
     #[cfg(target_arch = "arm")]
     blocks_arm(left, right, x, y);
+    #[cfg(target_arch = "x86")]
+    if std::is_x86_feature_detected!("sse2") {
+        // SAFETY: CPU detection establishes SSE2; slices establish the exact
+        // readable bounds.
+        unsafe { blocks_sse2_32(left, right, x, y) };
+    } else {
+        crate::md5_asm::blocks(left, x);
+        crate::md5_asm::blocks(right, y);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -157,7 +170,7 @@ fn vector_rotate_is_slow() -> bool {
 }
 
 /// MD5's sine constants in round order.
-#[cfg(any(target_arch = "x86_64", target_arch = "arm"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "arm"))]
 pub(crate) const K: [u32; 64] = [
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
     0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -180,14 +193,14 @@ static AVX512VL_CONSTANTS: [u32; 128] = VECTOR_CONSTANTS;
 
 /// [`VECTOR_CONSTANTS`] on a 16-byte boundary: the SSE2 routine loads and
 /// adds them as aligned 128-bit memory operands (`movdqa`, `paddd`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 static SSE2_CONSTANTS: Aligned16 = Aligned16(VECTOR_CONSTANTS);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 #[repr(C, align(16))]
 struct Aligned16([u32; 128]);
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const VECTOR_CONSTANTS: [u32; 128] = {
     const ORDER: [[usize; 4]; 4] = [[0, 1, 2, 3], [3, 0, 1, 2], [1, 0, 3, 2], [0, 1, 2, 3]];
     let mut table = [0u32; 128];
@@ -305,6 +318,58 @@ unsafe fn blocks_sse2(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[
                 x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
                 k = in(reg) SSE2_CONSTANTS.0.as_ptr(),
                 options(att_syntax, nostack, readonly, preserves_flags),
+            );
+        }
+        a = _mm_add_epi32(a, previous[0]);
+        b = _mm_add_epi32(b, previous[1]);
+        c = _mm_add_epi32(c, previous[2]);
+        d = _mm_add_epi32(d, previous[3]);
+    }
+    let one = |v| _mm_cvtsi128_si32(v) as u32;
+    let two = |v: __m128i| _mm_cvtsi128_si32(_mm_shuffle_epi32::<0b10>(v)) as u32;
+    *left = [one(a), one(b), one(c), one(d)];
+    *right = [two(a), two(b), two(c), two(d)];
+}
+
+/// # Safety
+/// Both slices must contain equally many complete blocks, and the CPU must
+/// support SSE2. Unaligned is valid.
+#[cfg(target_arch = "x86")]
+#[target_feature(enable = "sse2")]
+#[inline(never)]
+unsafe fn blocks_sse2_32(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
+    use core::arch::x86::{
+        __m128i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_set_epi32, _mm_shuffle_epi32,
+    };
+    #[cfg(test)]
+    if !x.is_empty() {
+        record_execution(4);
+    }
+    // Chain one in dword 0, chain two in dword 2; the odd dwords are scratch.
+    let pair = |one: u32, two: u32| _mm_set_epi32(0, two as i32, 0, one as i32);
+    let mut a = pair(left[0], right[0]);
+    let mut b = pair(left[1], right[1]);
+    let mut c = pair(left[2], right[2]);
+    let mut d = pair(left[3], right[3]);
+    // The eight interleaved message vectors of one block.
+    let mut message = Aligned16([0; 128]);
+    let m = message.0.as_mut_ptr();
+    for (x, y) in x.as_chunks::<64>().0.iter().zip(y.as_chunks::<64>().0) {
+        let previous = [a, b, c, d];
+        // SAFETY: only unaligned 128-bit loads (`movdqu`) at offsets 0, 16, 32
+        // and 48 of both blocks, aligned 128-bit reads inside the 512-byte
+        // constant table, and aligned 128-bit writes and reads of the first
+        // 128 bytes of `message`, both `Aligned16`. Every vector register is
+        // declared. The template touches no stack, flags or general register
+        // and calls nothing.
+        unsafe {
+            asm!(
+                include_str!("md5_pair_x86_sse2_32.inc"),
+                inout("xmm0") a, inout("xmm1") b, inout("xmm2") c, inout("xmm3") d,
+                out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
+                x = in(reg) x.as_ptr(), y = in(reg) y.as_ptr(),
+                k = in(reg) SSE2_CONSTANTS.0.as_ptr(), m = in(reg) m,
+                options(att_syntax, nostack, preserves_flags),
             );
         }
         a = _mm_add_epi32(a, previous[0]);
@@ -474,4 +539,21 @@ pub(crate) fn compress_baseline(left: &mut [u32; 4], right: &mut [u32; 4], x: &[
     // SAFETY: checked whole-block bounds; SSE2 is baseline on x86-64.
     unsafe { blocks_sse2(&mut sse2_left, &mut sse2_right, x, y) };
     assert_eq!((sse2_left, sse2_right), (*left, *right));
+}
+
+/// Exercise every routine the CPU can run, whichever one dispatch selects:
+/// the single-stream routine on each chain, then the SSE2 routine where the
+/// CPU has it.
+#[cfg(all(test, target_arch = "x86"))]
+pub(crate) fn compress_baseline(left: &mut [u32; 4], right: &mut [u32; 4], x: &[u8], y: &[u8]) {
+    assert_eq!(x.len(), y.len());
+    assert_eq!(x.len() % 64, 0);
+    let (mut sse2_left, mut sse2_right) = (*left, *right);
+    crate::md5_asm::blocks_scalar(left, x);
+    crate::md5_asm::blocks_scalar(right, y);
+    if std::is_x86_feature_detected!("sse2") {
+        // SAFETY: checked whole-block bounds; detection establishes SSE2.
+        unsafe { blocks_sse2_32(&mut sse2_left, &mut sse2_right, x, y) };
+        assert_eq!((sse2_left, sse2_right), (*left, *right));
+    }
 }

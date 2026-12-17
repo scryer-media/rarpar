@@ -29,7 +29,7 @@
 //! using SVE2 `xar` rotates and SHA3 `eor3` for H when the CPU has them and
 //! plain NEON otherwise; a single 4-lane set is one vector dependency chain and
 //! is slower than four scalar chains, so no batch uses it alone. With the
-//! native MD5 backend on x86-64 and AArch64, a batch of one goes to the
+//! native MD5 backend on x86-64, 32-bit x86 and AArch64, a batch of one goes to the
 //! single-stream assembly and a batch of two to the paired assembly, since a
 //! lane kernel's block costs the same however few lanes are live. AArch64
 //! builds without it (`crypto-rust`) hash those on scalar chains. ARMv7
@@ -2077,7 +2077,12 @@ pub fn md5_multi_into(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]
     for (chunk, digests) in inputs.chunks(lanes).zip(out.chunks_mut(lanes)) {
         #[cfg(all(
             par2_md5_asm,
-            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
         ))]
         if short_batch(chunk, pad_to, digests) {
             continue;
@@ -2107,7 +2112,12 @@ enum Chains {
     /// One or two messages ride the stream assembly, as in [`md5_multi`].
     #[cfg(all(
         par2_md5_asm,
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
     ))]
     Short(Vec<crate::checksum::Md5State>),
     /// Chaining values in digest byte order, one per message.
@@ -2119,7 +2129,12 @@ impl Md5MultiStream {
     pub(crate) fn new(messages: usize) -> Self {
         #[cfg(all(
             par2_md5_asm,
-            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
         ))]
         if (1..=2).contains(&messages) {
             return Self {
@@ -2152,7 +2167,12 @@ impl Md5MultiStream {
         match &mut self.chains {
             #[cfg(all(
                 par2_md5_asm,
-                any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
             ))]
             Chains::Short(states) => {
                 assert_eq!(states.len(), pieces.len(), "one piece per message");
@@ -2194,7 +2214,12 @@ impl Md5MultiStream {
         match self.chains {
             #[cfg(all(
                 par2_md5_asm,
-                any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "x86",
+                    target_arch = "aarch64",
+                    target_arch = "arm"
+                )
             ))]
             Chains::Short(mut states) => {
                 assert_eq!(states.len(), last.len(), "one last piece per message");
@@ -2296,7 +2321,12 @@ fn chaining_words(state: &[u8; 16]) -> [u32; 4] {
 /// Zeros fed to the stream routines for PAR2 padding, a segment at a time.
 #[cfg(all(
     par2_md5_asm,
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm"
+    )
 ))]
 static ZERO_PAD: [u8; 64 * 1024] = [0u8; 64 * 1024];
 
@@ -2305,11 +2335,17 @@ static ZERO_PAD: [u8; 64 * 1024] = [0u8; 64 * 1024];
 /// A lane kernel's block costs the same however few lanes are live, so a
 /// batch of one runs faster on the single-stream routine and a batch of two
 /// on the paired one; from three messages on, the lane kernels (on AArch64,
-/// the scalar chain kernels) win. The same holds on x86-64 and AArch64.
+/// the scalar chain kernels) win. The same holds on x86-64, 32-bit x86 and
+/// AArch64.
 /// Returns `false`, untouched, for any other batch size.
 #[cfg(all(
     par2_md5_asm,
-    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "aarch64",
+        target_arch = "arm"
+    )
 ))]
 fn short_batch(inputs: &[&[u8]], pad_to: Option<u64>, out: &mut [[u8; 16]]) -> bool {
     use crate::checksum::Md5State;
@@ -3194,7 +3230,12 @@ mod tests {
     /// padding past the data and past the 64 KiB zero segment, and no padding.
     #[cfg(all(
         par2_md5_asm,
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
     ))]
     #[test]
     fn short_batches_match_scalar() {
@@ -3243,11 +3284,11 @@ mod tests {
             "md5_multi_sse2",
             "md5_multi_scalar_kernel",
         ];
-        #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+        #[cfg(par2_md5_asm)]
         let paired_runs = || crate::md5_pair_asm::executions().iter().sum::<usize>();
         for count in 1..=refs.len() {
             let before = names.map(kernel_runs);
-            #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+            #[cfg(par2_md5_asm)]
             let paired_before = paired_runs();
             let digests = md5_multi(&refs[..count], Some(1024));
             for (lane, input) in refs[..count].iter().enumerate() {
@@ -3255,7 +3296,7 @@ mod tests {
             }
             let ran = names.map(kernel_runs);
             // One or two messages take the stream assembly, no lane kernel.
-            #[cfg(all(par2_md5_asm, target_arch = "x86_64"))]
+            #[cfg(par2_md5_asm)]
             if count <= 2 {
                 assert_eq!(ran, before, "no lane kernel for count={count}");
                 assert_eq!(paired_runs() > paired_before, count == 2);

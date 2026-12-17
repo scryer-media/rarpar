@@ -627,7 +627,7 @@ mod tests {
                         (scalar_left, scalar_right),
                         "alignment {offset}/{other_offset}, len {len}"
                     );
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                     {
                         let (mut actual_left, mut actual_right) = (left, right);
                         crate::md5_pair_asm::compress_baseline(
@@ -654,6 +654,8 @@ mod tests {
         let after = crate::md5_pair_asm::executions();
         #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         let backend = 0;
+        #[cfg(target_arch = "x86")]
+        let backend = 4;
         #[cfg(target_arch = "x86_64")]
         let backend = if crate::md5_pair_asm::avx512vl_selected() {
             3
@@ -687,6 +689,8 @@ mod tests {
         let selected = "aarch64-baseline";
         #[cfg(target_arch = "arm")]
         let selected = "arm-baseline";
+        #[cfg(target_arch = "x86")]
+        let selected = "x86-sse2";
         #[cfg(target_arch = "x86_64")]
         let selected = match backend {
             3 => "x86-avx512vl",
@@ -766,7 +770,7 @@ mod tests {
                 crate::md5_simd::compress_scalar_state(&mut expected_right, y);
                 crate::md5_pair_asm::compress_pair(&mut left, &mut right, x, y);
                 assert_eq!((left, right), (expected_left, expected_right));
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                 {
                     let (mut left, mut right) = ([0x12345678; 4], [0xfedcba98; 4]);
                     crate::md5_pair_asm::compress_baseline(&mut left, &mut right, x, y);
@@ -953,6 +957,10 @@ mod tests {
                 );
             }
         }
+        #[cfg(target_arch = "x86")]
+        if baseline {
+            assert!(after[4] > before[4], "SSE2 x86 assembly must execute");
+        }
         #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
         let _ = baseline;
         eprintln!("MD5 assembly differential/bounds execution: before={before:?}, after={after:?}");
@@ -1032,7 +1040,7 @@ mod tests {
                     crate::md5_simd::compress_scalar_state(&mut expected_right, y);
                     crate::md5_pair_asm::compress_pair(&mut left, &mut right, x, y);
                     assert_eq!((left, right), (expected_left, expected_right));
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
                     {
                         let (mut left, mut right) = ([0x12345678; 4], [0xfedcba98; 4]);
                         crate::md5_pair_asm::compress_baseline(&mut left, &mut right, x, y);

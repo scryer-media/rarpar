@@ -67,7 +67,8 @@ fn maps_fit(bytes: usize, available: usize) -> bool {
 }
 
 fn grouped_x86() -> bool {
-    cfg!(target_arch = "x86_64") && reedsolomon_rs::gf_simd::input_batch_width() > 1
+    cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+        && reedsolomon_rs::gf_simd::input_batch_width() > 1
 }
 
 fn input_batch(inputs: usize, losses: usize, row_bytes: usize, grouped_x86: bool) -> usize {
