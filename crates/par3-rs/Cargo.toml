@@ -2,7 +2,7 @@
 name = "par3-rs"
 description = "PAR3 (Parity Volume Set 3.0) packet parsing, set inspection, verification, creation and repair — work in progress"
 readme = "README.md"
-version = "0.9.2"
+version = "0.9.3"
 edition.workspace = true
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -33,7 +33,7 @@ tracing = { workspace = true }
 reedsolomon-rs = { path = "../reedsolomon-rs", version = "0.6.1", default-features = false }
 rayon = { workspace = true, default-features = false }
 hostmem-scryer-media = { path = "../hostmem-scryer-media", version = "0.1.0" }
-blake3-scryer-media = { path = "../blake3-scryer-media", version = "0.1.1" }
+blake3-scryer-media = { path = "../blake3-scryer-media", version = "0.1.2" }
 unicode-normalization = { workspace = true }
 
 [target.'cfg(not(any(target_os = "wasi", target_os = "unknown")))'.dependencies]

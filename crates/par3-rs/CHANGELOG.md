@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.3
+
+- Add `evidence::ExtentHashing` and `StreamingVerifier::accept`: a file's
+  extents hashed on any thread, in any order, with no lock, and accepted on
+  the thread that owns the verifier. `ExtentHashing::hash` returns a
+  `HashedExtents` that holds no copy of the bytes. Extent verdicts are those
+  `feed` gives the same bytes; parts of an extent are held under the memory
+  budget as pending fragments are. Evidence sealed after `accept` has no
+  whole-file result.
+- Requires blake3-scryer-media 0.1.2.
+
 ## 0.9.2
 
 - The grouped matrix decode batching applies on 32-bit x86.
