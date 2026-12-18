@@ -504,7 +504,8 @@ fn the_cases_have_the_shapes_they_are_named_for() {
         .filter(|&index| extents.is_unprotected(index))
         .map(|index| extents.range(index).unwrap())
         .collect();
-    assert_eq!(unprotected, [3108..zip.len() as u64 - 22]);
+    let expected = 3108..zip.len() as u64 - 22;
+    assert_eq!(unprotected.as_slice(), std::slice::from_ref(&expected));
 }
 
 /// The verdicts so far, checked against what `finish` then seals.
