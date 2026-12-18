@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "blake3-scryer-media"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "libc",

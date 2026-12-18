@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- `Assembler::at` and `Assembler::finalize_non_root`: the pieces of one
+  subtree of a longer message, joined into its chaining value.
+- `Piece::held_bytes` and `Assembler::held_bytes`: what each holds in memory.
+
 ## 0.1.1
 
 - On 32-bit ARM Linux and Android, inputs of several chunks run a 4-lane NEON
