@@ -1817,7 +1817,7 @@ jobs:
             done
           }
 
-          read -r reed_version unrar_version _ < <(python3 - <<'PY'
+          read -r reed_version unrar_version blake3_version _ < <(python3 - <<'PY'
           import json
           import subprocess
 
@@ -1838,6 +1838,7 @@ jobs:
           print(
               versions["reedsolomon-rs"],
               versions["unrar-rs"],
+              versions["blake3-scryer-media"],
               versions["par2-rs"],
           )
           PY
@@ -1856,7 +1857,8 @@ jobs:
           fi
 
           if registry_has_version reedsolomon-rs "$reed_version" \
-            && registry_has_version unrar-rs "$unrar_version"; then
+            && registry_has_version unrar-rs "$unrar_version" \
+            && registry_has_version blake3-scryer-media "$blake3_version"; then
             package_and_list par2-rs
           else
             echo "par2-rs exact package check deferred until same-release dependencies are published"
