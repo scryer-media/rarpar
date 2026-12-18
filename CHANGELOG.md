@@ -17,7 +17,7 @@ documented in each crate's own changelog so those notes ship with the crate.
   `--dry-run`.
 - `par verify` and `par repair`, with and without `--strict`, check the
   recovery rows of a set with the index at any slice size, hashing rows over
-  16 MiB in pieces; a set with slices over 128 MiB was refused.
+  16 MiB in pieces.
 
 ## rarpar 0.11.0
 
