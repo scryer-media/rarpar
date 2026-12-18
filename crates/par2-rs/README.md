@@ -109,6 +109,30 @@ sources, rereads for the IFSC cross-check and recovery rows of more than
 budget. `visit_verified_rows` and `prepare_repair` hand rows over whole and
 refuse rows past 128 MiB.
 
+`Blake3Index::positional_check` checks one file's slices from bytes that
+arrive in any order and at any boundaries, such as articles decoded on
+several threads:
+
+```rust,ignore
+let mut check = index.positional_check(&file_id, 64 << 20).unwrap();
+let layout = check.layout(); // Copy, Send, Sync
+// On any thread: all the hashing, no lock.
+let fed = layout.hash(offset, &article);
+// On the owner: cheap joins.
+check.accept(fed);
+let mut ruled = Vec::new();
+check.take_ruled(&mut ruled); // (slice, matches) as each slice completes
+let verdict = check.finish(); // per-slice Option<bool>, full_matches, overran
+```
+
+A slice is ruled the moment its last byte is accepted, with the verdict
+`Blake3FileCheck` gives the same bytes, and the full-file verdict is merged
+from the slice digests. A piece that ends inside a chunk is held until its
+neighbour arrives; when what the check holds passes `memory_limit`, the open
+slice holding the most is given up and stays `None`. A byte accepted twice
+gives up every slice it lies in. Bytes past the file's length are reported as
+`overran`. The 16 KiB prefix digest is not checked here.
+
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.
 Caller-proven slices can be skipped on this path.

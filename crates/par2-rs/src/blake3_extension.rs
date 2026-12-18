@@ -23,6 +23,9 @@ mod loaded;
 #[cfg(test)]
 mod loaded_tests;
 mod placement;
+mod positional;
+#[cfg(test)]
+mod positional_tests;
 mod scan;
 mod stream;
 #[cfg(test)]
@@ -37,6 +40,7 @@ pub(crate) use loaded::{
     IndexedFileStream, MAX_EXTENSION_BODY, MAX_LOADED_COPIES, authenticate_loaded,
     is_extension_type,
 };
+pub use positional::{Blake3Fed, Blake3FileLayout, Blake3PositionalCheck, Blake3PositionalVerdict};
 pub use stream::Blake3IndexStream;
 pub use verify::RepairedFileCheck;
 
