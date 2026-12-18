@@ -313,11 +313,23 @@ impl Blake3PositionalCheck {
             }
             SliceState::Unseen => {
                 let (base, len) = self.layout.slice_span(slice);
-                let assembler = if self.layout.node {
+                let mut assembler = if self.layout.node {
                     Assembler::at(base)
                 } else {
                     Assembler::new()
                 };
+                if piece.start() == base && piece.end() == base + len {
+                    // The whole slice in one piece: rule it with nothing held.
+                    assembler.push(&piece);
+                    let digest = if self.layout.node {
+                        assembler.finalize_non_root()
+                    } else {
+                        *assembler.finalize().as_bytes()
+                    };
+                    self.slices[slice] = SliceState::Done(digest);
+                    self.ruled.push((slice, self.digests[slice] == digest));
+                    return;
+                }
                 let open = OpenSlice {
                     assembler,
                     pending: BTreeMap::new(),

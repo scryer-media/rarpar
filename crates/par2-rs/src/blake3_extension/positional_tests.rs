@@ -86,12 +86,14 @@ fn make(slice: u64, files: Vec<(&str, Vec<u8>)>) -> Made {
 }
 
 /// `len` bytes cut into pieces: single bytes, pieces of a few bytes, pieces
-/// around a chunk and pieces longer than a slice, then shuffled.
+/// around a chunk, whole slices at slice boundaries and pieces longer than a
+/// slice, then shuffled.
 fn shuffled_pieces(len: usize, slice: usize, rng: &mut Lcg) -> Vec<(usize, usize)> {
     let mut pieces = Vec::new();
     let mut at = 0;
     while at < len {
-        let size = match rng.below(6) {
+        let size = match rng.below(7) {
+            6 if at % slice == 0 => slice,
             0 => 1,
             1 => 1 + rng.below(7),
             2 => 1000 + rng.below(100),
@@ -210,6 +212,36 @@ fn positional_check_matches_the_in_order_check() {
                 );
                 assert_eq!(verdict.full_matches, Some(full));
                 assert!(!verdict.overran);
+            }
+        }
+    }
+}
+
+/// Whole slices fed at their boundaries, in reverse, are ruled as the
+/// in-order check rules them, and nothing is held between pieces.
+#[test]
+fn whole_slices_are_ruled_with_nothing_held() {
+    for (slice, made) in sets() {
+        let s = slice as usize;
+        for (id, clean) in &made.files {
+            let mut damaged = clean.clone();
+            damaged[clean.len() / 2] ^= 0x10;
+            for data in [clean, &damaged] {
+                let (slices, full) = in_order(&made.index, id, data);
+                let mut check = made.index.positional_check(id, usize::MAX).unwrap();
+                for start in (0..data.len()).step_by(s).rev() {
+                    let end = (start + s).min(data.len());
+                    check.feed(start as u64, &data[start..end]);
+                    assert_eq!(check.held_bytes(), 0, "slice {slice} at {start}");
+                    assert_eq!(check.verdict(start / s), Some(slices[start / s]));
+                }
+                let verdict = check.finish();
+                assert_eq!(
+                    verdict.slices,
+                    slices.iter().map(|&v| Some(v)).collect::<Vec<_>>(),
+                    "slice {slice}"
+                );
+                assert_eq!(verdict.full_matches, Some(full));
             }
         }
     }

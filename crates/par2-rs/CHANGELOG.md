@@ -21,7 +21,8 @@
 - Add `Blake3Index::positional_check` and `Blake3Index::file_layout`: a
   file's slices checked from bytes fed in any order, hashed on any thread
   with `Blake3FileLayout::hash` and joined with
-  `Blake3PositionalCheck::accept`, within a memory limit.
+  `Blake3PositionalCheck::accept`, within a memory limit. A piece that
+  covers a whole slice is ruled at once with nothing held.
 - Add `Par2FileSet::blake3_index`: the set's authenticated index, from any
   loader including `from_packets`, while the set's recovery set, slice size,
   file lists, descriptions and IFSC entries still match it.
