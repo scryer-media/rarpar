@@ -5,9 +5,12 @@
 - Add `evidence::ExtentHashing` and `StreamingVerifier::accept`: a file's
   extents hashed on any thread, in any order, with no lock, and accepted on
   the thread that owns the verifier. `ExtentHashing::hash` returns a
-  `HashedExtents` that holds no copy of the bytes. Extent verdicts are those
-  `feed` gives the same bytes; parts of an extent are held under the memory
-  budget as pending fragments are. Evidence sealed after `accept` has no
+  `HashedExtents` that holds no copy of the bytes. For bytes accepted once,
+  extent verdicts are those `feed` gives the same bytes; parts of an extent
+  are held under the memory budget as pending fragments are. Bytes accepted
+  again over an extent are what the file now holds there: covering it whole
+  replaces its verdict, and a part of a ruled extent sets it back to
+  `Unknown`, counted in `dropped_frontiers`, until it is covered again. Evidence sealed after `accept` has no
   whole-file result.
 - Requires blake3-scryer-media 0.1.2.
 

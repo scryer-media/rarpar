@@ -738,7 +738,8 @@ impl StreamingVerifier {
         Ok(())
     }
 
-    /// Incomplete hash frontiers discarded to honor the budget.
+    /// Incomplete hash frontiers discarded to honor the budget, and ruled
+    /// extents voided by a part accepted over them.
     #[must_use]
     pub fn dropped_frontiers(&self) -> u64 {
         self.dropped

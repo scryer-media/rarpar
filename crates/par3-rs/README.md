@@ -165,7 +165,11 @@ fingerprint or its inline bytes. The part of an extent they cover in part is
 hashed there too, and `accept` holds and joins the parts in order, charged to
 the memory budget as pending fragments are; when the budget refuses, or parts
 overlap, that extent stays `Unknown`. `HashedExtents` holds no copy of the
-bytes. The extent verdicts are those `feed` gives the same bytes. `accept`
+bytes. For bytes accepted once, the extent verdicts are those `feed` gives
+the same bytes. Accepted bytes are what the file now holds at their range:
+bytes covering an extent whole again replace its verdict, and a part of an
+extent already ruled sets it back to `Unknown` and counts in
+`dropped_frontiers` until its parts cover it again. `accept`
 keeps no whole-file hash: once it is used, the evidence's `whole_matches` is
 `None`.
 

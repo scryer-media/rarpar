@@ -245,9 +245,16 @@ impl StreamingVerifier {
     /// fragment is, and joined in order; the extent is ruled when it is
     /// whole. When the budget refuses a part, or parts of an open extent
     /// overlap, that extent's work is dropped and it stays
-    /// [`ExtentVerdict::Unknown`], as with [`Self::feed`]. An extent already
-    /// ruled ignores further parts. An extent with no fingerprint is never
-    /// ruled.
+    /// [`ExtentVerdict::Unknown`], as with [`Self::feed`]. An extent with no
+    /// fingerprint is never ruled, and an unprotected one stays
+    /// [`ExtentVerdict::Unprotected`].
+    ///
+    /// Accepted bytes are what the file now holds at their range. Bytes that
+    /// cover an extent whole replace its verdict, whether [`Self::feed`] or
+    /// an earlier call gave it, and end any work held for it. A part of an
+    /// extent already ruled Intact or Damaged sets it back to
+    /// [`ExtentVerdict::Unknown`], counts one dropped extent, and starts the
+    /// extent afresh from that part.
     ///
     /// This does not keep the whole-file hash: after any call, the evidence
     /// [`Self::finish`] seals has no whole-file result. Bytes past the
@@ -273,7 +280,10 @@ impl StreamingVerifier {
             let verdict = hashed.whole.get(step).expect("bounded verdict");
             let index = hashed.first_whole + step;
             if verdict == ExtentVerdict::Unknown
-                || self.verdicts.get(index) != Some(ExtentVerdict::Unknown)
+                || matches!(
+                    self.verdicts.get(index),
+                    None | Some(ExtentVerdict::Unprotected)
+                )
             {
                 continue;
             }
@@ -283,8 +293,16 @@ impl StreamingVerifier {
         }
         for (index, part) in hashed.parts {
             self.options.cancel.check()?;
-            if self.verdicts.get(index) != Some(ExtentVerdict::Unknown) {
-                continue;
+            match self.verdicts.get(index) {
+                Some(ExtentVerdict::Unknown) => {}
+                Some(ExtentVerdict::Intact | ExtentVerdict::Damaged) => {
+                    // New bytes over a ruled extent void its verdict.
+                    self.verdicts.set(index, ExtentVerdict::Unknown);
+                    self.partial.remove(&index);
+                    self.open.remove(&index);
+                    self.dropped += 1;
+                }
+                Some(ExtentVerdict::Unprotected) | None => continue,
             }
             match self.accept_part(index, part) {
                 Err(EngineError::ResourceLimit(_)) => {

@@ -502,3 +502,88 @@ fn bytes_past_the_source_are_refused() {
         Err(EngineError::InvalidState(_))
     ));
 }
+
+/// The evidence and dropped count once `steps` have run on a fresh verifier.
+fn after(
+    layout: &Arc<BlockLayout>,
+    len: usize,
+    steps: impl FnOnce(&mut StreamingVerifier, &ExtentHashing),
+) -> (FileEvidence, u64) {
+    let mut accepted = verifier(layout, len, ExecutionOptions::default());
+    let hashing = accepted.hashing();
+    steps(&mut accepted, &hashing);
+    let dropped = accepted.dropped_frontiers();
+    (accepted.finish(), dropped)
+}
+
+#[test]
+fn an_extent_covered_whole_again_takes_the_second_verdict() {
+    let (layout, good) = make_layout(4096, &[Chunk::Protected { blocks: 3, tail: 0 }], &[], 7);
+    let mut bad = good.clone();
+    bad[5000] ^= 1;
+    let block = 4096..8192;
+    for (first, second, want) in [
+        (&good, &bad, ExtentVerdict::Damaged),
+        (&bad, &good, ExtentVerdict::Intact),
+    ] {
+        let (evidence, dropped) = after(&layout, good.len(), |verifier, hashing| {
+            verifier
+                .accept(hashing.hash(4096, &first[block.clone()]))
+                .unwrap();
+            verifier
+                .accept(hashing.hash(4096, &second[block.clone()]))
+                .unwrap();
+        });
+        assert_eq!(evidence.verdicts().get(1), Some(want));
+        assert_eq!(dropped, 0);
+        // A verdict `feed` gave is replaced the same way.
+        let (evidence, _) = after(&layout, good.len(), |verifier, hashing| {
+            verifier.feed(0, &first[..8192]).unwrap();
+            verifier
+                .accept(hashing.hash(4096, &second[block.clone()]))
+                .unwrap();
+        });
+        assert_eq!(evidence.verdicts().get(1), Some(want));
+    }
+}
+
+#[test]
+fn a_part_over_a_ruled_extent_voids_it_until_tiled_again() {
+    let (layout, good) = make_layout(4096, &[Chunk::Protected { blocks: 3, tail: 0 }], &[], 8);
+    let mut bad = good.clone();
+    bad[6000] ^= 1;
+    for (ruled, tiled, want) in [
+        (&good, &good, ExtentVerdict::Intact),
+        (&good, &bad, ExtentVerdict::Damaged),
+        (&bad, &good, ExtentVerdict::Intact),
+    ] {
+        let (evidence, dropped) = after(&layout, good.len(), |verifier, hashing| {
+            verifier
+                .accept(hashing.hash(4096, &ruled[4096..8192]))
+                .unwrap();
+            verifier
+                .accept(hashing.hash(4100, &tiled[4100..4200]))
+                .unwrap();
+        });
+        assert_eq!(evidence.verdicts().get(1), Some(ExtentVerdict::Unknown));
+        assert_eq!(dropped, 1);
+        let (evidence, dropped) = after(&layout, good.len(), |verifier, hashing| {
+            verifier
+                .accept(hashing.hash(4096, &ruled[4096..8192]))
+                .unwrap();
+            verifier
+                .accept(hashing.hash(4100, &tiled[4100..4200]))
+                .unwrap();
+            verifier
+                .accept(hashing.hash(4200, &tiled[4200..8192]))
+                .unwrap();
+            verifier
+                .accept(hashing.hash(4096, &tiled[4096..4100]))
+                .unwrap();
+        });
+        assert_eq!(evidence.verdicts().get(1), Some(want));
+        assert_eq!(dropped, 1);
+        // Its neighbours were never touched by the part.
+        assert_eq!(evidence.verdicts().get(0), Some(ExtentVerdict::Unknown));
+    }
+}
