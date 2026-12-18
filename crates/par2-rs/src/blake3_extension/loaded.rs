@@ -140,6 +140,11 @@ impl Par2FileSet {
     /// The index's own checks ([`Blake3Index::file_layout`],
     /// [`Blake3Index::positional_check`], [`Blake3Index::slice_matches`])
     /// return `None` or `false` for a file the index does not cover.
+    ///
+    /// Each call compares the set's file map and slice checksums with the
+    /// index's, so it costs time in proportion to the set's files and
+    /// slices; it does no I/O. Read it once when the set is built or
+    /// changed, and keep the [`Arc`](std::sync::Arc).
     pub fn blake3_index(&self) -> Option<&std::sync::Arc<Blake3Index>> {
         self.extension.index.as_ref().filter(|index| {
             let metadata = &index.metadata;
