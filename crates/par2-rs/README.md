@@ -67,8 +67,8 @@ also checks each file's full-file digest against the slice digests and, when a
 file's first 16 KiB match their slice digests, those bytes against the 16 KiB
 digest, still without MD5. A mismatch returns
 `Par2Error::Blake3IndexInconsistent`, and the caller verifies without the index.
-`visit_verified_rows(usize::MAX, ..)` checks every recovery block against its
-BLAKE3 digest; `uncovered_recovery_exponents` lists recovery packets in the
+`visit_verified_row_exponents(usize::MAX, ..)` checks every recovery block
+against its BLAKE3 digest, at any slice size; `uncovered_recovery_exponents` lists recovery packets in the
 parity files that the index has no digest for, which only their packet MD5 can
 check. `scan_placement` and
 `verify_placement` find renamed sources by their BLAKE3 digests. Before
@@ -107,7 +107,8 @@ symlink is reported missing. No path of the index holds a whole slice:
 sources, rereads for the IFSC cross-check and recovery rows of more than
 16 MiB are hashed in pieces of one worker's share of the verification
 budget. `visit_verified_rows` and `prepare_repair` hand rows over whole and
-refuse rows past 128 MiB.
+refuse rows past 128 MiB; `visit_verified_row_exponents` hands over only the
+exponents and takes rows of any size.
 
 `Blake3Index::positional_check` checks one file's slices from bytes that
 arrive in any order and at any boundaries, such as articles decoded on

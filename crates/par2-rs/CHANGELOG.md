@@ -12,6 +12,9 @@
 - Slices and recovery rows are hashed in pieces of one worker's share of the
   verification budget, so no index path holds a whole slice.
   `visit_verified_rows` and `prepare_repair` refuse rows past 128 MiB.
+- Add `Blake3Verifier::visit_verified_row_exponents`: the authenticated rows'
+  exponents for any slice size, with rows past 16 MiB hashed in pieces.
+  `rarpar par` uses it for strict checks, verify and dry runs.
 - Source hashing for the index reads in batches of a fixed number of tasks,
   so a set of any total size is indexed; the 524,288 read task limit is
   removed.

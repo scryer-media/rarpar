@@ -70,6 +70,22 @@ const MAX_CRITICAL_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_PACKETS: usize = 1_000_000;
 const MAX_VOLUMES: usize = 1024;
 const MAX_REPAIR_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// A bound on rows held whole that a test sets in place of
+    /// [`MAX_REPAIR_BYTES`].
+    static TEST_REPAIR_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The largest recovery row, or rows for a repair, held in memory.
+fn repair_bytes_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = TEST_REPAIR_BYTES.with(std::cell::Cell::get) {
+        return limit;
+    }
+    MAX_REPAIR_BYTES
+}
 /// The largest recovery row [`Blake3Verifier`] reads whole when it only
 /// checks rows; larger rows are hashed in pieces.
 const WHOLE_ROW_BYTES: usize = 16 * 1024 * 1024;
@@ -649,7 +665,7 @@ impl Blake3Verifier {
     ) -> Result<u32> {
         self.verify_metadata(set)?;
         let needed = verification.total_missing_blocks as usize;
-        if needed as u64 * set.slice_size > MAX_REPAIR_BYTES {
+        if needed as u64 * set.slice_size > repair_bytes_limit() {
             return Err(unavailable(
                 "verified recovery rows exceed the 128 MiB preparation limit",
             ));
@@ -739,7 +755,7 @@ impl Blake3Verifier {
         limit: usize,
         mut accept: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<u32> {
-        if limit > 0 && self.core.metadata.slice_size > MAX_REPAIR_BYTES {
+        if limit > 0 && self.core.metadata.slice_size > repair_bytes_limit() {
             return Err(unavailable(
                 "a recovery row exceeds the 128 MiB in-memory limit",
             ));
@@ -747,6 +763,21 @@ impl Blake3Verifier {
         self.visit_rows(None, limit, true, |exponent, _, bytes| {
             accept(exponent, bytes)
         })
+    }
+
+    /// The exponents of up to `limit` distinct authenticated recovery rows,
+    /// in exponent order, as [`Self::visit_verified_rows`] accepts them, for
+    /// a caller that does not use the row bytes. Returns the number of
+    /// rejected copies.
+    ///
+    /// Any slice size is accepted: rows of more than 16 MiB are hashed in
+    /// pieces and never held whole.
+    pub fn visit_verified_row_exponents(
+        &self,
+        limit: usize,
+        mut accept: impl FnMut(u32) -> Result<()>,
+    ) -> Result<u32> {
+        self.visit_rows(None, limit, false, |exponent, _, _| accept(exponent))
     }
 
     /// Visit rows in exponent order, starting after exponent `after` when
