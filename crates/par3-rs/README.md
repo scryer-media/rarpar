@@ -173,6 +173,13 @@ extent already ruled sets it back to `Unknown` and counts in
 keeps no whole-file hash: once it is used, the evidence's `whole_matches` is
 `None`.
 
+Bytes placed in the file without being hashed are reported with
+`verifier.forget(offset, len)`: every protected extent the range overlaps goes
+back to `Unknown`, its held parts are dropped, and it is counted in
+`dropped_frontiers`. Unprotected extents keep their verdict, and the cost is
+the extents the range overlaps. `verifier.verdicts()` returns the verdicts so
+far without `finish`.
+
 ## Memory and limits
 
 The streaming engine has default budgets:

@@ -12,6 +12,12 @@
   replaces its verdict, and a part of a ruled extent sets it back to
   `Unknown`, counted in `dropped_frontiers`, until it is covered again. Evidence sealed after `accept` has no
   whole-file result.
+- Add `StreamingVerifier::forget`: bytes placed at a range without being
+  hashed. Every protected extent the range overlaps goes back to `Unknown`
+  and loses its held parts, each one that had a verdict or held parts is
+  counted in `dropped_frontiers`, and the whole-file result ends.
+- Add `StreamingVerifier::verdicts`: the extent verdicts so far, without
+  `finish`.
 - Requires blake3-scryer-media 0.1.2.
 
 ## 0.9.2

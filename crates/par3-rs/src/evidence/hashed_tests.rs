@@ -506,3 +506,113 @@ fn the_cases_have_the_shapes_they_are_named_for() {
         .collect();
     assert_eq!(unprotected, [3108..zip.len() as u64 - 22]);
 }
+
+/// The verdicts so far, checked against what `finish` then seals.
+fn sealed(verifier: StreamingVerifier) -> (Vec<ExtentVerdict>, u64) {
+    let so_far: Vec<_> = verifier.verdicts().iter().collect();
+    let dropped = verifier.dropped_frontiers();
+    let evidence = verifier.finish();
+    assert_eq!(so_far, evidence.verdicts().iter().collect::<Vec<_>>());
+    (so_far, dropped)
+}
+
+#[test]
+fn forget_voids_a_ruled_extent_and_leaves_its_neighbours() {
+    use ExtentVerdict::{Damaged, Intact, Unknown};
+    let (case, _, bad) = good_and_bad();
+    let mut verifier = verifier(&case, bad.len(), ExecutionOptions::default());
+    let hashing = verifier.hashing();
+    verifier.accept(hashing.hash(0, &bad)).unwrap();
+    assert_eq!(
+        verifier.verdicts().iter().collect::<Vec<_>>(),
+        [Intact, Damaged, Intact]
+    );
+    verifier.forget(2500, 10);
+    assert_eq!(sealed(verifier), (vec![Intact, Unknown, Intact], 1));
+
+    // A range over two extents voids both, and one past the end is clamped.
+    let mut verifier = self::verifier(&case, bad.len(), ExecutionOptions::default());
+    verifier.accept(hashing.hash(0, &bad)).unwrap();
+    verifier.forget(3999, u64::MAX);
+    assert_eq!(sealed(verifier), (vec![Intact, Unknown, Unknown], 2));
+
+    // An empty range, or one wholly past the end, does nothing.
+    let mut verifier = self::verifier(&case, bad.len(), ExecutionOptions::default());
+    verifier.accept(hashing.hash(0, &bad)).unwrap();
+    verifier.forget(2500, 0);
+    verifier.forget(5000, 10);
+    assert_eq!(sealed(verifier), (vec![Intact, Damaged, Intact], 0));
+}
+
+#[test]
+fn forget_drops_held_parts_so_a_later_tiling_must_be_complete() {
+    use ExtentVerdict::{Intact, Unknown};
+    let case = a_bin();
+    let data = &case.data;
+    let rest = |verifier: &mut StreamingVerifier, hashing: &ExtentHashing| {
+        verifier
+            .accept(hashing.hash(2000, &data[2000..2004]))
+            .unwrap();
+        verifier
+            .accept(hashing.hash(2100, &data[2100..4000]))
+            .unwrap();
+    };
+    // Unforgotten, the held part completes the tiling.
+    let (evidence, dropped) = after(&case, |verifier, hashing| {
+        verifier
+            .accept(hashing.hash(2004, &data[2004..2100]))
+            .unwrap();
+        rest(verifier, hashing);
+    });
+    assert_eq!(evidence.verdicts().get(1), Some(Intact));
+    assert_eq!(dropped, 0);
+
+    let mut verifier = verifier(&case, data.len(), ExecutionOptions::default());
+    let hashing = verifier.hashing();
+    verifier
+        .accept(hashing.hash(2004, &data[2004..2100]))
+        .unwrap();
+    verifier.forget(2050, 1);
+    assert_eq!(verifier.dropped_frontiers(), 1);
+    rest(&mut verifier, &hashing);
+    assert_eq!(verifier.verdicts().get(1), Some(Unknown));
+    verifier
+        .accept(hashing.hash(2004, &data[2004..2100]))
+        .unwrap();
+    assert_eq!(sealed(verifier), (vec![Unknown, Intact, Unknown], 1));
+
+    // Bytes fed in part are dropped the same way.
+    let mut verifier = self::verifier(&case, data.len(), ExecutionOptions::default());
+    verifier.feed(2000, &data[2000..2500]).unwrap();
+    verifier.forget(2100, 1);
+    verifier.feed(2500, &data[2500..4000]).unwrap();
+    assert_eq!(sealed(verifier), (vec![Unknown, Unknown, Unknown], 1));
+}
+
+#[test]
+fn forget_leaves_an_unprotected_extent() {
+    let case = file_of(
+        "unprotected runs",
+        &inside_layout(),
+        &inside_contents(),
+        "z.zip",
+    );
+    let extents = &case.layout.files[case.file].extents;
+    let mut verifier = verifier(&case, case.data.len(), ExecutionOptions::default());
+    let hashing = verifier.hashing();
+    verifier.accept(hashing.hash(0, &case.data)).unwrap();
+    verifier.forget(0, case.data.len() as u64);
+    let (verdicts, dropped) = sealed(verifier);
+    let protected = (0..extents.len())
+        .filter(|&index| !extents.is_unprotected(index))
+        .count();
+    assert_eq!(dropped, protected as u64);
+    for (index, verdict) in verdicts.into_iter().enumerate() {
+        let want = if extents.is_unprotected(index) {
+            ExtentVerdict::Unprotected
+        } else {
+            ExtentVerdict::Unknown
+        };
+        assert_eq!(verdict, want, "extent {index}");
+    }
+}

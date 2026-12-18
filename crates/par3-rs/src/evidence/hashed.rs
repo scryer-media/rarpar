@@ -316,6 +316,55 @@ impl StreamingVerifier {
         self.options.cancel.check()
     }
 
+    /// Bytes the caller placed at `offset..offset + len` were not hashed, so
+    /// nothing ruled of them stands.
+    ///
+    /// Every extent the range overlaps, other than an unprotected one, goes
+    /// back to [`ExtentVerdict::Unknown`] and loses the parts held for it.
+    /// Each such extent that had a verdict or held parts counts one in
+    /// [`Self::dropped_frontiers`]. The range is clamped to the file's
+    /// length, and an empty range does nothing. Like [`Self::accept`], this
+    /// ends the whole-file hash. The cost is the extents the range overlaps.
+    pub fn forget(&mut self, offset: u64, len: u64) {
+        let layout = Arc::clone(&self.layout);
+        let file = &layout.files[self.file];
+        let end = offset.saturating_add(len).min(file.len);
+        if offset >= end {
+            return;
+        }
+        self.whole_ordered = false;
+        let extents = &file.extents;
+        for index in extents.first_after(offset)..extents.len() {
+            let range = extents.range(index).expect("bounded extent");
+            if range.start >= end {
+                break;
+            }
+            if extents.is_unprotected(index) {
+                continue;
+            }
+            let ruled = matches!(
+                self.verdicts.get(index),
+                Some(ExtentVerdict::Intact | ExtentVerdict::Damaged)
+            );
+            if ruled {
+                self.verdicts.set(index, ExtentVerdict::Unknown);
+            }
+            let fed = self.partial.remove(&index).is_some();
+            let held = self.open.remove(&index).is_some();
+            if ruled || fed || held {
+                self.dropped += 1;
+            }
+        }
+    }
+
+    /// The extent verdicts so far. [`Self::finish`] reports these, except
+    /// that a matching whole-file hash, kept only while every byte was fed
+    /// in order, rules the extents still unknown intact.
+    #[must_use]
+    pub fn verdicts(&self) -> &ExtentVerdicts {
+        &self.verdicts
+    }
+
     fn accept_part(&mut self, index: usize, part: Part) -> EngineResult<()> {
         if self.partial.remove(&index).is_some() {
             // Bytes fed in order and bytes hashed apart cannot be joined.
