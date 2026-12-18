@@ -12,6 +12,9 @@
 - Slices and recovery rows are hashed in pieces of one worker's share of the
   verification budget, so no index path holds a whole slice.
   `visit_verified_rows` and `prepare_repair` refuse rows past 128 MiB.
+- Source hashing for the index reads in batches of a fixed number of tasks,
+  so a set of any total size is indexed; the 524,288 read task limit is
+  removed.
 - Add `Blake3Index::positional_check` and `Blake3Index::file_layout`: a
   file's slices checked from bytes fed in any order, hashed on any thread
   with `Blake3FileLayout::hash` and joined with

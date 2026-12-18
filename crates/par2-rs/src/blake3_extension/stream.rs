@@ -107,7 +107,6 @@ impl Blake3IndexStream {
             let whole_file = self.slices.is_empty();
             self.close(whole_file);
         }
-        super::hashing::validate_source_work(self.slice_size as usize, std::iter::once(self.len))?;
         let row = |(exponent, md5, data): (u32, [u8; 16], &[u8])| {
             let mut hasher = blake3_scryer_media::Hasher::new();
             hasher.update(&recovery_prefix(set_id, exponent));

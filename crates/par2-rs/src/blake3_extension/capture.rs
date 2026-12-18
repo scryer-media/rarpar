@@ -161,10 +161,6 @@ impl Capture {
             recovery_count as usize,
             file_count,
         )?;
-        super::hashing::validate_source_work(
-            slice_size as usize,
-            files.clone().map(|(_, length, _)| length),
-        )?;
         if outputs > super::MAX_VOLUMES {
             return Err(unavailable(
                 "inconsistent recovery layout or too many parity outputs",

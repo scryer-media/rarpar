@@ -860,7 +860,7 @@ pub(super) fn file_digest(
 
 /// Canonical BLAKE3 of the first `len` bytes of `file`, as one message. The
 /// bounded positioned reader hashes aligned subtrees on the current worker
-/// pool; work past its limits is hashed as a stream.
+/// pool; a length past the address space is hashed as a stream.
 pub(super) fn whole_file_digest(
     file: &mut File,
     len: u64,
@@ -869,9 +869,7 @@ pub(super) fn whole_file_digest(
     if len == 0 {
         return Ok(*blake3::hash(&[]).as_bytes());
     }
-    if let Ok(size) = usize::try_from(len)
-        && hashing::validate_source_work(size, std::iter::once(len)).is_ok()
-    {
+    if let Ok(size) = usize::try_from(len) {
         return Ok(hashing::hash_files(
             &[Source {
                 file: &*file,

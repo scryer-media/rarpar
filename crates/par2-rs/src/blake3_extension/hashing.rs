@@ -9,11 +9,28 @@ use crate::repairer::read_exact_file_at;
 use crate::verify::Reads;
 use crate::{CancellationToken, Par2Error, Result};
 
-use super::{Digest, unavailable};
+use super::Digest;
 
 pub(super) const SPAN_BYTES: usize = 1024 * 1024;
 const BUFFER_BUDGET: usize = 32 * SPAN_BYTES;
-const MAX_WORK_ITEMS: usize = 512 * 1024;
+/// Read tasks one batch holds. Tasks are produced and run a batch at a time,
+/// so the task list does not grow with the set.
+const BATCH_TASKS: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BATCH_TASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(BATCH_TASKS) };
+}
+
+#[cfg(not(test))]
+fn batch_tasks() -> usize {
+    BATCH_TASKS
+}
+
+#[cfg(test)]
+fn batch_tasks() -> usize {
+    TEST_BATCH_TASKS.with(std::cell::Cell::get)
+}
 
 pub(super) struct Source<'a> {
     pub file: &'a File,
@@ -39,80 +56,72 @@ struct ReadTask {
     len: usize,
     value_count: usize,
     subtree_offset: Option<u64>,
+    /// A span task that ends its slice.
+    last: bool,
 }
 
-pub(super) fn validate_source_work(
-    slice_size: usize,
-    lengths: impl Iterator<Item = u64>,
-) -> Result<()> {
-    let slice_size = slice_size as u64;
-    let span = SPAN_BYTES as u64;
-    let mut limit = MAX_WORK_ITEMS as u64;
-    for len in lengths {
-        let reads = if slice_size <= span {
-            len.div_ceil(span / slice_size * slice_size)
-        } else {
-            (len / slice_size) * slice_size.div_ceil(span) + (len % slice_size).div_ceil(span)
-        };
-        limit = limit
-            .checked_sub(reads)
-            .ok_or_else(|| unavailable("source hashing exceeds 524288 read tasks"))?;
-    }
-    Ok(())
-}
-
-fn read_tasks(inputs: &[Source<'_>], slice_size: usize) -> Result<Vec<ReadTask>> {
-    let mut tasks = Vec::new();
-    for (input, file) in inputs.iter().enumerate() {
-        push_range(&mut tasks, input, file, 0, file.len, slice_size)?;
-    }
-    Ok(tasks)
-}
-
-/// Queue the reads for bytes `start..end` of `file`, where `start` is a
-/// slice boundary.
-fn push_range(
-    tasks: &mut Vec<ReadTask>,
+/// The reads for bytes `offset..end` of one input, where `offset` is a slice
+/// boundary: one task per group of whole slices up to [`SPAN_BYTES`], or one
+/// task per span of a larger slice.
+struct RangeTasks {
     input: usize,
-    file: &Source<'_>,
-    start: u64,
-    end: u64,
+    tree: bool,
     slice_size: usize,
-) -> Result<()> {
-    let slices_per_task = (SPAN_BYTES / slice_size).max(1);
-    let group_bytes = (slices_per_task * slice_size) as u64;
-    let mut offset = start;
-    while offset < end {
-        let bytes = (end - offset).min(group_bytes) as usize;
-        let spans = bytes.div_ceil(SPAN_BYTES);
-        if tasks.len() + spans > MAX_WORK_ITEMS {
-            return Err(unavailable("source hashing exceeds 524288 read tasks"));
+    group_bytes: u64,
+    offset: u64,
+    end: u64,
+    /// Bytes of the current slice already queued as spans.
+    span: u64,
+}
+
+impl Iterator for RangeTasks {
+    type Item = ReadTask;
+
+    fn next(&mut self) -> Option<ReadTask> {
+        if self.offset >= self.end {
+            return None;
         }
-        if spans > 1 {
-            for span_offset in (0..bytes).step_by(SPAN_BYTES) {
-                tasks.push(ReadTask {
-                    input,
-                    offset: offset + span_offset as u64,
-                    len: SPAN_BYTES.min(bytes - span_offset),
-                    value_count: 1,
-                    // Tree-layout spans sit at their file offset.
-                    subtree_offset: Some(
-                        span_offset as u64 + if file.tree_root.is_some() { offset } else { 0 },
-                    ),
-                });
-            }
-        } else {
-            tasks.push(ReadTask {
-                input,
-                offset,
-                len: bytes,
-                value_count: bytes.div_ceil(slice_size),
+        let bytes = (self.end - self.offset).min(self.group_bytes);
+        if bytes <= SPAN_BYTES as u64 {
+            let task = ReadTask {
+                input: self.input,
+                offset: self.offset,
+                len: bytes as usize,
+                value_count: (bytes as usize).div_ceil(self.slice_size),
                 subtree_offset: None,
-            });
+                last: true,
+            };
+            self.offset += bytes;
+            return Some(task);
         }
-        offset += bytes as u64;
+        let len = (bytes - self.span).min(SPAN_BYTES as u64);
+        let task = ReadTask {
+            input: self.input,
+            offset: self.offset + self.span,
+            len: len as usize,
+            value_count: 1,
+            // Tree-layout spans sit at their file offset.
+            subtree_offset: Some(self.span + if self.tree { self.offset } else { 0 }),
+            last: self.span + len == bytes,
+        };
+        self.span += len;
+        if self.span == bytes {
+            self.offset += bytes;
+            self.span = 0;
+        }
+        Some(task)
     }
-    Ok(())
+}
+
+/// Tasks [`RangeTasks`] yields for a range of `len` bytes.
+fn range_task_count(len: u64, slice_size: u64, group_bytes: u64) -> u64 {
+    let span = SPAN_BYTES as u64;
+    if slice_size <= span {
+        len.div_ceil(group_bytes)
+    } else {
+        (len / slice_size).saturating_mul(slice_size.div_ceil(span))
+            + (len % slice_size).div_ceil(span)
+    }
 }
 
 fn thread_limit() -> usize {
@@ -127,39 +136,103 @@ fn thread_limit() -> usize {
     rayon::current_num_threads()
 }
 
-/// Read and hash `tasks` in queue order, which is file order, in the shape
+/// Merges span chaining values into a slice's digest as they arrive, in the
+/// tree [`subtree_cv`] builds from the whole list. It holds at most one value
+/// per level of the tree.
+#[derive(Default)]
+struct SpanFold {
+    stack: Vec<Digest>,
+    count: u64,
+}
+
+impl SpanFold {
+    fn push(&mut self, cv: Digest) {
+        while self.stack.len() > self.count.count_ones() as usize {
+            let right = self.stack.pop().expect("stack holds two values");
+            let left = self.stack.pop().expect("stack holds two values");
+            self.stack
+                .push(merge_subtrees_non_root(&left, &right, Mode::Hash));
+        }
+        self.stack.push(cv);
+        self.count += 1;
+    }
+
+    /// The slice's digest: its root hash when `root`, else its chaining
+    /// value. Leaves the fold empty.
+    fn finish(&mut self, root: bool) -> Digest {
+        let mut right = self.stack.pop().expect("a slice has spans");
+        while let Some(left) = self.stack.pop() {
+            right = if root && self.stack.is_empty() {
+                *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
+            } else {
+                merge_subtrees_non_root(&left, &right, Mode::Hash)
+            };
+        }
+        self.count = 0;
+        right
+    }
+}
+
+/// How the batches of one call read: worker count, whether the queue lock is
+/// held over each read, the per-worker buffer, and the shared prefetcher.
+struct Plan<'a> {
+    worker_count: usize,
+    gate: bool,
+    buffer_bytes: usize,
+    prefetch: Option<Prefetcher<'a>>,
+}
+
+/// Digests of the slices in `ranges` (input, start, end), in order. Each
+/// start is a slice boundary.
+///
+/// Reads are hashed in queue order, which is range order, in the shape
 /// `reads` names: up to its readers each take the next task, read it at its
 /// offset and hash it; under [`ReadStrategy::Sequential`] the queue lock is
 /// held over each read, so one read is in flight at a time while every
 /// worker hashes; under [`ReadStrategy::Prefetch`] advice runs ahead of the
 /// reads in file order. Fewer than two workers read and hash serially.
-fn calculate_values(
-    tasks: &[ReadTask],
+/// Tasks are produced lazily and run [`BATCH_TASKS`] at a time.
+fn hash_ranges<R>(
     inputs: &[Source<'_>],
     slice_size: usize,
+    ranges: R,
     cancel: Option<&CancellationToken>,
     reads: Reads<'_>,
-) -> Result<Vec<Digest>> {
-    let Some(buffer_bytes) = tasks.iter().map(|task| task.len).max() else {
+) -> Result<Vec<Digest>>
+where
+    R: Iterator<Item = (usize, u64, u64)> + Clone,
+{
+    let slices_per_task = (SPAN_BYTES / slice_size).max(1);
+    let group_bytes = (slices_per_task * slice_size) as u64;
+    let ranges = ranges.filter(|&(_, start, end)| start < end);
+    let mut first = None;
+    let mut task_count = 0u64;
+    let mut buffer_bytes = 0usize;
+    for (input, start, end) in ranges.clone() {
+        first.get_or_insert((input, start));
+        let len = end - start;
+        buffer_bytes = buffer_bytes.max(len.min(group_bytes).min(SPAN_BYTES as u64) as usize);
+        task_count =
+            task_count.saturating_add(range_task_count(len, slice_size as u64, group_bytes));
+    }
+    let Some((first_input, first_offset)) = first else {
         return Ok(Vec::new());
     };
     let pool_workers = thread_limit()
-        .min(tasks.len())
+        .min(usize::try_from(task_count).unwrap_or(usize::MAX))
         .min(BUFFER_BUDGET / buffer_bytes);
-    let advise = |task: &ReadTask, offset: u64, len: u64| {
-        crate::read_strategy::advise_file(inputs[task.input].file, offset, len)
-    };
     let prefetch = match reads.strategy.ahead() {
         Some(ahead) if pool_workers.min(reads.strategy.readers().unwrap_or(0)) >= 2 => {
-            let first = &tasks[0];
             Prefetcher::start(
                 ahead,
                 SPAN_BYTES as u64,
-                first.input,
-                first.offset,
-                inputs[first.input].len,
+                first_input,
+                first_offset,
+                inputs[first_input].len,
                 reads.diagnostics,
-                |offset, len| advise(first, offset, len),
+                |offset, len| {
+                    crate::read_strategy::advise_file(inputs[first_input].file, offset, len)
+                },
             )
         }
         _ => None,
@@ -171,8 +244,69 @@ fn calculate_values(
         }
         _ => (pool_workers, true),
     };
-    let mut values = vec![[0; 32]; tasks.iter().map(|task| task.value_count).sum()];
-    let mut remaining = values.as_mut_slice();
+    let plan = Plan {
+        worker_count,
+        gate,
+        buffer_bytes,
+        prefetch,
+    };
+
+    let fold_spans = slice_size > SPAN_BYTES;
+    let mut tasks = ranges.flat_map(|(input, start, end)| RangeTasks {
+        input,
+        tree: inputs[input].tree_root.is_some(),
+        slice_size,
+        group_bytes,
+        offset: start,
+        end,
+        span: 0,
+    });
+    let limit = batch_tasks().max(1);
+    let mut batch = Vec::with_capacity(limit.min(usize::try_from(task_count).unwrap_or(limit)));
+    let mut out = Vec::new();
+    let mut spans = Vec::new();
+    let mut fold = SpanFold::default();
+    loop {
+        batch.clear();
+        batch.extend(tasks.by_ref().take(limit));
+        if batch.is_empty() {
+            return Ok(out);
+        }
+        if !fold_spans {
+            run_batch(&batch, &mut out, inputs, slice_size, cancel, &plan)?;
+            continue;
+        }
+        spans.clear();
+        run_batch(&batch, &mut spans, inputs, slice_size, cancel, &plan)?;
+        for (task, value) in batch.iter().zip(&spans) {
+            if task.subtree_offset.is_none() {
+                out.push(*value);
+            } else {
+                fold.push(*value);
+                if task.last {
+                    out.push(fold.finish(inputs[task.input].tree_root != Some(false)));
+                }
+            }
+        }
+    }
+}
+
+/// Read and hash one batch of `tasks`, appending their values to `values` in
+/// task order.
+fn run_batch(
+    tasks: &[ReadTask],
+    values: &mut Vec<Digest>,
+    inputs: &[Source<'_>],
+    slice_size: usize,
+    cancel: Option<&CancellationToken>,
+    plan: &Plan<'_>,
+) -> Result<()> {
+    let start = values.len();
+    values.resize(
+        start + tasks.iter().map(|task| task.value_count).sum::<usize>(),
+        [0; 32],
+    );
+    let mut remaining = &mut values[start..];
     let work: Vec<_> = tasks
         .iter()
         .map(|task| {
@@ -183,7 +317,7 @@ fn calculate_values(
         .collect();
     let queue = Mutex::new(work.into_iter());
     let run_worker = || -> Result<()> {
-        let mut buf = vec![0; buffer_bytes];
+        let mut buf = vec![0; plan.buffer_bytes];
         loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(Par2Error::Cancelled);
@@ -192,16 +326,17 @@ fn calculate_values(
             let Some((task, target)) = next.next() else {
                 return Ok(());
             };
-            let held = if gate {
+            let held = if plan.gate {
                 Some(next)
             } else {
                 drop(next);
                 None
             };
-            if let Some(prefetch) = &prefetch {
+            if let Some(prefetch) = &plan.prefetch {
                 let end = task.offset + task.len as u64;
+                let file = inputs[task.input].file;
                 prefetch.before(task.input, end, inputs[task.input].len, |offset, len| {
-                    advise(task, offset, len)
+                    crate::read_strategy::advise_file(file, offset, len)
                 });
             }
             let data = &mut buf[..task.len];
@@ -219,14 +354,13 @@ fn calculate_values(
             }
         }
     };
-    if worker_count < 2 {
-        run_worker()?;
+    if plan.worker_count < 2 {
+        run_worker()
     } else {
-        (0..worker_count)
+        (0..plan.worker_count)
             .into_par_iter()
-            .try_for_each(|_| run_worker())?;
+            .try_for_each(|_| run_worker())
     }
-    Ok(values)
 }
 
 // Every non-final span is a power-of-two count of BLAKE3 chunks aligned
@@ -246,38 +380,10 @@ pub(super) fn subtree_cv(parts: &[Digest]) -> Digest {
     }
 }
 
-fn assemble_slices(inputs: &[Source<'_>], slice_size: usize, values: &[Digest]) -> Vec<Digest> {
-    let mut offset = 0;
-    let mut hashes = Vec::new();
-    for input in inputs {
-        let mut remaining = input.len;
-        while remaining > 0 {
-            let len = remaining.min(slice_size as u64) as usize;
-            let spans = len.div_ceil(SPAN_BYTES);
-            hashes.push(slice_from_spans(input, &values[offset..offset + spans]));
-            offset += spans;
-            remaining -= len as u64;
-        }
-    }
-    debug_assert_eq!(offset, values.len());
-    hashes
-}
-
-/// One slice's digest from the values of its spans.
-fn slice_from_spans(input: &Source<'_>, spans: &[Digest]) -> Digest {
-    if let [only] = spans {
-        *only
-    } else if input.tree_root == Some(false) {
-        subtree_cv(spans)
-    } else {
-        let (left, right) = children(spans);
-        *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes()
-    }
-}
-
-/// Slices one call of [`hash_selected_slices`] can take for `slice_size`.
+/// Slices one call of [`hash_selected_slices`] takes for `slice_size`: about
+/// one batch of reads.
 pub(super) fn selected_slice_limit(slice_size: usize) -> usize {
-    MAX_WORK_ITEMS / slice_size.div_ceil(SPAN_BYTES).max(1)
+    (batch_tasks() / slice_size.div_ceil(SPAN_BYTES).max(1)).max(1)
 }
 
 /// Digests of the slices of `source` that ascending `indices` name, in that
@@ -291,33 +397,18 @@ pub(super) fn hash_selected_slices(
     reads: Reads<'_>,
 ) -> Result<Vec<Digest>> {
     let slice = slice_size as u64;
-    let mut tasks = Vec::new();
-    for run in indices.chunk_by(|a, b| a + 1 == *b) {
+    let ranges = indices.chunk_by(|a, b| a + 1 == *b).map(|run| {
         let start = run[0] as u64 * slice;
         let end = ((run[run.len() - 1] as u64 + 1) * slice).min(source.len);
-        push_range(&mut tasks, 0, source, start, end, slice_size)?;
-    }
-    let values = calculate_values(
-        &tasks,
+        (0, start, end)
+    });
+    hash_ranges(
         std::slice::from_ref(source),
         slice_size,
+        ranges,
         cancel,
         reads,
-    )?;
-    if slice_size <= SPAN_BYTES {
-        return Ok(values);
-    }
-    let mut offset = 0;
-    Ok(indices
-        .iter()
-        .map(|&index| {
-            let len = (source.len - index as u64 * slice).min(slice) as usize;
-            let spans = len.div_ceil(SPAN_BYTES);
-            let hash = slice_from_spans(source, &values[offset..offset + spans]);
-            offset += spans;
-            hash
-        })
-        .collect())
+    )
 }
 
 pub(super) fn hash_files(
@@ -340,13 +431,11 @@ pub(super) fn hash_files(
             .map(|(index, slice)| slice_hash(source, (index * slice_size) as u64, slice))
             .collect());
     }
-    let tasks = read_tasks(inputs, slice_size)?;
-    let values = calculate_values(&tasks, inputs, slice_size, cancel, reads)?;
-    if slice_size > SPAN_BYTES {
-        Ok(assemble_slices(inputs, slice_size, &values))
-    } else {
-        Ok(values)
-    }
+    let ranges = inputs
+        .iter()
+        .enumerate()
+        .map(|(input, source)| (input, 0, source.len));
+    hash_ranges(inputs, slice_size, ranges, cancel, reads)
 }
 
 #[cfg(test)]
@@ -529,6 +618,117 @@ mod tests {
                 .collect::<Vec<_>>();
             for reads in shapes(&diagnostics) {
                 assert_eq!(hash_files(&inputs, slice, None, reads).unwrap(), expected);
+            }
+        }
+    }
+
+    /// Restores the default batch size when a test ends.
+    struct BatchSize;
+
+    impl BatchSize {
+        fn set(tasks: usize) -> Self {
+            TEST_BATCH_TASKS.with(|cell| cell.set(tasks));
+            Self
+        }
+    }
+
+    impl Drop for BatchSize {
+        fn drop(&mut self) {
+            TEST_BATCH_TASKS.with(|cell| cell.set(BATCH_TASKS));
+        }
+    }
+
+    #[test]
+    fn span_fold_matches_the_whole_list_tree() {
+        for count in 2..=40u64 {
+            let parts: Vec<Digest> = (0..count)
+                .map(|index| *blake3::hash(&index.to_le_bytes()).as_bytes())
+                .collect();
+            let mut fold = SpanFold::default();
+            for part in &parts {
+                fold.push(*part);
+            }
+            assert_eq!(fold.finish(false), subtree_cv(&parts), "{count} spans");
+            for part in &parts {
+                fold.push(*part);
+            }
+            let (left, right) = children(&parts);
+            assert_eq!(
+                fold.finish(true),
+                *merge_subtrees_root(&left, &right, Mode::Hash).as_bytes(),
+                "{count} spans as root"
+            );
+        }
+    }
+
+    /// A call whose reads span many batches gives the digests one batch
+    /// gives, for whole files and for selected slices, in every shape.
+    #[test]
+    fn many_batches_give_the_digests_of_one() {
+        let payload = (0..5 * SPAN_BYTES + 777)
+            .map(|index| ((index ^ (index >> 5)) % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut a = tempfile::tempfile().unwrap();
+        let mut b = tempfile::tempfile().unwrap();
+        a.write_all(&payload).unwrap();
+        b.write_all(&payload[..3 * SPAN_BYTES + 5]).unwrap();
+        let lengths = [payload.len() as u64, 3 * SPAN_BYTES as u64 + 5];
+        let diagnostics = ReadDiagnostics::default();
+        for slice_size in [1000, 65536, SPAN_BYTES, 2 * SPAN_BYTES, 3_000_000] {
+            for tree in [None, Some(false)] {
+                let tree = tree.filter(|_| slice_size.is_power_of_two());
+                let inputs = [
+                    Source {
+                        file: &a,
+                        len: lengths[0],
+                        tree_root: tree,
+                    },
+                    Source {
+                        file: &b,
+                        len: lengths[1],
+                        tree_root: tree,
+                    },
+                ];
+                let slices_per_task = (SPAN_BYTES / slice_size).max(1);
+                let group = (slices_per_task * slice_size) as u64;
+                let tasks: u64 = lengths
+                    .iter()
+                    .map(|&len| range_task_count(len, slice_size as u64, group))
+                    .sum();
+                let expected = hash_files(&inputs, slice_size, None, Reads::standard()).unwrap();
+                if tree.is_none() {
+                    let direct: Vec<_> = [&payload[..], &payload[..3 * SPAN_BYTES + 5]]
+                        .into_iter()
+                        .flat_map(|file| file.chunks(slice_size))
+                        .map(|slice| *blake3::hash(slice).as_bytes())
+                        .collect();
+                    assert_eq!(expected, direct, "slice size {slice_size}");
+                }
+                let all_a = hash_files(&inputs[..1], slice_size, None, Reads::standard()).unwrap();
+                let last = all_a.len() - 1;
+                for batch in [1, 2, 3] {
+                    assert!(tasks > batch as u64, "slice size {slice_size}");
+                    let _batch = BatchSize::set(batch);
+                    for reads in shapes(&diagnostics) {
+                        assert_eq!(
+                            hash_files(&inputs, slice_size, None, reads).unwrap(),
+                            expected,
+                            "slice size {slice_size}, batch {batch}, {:?}",
+                            reads.strategy
+                        );
+                        for indices in [vec![0, 1, last], (0..=last).collect::<Vec<_>>()] {
+                            let mut indices = indices;
+                            indices.dedup();
+                            let want: Vec<_> = indices.iter().map(|&index| all_a[index]).collect();
+                            assert_eq!(
+                                hash_selected_slices(&inputs[0], slice_size, &indices, None, reads)
+                                    .unwrap(),
+                                want,
+                                "slice size {slice_size}, batch {batch}, slices {indices:?}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
