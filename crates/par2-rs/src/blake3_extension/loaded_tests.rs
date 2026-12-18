@@ -430,6 +430,69 @@ fn confirmed_damage_ends_the_cross_checks_as_the_path_verification_does() {
     }
 }
 
+/// Sets a carry budget for the stream on this thread, and restores the
+/// worker's share when dropped.
+struct CarryBudget;
+
+impl CarryBudget {
+    fn set(limit: usize) -> Self {
+        super::loaded::TEST_CARRY.with(|cell| cell.set((Some(limit), 0)));
+        Self
+    }
+
+    /// Cross-checks made from running checksums since `set`.
+    fn from_checksums() -> usize {
+        super::loaded::TEST_CARRY.with(|cell| cell.get().1)
+    }
+}
+
+impl Drop for CarryBudget {
+    fn drop(&mut self) {
+        super::loaded::TEST_CARRY.with(|cell| cell.set((None, 0)));
+    }
+}
+
+/// A slice whose earlier bytes outgrew the carry budget is cross-checked
+/// from its running CRC32 and MD5, with the verdicts the in-memory carry
+/// gives for the same bytes and pieces.
+#[test]
+fn a_cross_check_past_the_carry_budget_gives_the_in_memory_verdicts() {
+    let slice = 4096;
+    for wrong in [0, 3, 7] {
+        let (made, set) = wrong_digest(slice, wrong);
+        let other = if wrong == 0 { 5 } else { 1 };
+        for files in [made.files.clone(), damaged(&made.files, 0, other, slice)] {
+            let (id, data) = &files[0];
+            for piece in [1, 65, 1000, 4095] {
+                let in_memory = stream(&set, id, data, piece, false);
+                let budget = CarryBudget::set(100);
+                let bounded = stream(&set, id, data, piece, false);
+                assert!(
+                    CarryBudget::from_checksums() > 0,
+                    "wrong {wrong} piece {piece}: no cross-check ran from checksums"
+                );
+                drop(budget);
+                assert_eq!(bounded, in_memory, "wrong {wrong} piece {piece}");
+            }
+        }
+    }
+    let (made, set) = wrong_digest(slice, 6);
+    let mut files = made.files.clone();
+    for damaged_slice in 0..5 {
+        files[0].1[damaged_slice * slice + 9] ^= 0x20;
+    }
+    let (id, data) = &files[0];
+    for piece in [1, 65, 1000] {
+        let in_memory = stream(&set, id, data, piece, false);
+        let _budget = CarryBudget::set(100);
+        assert_eq!(
+            stream(&set, id, data, piece, false),
+            in_memory,
+            "piece {piece}"
+        );
+    }
+}
+
 /// A first-16-KiB digest the index got wrong is replaced by the File
 /// Description's 16 KiB MD5.
 #[test]

@@ -164,6 +164,23 @@ impl Par2FileSet {
 /// Bytes covered by a file's first-16-KiB digest.
 const PREFIX_BYTES: u64 = 16 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// A carry budget a test sets in place of the worker's share, and the
+    /// cross-checks the stream made from running checksums.
+    pub(super) static TEST_CARRY: std::cell::Cell<(Option<usize>, usize)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+/// Bytes of a slice in progress kept as bytes for its cross-check.
+fn carry_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_CARRY.with(|cell| cell.get().0) {
+        return limit;
+    }
+    crate::verify::worker_piece_bytes()
+}
+
 /// The BLAKE3 side of [`crate::FileChecksumStream`], for a file the set's
 /// loaded index still describes.
 ///
@@ -231,7 +248,7 @@ impl<'a> IndexedFileStream<'a> {
             refused: false,
             carry: Vec::new(),
             carry_state: None,
-            carry_limit: crate::verify::worker_piece_bytes(),
+            carry_limit: carry_limit(),
             keeping: true,
             prefix: Vec::with_capacity(PREFIX_BYTES.min(desc.length) as usize),
         })
@@ -335,6 +352,8 @@ impl<'a> IndexedFileStream<'a> {
             "a cross-check needs the slice's earlier bytes"
         );
         if let Some(mut state) = self.carry_state.take() {
+            #[cfg(test)]
+            TEST_CARRY.with(|cell| cell.set((cell.get().0, cell.get().1 + 1)));
             state.update(&bytes[..end]);
             let (crc32, md5) = state.finalize(Some(self.slice_size));
             return crc32 == expected[0].crc32 && md5 == expected[0].md5;
