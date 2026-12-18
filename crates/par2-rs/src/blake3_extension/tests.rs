@@ -1572,6 +1572,51 @@ fn visiting_every_row_rejects_a_flipped_recovery_payload_byte() {
     assert_eq!(accepted, expected);
 }
 
+/// Rows over the in-memory bound are refused to a caller that takes their
+/// bytes, and visited by exponent for one that does not, with the same
+/// accepted rows and rejected count.
+#[test]
+fn row_exponents_are_visited_past_the_in_memory_bound() {
+    let directory = tempfile::tempdir().unwrap();
+    let (made, _, _) = create(directory.path());
+    let volume = &made.volume_paths[0];
+    let mut bytes = fs::read(volume).unwrap();
+    let (at, header) = packet_offset(&bytes, PacketType::RecoverySlice).unwrap();
+    let flipped = u32::from_le_bytes(bytes[at + HEADER..at + HEADER + 4].try_into().unwrap());
+    bytes[at + header.length as usize - 1] ^= 0x10;
+    fs::write(volume, bytes).unwrap();
+    let set = Par2FileSet::from_paths(&made.output_paths).unwrap();
+    let verifier = Blake3Verifier::open_unpinned(&made.output_paths, &set).unwrap();
+    let mut whole = Vec::new();
+    let whole_rejected = verifier
+        .visit_verified_rows(usize::MAX, |exponent, _| {
+            whole.push(exponent);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(whole_rejected, 1);
+    assert!(!whole.contains(&flipped));
+
+    TEST_REPAIR_BYTES.with(|cell| cell.set(Some(set.slice_size - 1)));
+    let refused = verifier.visit_verified_rows(usize::MAX, |_, _| Ok(()));
+    let mut exponents = Vec::new();
+    let rejected = verifier.visit_verified_row_exponents(usize::MAX, |exponent| {
+        exponents.push(exponent);
+        Ok(())
+    });
+    let mut first = Vec::new();
+    let first_rejected = verifier.visit_verified_row_exponents(2, |exponent| {
+        first.push(exponent);
+        Ok(())
+    });
+    TEST_REPAIR_BYTES.with(|cell| cell.set(None));
+    assert!(refused.is_err());
+    assert_eq!(rejected.unwrap(), whole_rejected);
+    assert_eq!(exponents, whole);
+    first_rejected.unwrap();
+    assert_eq!(first, whole[..2]);
+}
+
 /// Each rebuilt slice is checked against its BLAKE3 slice digest as the
 /// repair writes it, for a damaged file and a deleted one, in the tree layout
 /// and outside it. A file whose damage was all rebuilt then passes

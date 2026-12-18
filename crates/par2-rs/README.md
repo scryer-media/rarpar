@@ -18,7 +18,12 @@ Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `Ve
 The Cargo feature `blake3` is on by default; a dependency declared with
 `default-features = false` gets it only by naming it. It enables the
 `Par2Creator::create_blake3` API; `Par2Creator::blake3_index_supported` says
-whether a plan is within what the index covers. `Blake3IndexStream` builds the
+whether a plan is within what the index covers: an index packet of at most
+8 MiB and at most one million packets across the outputs, with any file
+names, file count and slice size standard creation accepts.
+`blake3_index_packet_len(files, source_slices, recovery_rows)` gives the
+packet's length from those counts, or `None` past the 8 MiB bound; creation
+appends one copy to every output, so each grows by that many bytes. `Blake3IndexStream` builds the
 same packet for a one-file set whose bytes arrive once, in order. `create_blake3` returns the ordinary
 creation outcome and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
@@ -62,8 +67,8 @@ also checks each file's full-file digest against the slice digests and, when a
 file's first 16 KiB match their slice digests, those bytes against the 16 KiB
 digest, still without MD5. A mismatch returns
 `Par2Error::Blake3IndexInconsistent`, and the caller verifies without the index.
-`visit_verified_rows(usize::MAX, ..)` checks every recovery block against its
-BLAKE3 digest; `uncovered_recovery_exponents` lists recovery packets in the
+`visit_verified_row_exponents(usize::MAX, ..)` checks every recovery block
+against its BLAKE3 digest, at any slice size; `uncovered_recovery_exponents` lists recovery packets in the
 parity files that the index has no digest for, which only their packet MD5 can
 check. `scan_placement` and
 `verify_placement` find renamed sources by their BLAKE3 digests. Before
@@ -93,6 +98,43 @@ For other slice sizes each slice digest is the slice's own BLAKE3 hash and the
 full-file digest is a BLAKE3 hash, keyed by the context string
 `PAR2 BLAKE3 v1 slice list`, of the file's slice digests in order.
 `Blake3Verifier::slice_matches` checks one slice's bytes against its digest.
+
+File names are resolved under the directory as standard verification
+resolves them, through `translate_par2_name_to_local_path`, so a name with
+subfolders is read there and a name that would leave the directory is read
+at its translated name inside it. The final component of a source that is a
+symlink is reported missing. No path of the index holds a whole slice:
+sources, rereads for the IFSC cross-check and recovery rows of more than
+16 MiB are hashed in pieces of one worker's share of the verification
+budget. `visit_verified_rows` and `prepare_repair` hand rows over whole and
+refuse rows past 128 MiB; `visit_verified_row_exponents` hands over only the
+exponents and takes rows of any size.
+
+`Blake3Index::positional_check` checks one file's slices from bytes that
+arrive in any order and at any boundaries, such as articles decoded on
+several threads. `Par2FileSet::blake3_index()` gives a loaded set's index,
+or `None` once the set's fields no longer match what it authenticated:
+
+```rust,ignore
+let index = set.blake3_index().unwrap(); // else use the standard checksums
+let mut check = index.positional_check(&file_id, 64 << 20).unwrap();
+let layout = check.layout(); // Copy, Send, Sync
+// On any thread: all the hashing, no lock.
+let fed = layout.hash(offset, &article);
+// On the owner: cheap joins.
+check.accept(fed);
+let mut ruled = Vec::new();
+check.take_ruled(&mut ruled); // (slice, matches) as each slice completes
+let verdict = check.finish(); // per-slice Option<bool>, full_matches, overran
+```
+
+A slice is ruled the moment its last byte is accepted, with the verdict
+`Blake3FileCheck` gives the same bytes, and the full-file verdict is merged
+from the slice digests. A piece that ends inside a chunk is held until its
+neighbour arrives; when what the check holds passes `memory_limit`, the open
+slice holding the most is given up and stays `None`. A byte accepted twice
+gives up every slice it lies in. Bytes past the file's length are reported as
+`overran`. The 16 KiB prefix digest is not checked here.
 
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.

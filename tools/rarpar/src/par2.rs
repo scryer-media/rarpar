@@ -751,14 +751,15 @@ fn run_flow(
     {
         if repair && !dry_run && verification.needs_repair() {
             if strict {
-                verifier.visit_verified_rows(usize::MAX, |_, _| Ok(()))?;
+                verifier.visit_verified_row_exponents(usize::MAX, |_| Ok(()))?;
             }
             let (rows, _) = verifier.select_repair_rows(&mut par2_set, &mut verification)?;
             verified_rows = Some(rows);
         } else {
             par2_set.recovery_slices.clear();
-            verifier.visit_verified_rows(usize::MAX, |exponent, bytes| {
-                let data = par2_rs::RecoverySliceData::provided(bytes.len());
+            let row_len = par2_set.slice_size as usize;
+            verifier.visit_verified_row_exponents(usize::MAX, |exponent| {
+                let data = par2_rs::RecoverySliceData::provided(row_len);
                 par2_set
                     .recovery_slices
                     .insert(exponent, par2_rs::RecoverySlice { exponent, data });
@@ -1733,7 +1734,7 @@ fn verify_stream(cli: &Cli, args: &ParArgs, name: &str) -> Result<u8, RarparErro
             None
         } else {
             let mut found = std::collections::HashSet::new();
-            verifier.visit_verified_rows(usize::MAX, |exponent, _| {
+            verifier.visit_verified_row_exponents(usize::MAX, |exponent| {
                 found.insert(exponent);
                 Ok(())
             })?;

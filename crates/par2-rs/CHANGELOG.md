@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.15.4
+
+- The BLAKE3 index covers any slice size, file count and file names standard
+  creation accepts. The 16 MiB slice, 1,024-file and flat-name limits are
+  removed from creation, `Blake3IndexStream`, `Blake3Verifier` and
+  `Blake3IndexBuilder`. Sets written within the old limits are unchanged,
+  byte for byte.
+- File names resolve under the directory through
+  `translate_par2_name_to_local_path`, as standard verification resolves them.
+- Slices and recovery rows are hashed in pieces of one worker's share of the
+  verification budget, so no index path holds a whole slice.
+  `visit_verified_rows` and `prepare_repair` refuse rows past 128 MiB.
+- Add `Blake3Verifier::visit_verified_row_exponents`: the authenticated rows'
+  exponents for any slice size, with rows past 16 MiB hashed in pieces.
+  `rarpar par` uses it for strict checks, verify and dry runs.
+- Source hashing for the index reads in batches of a fixed number of tasks,
+  so a set of any total size is indexed; the 524,288 read task limit is
+  removed.
+- Add `Blake3Index::positional_check` and `Blake3Index::file_layout`: a
+  file's slices checked from bytes fed in any order, hashed on any thread
+  with `Blake3FileLayout::hash` and joined with
+  `Blake3PositionalCheck::accept`, within a memory limit. A piece that
+  covers a whole slice is ruled at once with nothing held.
+- Add `Par2FileSet::blake3_index`: the set's authenticated index, from any
+  loader including `from_packets`, while the set's recovery set, slice size,
+  file lists, descriptions and IFSC entries still match it.
+- Add `blake3_index_packet_len`: the index packet's length from a set's
+  file, slice and recovery row counts.
+- Requires blake3-scryer-media 0.1.2.
+
 ## 0.15.3
 
 - On 32-bit x86, MD5 runs the crate's own assembly: a single-stream routine

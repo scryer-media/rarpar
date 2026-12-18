@@ -74,12 +74,28 @@ impl Piece {
             + (self.head.len() + self.tail.len()) as u64
             + self.values.iter().map(|&(count, _)| count).sum::<u64>() * CHUNK as u64
     }
+
+    /// Bytes the part holds in memory: its unhashed bytes, at most two
+    /// chunks, and its chaining values.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.head.capacity()
+            + self.tail.capacity()
+            + self.values.capacity() * std::mem::size_of::<(u64, ChainingValue)>()
+    }
 }
 
 /// Joins the [`Piece`]s of a message, pushed in order from offset zero, into
 /// its BLAKE3 hash: the same hash as the message hashed in one piece.
+///
+/// An assembler made with [`Assembler::at`] joins the pieces of one subtree
+/// of a longer message instead, from that subtree's first byte, into its
+/// chaining value ([`Assembler::finalize_non_root`]).
 #[derive(Clone, Debug, Default)]
 pub struct Assembler {
+    /// The byte offset of the message the first piece starts at.
+    base: u64,
     /// Chunks consumed into `stack`.
     chunks: u64,
     /// One chaining value per set bit of `chunks`, largest first.
@@ -95,10 +111,32 @@ impl Assembler {
         Self::default()
     }
 
+    /// An assembler for the subtree of a longer message that starts at byte
+    /// offset `start`, a multiple of 1024 at which the subtree is a node of
+    /// the message's tree: a power-of-two number of chunks aligned to its
+    /// size, or the partial subtree on the tree's right edge. Its pieces are
+    /// made at their offsets in the whole message, with `last` clear.
+    #[must_use]
+    pub fn at(start: u64) -> Self {
+        Self {
+            base: start,
+            ..Self::default()
+        }
+    }
+
     /// The byte offset of the message the next piece must start at.
     #[must_use]
     pub fn offset(&self) -> u64 {
-        self.chunks * CHUNK as u64 + self.carry.len() as u64
+        self.base + self.chunks * CHUNK as u64 + self.carry.len() as u64
+    }
+
+    /// Bytes the assembler holds in memory: the unhashed bytes of one chunk
+    /// and a chaining value per open subtree.
+    #[must_use]
+    pub fn held_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.carry.capacity()
+            + self.stack.capacity() * std::mem::size_of::<ChainingValue>()
     }
 
     fn push_value(&mut self, value: ChainingValue, count: u64) {
@@ -122,7 +160,7 @@ impl Assembler {
         self.carry.extend_from_slice(&piece.head);
         let more = !piece.values.is_empty() || !piece.tail.is_empty();
         if self.carry.len() == CHUNK && more {
-            let value = crate::subtree(self.chunks * CHUNK as u64, &self.carry);
+            let value = crate::subtree(self.base + self.chunks * CHUNK as u64, &self.carry);
             self.carry.clear();
             self.push_value(value, 1);
         }
@@ -157,7 +195,7 @@ impl Assembler {
             }
             return merge_subtrees_root(first, &value, Mode::Hash);
         }
-        last.set_input_offset(self.chunks * CHUNK as u64)
+        last.set_input_offset(self.base + self.chunks * CHUNK as u64)
             .update(&self.carry);
         let Some((first, rest)) = self.stack.split_first() else {
             return last.finalize();
@@ -167,6 +205,31 @@ impl Assembler {
             value = merge_subtrees_non_root(left, &value, Mode::Hash);
         }
         merge_subtrees_root(first, &value, Mode::Hash)
+    }
+
+    /// The chaining value of the bytes pushed, as a subtree that is not the
+    /// root: the value [`crate::Hasher::finalize_non_root`] gives for the
+    /// same bytes from the same offset. Meant for an assembler made with
+    /// [`Assembler::at`].
+    #[must_use]
+    pub fn finalize_non_root(&self) -> ChainingValue {
+        let mut value = if self.carry.is_empty() && !self.stack.is_empty() {
+            *self.stack.last().expect("checked non-empty")
+        } else {
+            let mut last = blake3::Hasher::new();
+            last.set_input_offset(self.base + self.chunks * CHUNK as u64)
+                .update(&self.carry);
+            last.finalize_non_root()
+        };
+        let lefts = if self.carry.is_empty() && !self.stack.is_empty() {
+            &self.stack[..self.stack.len() - 1]
+        } else {
+            &self.stack[..]
+        };
+        for left in lefts.iter().rev() {
+            value = merge_subtrees_non_root(left, &value, Mode::Hash);
+        }
+        value
     }
 }
 
@@ -236,6 +299,48 @@ mod tests {
                     assemble(message, &cuts),
                     expected,
                     "len {len} cuts {cuts:?}"
+                );
+            }
+        }
+    }
+
+    /// A subtree assembled from pieces at their offsets in the whole message
+    /// has the chaining value the streaming hasher gives it, for a whole
+    /// aligned subtree and for the partial one on the right edge.
+    #[test]
+    fn a_subtree_from_pieces_matches_the_hasher() {
+        let bytes = pattern(1 << 20);
+        for (start, len) in [
+            (0usize, 64 * 1024),
+            (64 * 1024, 64 * 1024),
+            (128 * 1024, 1),
+            (128 * 1024, 1024),
+            (128 * 1024, 5000),
+            (256 * 1024, 64 * 1024 - 1),
+            (512 * 1024, 300_000),
+        ] {
+            let message = &bytes[start..start + len];
+            let mut expected = crate::Hasher::with_input_offset(start as u64);
+            expected.update(message);
+            let expected = expected.finalize_non_root();
+            for cuts in [vec![], vec![1], vec![1023, 1025], vec![3000, 3001, 40_000]] {
+                let mut assembler = Assembler::at(start as u64);
+                let mut at = 0;
+                for cut in cuts
+                    .into_iter()
+                    .filter(|&cut| cut < len)
+                    .chain(std::iter::once(len))
+                {
+                    let piece = Piece::new((start + at) as u64, &message[at..cut], false);
+                    assert!(piece.held_bytes() > 0);
+                    assembler.push(&piece);
+                    at = cut;
+                }
+                assert!(assembler.held_bytes() > 0);
+                assert_eq!(
+                    assembler.finalize_non_root(),
+                    expected,
+                    "start {start} len {len}"
                 );
             }
         }

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.3
+
+- Add `evidence::ExtentHashing` and `StreamingVerifier::accept`: a file's
+  extents hashed on any thread, in any order, with no lock, and accepted on
+  the thread that owns the verifier. `ExtentHashing::hash` returns a
+  `HashedExtents` that holds no copy of the bytes. For bytes accepted once,
+  extent verdicts are those `feed` gives the same bytes; parts of an extent
+  are held under the memory budget as pending fragments are. Bytes accepted
+  again over an extent are what the file now holds there: covering it whole
+  replaces its verdict, and a part of a ruled extent sets it back to
+  `Unknown`, counted in `dropped_frontiers`, until it is covered again. Evidence sealed after `accept` has no
+  whole-file result.
+- Add `StreamingVerifier::forget`: bytes placed at a range without being
+  hashed. Every protected extent the range overlaps goes back to `Unknown`
+  and loses its held parts, each one that had a verdict or held parts is
+  counted in `dropped_frontiers`, and the whole-file result ends.
+- Add `StreamingVerifier::verdicts`: the extent verdicts so far, without
+  `finish`.
+- Requires blake3-scryer-media 0.1.2.
+
 ## 0.9.2
 
 - The grouped matrix decode batching applies on 32-bit x86.

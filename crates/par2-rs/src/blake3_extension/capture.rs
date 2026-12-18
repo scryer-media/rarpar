@@ -7,8 +7,8 @@ use crate::{Par2CreatePlan, RecoverySetId, Result};
 
 use super::hashing::{SPAN_BYTES, children, subtree_cv};
 use super::{
-    Blake3Pin, Digest, Index, flat_name, full_digest, metadata_digest, packet_size,
-    recovery_prefix, supported_slice_size, tree_layout, unavailable,
+    Blake3Pin, Digest, Index, full_digest, metadata_digest, packet_size, recovery_prefix,
+    supported_slice_size, tree_layout, unavailable,
 };
 
 const PREFIX_BYTES: u64 = 16 * 1024;
@@ -161,21 +161,13 @@ impl Capture {
             recovery_count as usize,
             file_count,
         )?;
-        if file_count > super::verify::MAX_SOURCE_FILES {
-            return Err(unavailable("at most 1024 source files are supported"));
-        }
-        super::hashing::validate_source_work(
-            slice_size as usize,
-            files.clone().map(|(_, length, _)| length),
-        )?;
         if outputs > super::MAX_VOLUMES {
             return Err(unavailable(
                 "inconsistent recovery layout or too many parity outputs",
             ));
         }
         let mut remaining = u64::from(source_slice_count);
-        for (name, length, slices) in files.clone() {
-            flat_name(name)?;
+        for (_, length, slices) in files.clone() {
             let count = length.div_ceil(slice_size);
             if count != u64::from(slices) || count > remaining {
                 return Err(unavailable("creation plan has inconsistent source slices"));

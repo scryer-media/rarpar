@@ -57,6 +57,14 @@ fn worker_staging_bytes(cap: usize) -> usize {
     )
 }
 
+/// What one worker of the BLAKE3 index hashes at a time when a slice is not
+/// held whole: its share of the same budget slice proof stages in, at most
+/// 16 MiB.
+#[cfg(feature = "blake3")]
+pub(crate) fn worker_piece_bytes() -> usize {
+    worker_staging_bytes(VERIFY_SPAN_LANES_MAX_BYTES)
+}
+
 fn staging_share(budget: usize, workers: usize, cap: usize) -> usize {
     (budget / workers.max(1)).clamp(VERIFY_STAGING_MIN_BYTES.min(cap), cap)
 }

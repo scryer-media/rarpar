@@ -131,6 +131,32 @@ impl Par2FileSet {
             .filter(|index| index.describes_file(self, id))
     }
 
+    /// The authenticated BLAKE3 index this set was loaded with, while it
+    /// still describes the set: the same recovery set, slice size, file
+    /// lists, file descriptions and IFSC entries it was authenticated
+    /// against. `None` otherwise, or when no index was loaded; the caller
+    /// then uses the standard checksums.
+    ///
+    /// The index's own checks ([`Blake3Index::file_layout`],
+    /// [`Blake3Index::positional_check`], [`Blake3Index::slice_matches`])
+    /// return `None` or `false` for a file the index does not cover.
+    ///
+    /// Each call compares the set's file map and slice checksums with the
+    /// index's, so it costs time in proportion to the set's files and
+    /// slices; it does no I/O. Read it once when the set is built or
+    /// changed, and keep the [`Arc`](std::sync::Arc).
+    pub fn blake3_index(&self) -> Option<&std::sync::Arc<Blake3Index>> {
+        self.extension.index.as_ref().filter(|index| {
+            let metadata = &index.metadata;
+            metadata.recovery_set_id == self.recovery_set_id
+                && metadata.slice_size == self.slice_size
+                && metadata.recovery_file_ids == self.recovery_file_ids
+                && metadata.non_recovery_file_ids == self.non_recovery_file_ids
+                && metadata.files == self.files
+                && metadata.slice_checksums == self.slice_checksums
+        })
+    }
+
     /// The set's loaded index when it still names this set and slice size.
     pub(crate) fn blake3_index_for_rows(&self) -> Option<&Blake3Index> {
         self.extension.index.as_deref().filter(|index| {
@@ -142,6 +168,23 @@ impl Par2FileSet {
 
 /// Bytes covered by a file's first-16-KiB digest.
 const PREFIX_BYTES: u64 = 16 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// A carry budget a test sets in place of the worker's share, and the
+    /// cross-checks the stream made from running checksums.
+    pub(super) static TEST_CARRY: std::cell::Cell<(Option<usize>, usize)> =
+        const { std::cell::Cell::new((None, 0)) };
+}
+
+/// Bytes of a slice in progress kept as bytes for its cross-check.
+fn carry_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_CARRY.with(|cell| cell.get().0) {
+        return limit;
+    }
+    crate::verify::worker_piece_bytes()
+}
 
 /// The BLAKE3 side of [`crate::FileChecksumStream`], for a file the set's
 /// loaded index still describes.
@@ -155,7 +198,9 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 /// slice is valid, the index is dropped, and every later slice is judged by
 /// its IFSC entry alone. To cross-check a slice whose bytes arrived over
 /// several calls, the stream keeps the part fed by earlier calls, and only
-/// while cross-checks may still run. It also keeps the first 16 KiB, so
+/// while cross-checks may still run: as bytes while they fit one worker's
+/// share of the verification budget, and past that as the slice's running
+/// CRC32 and MD5, so no slice is held whole. It also keeps the first 16 KiB, so
 /// that a prefix digest the index got wrong is replaced by the File
 /// Description's 16 KiB MD5, as a fallback to the standard checks would do.
 pub(crate) struct IndexedFileStream<'a> {
@@ -173,6 +218,10 @@ pub(crate) struct IndexedFileStream<'a> {
     refused: bool,
     /// The fed bytes of the slice in progress, while `keeping`.
     carry: Vec<u8>,
+    /// The standard checksums of the fed bytes of the slice in progress, in
+    /// place of `carry` once those bytes outgrow `carry_limit`.
+    carry_state: Option<crate::SliceChecksumState>,
+    carry_limit: usize,
     keeping: bool,
     prefix: Vec<u8>,
 }
@@ -203,6 +252,8 @@ impl<'a> IndexedFileStream<'a> {
             confirmed: 0,
             refused: false,
             carry: Vec::new(),
+            carry_state: None,
+            carry_limit: carry_limit(),
             keeping: true,
             prefix: Vec::with_capacity(PREFIX_BYTES.min(desc.length) as usize),
         })
@@ -261,15 +312,33 @@ impl<'a> IndexedFileStream<'a> {
             if completed > first {
                 let boundary = (self.slice_end(completed - 1) - start) as usize;
                 self.carry.clear();
-                self.carry.extend_from_slice(&bytes[boundary..]);
+                self.carry_state = None;
+                self.keep(&bytes[boundary..]);
             } else {
-                self.carry.extend_from_slice(bytes);
+                self.keep(bytes);
             }
         } else {
             self.keeping = false;
             self.carry = Vec::new();
+            self.carry_state = None;
         }
         self.at = end;
+    }
+
+    /// Keep `bytes`, the next fed bytes of the slice in progress, for its
+    /// cross-check: as bytes up to `carry_limit`, then as checksums.
+    fn keep(&mut self, bytes: &[u8]) {
+        if let Some(state) = &mut self.carry_state {
+            state.update(bytes);
+        } else if self.carry.len() + bytes.len() > self.carry_limit {
+            let mut state = crate::SliceChecksumState::new();
+            state.update(&self.carry);
+            state.update(bytes);
+            self.carry = Vec::new();
+            self.carry_state = Some(state);
+        } else {
+            self.carry.extend_from_slice(bytes);
+        }
     }
 
     /// Whether slice `slice`, which ends inside `bytes` (fed from `start`),
@@ -287,6 +356,13 @@ impl<'a> IndexedFileStream<'a> {
             self.keeping,
             "a cross-check needs the slice's earlier bytes"
         );
+        if let Some(mut state) = self.carry_state.take() {
+            #[cfg(test)]
+            TEST_CARRY.with(|cell| cell.set((cell.get().0, cell.get().1 + 1)));
+            state.update(&bytes[..end]);
+            let (crc32, md5) = state.finalize(Some(self.slice_size));
+            return crc32 == expected[0].crc32 && md5 == expected[0].md5;
+        }
         let mut whole = std::mem::take(&mut self.carry);
         whole.extend_from_slice(&bytes[..end]);
         let accepted = crate::verify::check_slices(&[&whole], expected, self.slice_size)[0];

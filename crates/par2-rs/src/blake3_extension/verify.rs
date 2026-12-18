@@ -11,9 +11,7 @@ use crate::{
 };
 
 use super::hashing::{self, Source};
-use super::{Blake3Verifier, Digest, flat_name, unavailable};
-
-pub(super) const MAX_SOURCE_FILES: usize = 1024;
+use super::{Blake3Verifier, Digest, unavailable};
 
 /// Bytes covered by each file's first-16-KiB digest.
 const PREFIX_BYTES: u64 = 16 * 1024;
@@ -35,19 +33,84 @@ struct OpenedSource {
     described: u64,
 }
 
+/// Where file name `name` of a set lies under `directory`: the name
+/// translated as standard verification and repair translate it, so a name
+/// with subfolders stays inside `directory`.
+pub(super) fn source_path(directory: &Path, name: &str) -> Result<PathBuf> {
+    crate::path::translate_par2_name_to_local_path(name, directory)
+}
+
+/// Fill `buffer` from byte `offset` of file `id` through `access`. `false`
+/// when the file ends first.
+fn fill(access: &dyn FileAccess, id: &FileId, offset: u64, buffer: &mut [u8]) -> Result<bool> {
+    let mut consumed = 0;
+    while consumed < buffer.len() {
+        let read =
+            access.read_file_range_into(id, offset + consumed as u64, &mut buffer[consumed..])?;
+        if read > buffer.len() - consumed {
+            return Err(unavailable("source read exceeded its buffer"));
+        }
+        if read == 0 {
+            break;
+        }
+        consumed += read;
+    }
+    Ok(consumed == buffer.len())
+}
+
+/// Feed bytes `offset..offset + len` of file `id` to `sink` through
+/// `access`, in pieces of at most `buffer.len()` bytes. `false` when the
+/// file ends first; the bytes before that were fed.
+fn read_pieces(
+    access: &dyn FileAccess,
+    id: &FileId,
+    offset: u64,
+    len: u64,
+    buffer: &mut [u8],
+    mut sink: impl FnMut(&[u8]),
+) -> Result<bool> {
+    let mut at = 0;
+    while at < len {
+        let take = (len - at).min(buffer.len() as u64) as usize;
+        let bytes = &mut buffer[..take];
+        if !fill(access, id, offset + at, bytes)? {
+            return Ok(false);
+        }
+        sink(bytes);
+        at += take as u64;
+    }
+    Ok(true)
+}
+
+/// Feed bytes `offset..offset + len` of `file` to `sink` in pieces of at
+/// most `buffer.len()` bytes.
+fn read_in_pieces(
+    file: &File,
+    offset: u64,
+    len: u64,
+    buffer: &mut [u8],
+    mut sink: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let mut at = 0;
+    while at < len {
+        let take = (len - at).min(buffer.len() as u64) as usize;
+        let bytes = &mut buffer[..take];
+        crate::repairer::read_exact_file_at(file, bytes, offset + at)?;
+        sink(bytes);
+        at += take as u64;
+    }
+    Ok(())
+}
+
 pub(super) fn validate_sources(set: &Par2FileSet, mut digest_count: usize) -> Result<()> {
     if !set.non_recovery_file_ids.is_empty() {
         return Err(unavailable("non-recovery members are unsupported"));
-    }
-    if set.recovery_file_ids.len() > MAX_SOURCE_FILES {
-        return Err(unavailable("at most 1024 source files are supported"));
     }
     let mut names = std::collections::BTreeSet::new();
     for id in &set.recovery_file_ids {
         let desc = set
             .file_description(id)
             .ok_or_else(|| unavailable("missing File Description"))?;
-        flat_name(&desc.filename)?;
         if !names.insert(desc.filename.as_str()) {
             return Err(unavailable("duplicate source filename"));
         }
@@ -96,6 +159,18 @@ impl<'a> CrossCheck<'a> {
     /// `bytes` are the whole of slice `slice` of `desc`, which failed its
     /// BLAKE3 digest. An error when its IFSC checksums accept it.
     fn check(&mut self, desc: &FileDescription, slice: usize, bytes: &[u8]) -> Result<()> {
+        let mut state = crate::SliceChecksumState::new();
+        state.update(bytes);
+        self.check_state(desc, slice, state)
+    }
+
+    /// [`Self::check`] for a slice whose bytes were fed to `state`.
+    fn check_state(
+        &mut self,
+        desc: &FileDescription,
+        slice: usize,
+        state: crate::SliceChecksumState,
+    ) -> Result<()> {
         let Some(expected) = self
             .set
             .file_checksums(&desc.file_id)
@@ -103,8 +178,6 @@ impl<'a> CrossCheck<'a> {
         else {
             return Ok(());
         };
-        let mut state = crate::SliceChecksumState::new();
-        state.update(bytes);
         let (crc32, md5) = state.finalize(Some(self.set.slice_size));
         if crc32 == expected.crc32 && md5 == expected.md5 {
             return Err(Par2Error::Blake3IndexDisagreement {
@@ -184,7 +257,7 @@ impl Blake3Verifier {
         if super::full_digest(desc.length, slice_size, digests) != full {
             return Ok(check);
         }
-        let path = directory.join(&desc.filename);
+        let path = source_path(directory, &desc.filename)?;
         let mut file = open_regular(&path)?;
         let before = FileStatFingerprint::from_metadata(&file.metadata()?);
         if before.length() != desc.length {
@@ -270,7 +343,7 @@ impl Blake3Verifier {
             .0;
         let consistent =
             super::full_digest(desc.length, self.core.metadata.slice_size, digests) == full;
-        let metadata = std::fs::symlink_metadata(directory.join(&desc.filename))?;
+        let metadata = std::fs::symlink_metadata(source_path(directory, &desc.filename)?)?;
         Ok(RepairedFileCheck {
             matches: consistent && metadata.is_file() && metadata.len() == desc.length,
             bytes_read: 0,
@@ -297,7 +370,7 @@ impl Blake3Verifier {
             .file_hashes(id)
             .ok_or_else(|| unavailable("missing file digest"))?
             .0;
-        let path = directory.join(&desc.filename);
+        let path = source_path(directory, &desc.filename)?;
         let mut file = open_regular(&path)?;
         let before = FileStatFingerprint::from_metadata(&file.metadata()?);
         if before.length() != desc.length {
@@ -384,8 +457,12 @@ impl Blake3Verifier {
             .map(|id| {
                 check_cancel(options)?;
                 let desc = &set.files[id];
-                let name = names.get(id).copied().unwrap_or(&desc.filename);
-                let path = directory.join(name);
+                // A file the placement plan found is read at the name it has
+                // on disk, as standard placement reads it.
+                let path = match names.get(id) {
+                    Some(name) => directory.join(name),
+                    None => source_path(directory, &desc.filename)?,
+                };
                 let Some(file) = open_source(&path)? else {
                     return Ok(None);
                 };
@@ -420,6 +497,7 @@ impl Blake3Verifier {
         let mut files = opened.iter();
         let mut cross_check = CrossCheck::new(set);
         let mut reread = Vec::new();
+        let piece = crate::verify::worker_piece_bytes().min(set.slice_size as usize);
 
         let verdict = self.verify_sources(set, options, |desc, digests| {
             let Some(opened) = files.next().expect("sources opened in PAR2 order") else {
@@ -453,9 +531,13 @@ impl Blake3Verifier {
                         // A short final slice has nothing to compare.
                         continue;
                     }
-                    reread.resize(len as usize, 0);
-                    crate::repairer::read_exact_file_at(&opened.file, &mut reread, offset)?;
-                    cross_check.check(desc, slice, &reread)?;
+                    // Read in pieces: a slice is never held whole.
+                    reread.resize(piece, 0);
+                    let mut state = crate::SliceChecksumState::new();
+                    read_in_pieces(&opened.file, offset, len, &mut reread, |bytes| {
+                        state.update(bytes)
+                    })?;
+                    cross_check.check_state(desc, slice, state)?;
                 }
             }
             self.check_prefix(desc, &valid_slices, options, |bytes| {
@@ -494,7 +576,10 @@ impl Blake3Verifier {
         options: &VerifyOptions,
     ) -> Result<VerificationResult> {
         self.check_verification_options(set, options)?;
-        let mut buffer = vec![0; self.core.metadata.slice_size as usize];
+        // A slice that fits one worker's share is read whole; a larger one
+        // is hashed in pieces of that share and never held.
+        let piece = crate::verify::worker_piece_bytes().min(set.slice_size as usize);
+        let mut buffer = vec![0; piece];
         let mut cross_check = CrossCheck::new(set);
         self.verify_sources(set, options, |desc, digests| {
             if !access.file_exists(&desc.file_id) {
@@ -513,28 +598,42 @@ impl Blake3Verifier {
                     valid_slices.push(false);
                     continue;
                 }
-                let actual = &mut buffer[..slice_len as usize];
-                let mut consumed = 0;
-                while consumed < actual.len() {
-                    let read = access.read_file_range_into(
-                        &desc.file_id,
-                        offset + consumed as u64,
-                        &mut actual[consumed..],
-                    )?;
-                    if read > actual.len() - consumed {
-                        return Err(unavailable("source read exceeded its buffer"));
+                if slice_len <= buffer.len() as u64 {
+                    let actual = &mut buffer[..slice_len as usize];
+                    let complete = fill(access, &desc.file_id, offset, actual)?;
+                    let valid = complete
+                        && &super::slice_value(desc.length, set.slice_size, offset, actual)
+                            == expected;
+                    if complete && !valid && cross_check.active() {
+                        // The failed slice is still in the buffer.
+                        cross_check.check(desc, index, actual)?;
                     }
-                    if read == 0 {
-                        break;
-                    }
-                    consumed += read;
+                    valid_slices.push(valid);
+                    continue;
                 }
-                let complete = consumed == actual.len();
-                let valid = complete
-                    && &super::slice_value(desc.length, set.slice_size, offset, actual) == expected;
+                let mut hasher = super::SliceHasher::new(desc.length, set.slice_size, offset);
+                let complete = read_pieces(
+                    access,
+                    &desc.file_id,
+                    offset,
+                    slice_len,
+                    &mut buffer,
+                    |bytes| hasher.update(bytes),
+                )?;
+                let valid = complete && &hasher.finalize() == expected;
                 if complete && !valid && cross_check.active() {
-                    // The failed slice is still in the buffer.
-                    cross_check.check(desc, index, actual)?;
+                    // The bytes were not kept: read the slice again in pieces.
+                    let mut state = crate::SliceChecksumState::new();
+                    if read_pieces(
+                        access,
+                        &desc.file_id,
+                        offset,
+                        slice_len,
+                        &mut buffer,
+                        |bytes| state.update(bytes),
+                    )? {
+                        cross_check.check_state(desc, index, state)?;
+                    }
                 }
                 valid_slices.push(valid);
             }
@@ -761,7 +860,7 @@ pub(super) fn file_digest(
 
 /// Canonical BLAKE3 of the first `len` bytes of `file`, as one message. The
 /// bounded positioned reader hashes aligned subtrees on the current worker
-/// pool; work past its limits is hashed as a stream.
+/// pool; a length past the address space is hashed as a stream.
 pub(super) fn whole_file_digest(
     file: &mut File,
     len: u64,
@@ -770,9 +869,7 @@ pub(super) fn whole_file_digest(
     if len == 0 {
         return Ok(*blake3::hash(&[]).as_bytes());
     }
-    if let Ok(size) = usize::try_from(len)
-        && hashing::validate_source_work(size, std::iter::once(len)).is_ok()
-    {
+    if let Ok(size) = usize::try_from(len) {
         return Ok(hashing::hash_files(
             &[Source {
                 file: &*file,

@@ -193,9 +193,10 @@ pub mod verify;
 // Re-export key types for convenience.
 #[cfg(feature = "blake3")]
 pub use blake3_extension::{
-    Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3IndexStream,
-    Blake3Pin, Blake3RecoveryCheck, Blake3Verifier, POOL_HASH_BYTES, PacketOffer,
-    RepairedFileCheck, VerifiedRecovery, VerifiedRecoveryAccess,
+    Blake3Fed, Blake3FileCheck, Blake3FileLayout, Blake3FileVerdict, Blake3Index,
+    Blake3IndexBuilder, Blake3IndexStream, Blake3Pin, Blake3PositionalCheck,
+    Blake3PositionalVerdict, Blake3RecoveryCheck, Blake3Verifier, POOL_HASH_BYTES, PacketOffer,
+    RepairedFileCheck, VerifiedRecovery, VerifiedRecoveryAccess, blake3_index_packet_len,
 };
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use column_repair::{

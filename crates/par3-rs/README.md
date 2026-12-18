@@ -146,6 +146,40 @@ before anything is written.
 repair can lose output that was reported as written. If you need it on disk,
 sync the output paths the call returns, and their directories.
 
+## Hash on the worker, accept on the owner
+
+`evidence::StreamingVerifier::feed` hashes on the thread that owns the
+verifier. A downloader that decodes articles on several workers can hash each
+one there instead, and hand a small result to the owner:
+
+```rust,ignore
+let hashing = verifier.hashing(); // ExtentHashing: Clone, Send, Sync
+// On any worker, in any order, with no lock:
+let hashed = hashing.hash(offset, &article); // HashedExtents: Send
+// On the thread that owns the verifier:
+verifier.accept(hashed)?;
+```
+
+An extent the bytes cover whole is checked in `hash`, against its
+fingerprint or its inline bytes. The part of an extent they cover in part is
+hashed there too, and `accept` holds and joins the parts in order, charged to
+the memory budget as pending fragments are; when the budget refuses, or parts
+overlap, that extent stays `Unknown`. `HashedExtents` holds no copy of the
+bytes. For bytes accepted once, the extent verdicts are those `feed` gives
+the same bytes. Accepted bytes are what the file now holds at their range:
+bytes covering an extent whole again replace its verdict, and a part of an
+extent already ruled sets it back to `Unknown` and counts in
+`dropped_frontiers` until its parts cover it again. `accept`
+keeps no whole-file hash: once it is used, the evidence's `whole_matches` is
+`None`.
+
+Bytes placed in the file without being hashed are reported with
+`verifier.forget(offset, len)`: every protected extent the range overlaps goes
+back to `Unknown`, its held parts are dropped, and it is counted in
+`dropped_frontiers`. Unprotected extents keep their verdict, and the cost is
+the extents the range overlaps. `verifier.verdicts()` returns the verdicts so
+far without `finish`.
+
 ## Memory and limits
 
 The streaming engine has default budgets:

@@ -12,6 +12,9 @@ use crate::{Fingerprint, FingerprintHasher};
 mod windows;
 pub(crate) use windows::Advice;
 
+mod hashed;
+pub use hashed::{ExtentHashing, HashedExtents};
+
 #[path = "evidence_checkpoint.rs"]
 mod checkpoint;
 pub use checkpoint::EvidenceCheckpoint;
@@ -277,6 +280,8 @@ pub struct StreamingVerifier {
     options: ExecutionOptions,
     verdicts: ExtentVerdicts,
     partial: BTreeMap<usize, Box<PartialExtent>>,
+    /// Extents whose parts arrive through [`Self::accept`].
+    open: BTreeMap<usize, Box<hashed::OpenExtent>>,
     whole: FingerprintHasher,
     /// Whether hashing may fork onto the Rayon pool the calling thread is in:
     /// [`Self::set_pool_hashing`], or the crate's own pooled verification.
@@ -338,6 +343,7 @@ impl StreamingVerifier {
             options,
             verdicts,
             partial: BTreeMap::new(),
+            open: BTreeMap::new(),
             whole: FingerprintHasher::new(),
             parallel_hash: false,
             caller_pool: false,
@@ -479,6 +485,10 @@ impl StreamingVerifier {
                 }
             }
             if self.verdicts.get(index) == Some(ExtentVerdict::Unknown) {
+                if self.open.remove(&index).is_some() {
+                    // Parts accepted apart cannot be joined to fed bytes.
+                    self.dropped += 1;
+                }
                 let relative = start - range.start;
                 let whole_block = match extents.get(index).expect("bounded extent").kind {
                     ExtentKind::Block {
@@ -728,7 +738,8 @@ impl StreamingVerifier {
         Ok(())
     }
 
-    /// Incomplete hash frontiers discarded to honor the budget.
+    /// Incomplete hash frontiers discarded to honor the budget, and ruled
+    /// extents voided by a part accepted over them.
     #[must_use]
     pub fn dropped_frontiers(&self) -> u64 {
         self.dropped
