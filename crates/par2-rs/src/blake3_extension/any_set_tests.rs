@@ -359,3 +359,72 @@ fn every_output_grows_by_the_index_packet() {
         None
     );
 }
+
+/// A set loaded from packets alone hands out its index while the set still
+/// matches it, and the index rules a file from bytes fed in any order.
+#[test]
+fn a_set_from_packets_gives_its_index_while_it_describes_the_set() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = [("a.bin", seeded(10_000, 1)), ("b.bin", seeded(5000, 2))];
+    let (_, outputs) = create_with_index(directory.path(), &files, 4096, 2);
+    let mut packets = Vec::new();
+    for output in &outputs {
+        let bytes = fs::read(output).unwrap();
+        packets.extend(
+            crate::packet::scan_packets(&bytes, 0)
+                .unwrap()
+                .into_iter()
+                .map(|(packet, _)| packet),
+        );
+    }
+    let set = crate::Par2FileSet::from_packets(packets.clone()).unwrap();
+    let index = set.blake3_index().expect("the loaded index").clone();
+    let (id, _) = set
+        .files
+        .iter()
+        .find(|(_, desc)| desc.filename == "a.bin")
+        .unwrap();
+    let mut data = files[0].1.clone();
+    let mut check = index.positional_check(id, usize::MAX).unwrap();
+    let pieces: Vec<_> = data.chunks(1000).enumerate().collect();
+    for (index, piece) in pieces.into_iter().rev() {
+        check.feed(index as u64 * 1000, piece);
+    }
+    let verdict = check.finish();
+    assert_eq!(verdict.slices, vec![Some(true); 3]);
+    assert_eq!(verdict.full_matches, Some(true));
+    data[5000] ^= 1;
+    let mut check = index.positional_check(id, usize::MAX).unwrap();
+    check.feed(0, &data);
+    assert_eq!(
+        check.finish().slices,
+        vec![Some(true), Some(false), Some(true)]
+    );
+    assert!(
+        index
+            .positional_check(&crate::FileId::from_bytes([7; 16]), usize::MAX)
+            .is_none()
+    );
+
+    let plain: Vec<_> = packets
+        .iter()
+        .filter(|packet| !matches!(packet, crate::Packet::Unknown { .. }))
+        .cloned()
+        .collect();
+    assert!(
+        crate::Par2FileSet::from_packets(plain)
+            .unwrap()
+            .blake3_index()
+            .is_none()
+    );
+
+    let mut resized = set.clone();
+    resized.slice_size = 8192;
+    assert!(resized.blake3_index().is_none());
+    let mut fewer = set.clone();
+    fewer.files.remove(id);
+    assert!(fewer.blake3_index().is_none());
+    let mut reordered = set.clone();
+    reordered.recovery_file_ids.reverse();
+    assert!(reordered.blake3_index().is_none());
+}

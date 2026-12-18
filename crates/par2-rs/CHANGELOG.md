@@ -19,6 +19,9 @@
   file's slices checked from bytes fed in any order, hashed on any thread
   with `Blake3FileLayout::hash` and joined with
   `Blake3PositionalCheck::accept`, within a memory limit.
+- Add `Par2FileSet::blake3_index`: the set's authenticated index, from any
+  loader including `from_packets`, while the set's recovery set, slice size,
+  file lists, descriptions and IFSC entries still match it.
 - Add `blake3_index_packet_len`: the index packet's length from a set's
   file, slice and recovery row counts.
 - Requires blake3-scryer-media 0.1.2.

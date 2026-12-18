@@ -111,9 +111,11 @@ refuse rows past 128 MiB.
 
 `Blake3Index::positional_check` checks one file's slices from bytes that
 arrive in any order and at any boundaries, such as articles decoded on
-several threads:
+several threads. `Par2FileSet::blake3_index()` gives a loaded set's index,
+or `None` once the set's fields no longer match what it authenticated:
 
 ```rust,ignore
+let index = set.blake3_index().unwrap(); // else use the standard checksums
 let mut check = index.positional_check(&file_id, 64 << 20).unwrap();
 let layout = check.layout(); // Copy, Send, Sync
 // On any thread: all the hashing, no lock.

@@ -131,6 +131,27 @@ impl Par2FileSet {
             .filter(|index| index.describes_file(self, id))
     }
 
+    /// The authenticated BLAKE3 index this set was loaded with, while it
+    /// still describes the set: the same recovery set, slice size, file
+    /// lists, file descriptions and IFSC entries it was authenticated
+    /// against. `None` otherwise, or when no index was loaded; the caller
+    /// then uses the standard checksums.
+    ///
+    /// The index's own checks ([`Blake3Index::file_layout`],
+    /// [`Blake3Index::positional_check`], [`Blake3Index::slice_matches`])
+    /// return `None` or `false` for a file the index does not cover.
+    pub fn blake3_index(&self) -> Option<&std::sync::Arc<Blake3Index>> {
+        self.extension.index.as_ref().filter(|index| {
+            let metadata = &index.metadata;
+            metadata.recovery_set_id == self.recovery_set_id
+                && metadata.slice_size == self.slice_size
+                && metadata.recovery_file_ids == self.recovery_file_ids
+                && metadata.non_recovery_file_ids == self.non_recovery_file_ids
+                && metadata.files == self.files
+                && metadata.slice_checksums == self.slice_checksums
+        })
+    }
+
     /// The set's loaded index when it still names this set and slice size.
     pub(crate) fn blake3_index_for_rows(&self) -> Option<&Blake3Index> {
         self.extension.index.as_deref().filter(|index| {
