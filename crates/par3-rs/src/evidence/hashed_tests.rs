@@ -1,14 +1,17 @@
 //! Bytes hashed apart and accepted against the same bytes fed, over the
 //! files of the reference implementation's archives: whole blocks, a
-//! described tail, an inline tail and small blocks, in shuffled order and at
-//! unaligned boundaries. Damage is made by flipping bytes of the regenerated
-//! inputs in memory.
+//! described tail, an inline tail, small blocks, a file of one block and a ZIP
+//! with PAR3 inserted as an unprotected run, in shuffled order and at unaligned
+//! boundaries. Damage is made by flipping bytes of the inputs in memory.
 
 use super::*;
 use crate::evidence::FileEvidence;
 use crate::runtime::{ExecutionOptions, MemoryBudget};
 use crate::source::{SourceId, SourceSnapshot};
-use crate::test_reference::{gf8_contents, gf8_set, gf16_contents, gf16_set};
+use crate::test_reference::{
+    gf8_contents, gf8_set, gf16_contents, gf16_set, inside_contents, inside_set, inside_zip,
+    one_contents, one_set, z_bin,
+};
 
 struct Lcg(u64);
 
@@ -37,6 +40,14 @@ fn gf8_layout() -> Arc<BlockLayout> {
 
 fn gf16_layout() -> Arc<BlockLayout> {
     Arc::new(BlockLayout::new(&gf16_set(), &ExecutionOptions::default()).expect("a layout"))
+}
+
+fn one_layout() -> Arc<BlockLayout> {
+    Arc::new(BlockLayout::new(&one_set(), &ExecutionOptions::default()).expect("a layout"))
+}
+
+fn inside_layout() -> Arc<BlockLayout> {
+    Arc::new(BlockLayout::new(&inside_set(), &ExecutionOptions::default()).expect("a layout"))
 }
 
 /// File `path` of a layout and its bytes from `contents`.
@@ -81,6 +92,13 @@ fn cases() -> Vec<Case> {
         file_of("described tail", &gf8, &gf8_contents, "a.bin"),
         file_of("inline tail", &gf8, &gf8_contents, "b.txt"),
         file_of("small blocks", &gf16, &gf16_contents(), "big.bin"),
+        file_of("one block", &one_layout(), &one_contents(), "one.bin"),
+        file_of(
+            "unprotected runs",
+            &inside_layout(),
+            &inside_contents(),
+            "z.zip",
+        ),
     ]
 }
 
@@ -174,15 +192,20 @@ fn accept_rules_every_extent_as_feed_does() {
             let (fed, accepted, dropped) =
                 both_ways(&case, data, &pieces, ExecutionOptions::default());
             assert_eq!(dropped, 0, "{name}");
-            for index in 0..extent_count(&case) {
-                assert!(checked(&case, index), "{name} extent {index}");
+            let extents = &case.layout.files[case.file].extents;
+            for index in 0..extents.len() {
                 let got = accepted.verdicts().get(index).unwrap();
-                assert_eq!(
-                    got,
-                    fed.verdicts().get(index).unwrap(),
-                    "{name} extent {index}"
-                );
-                assert_eq!(got, ExtentVerdict::Intact, "{name} extent {index}");
+                if checked(&case, index) {
+                    assert_eq!(
+                        got,
+                        fed.verdicts().get(index).unwrap(),
+                        "{name} extent {index}"
+                    );
+                    assert_eq!(got, ExtentVerdict::Intact, "{name} extent {index}");
+                } else {
+                    assert!(extents.is_unprotected(index), "{name} extent {index}");
+                    assert_eq!(got, ExtentVerdict::Unprotected, "{name} extent {index}");
+                }
             }
             assert_eq!(accepted.whole_matches(), None, "{name}");
         }
@@ -203,6 +226,9 @@ fn a_flipped_byte_damages_exactly_its_extent() {
         let name = case.name;
         let extents = &case.layout.files[case.file].extents;
         for target in 0..extents.len() {
+            if !checked(&case, target) {
+                continue;
+            }
             let range = extents.range(target).unwrap();
             let mut data = case.data.clone();
             data[(range.start + (range.end - range.start) / 2) as usize] ^= 0x20;
@@ -210,6 +236,9 @@ fn a_flipped_byte_damages_exactly_its_extent() {
             let pieces = shuffled(data.len(), case.layout.block_size as usize, &mut rng);
             let (fed, accepted, _) = both_ways(&case, &data, &pieces, ExecutionOptions::default());
             for index in 0..extents.len() {
+                if !checked(&case, index) {
+                    continue;
+                }
                 let got = accepted.verdicts().get(index).unwrap();
                 assert_eq!(got, fed.verdicts().get(index).unwrap(), "{name} {index}");
                 let want = if index == target {
@@ -449,4 +478,31 @@ fn a_part_over_a_ruled_extent_voids_it_until_tiled_again() {
         // Its neighbours were never touched by the part.
         assert_eq!(evidence.verdicts().get(0), Some(ExtentVerdict::Unknown));
     }
+}
+
+#[test]
+fn the_cases_have_the_shapes_they_are_named_for() {
+    let one = file_of("one block", &one_layout(), &one_contents(), "one.bin");
+    let extents = &one.layout.files[one.file].extents;
+    assert_eq!(extents.len(), 1);
+    assert_eq!(extents.range(0), Some(0..1024));
+    assert!(matches!(expected(extents, 0), Expected::Fingerprint(_)));
+
+    // The inserted ZIP: its stored entry, then the packets the reference put
+    // between the end record and its copy, which are the one unprotected run.
+    let zip = inside_zip();
+    assert_eq!(zip[35..3035], z_bin()[..]);
+    assert_eq!(zip[3086..3108], zip[zip.len() - 22..]);
+    let inside = file_of(
+        "unprotected runs",
+        &inside_layout(),
+        &inside_contents(),
+        "z.zip",
+    );
+    let extents = &inside.layout.files[inside.file].extents;
+    let unprotected: Vec<_> = (0..extents.len())
+        .filter(|&index| extents.is_unprotected(index))
+        .map(|index| extents.range(index).unwrap())
+        .collect();
+    assert_eq!(unprotected, [3108..zip.len() as u64 - 22]);
 }
