@@ -18,7 +18,9 @@ Verification uses complete per-slice CRC32 and MD5 checksums by default. Set `Ve
 The Cargo feature `blake3` is on by default; a dependency declared with
 `default-features = false` gets it only by naming it. It enables the
 `Par2Creator::create_blake3` API; `Par2Creator::blake3_index_supported` says
-whether a plan is within what the index covers. `Blake3IndexStream` builds the
+whether a plan is within what the index covers: an index packet of at most
+8 MiB and at most one million packets across the outputs, with any file
+names, file count and slice size standard creation accepts. `Blake3IndexStream` builds the
 same packet for a one-file set whose bytes arrive once, in order. `create_blake3` returns the ordinary
 creation outcome and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the
@@ -93,6 +95,16 @@ For other slice sizes each slice digest is the slice's own BLAKE3 hash and the
 full-file digest is a BLAKE3 hash, keyed by the context string
 `PAR2 BLAKE3 v1 slice list`, of the file's slice digests in order.
 `Blake3Verifier::slice_matches` checks one slice's bytes against its digest.
+
+File names are resolved under the directory as standard verification
+resolves them, through `translate_par2_name_to_local_path`, so a name with
+subfolders is read there and a name that would leave the directory is read
+at its translated name inside it. The final component of a source that is a
+symlink is reported missing. No path of the index holds a whole slice:
+sources, rereads for the IFSC cross-check and recovery rows of more than
+16 MiB are hashed in pieces of one worker's share of the verification
+budget. `visit_verified_rows` and `prepare_repair` hand rows over whole and
+refuse rows past 128 MiB.
 
 Default verification uses complete IFSC tables at every slice size. Large
 slices stream through bounded buffers, including on post-repair readback.

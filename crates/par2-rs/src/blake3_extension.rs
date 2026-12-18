@@ -12,6 +12,8 @@
 //! for recovery reads. [`Blake3IndexBuilder`] builds the same authenticated
 //! index, as a [`Blake3Index`], from packets the caller offers as bytes.
 
+#[cfg(test)]
+mod any_set_tests;
 mod capture;
 mod hashing;
 mod index;
@@ -41,7 +43,7 @@ pub use verify::RepairedFileCheck;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::fs::File;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use crate::checksum::md5;
@@ -59,12 +61,14 @@ const PACKET_TYPE: [u8; 16] = *b"b3sumIDXv01\0\0\0\0\0";
 const HEADER: usize = 64;
 const INDEX_HEADER: usize = 44;
 const ROW: usize = 52;
-const MAX_SLICE: u64 = 16 * 1024 * 1024;
 const MAX_PACKET: usize = 8 * 1024 * 1024;
 const MAX_CRITICAL_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_PACKETS: usize = 1_000_000;
 const MAX_VOLUMES: usize = 1024;
 const MAX_REPAIR_BYTES: u64 = 128 * 1024 * 1024;
+/// The largest recovery row [`Blake3Verifier`] reads whole when it only
+/// checks rows; larger rows are hashed in pieces.
+const WHOLE_ROW_BYTES: usize = 16 * 1024 * 1024;
 
 type Digest = [u8; 32];
 type RowDigest = ([u8; 16], Digest);
@@ -110,21 +114,14 @@ fn unavailable(reason: impl Into<String>) -> Par2Error {
     }
 }
 
+/// A slice size the index can describe: any a PAR2 set on this target can
+/// have. Nothing on an index path holds a whole slice, so the size sets no
+/// memory bound.
 fn supported_slice_size(size: u64) -> Result<()> {
-    if !(1..=MAX_SLICE).contains(&size) {
-        return Err(unavailable("slice size must be between 1 byte and 16 MiB"));
+    if size == 0 {
+        return Err(unavailable("slice size must be at least 1 byte"));
     }
-    Ok(())
-}
-
-fn flat_name(name: &str) -> Result<()> {
-    let mut parts = Path::new(name).components();
-    if name.contains(['/', '\\', ':', '\0'])
-        || !matches!(parts.next(), Some(Component::Normal(_)))
-        || parts.next().is_some()
-    {
-        return Err(unavailable("source paths must be flat filenames"));
-    }
+    crate::par2_set::checked_slice_len(size)?;
     Ok(())
 }
 
@@ -269,13 +266,18 @@ fn full_digest(file_length: u64, slice_size: u64, slices: &[Digest]) -> Digest {
 }
 
 fn packet_size(slices: usize, rows: usize, files: usize) -> Result<usize> {
-    let length = HEADER as u64
-        + INDEX_HEADER as u64
-        + files as u64 * 64
-        + slices as u64 * 32
-        + rows as u64 * ROW as u64;
-    usize::try_from(length)
-        .ok()
+    let length = (files as u64)
+        .checked_mul(64)
+        .zip((slices as u64).checked_mul(32))
+        .zip((rows as u64).checked_mul(ROW as u64))
+        .and_then(|((files, slices), rows)| {
+            (HEADER as u64 + INDEX_HEADER as u64)
+                .checked_add(files)?
+                .checked_add(slices)?
+                .checked_add(rows)
+        });
+    length
+        .and_then(|length| usize::try_from(length).ok())
         .filter(|&length| length <= MAX_PACKET)
         .ok_or_else(|| unavailable("extension packet exceeds the 8 MiB limit"))
 }
@@ -318,8 +320,9 @@ impl Index {
         let source_count = u32::from_le_bytes(body[32..36].try_into().unwrap()) as usize;
         let row_count = u32::from_le_bytes(body[36..40].try_into().unwrap()) as usize;
         let file_count = u32::from_le_bytes(body[40..44].try_into().unwrap()) as usize;
+        // Every count is checked against the packet's length, itself at most
+        // 8 MiB, before anything is allocated from it.
         if packet_size(source_count, row_count, file_count)? != packet.len()
-            || file_count > verify::MAX_SOURCE_FILES
             || row_count > MAX_RECOVERY_EXPONENT as usize + 1
         {
             return Err(unavailable("extension counts do not match the packet"));
@@ -540,7 +543,7 @@ impl Blake3Verifier {
                         }
                     }
                     PacketType::RecoverySlice => {
-                        if header.length != HEADER as u64 + 4 + set.slice_size {
+                        if header.length.checked_sub(HEADER as u64 + 4) != Some(set.slice_size) {
                             // Not a recovery packet of this layout; the
                             // length is untrusted, so resynchronise inside it.
                             next = offset + 1;
@@ -679,7 +682,7 @@ impl Blake3Verifier {
         self.verify_metadata(set)?;
         let needed = verification.total_missing_blocks as usize;
         let mut copies = BTreeMap::new();
-        let rejected = self.visit_rows(None, needed, |exponent, copy, _| {
+        let rejected = self.visit_rows(None, needed, false, |exponent, copy, _| {
             copies.insert(exponent, copy);
             Ok(())
         })?;
@@ -705,29 +708,48 @@ impl Blake3Verifier {
     /// order. Tries redundant copies when a digest fails or a copy cannot be
     /// read, and returns the number of rejected copies. Use `usize::MAX` to
     /// inspect all available rows.
+    ///
+    /// Each row is handed to `accept` whole, so a row must fit the 128 MiB
+    /// in-memory limit: a set whose slice size is larger is refused. Rows of
+    /// more than 16 MiB are read and checked one at a time.
     pub fn visit_verified_rows(
         &self,
         limit: usize,
         mut accept: impl FnMut(u32, &[u8]) -> Result<()>,
     ) -> Result<u32> {
-        self.visit_rows(None, limit, |exponent, _, bytes| accept(exponent, bytes))
+        if limit > 0 && self.core.metadata.slice_size > MAX_REPAIR_BYTES {
+            return Err(unavailable(
+                "a recovery row exceeds the 128 MiB in-memory limit",
+            ));
+        }
+        self.visit_rows(None, limit, true, |exponent, _, bytes| {
+            accept(exponent, bytes)
+        })
     }
 
     /// Visit rows in exponent order, starting after exponent `after` when
-    /// one is given.
+    /// one is given. With `keep` each accepted row's bytes are handed to
+    /// `accept`; without it `accept` gets no bytes, and rows of more than
+    /// [`WHOLE_ROW_BYTES`] are hashed in bounded pieces, never held whole.
     fn visit_rows(
         &self,
         after: Option<u32>,
         limit: usize,
+        keep: bool,
         mut accept: impl FnMut(u32, usize, &[u8]) -> Result<()>,
     ) -> Result<u32> {
         use rayon::prelude::*;
 
         let size = self.core.metadata.slice_size as usize;
-        let stride = size + HEADER + 4;
-        // Keep two workers available even for the largest supported slices.
+        if !keep && size > WHOLE_ROW_BYTES {
+            return self.visit_rows_in_pieces(after, limit, accept);
+        }
+        let stride = size.saturating_add(HEADER + 4);
+        // Keep two workers available for rows of up to 16 MiB; a larger
+        // row, which only a caller that takes the bytes reads whole, is held
+        // one at a time.
         let capacity = (8 * 1024 * 1024 / stride)
-            .clamp(2, 128)
+            .clamp(if size > WHOLE_ROW_BYTES { 1 } else { 2 }, 128)
             .min(self.rows.len())
             .min(limit);
         let mut buffer = vec![0; capacity * stride];
@@ -811,7 +833,87 @@ impl Blake3Verifier {
             {
                 rejected += failures;
                 if let Some(copy) = valid {
-                    accept(exponent, copy, &bytes[..size])?;
+                    accept(exponent, copy, if keep { &bytes[..size] } else { &[] })?;
+                    remaining -= 1;
+                }
+            }
+        }
+        Ok(rejected)
+    }
+
+    /// [`Self::visit_rows`] without the bytes, for rows larger than
+    /// [`WHOLE_ROW_BYTES`]: each copy is read and hashed in pieces of one
+    /// worker's share of the verification budget, rows side by side on the
+    /// current pool, so no row is held whole.
+    fn visit_rows_in_pieces(
+        &self,
+        after: Option<u32>,
+        limit: usize,
+        mut accept: impl FnMut(u32, usize, &[u8]) -> Result<()>,
+    ) -> Result<u32> {
+        use rayon::prelude::*;
+
+        let size = self.core.metadata.slice_size;
+        let piece = crate::verify::worker_piece_bytes().min(size as usize);
+        let rows: Vec<_> = match after {
+            Some(after) => self
+                .rows
+                .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                .collect(),
+            None => self.rows.iter().collect(),
+        };
+        let width = if reedsolomon_rs::threading::parallel_enabled() {
+            rayon::current_num_threads().max(1)
+        } else {
+            1
+        };
+        let verify = |&(&exponent, copies): &(&u32, &Vec<RowLocation>)| -> (Option<usize>, u32) {
+            let expected = self.core.index.rows[&exponent].1;
+            let prefix = recovery_prefix(self.core.metadata.recovery_set_id, exponent);
+            let mut buffer = vec![0; piece];
+            for (i, copy) in copies.iter().enumerate() {
+                let mut hash = blake3_scryer_media::Hasher::new();
+                hash.update(&prefix);
+                let mut offset = 0;
+                let read = loop {
+                    if offset == size {
+                        break true;
+                    }
+                    let take = (size - offset).min(piece as u64) as usize;
+                    let bytes = &mut buffer[..take];
+                    if crate::repairer::read_exact_file_at(
+                        &self.volumes[copy.volume],
+                        bytes,
+                        copy.offset + offset,
+                    )
+                    .is_err()
+                    {
+                        break false;
+                    }
+                    hash.update(bytes);
+                    offset += take as u64;
+                };
+                if read && hash.finalize() == expected {
+                    return (Some(i), i as u32);
+                }
+            }
+            (None, copies.len() as u32)
+        };
+        let mut remaining = limit;
+        let mut rejected = 0;
+        let mut rows = rows.as_slice();
+        while remaining > 0 && !rows.is_empty() {
+            let (batch, rest) = rows.split_at(width.min(remaining).min(rows.len()));
+            rows = rest;
+            let checked: Vec<_> = if batch.len() > 1 {
+                batch.par_iter().map(verify).collect()
+            } else {
+                batch.iter().map(verify).collect()
+            };
+            for (&(&exponent, _), (valid, failures)) in batch.iter().zip(checked) {
+                rejected += failures;
+                if let Some(copy) = valid {
+                    accept(exponent, copy, &[])?;
                     remaining -= 1;
                 }
             }
@@ -871,10 +973,12 @@ impl<'a> VerifiedRecovery<'a> {
             // the highest accepted exponent is still unread.
             let after = self.copies.keys().next_back().copied();
             let mut added = None;
-            rejected += self.verifier.visit_rows(after, 1, |exponent, copy, _| {
-                added = Some((exponent, copy));
-                Ok(())
-            })?;
+            rejected += self
+                .verifier
+                .visit_rows(after, 1, false, |exponent, copy, _| {
+                    added = Some((exponent, copy));
+                    Ok(())
+                })?;
             let Some((exponent, copy)) = added else {
                 return Err(error);
             };

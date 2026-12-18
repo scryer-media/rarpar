@@ -137,9 +137,9 @@ impl Par2Creator {
 
     /// Whether [`create_blake3`](Self::create_blake3) can write the BLAKE3
     /// index for `plan`: not a dry run, at least one recovery row, the CPU
-    /// backend, and a set within the index format's limits (flat file names,
-    /// source file count, slice size, packet size, one million packets
-    /// across the outputs).
+    /// backend, and a set within the index format's limits (packet size and
+    /// one million packets across the outputs). File names, file count and
+    /// slice size are those standard creation accepts.
     ///
     /// Callers that embed the index by default use this to fall back to
     /// [`create`](Self::create) for a set the format does not cover. It

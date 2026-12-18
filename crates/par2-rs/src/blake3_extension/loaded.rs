@@ -155,7 +155,9 @@ const PREFIX_BYTES: u64 = 16 * 1024;
 /// slice is valid, the index is dropped, and every later slice is judged by
 /// its IFSC entry alone. To cross-check a slice whose bytes arrived over
 /// several calls, the stream keeps the part fed by earlier calls, and only
-/// while cross-checks may still run. It also keeps the first 16 KiB, so
+/// while cross-checks may still run: as bytes while they fit one worker's
+/// share of the verification budget, and past that as the slice's running
+/// CRC32 and MD5, so no slice is held whole. It also keeps the first 16 KiB, so
 /// that a prefix digest the index got wrong is replaced by the File
 /// Description's 16 KiB MD5, as a fallback to the standard checks would do.
 pub(crate) struct IndexedFileStream<'a> {
@@ -173,6 +175,10 @@ pub(crate) struct IndexedFileStream<'a> {
     refused: bool,
     /// The fed bytes of the slice in progress, while `keeping`.
     carry: Vec<u8>,
+    /// The standard checksums of the fed bytes of the slice in progress, in
+    /// place of `carry` once those bytes outgrow `carry_limit`.
+    carry_state: Option<crate::SliceChecksumState>,
+    carry_limit: usize,
     keeping: bool,
     prefix: Vec<u8>,
 }
@@ -203,6 +209,8 @@ impl<'a> IndexedFileStream<'a> {
             confirmed: 0,
             refused: false,
             carry: Vec::new(),
+            carry_state: None,
+            carry_limit: crate::verify::worker_piece_bytes(),
             keeping: true,
             prefix: Vec::with_capacity(PREFIX_BYTES.min(desc.length) as usize),
         })
@@ -261,15 +269,33 @@ impl<'a> IndexedFileStream<'a> {
             if completed > first {
                 let boundary = (self.slice_end(completed - 1) - start) as usize;
                 self.carry.clear();
-                self.carry.extend_from_slice(&bytes[boundary..]);
+                self.carry_state = None;
+                self.keep(&bytes[boundary..]);
             } else {
-                self.carry.extend_from_slice(bytes);
+                self.keep(bytes);
             }
         } else {
             self.keeping = false;
             self.carry = Vec::new();
+            self.carry_state = None;
         }
         self.at = end;
+    }
+
+    /// Keep `bytes`, the next fed bytes of the slice in progress, for its
+    /// cross-check: as bytes up to `carry_limit`, then as checksums.
+    fn keep(&mut self, bytes: &[u8]) {
+        if let Some(state) = &mut self.carry_state {
+            state.update(bytes);
+        } else if self.carry.len() + bytes.len() > self.carry_limit {
+            let mut state = crate::SliceChecksumState::new();
+            state.update(&self.carry);
+            state.update(bytes);
+            self.carry = Vec::new();
+            self.carry_state = Some(state);
+        } else {
+            self.carry.extend_from_slice(bytes);
+        }
     }
 
     /// Whether slice `slice`, which ends inside `bytes` (fed from `start`),
@@ -287,6 +313,11 @@ impl<'a> IndexedFileStream<'a> {
             self.keeping,
             "a cross-check needs the slice's earlier bytes"
         );
+        if let Some(mut state) = self.carry_state.take() {
+            state.update(&bytes[..end]);
+            let (crc32, md5) = state.finalize(Some(self.slice_size));
+            return crc32 == expected[0].crc32 && md5 == expected[0].md5;
+        }
         let mut whole = std::mem::take(&mut self.carry);
         whole.extend_from_slice(&bytes[..end]);
         let accepted = crate::verify::check_slices(&[&whole], expected, self.slice_size)[0];

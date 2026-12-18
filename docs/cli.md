@@ -184,9 +184,12 @@ after damage is found carry a copy of the index that cannot be used.
 Source hashing uses every worker of the Rayon pool within a 32 MiB read-buffer
 budget.
 
-The index covers CPU creation with recovery rows, flat filenames, up to 1,024
-source files, slices up to 16 MiB, and an extension up to 8 MiB. A set outside
-those limits, and a `--dry-run`, is created as a standard PAR2 set without it.
+The index covers CPU creation with recovery rows and an extension up to 8 MiB,
+with the file names, file count and slice size standard creation accepts. A
+set outside those limits, and a `--dry-run`, is created as a standard PAR2 set
+without it. File names in subfolders are read where standard verification
+reads them, inside the base directory. Slices of any size are hashed in
+bounded pieces, so the index holds no slice whole.
 `--experimental-blake3`, the flag that requested the index before it became
 the default, is still accepted on `par create`, `par verify` and `par repair`.
 
