@@ -298,3 +298,64 @@ fn a_hostile_name_stays_inside_the_directory() {
             .unwrap()
     );
 }
+
+/// Each output of a set created with the index is longer, by exactly the
+/// packet length, than the same output created without it.
+#[test]
+fn every_output_grows_by_the_index_packet() {
+    for (slice_size, recovery) in [(4096u64, 1u32), (3000, 6), (1024, 13)] {
+        let files = [
+            ("a.bin", seeded(10_000, 1)),
+            ("b.bin", seeded(4096, 2)),
+            ("sub/c.bin", seeded(17, 3)),
+        ];
+        let with = tempfile::tempdir().unwrap();
+        let (_, indexed) = create_with_index(with.path(), &files, slice_size, recovery);
+        let without = tempfile::tempdir().unwrap();
+        let sources = files
+            .iter()
+            .map(|(name, bytes)| {
+                let path = without.path().join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        let mut options = Par2CreatorOptions::with_output(
+            without.path().join("set.par2"),
+            Some(without.path().to_path_buf()),
+            sources,
+        );
+        options.block_sizing = BlockSizing::Bytes(slice_size);
+        options.recovery_amount = RecoveryAmount::Count(recovery);
+        let creator = Par2Creator::new(options);
+        let plan = creator.plan().unwrap();
+        let plain = creator.create(&plan).unwrap().output_paths;
+        let expected = blake3_index_packet_len(
+            files.len(),
+            plan.source_slice_count as usize,
+            plan.recovery_count as usize,
+        )
+        .unwrap();
+        assert_eq!(indexed.len(), plain.len());
+        assert!(indexed.len() > 1);
+        for (indexed, plain) in indexed.iter().zip(&plain) {
+            assert_eq!(indexed.file_name(), plain.file_name());
+            let grew = fs::metadata(indexed).unwrap().len() - fs::metadata(plain).unwrap().len();
+            assert_eq!(grew, expected, "{indexed:?}");
+        }
+    }
+    assert_eq!(
+        blake3_index_packet_len(0, 0, 0),
+        Some((HEADER + INDEX_HEADER) as u64)
+    );
+    assert_eq!(
+        blake3_index_packet_len(1, 2, 3),
+        Some(108 + 64 + 64 + 3 * 52)
+    );
+    assert_eq!(blake3_index_packet_len(0, 8 * 1024 * 1024 / 32, 0), None);
+    assert_eq!(
+        blake3_index_packet_len(usize::MAX, usize::MAX, usize::MAX),
+        None
+    );
+}

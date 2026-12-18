@@ -20,7 +20,10 @@ The Cargo feature `blake3` is on by default; a dependency declared with
 `Par2Creator::create_blake3` API; `Par2Creator::blake3_index_supported` says
 whether a plan is within what the index covers: an index packet of at most
 8 MiB and at most one million packets across the outputs, with any file
-names, file count and slice size standard creation accepts. `Blake3IndexStream` builds the
+names, file count and slice size standard creation accepts.
+`blake3_index_packet_len(files, source_slices, recovery_rows)` gives the
+packet's length from those counts, or `None` past the 8 MiB bound; creation
+appends one copy to every output, so each grows by that many bytes. `Blake3IndexStream` builds the
 same packet for a one-file set whose bytes arrive once, in order. `create_blake3` returns the ordinary
 creation outcome and a `Blake3Pin`. Use `Blake3Verifier::open_unpinned` to check files
 against the embedded digests, or `Blake3Verifier::open` to also check the

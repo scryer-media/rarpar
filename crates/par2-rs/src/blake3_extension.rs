@@ -282,6 +282,24 @@ fn packet_size(slices: usize, rows: usize, files: usize) -> Result<usize> {
         .ok_or_else(|| unavailable("extension packet exceeds the 8 MiB limit"))
 }
 
+/// Bytes of the BLAKE3 index packet, header included, for a set of `files`
+/// source files, `source_slices` input slices and `recovery_rows` recovery
+/// blocks. `None` when the set is outside what the index covers by size
+/// (the 8 MiB packet bound), so creation writes no index.
+///
+/// Creation with the index appends exactly one copy of this packet to every
+/// output: the index file and each recovery volume. A set's outputs grow by
+/// this value each, compared with the same set created without the index.
+pub fn blake3_index_packet_len(
+    files: usize,
+    source_slices: usize,
+    recovery_rows: usize,
+) -> Option<u64> {
+    packet_size(source_slices, recovery_rows, files)
+        .ok()
+        .map(|len| len as u64)
+}
+
 impl Index {
     fn encode(&self, set_id: RecoverySetId) -> Result<Vec<u8>> {
         let size = packet_size(self.slices.len(), self.rows.len(), self.files.len())?;

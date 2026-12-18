@@ -195,7 +195,7 @@ pub mod verify;
 pub use blake3_extension::{
     Blake3FileCheck, Blake3FileVerdict, Blake3Index, Blake3IndexBuilder, Blake3IndexStream,
     Blake3Pin, Blake3RecoveryCheck, Blake3Verifier, POOL_HASH_BYTES, PacketOffer,
-    RepairedFileCheck, VerifiedRecovery, VerifiedRecoveryAccess,
+    RepairedFileCheck, VerifiedRecovery, VerifiedRecoveryAccess, blake3_index_packet_len,
 };
 pub use checksum::{FileHashState, SliceChecksumState};
 pub use column_repair::{
