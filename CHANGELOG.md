@@ -9,6 +9,15 @@ documented in each crate's own changelog so those notes ship with the crate.
   Both plain and password-protected archives use a 64 MiB end-header limit and
   a 256 MiB header decoder budget. A limit refusal is reported separately from
   an incorrect password.
+- `par create` embeds the BLAKE3 index for sets with file names in
+  subfolders, more than 1,024 files or slices over 16 MiB, which 0.11.0
+  created as standard PAR2 sets. A set is still created without the index
+  when it has no recovery rows, when its index packet would exceed 8 MiB or
+  its outputs one million packets, on a GPU creation backend, and under
+  `--dry-run`.
+- `par verify` and `par repair`, with and without `--strict`, check the
+  recovery rows of a set with the index at any slice size, hashing rows over
+  16 MiB in pieces; a set with slices over 128 MiB was refused.
 
 ## rarpar 0.11.0
 
