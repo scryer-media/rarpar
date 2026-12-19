@@ -459,7 +459,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("generator_generic_slsa3.yml@v2.1.0", jobs["archive-provenance"])
         self.assertIn("--directory release-assets", jobs["deploy"])
         self.assertIn("steps.finalize.outputs.published == 'true'", jobs["deploy"])
-        self.assertIn("secrets.TAP_PUSH_TOKEN", jobs["deploy"])
+        self.assertNotIn("secrets.TAP_PUSH_TOKEN", workflow)
+        self.assertIn("    environment: release-credentials", jobs["deploy"].splitlines())
+        self.assertIn("TAP_TOKEN: ${{ secrets.RELEASE_TAP_PUSH_TOKEN }}", jobs["deploy"])
+        self.assertEqual(workflow.count("secrets.RELEASE_TAP_PUSH_TOKEN"), 1)
         platforms = []
         for job, prefix in BUILD_JOBS.items():
             # One build job per operating system: its rows are that system's,

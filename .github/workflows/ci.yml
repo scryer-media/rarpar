@@ -255,6 +255,9 @@ jobs:
         run: cargo +1.97.1 check --locked -p unrar-rs
 
   clippy:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: clippy
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -284,13 +287,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -321,6 +324,9 @@ jobs:
         run: sccache --show-stats || true
 
   unit-tests:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: unit-tests
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -349,13 +355,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -394,6 +400,9 @@ jobs:
   # builds. Nothing else in CI compiles it on a native target: the default
   # lanes take AWS-LC and the wasm harnesses only prove it works under wasip1.
   crypto-rust-backend:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: crypto-rust-backend
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -424,13 +433,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -560,6 +569,9 @@ jobs:
   # The aarch64-only cfg surface (NEON kernels, the blake2 leaf-group API) is
   # invisible to the x86 clippy lane; -D warnings only gates what it compiles.
   clippy-aarch64:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: clippy-aarch64
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -589,13 +601,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/aarch64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -621,6 +633,9 @@ jobs:
         run: sccache --show-stats || true
 
   fixture-tests:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: fixture-tests
     needs: [changes, fmt, clippy, clippy-aarch64]
     # Everything this lane tests is outside unrar-rs and par2-rs: reedsolomon-rs,
@@ -652,13 +667,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -735,6 +750,9 @@ jobs:
         run: sccache --show-stats || true
 
   par2-tests:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: par2-tests
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.par2 == 'true'
@@ -763,13 +781,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -853,6 +871,9 @@ jobs:
   # multiplexing: nextest partitions the whole suite across three runners, so
   # the lane's wall time is the slowest third rather than the sum.
   unrar-tests-shard:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: unrar-tests (${{ matrix.shard }}/3)
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.unrar == 'true'
@@ -945,13 +966,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1040,6 +1061,9 @@ jobs:
   # job lists exactly the steps its platforms run. Step bodies longer than a
   # line or two live in .github/scripts/ci/.
   platform-tests-linux:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: platform-tests-${{ matrix.platform }}
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.crates == 'true'
@@ -1072,13 +1096,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/${{ matrix.target }}/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1128,6 +1152,9 @@ jobs:
         run: sccache --show-stats || true
 
   platform-tests-macos:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: platform-tests-${{ matrix.platform }}
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.crates == 'true'
@@ -1165,13 +1192,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/${{ matrix.target }}/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1215,6 +1242,9 @@ jobs:
         run: sccache --show-stats || true
 
   platform-tests-windows:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: platform-tests-${{ matrix.platform }}
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.crates == 'true'
@@ -1258,13 +1288,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/${{ matrix.target }}/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1306,6 +1336,9 @@ jobs:
         run: sccache --show-stats || true
 
   target-checks-linux:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: target-checks-${{ matrix.platform }}
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.crates == 'true' || needs.changes.outputs.rarpar == 'true'
@@ -1358,13 +1391,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/${{ matrix.target }}/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1435,6 +1468,9 @@ jobs:
         run: sccache --show-stats || true
 
   target-checks-macos:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     # The release build's fat-LTO link alone is most of the Intel runner's
     # time, so it runs beside the feature and workspace checks, not after them.
     name: target-checks-${{ matrix.platform }}-${{ matrix.part }}
@@ -1491,13 +1527,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/${{ matrix.target }}/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1567,6 +1603,9 @@ jobs:
         run: sccache --show-stats || true
 
   target-checks-windows:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: target-checks-${{ matrix.platform }}
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.crates == 'true' || needs.changes.outputs.rarpar == 'true'
@@ -1613,13 +1652,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/${{ matrix.target }}/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1691,6 +1730,9 @@ jobs:
         run: sccache --show-stats || true
 
   package:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: package
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.crates == 'true' || needs.changes.outputs.packaging == 'true'
@@ -1719,13 +1761,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1869,6 +1911,9 @@ jobs:
         run: sccache --show-stats || true
 
   docs-package:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: docs-package
     needs: [changes, fmt, clippy]
     if: needs.changes.outputs.rarpar == 'true' || needs.changes.outputs.docs == 'true'
@@ -1897,13 +1942,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -1969,6 +2014,9 @@ jobs:
           go run ./cmd/rarpar-bench toolchains validate
 
   cli-smoke:
+    environment:
+      name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'trusted-ci' || 'ci' }}
+      deployment: false
     name: cli-smoke
     needs: [changes]
     if: needs.changes.outputs.rarpar == 'true'
@@ -1997,13 +2045,13 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: v0.17.0
-      - name: Configure trusted non-PR sccache
-        if: github.event_name != 'pull_request'
+      - name: Configure trusted main sccache
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: ./.github/actions/configure-sccache-r2
         with:
-          endpoint: ${{ secrets.SCCACHE_ENDPOINT }}
-          access-key-id: ${{ secrets.SCCACHE_S3_ACCESS_ID }}
-          secret-access-key: ${{ secrets.SCCACHE_S3_SECRET }}
+          endpoint: ${{ secrets.TRUSTED_SCCACHE_ENDPOINT }}
+          access-key-id: ${{ secrets.TRUSTED_SCCACHE_S3_ACCESS_ID }}
+          secret-access-key: ${{ secrets.TRUSTED_SCCACHE_S3_SECRET }}
           key-prefix: rarpar/trusted-ci/v1/rust-${{ env.RUST_TOOLCHAIN }}/x86_64-unknown-linux-gnu/
       - name: Configure internal PR sccache
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
