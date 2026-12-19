@@ -48,22 +48,17 @@ const SHA256_IV: [u32; 8] = [
     0x5be0_cd19,
 ];
 
-// The prefix AWS-LC puts on every symbol it exports. It must match the
-// `aws-lc-sys` version `aws-lc-rs` links (`aws_lc_<major>_<minor>_<patch>`);
-// a test checks it against `Cargo.lock`.
-macro_rules! aws_lc_symbol_prefix {
-    () => {
-        "aws_lc_0_47_0"
-    };
-}
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const AWS_LC_SYMBOL_PREFIX: &str = aws_lc_symbol_prefix!();
+// The prefix AWS-LC puts on every symbol it exports, read by the build
+// script from the `aws-lc-sys` that `aws-lc-rs` links. The link name below
+// reads it directly; the test checks it against the lock.
+#[cfg(all(test, feature = "crypto-aws-lc"))]
+pub(crate) const AWS_LC_SYMBOL_PREFIX: &str = env!("UNRAR_AWS_LC_SYMBOL_PREFIX");
 
 #[cfg(all(target_arch = "arm", feature = "crypto-aws-lc"))]
 unsafe extern "C" {
     /// AWS-LC's SHA-256 block function, from the static library `aws-lc-rs`
     /// links.
-    #[link_name = concat!(aws_lc_symbol_prefix!(), "_SHA256_TransformBlocks")]
+    #[link_name = concat!(env!("UNRAR_AWS_LC_SYMBOL_PREFIX"), "SHA256_TransformBlocks")]
     fn SHA256_TransformBlocks(state: *mut u32, data: *const u8, num_blocks: usize);
 }
 
@@ -372,9 +367,9 @@ block-size data. The key needs to be hashed before being used by the HMAC algori
         }
     }
 
-    /// The AWS-LC symbol prefix names the one `aws-lc-sys` in the workspace
-    /// lock, so a version bump fails here on every target, not only at link
-    /// time on 32-bit ARM.
+    /// The AWS-LC symbol prefix the build script reads names the one
+    /// `aws-lc-sys` in the workspace lock.
+    #[cfg(feature = "crypto-aws-lc")]
     #[test]
     fn aws_lc_symbol_prefix_matches_the_locked_aws_lc_sys() {
         let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
@@ -396,7 +391,7 @@ block-size data. The key needs to be hashed before being used by the HMAC algori
             1,
             "the lock must hold exactly one aws-lc-sys: {versions:?}"
         );
-        let expected = format!("aws_lc_{}", versions[0].replace('.', "_"));
+        let expected = format!("aws_lc_{}_", versions[0].replace('.', "_"));
         assert_eq!(AWS_LC_SYMBOL_PREFIX, expected);
     }
 }

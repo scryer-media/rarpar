@@ -5,6 +5,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.11.1
 
+- 32-bit ARM builds link against the AWS-LC version in the lock (unrar-rs 0.16.14).
 - The 7z commands prefix Windows device names with an underscore on extraction.
   Both plain and password-protected archives use a 64 MiB end-header limit and
   a 256 MiB header decoder budget. A limit refusal is reported separately from
