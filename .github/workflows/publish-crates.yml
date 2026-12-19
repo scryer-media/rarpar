@@ -10,7 +10,7 @@ on:
         type: boolean
 
 concurrency:
-  group: rarpar-publish
+  group: rarpar-publish-${{ github.actor_id }}-${{ github.triggering_actor }}
   cancel-in-progress: false
 
 permissions:
@@ -21,7 +21,17 @@ env:
 
 jobs:
   preflight:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/rarpar' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor
     name: preflight
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     outputs:
@@ -168,31 +178,25 @@ jobs:
           if failed:
               sys.exit(1)
           PY
-      # The workspace suite and clippy already ran on this exact commit in `ci`
-      # (it triggers on pushes to main and on every pull request). Re-running
-      # them here cost ~30 minutes per publish and could only ever reproduce a
-      # result we already have, so verify the recorded result instead.
-      # This is a gate, not a formality: a commit whose `ci` did not pass cannot
-      # be published. `ci-complete` is the one lane checked: it needs every
-      # `ci` job and fails if any of them failed or was cancelled, so the gate
-      # moves with `ci` and never carries its own copy of the lane list.
-      # ClusterFuzzLite and the other workflows outside `ci` cannot block a
-      # release. The query asks for that check by name, so the number of
-      # other check runs on the commit cannot push it off the page.
+      # Bind ci-complete to the successful main push run of this repo's ci.yml.
       - name: Verify this commit already passed CI
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          conclusions="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/check-runs?check_name=ci-complete&filter=latest&per_page=100" \
-            --jq '[.check_runs[] | select(.app.slug == "github-actions") | .conclusion // "pending"] | join(" ")')"
-          echo "ci-complete for ${COMMIT_SHA}: ${conclusions:-absent}"
-          if [ "$conclusions" != "success" ]; then
-            echo "::error::refusing to publish ${COMMIT_SHA}: ci-complete is ${conclusions:-absent}, not success"
+          api="repos/$GITHUB_REPOSITORY"
+          suite="$(gh api "$api/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA&per_page=1" \
+            --jq '.workflow_runs[0] | select(.conclusion == "success") | .check_suite_id')"
+          if [[ ! "$suite" =~ ^[0-9]+$ ]]; then
+            echo "::error::No successful main push CI for $GITHUB_SHA"
             exit 1
           fi
-          echo "ci-complete passed for ${COMMIT_SHA}"
+          result="$(gh api "$api/check-suites/$suite/check-runs?check_name=ci-complete&filter=latest" \
+            --jq '[.check_runs[] | select(.app.slug == "github-actions" and .name == "ci-complete") | (.conclusion // "pending")] | join(" ")')"
+          if [[ "$result" != success ]]; then
+            echo "::error::Expected one successful ci-complete check in suite $suite"
+            exit 1
+          fi
       # Kept: cheap, and specific to packaging rather than to the code.
       - name: Run publish preflight checks
         run: |
@@ -291,7 +295,14 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     needs: [preflight]
-    if: ${{ inputs.dry_run == false && needs.preflight.outputs.plan != '' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'scryer-media/rarpar' &&
+      github.ref == 'refs/heads/main' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
+      !cancelled() && toJSON(inputs.dry_run) == 'false' &&
+      needs.preflight.result == 'success' && needs.preflight.outputs.plan != ''
     environment: crates-io
     permissions:
       contents: read
