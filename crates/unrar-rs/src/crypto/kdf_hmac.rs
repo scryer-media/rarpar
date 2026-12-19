@@ -49,8 +49,9 @@ const SHA256_IV: [u32; 8] = [
 ];
 
 // The prefix AWS-LC puts on every symbol it exports, read by the build
-// script from the `aws-lc-sys` that `aws-lc-rs` links.
-#[cfg_attr(not(test), allow(dead_code))]
+// script from the `aws-lc-sys` that `aws-lc-rs` links. The link name below
+// reads it directly; the test checks it against the lock.
+#[cfg(all(test, feature = "crypto-aws-lc"))]
 pub(crate) const AWS_LC_SYMBOL_PREFIX: &str = env!("UNRAR_AWS_LC_SYMBOL_PREFIX");
 
 #[cfg(all(target_arch = "arm", feature = "crypto-aws-lc"))]
