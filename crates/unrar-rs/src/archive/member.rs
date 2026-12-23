@@ -24,8 +24,8 @@ const STORE_HASHED_CHUNK_BYTES: usize = crate::hash_pipeline::PENDING_FLUSH_BYTE
 /// Spans an overlapped store copy's reader thread may queue ahead of the
 /// writer. Two keep both kernel copies busy; more only adds resident buffers.
 const STORE_READ_AHEAD_CHUNKS: usize = 2;
-// A staged encrypted copy decrypts each full span on its own, so a span must
-// hold whole cipher blocks.
+// A staged encrypted copy decrypts each span on its own, so a span must hold
+// whole cipher blocks. A full one does without cutting a tail off it.
 const _: () = assert!(STORE_HASHED_CHUNK_BYTES.is_multiple_of(crate::crypto::AES_BLOCK));
 /// Output buffer for member extraction, deliberately smaller than the spans the
 /// producers hand down (unhashed store copies at
@@ -301,34 +301,6 @@ const WINDOWS_SYMLINK_FLAG_RELATIVE: u32 = 1;
 const WINDOWS_FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 /// A member's ciphertext as its decrypting reader takes it.
 type StoreCiphertext<'r> = Box<dyn Read + Send + 'r>;
-
-/// Why [`fill_store_chunk`] stopped.
-enum StoreFill {
-    /// The buffer is full.
-    Full,
-    /// The source ended first.
-    End,
-    /// A read failed. The bytes read before it are still good.
-    Failed(std::io::Error),
-}
-
-/// Read into `buf` until it is full, the source ends or a read fails, and
-/// return how many bytes landed.
-///
-/// A read ends early at every volume boundary. Handing such a part on as a
-/// span of its own costs a write and a round of thread wakeups for less than a
-/// span of data, and leaves every later write of the member off the span grid.
-fn fill_store_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> (usize, StoreFill) {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => return (filled, StoreFill::End),
-            Ok(read) => filled += read,
-            Err(error) => return (filled, StoreFill::Failed(error)),
-        }
-    }
-    (filled, StoreFill::Full)
-}
 
 #[cfg(test)]
 const WINDOWS_FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -5248,36 +5220,65 @@ impl RarArchive {
 
     /// The fetch stage of a staged encrypted copy: reads the member's
     /// ciphertext into pooled spans until it ends, fails or the receiver is
-    /// gone. Every span is full except one directly before the end or an error.
+    /// gone. Every span holds whole cipher blocks except one directly before
+    /// the end or an error.
+    ///
+    /// As in [`Self::read_store_chunks`], a span is what one read returned,
+    /// never topped up to full, so a read that ends early at a volume boundary
+    /// is a short span. When it ends inside a cipher block, the block's first
+    /// 1 to 15 bytes move to the front of the next span. The alternative,
+    /// reading the rest of the block from the next volume, would cost a read
+    /// call of its own; carrying costs none, copies only those bytes, and the
+    /// next volume is still read from its first data byte with one large read.
+    /// That read ends on a block, so the reads after it start at the front of
+    /// their buffers again. `DecryptingReader` carries a split block the same
+    /// way on the serial path.
     fn fetch_store_ciphertext<R: Read>(
         mut ciphertext: R,
         stream_hash: &SharedHashStream,
         spans: &std::sync::mpsc::SyncSender<std::io::Result<Vec<u8>>>,
     ) {
+        const BLOCK: usize = crate::crypto::AES_BLOCK;
+        let mut tail = [0u8; BLOCK];
+        let mut tail_len = 0;
         loop {
             let mut span = stream_hash.take_buffer_len(STORE_HASHED_CHUNK_BYTES);
-            let mut filled = 0;
-            let fill = loop {
-                let (read, fill) = fill_store_chunk(&mut ciphertext, &mut span[filled..]);
-                filled += read;
-                if !matches!(&fill, StoreFill::Failed(error)
-                    if error.kind() == std::io::ErrorKind::Interrupted)
-                {
-                    break fill;
+            span[..tail_len].copy_from_slice(&tail[..tail_len]);
+            let mut filled = tail_len;
+            // One read, unless it leaves less than a block to pass on.
+            let stopped = loop {
+                match ciphertext.read(&mut span[filled..]) {
+                    Ok(0) => break Some(None),
+                    Ok(read) => {
+                        filled += read;
+                        if filled >= BLOCK {
+                            break None;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => break Some(Some(error)),
                 }
             };
-            span.truncate(filled);
-            // A closed channel means the decrypt stage is done.
-            if filled > 0 && spans.send(Ok(span)).is_err() {
-                return;
-            }
-            match fill {
-                StoreFill::Full => {}
-                StoreFill::End => return,
-                StoreFill::Failed(error) => {
-                    let _ = spans.send(Err(error));
+            if let Some(error) = stopped {
+                // Nothing completes the block now, but its bytes were read: a
+                // stream cipher still decrypts them, and a block cipher's
+                // stage reports ciphertext that ends here as corrupt.
+                span.truncate(filled);
+                if filled > 0 && spans.send(Ok(span)).is_err() {
                     return;
                 }
+                if let Some(error) = error {
+                    let _ = spans.send(Err(error));
+                }
+                return;
+            }
+            tail_len = filled % BLOCK;
+            let whole = filled - tail_len;
+            tail[..tail_len].copy_from_slice(&span[whole..filled]);
+            span.truncate(whole);
+            // A closed channel means the decrypt stage is done.
+            if spans.send(Ok(span)).is_err() {
+                return;
             }
         }
     }
@@ -12600,12 +12601,14 @@ mod tests {
         }
     }
 
-    /// Hands out at most `step` bytes per read and, with `fail_at`, fails
-    /// every read once that many bytes are out.
+    /// Hands out at most `step` bytes per read, never reads across an offset
+    /// in `ends`, and, with `fail_at`, fails every read once that many bytes
+    /// are out.
     struct ScriptedStoreReader {
         data: Vec<u8>,
         pos: usize,
         step: usize,
+        ends: Vec<usize>,
         fail_at: usize,
     }
 
@@ -12614,10 +12617,12 @@ mod tests {
             if self.pos >= self.fail_at {
                 return Err(std::io::Error::other("scripted read failure"));
             }
+            let volume_end = self.ends.iter().copied().find(|&end| end > self.pos);
             let end = self
                 .data
                 .len()
                 .min(self.fail_at)
+                .min(volume_end.unwrap_or(usize::MAX))
                 .min(self.pos + self.step.min(buf.len()));
             let read = end - self.pos;
             buf[..read].copy_from_slice(&self.data[self.pos..end]);
@@ -12632,7 +12637,22 @@ mod tests {
             data: data.to_vec(),
             pos: 0,
             step: 300_001,
+            ends: Vec::new(),
             fail_at: fail_at.unwrap_or(usize::MAX),
+        }
+    }
+
+    /// Reads end short only where a volume does: at the ascending offsets
+    /// `ends`.
+    fn volume_store_reader(
+        data: &[u8],
+        ends: &[usize],
+        fail_at: Option<usize>,
+    ) -> ScriptedStoreReader {
+        ScriptedStoreReader {
+            step: usize::MAX,
+            ends: ends.to_vec(),
+            ..scripted_store_reader(data, fail_at)
         }
     }
 
@@ -13033,6 +13053,111 @@ mod tests {
                         assert!(staged.1 == serial.1, "{case}: outputs differ");
                         assert!(staged.1 == plain[..staged.1.len()], "{case}: wrong bytes");
                     }
+                }
+            }
+        }
+    }
+
+    /// The fetch stage passes each read on as it arrives, cut to whole cipher
+    /// blocks: the cut bytes lead the next span, and only the end or an error
+    /// passes a partial block on.
+    #[test]
+    fn staged_encrypted_store_fetch_passes_whole_blocks_on_as_they_arrive() {
+        const MIB: usize = STORE_HASHED_CHUNK_BYTES;
+        let data = stored_payload(2 * MIB + 80);
+        for (len, ends, fail_at, expected) in [
+            // A volume that ends on a block.
+            (2 * MIB + 80, vec![MIB + 32], None, vec![MIB, 32, MIB, 48]),
+            // A volume that ends inside one: the carried bytes shorten the
+            // next read, so the span after them is full.
+            (2 * MIB + 80, vec![MIB + 37], None, vec![MIB, 32, MIB, 48]),
+            // Reads shorter than a block are gathered into one.
+            (100, vec![7, 12, 20], None, vec![16, 80, 4]),
+            (5, vec![], None, vec![5]),
+            (0, vec![], None, vec![]),
+            (
+                2 * MIB + 80,
+                vec![MIB + 37],
+                Some(MIB + 37),
+                vec![MIB, 32, 5],
+            ),
+            (2 * MIB + 80, vec![], Some(MIB), vec![MIB]),
+        ] {
+            let case = format!("len {len}, ends {ends:?}, fail_at {fail_at:?}");
+            let stream_hash = SharedHashStream::new(true, false, false, 0);
+            let (span_tx, span_rx) = std::sync::mpsc::sync_channel(16);
+            RarArchive::fetch_store_ciphertext(
+                volume_store_reader(&data[..len], &ends, fail_at),
+                &stream_hash,
+                &span_tx,
+            );
+            drop(span_tx);
+            let mut spans = Vec::new();
+            let mut fetched = Vec::new();
+            let mut failed = false;
+            for span in span_rx {
+                assert!(!failed, "{case}: a span after the error");
+                match span {
+                    Ok(span) => {
+                        spans.push(span.len());
+                        fetched.extend_from_slice(&span);
+                    }
+                    Err(_) => failed = true,
+                }
+            }
+            assert_eq!(spans, expected, "{case}");
+            assert_eq!(failed, fail_at.is_some(), "{case}");
+            assert!(fetched == data[..fail_at.unwrap_or(len)], "{case}");
+        }
+    }
+
+    /// Volumes that end on and off a cipher block, around a span's end,
+    /// decrypt and hash as on the serial path, and so does a read that fails
+    /// after them.
+    #[test]
+    fn staged_encrypted_store_copy_across_volumes_matches_the_serial_copy() {
+        const MIB: usize = STORE_HASHED_CHUNK_BYTES;
+        let plain = stored_payload(MIB + 4096 + 27);
+        for cipher in StagedCipher::ALL {
+            let ciphertext = cipher.encrypt(&plain);
+            for ends in [
+                vec![MIB - 16],
+                vec![MIB - 1],
+                vec![MIB],
+                vec![MIB + 1],
+                vec![MIB + 16],
+                vec![5, 12, MIB + 3],
+                vec![4096 + 9, MIB + 23],
+            ] {
+                for fail_at in [None, Some(MIB + 37)] {
+                    let run = |expected_len: u64| {
+                        let stream_hash = SharedHashStream::new(true, false, true, expected_len);
+                        assert_eq!(stream_hash.is_pipelined(), expected_len > 0);
+                        let mut output = Vec::new();
+                        let result = RarArchive::copy_encrypted_reader_hashed(
+                            volume_store_reader(&ciphertext, &ends, fail_at),
+                            |source| cipher.decrypt(source),
+                            &mut output,
+                            &stream_hash,
+                            StoreCopyLimit::Exact(plain.len() as u64),
+                            "member.bin",
+                        )
+                        .map_err(|err| err.to_string());
+                        let hashes = stream_hash.finalize().expect("hashes");
+                        (result, output, hashes.crc32, hashes.blake2sp)
+                    };
+                    let staged = run(crate::hash_pipeline::PIPELINE_MIN_BYTES);
+                    let serial = run(0);
+                    let case = format!("{cipher:?}, ends {ends:?}, fail_at {fail_at:?}");
+                    let expected = fail_at.map_or(plain.len(), |at| at - at % cipher.block());
+                    assert!(staged.1 == plain[..expected], "{case}: wrong output");
+                    assert!(staged.1 == serial.1, "{case}: outputs differ");
+                    assert_eq!(staged.0, serial.0, "{case}");
+                    assert_eq!(staged.0.is_err(), fail_at.is_some(), "{case}");
+                    assert_eq!(staged.2, Some(crate::crc::hash(&staged.1)), "{case}");
+                    assert_eq!(staged.2, serial.2, "{case}");
+                    assert!(staged.3.is_some(), "{case}");
+                    assert_eq!(staged.3, serial.3, "{case}");
                 }
             }
         }
