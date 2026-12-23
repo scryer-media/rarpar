@@ -41,6 +41,9 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - The RAR 2.9 to 4.x serial loop replays literals and matches into the
   window in spans, as the RAR5 apply stage does, and its delta filter
   decodes one to four channels in a single pass.
+- Header walks read through an 8 KiB window (up to 64 KiB for a Quick Open
+  cache) instead of issuing several reads and seeks per header. Opens that
+  must not read past the last header are unchanged.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

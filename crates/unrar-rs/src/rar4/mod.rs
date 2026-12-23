@@ -26,6 +26,7 @@ use std::io::{Read, Seek};
 use tracing::{debug, warn};
 
 use crate::error::{LimitKind, RarError, RarResult};
+use crate::header::window::{self, HeaderWindow};
 use crate::short_read::{HeaderScan, ShortRead, absorb_short_header, next_needed_in_header};
 use crate::types::{
     CompressionInfo, CompressionMethod, HostOs, MemberInfo, UnixOwnerInfo, VolumeSpan,
@@ -426,7 +427,9 @@ pub(crate) fn resume_rar4_headers<R: Read + Seek>(
         archive_header,
         ..Rar4Walk::default()
     };
-    walk_rar4_headers(reader, password, kdf_cache, scan, short, &mut walk)?;
+    window::walk(reader, scan, |reader| {
+        walk_rar4_headers(reader, password, kdf_cache, scan, short, &mut walk)
+    })?;
     walk.take_volume(!resumed)
 }
 
@@ -584,18 +587,20 @@ pub(crate) fn walk_rar4_headers_for_facts<R: Read + Seek>(
     short: &mut Option<ShortRead>,
     walk: &mut Rar4Walk,
 ) -> RarResult<()> {
-    walk_rar4_headers(
-        reader,
-        password,
-        kdf_cache,
-        HeaderScan::ForFacts,
-        short,
-        walk,
-    )
+    window::walk(reader, HeaderScan::ForFacts, |reader| {
+        walk_rar4_headers(
+            reader,
+            password,
+            kdf_cache,
+            HeaderScan::ForFacts,
+            short,
+            walk,
+        )
+    })
 }
 
 fn walk_rar4_headers<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut HeaderWindow<'_, R>,
     password: Option<&str>,
     kdf_cache: &crate::crypto::KdfCache,
     scan: HeaderScan,
@@ -829,7 +834,7 @@ pub(crate) fn parse_rar4_uowner_subdata(data: &[u8]) -> Option<UnixOwnerInfo> {
 /// had counted, so the header limit counts the volume's, not this walk's.
 #[allow(clippy::too_many_arguments)]
 fn parse_rar4_encrypted_headers<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut HeaderWindow<'_, R>,
     password: &str,
     walk: &mut Rar4Walk,
     headers: usize,
@@ -1786,5 +1791,119 @@ mod tests {
         assert_eq!(at(2100, 3, 1, 0, 0, 0), Some(4_107_542_400));
         assert_eq!(at(2000, 12, 31, 23, 59, 58), Some(978_307_198));
         assert_eq!(at(1969, 12, 31, 23, 59, 59), None);
+    }
+
+    /// `files` stored members between an archive header and an end header,
+    /// as a stream that begins after the signature. Header-encrypted under
+    /// `password` when there is one.
+    fn build_test_many_member_archive(
+        files: usize,
+        content: &[u8],
+        password: Option<&str>,
+    ) -> Vec<u8> {
+        const ARCHIVE_HEADER: usize = 13;
+        const END_HEADER: usize = 7;
+        let flags = if password.is_some() {
+            archive_flags::ENCRYPTED_HEADERS
+        } else {
+            0
+        };
+        let mut salts = 0u8;
+        let mut put = |out: &mut Vec<u8>, header: &[u8]| {
+            let Some(password) = password else {
+                out.extend_from_slice(header);
+                return;
+            };
+            salts += 1;
+            let salt = [salts; 8];
+            let (key, iv) = crate::crypto::KdfCache::new().derive_key_rar4(password, Some(&salt));
+            let mut padded = header.to_vec();
+            padded.resize(header.len().div_ceil(16) * 16, 0);
+            out.extend_from_slice(&salt);
+            out.extend_from_slice(&crate::crypto::encrypt_aes128_cbc_for_test(
+                &key, &iv, &padded,
+            ));
+        };
+        let mut out = Vec::new();
+        for index in 0..files {
+            let name = format!("member-{index:05}");
+            let one = build_minimal_rar4_archive_with_flags(&name, content, flags, 0);
+            if index == 0 {
+                out.extend_from_slice(&one[..ARCHIVE_HEADER]);
+            }
+            let data_start = one.len() - END_HEADER - content.len();
+            put(&mut out, &one[ARCHIVE_HEADER..data_start]);
+            out.extend_from_slice(content);
+            if index + 1 == files {
+                put(&mut out, &one[one.len() - END_HEADER..]);
+            }
+        }
+        out
+    }
+
+    /// A strict parse and a facts walk of `archive`, cut at every length, must
+    /// report the same with a read window as without one.
+    fn assert_walks_match_unbuffered(what: &str, archive: &[u8], password: Option<&str>) {
+        let cache = crate::crypto::KdfCache::new();
+        for len in 0..=archive.len() {
+            window::testing::assert_window_changes_nothing(
+                &format!("{what} cut at {len}"),
+                &archive[..len],
+                0,
+                &|mut reader| {
+                    let strict = parse_rar4_headers_with_kdf_cache(&mut reader, password, &cache);
+                    let end = reader.stream_position().unwrap();
+                    reader.seek(std::io::SeekFrom::Start(0)).unwrap();
+                    let mut short = None;
+                    let mut walk = Rar4Walk::starting_at(0);
+                    let facts = walk_rar4_headers_for_facts(
+                        &mut reader,
+                        password,
+                        &cache,
+                        &mut short,
+                        &mut walk,
+                    );
+                    format!("{strict:?} to {end}; {facts:?} {short:?} {walk:?}")
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn header_window_matches_the_unbuffered_rar4_walk_at_every_cut() {
+        let mut archive = build_test_many_member_archive(3, b"some stored content", None);
+        archive.extend_from_slice(b"trailing bytes");
+        assert_walks_match_unbuffered("plaintext", &archive, None);
+    }
+
+    #[test]
+    fn header_window_matches_the_unbuffered_rar4_encrypted_walk_at_every_cut() {
+        let archive = build_test_many_member_archive(2, b"some stored content", Some("pw"));
+        let parsed = parse_rar4_headers(&mut Cursor::new(archive.clone()), Some("pw")).unwrap();
+        assert_eq!(parsed.files.len(), 2);
+        assert!(parsed.end.is_some());
+        assert_walks_match_unbuffered("-hp", &archive, Some("pw"));
+        assert_walks_match_unbuffered("-hp, no password", &archive, None);
+    }
+
+    #[test]
+    fn header_window_reads_many_small_rar4_headers_together() {
+        let files = 1000;
+        let archive = build_test_many_member_archive(files, b"0123456789", None);
+        let count = || {
+            let mut probe = window::testing::Probe::new(&archive);
+            let parsed = parse_rar4_headers(&mut probe, None).unwrap();
+            assert_eq!(parsed.files.len(), files);
+            (format!("{parsed:?}"), probe.reads, probe.seeks)
+        };
+        let (plain, plain_reads, plain_seeks) = window::testing::with_capacity(0, count);
+        assert!(plain_reads >= 2 * files, "{plain_reads} reads");
+        assert!(plain_seeks >= 4 * files, "{plain_seeks} seeks");
+
+        let (parsed, reads, seeks) = count();
+        assert_eq!(parsed, plain);
+        assert!(reads <= archive.len() / 4096 + 2, "{reads} reads");
+        // At most one a window, for a data area that runs past its end.
+        assert!(seeks <= reads + 4, "{seeks} seeks");
     }
 }

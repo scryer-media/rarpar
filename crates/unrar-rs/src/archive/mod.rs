@@ -1461,7 +1461,10 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].index, 1);
         assert_eq!(listed[0].info.name, "later.bin");
-        assert_eq!(archive.member_info(listed[0].index).unwrap().name, "later.bin");
+        assert_eq!(
+            archive.member_info(listed[0].index).unwrap().name,
+            "later.bin"
+        );
         assert_eq!(archive.indexed_member_infos().len(), 2);
     }
 

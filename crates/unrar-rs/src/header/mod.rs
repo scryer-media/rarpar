@@ -11,6 +11,7 @@ pub mod extra;
 pub mod file;
 pub mod main_archive;
 pub mod service;
+pub(crate) mod window;
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -21,6 +22,7 @@ use crate::error::{RarError, RarResult};
 use crate::short_read::{HeaderScan, ShortRead, absorb_short_header, absorb_short_read};
 use crate::vint;
 use common::{HeaderType, RawHeader};
+use window::HeaderWindow;
 
 /// A parsed header from the archive.
 #[derive(Debug, Clone)]
@@ -300,23 +302,21 @@ pub(crate) fn resume_headers_with_scan<R: Read + Seek>(
         result.is_encrypted = true;
         let password = password.ok_or(RarError::EncryptedArchive)?;
         let mut key = kdf_cache.derive_key_rar5(password, &enc.salt, enc.kdf_count)?;
-        let parsed = parse_encrypted_headers(reader, &key, &mut result, scan, &mut None, &mut 0);
+        let parsed = window::walk(reader, scan, |reader| {
+            parse_encrypted_headers(reader, &key, &mut result, scan, &mut None, &mut 0)
+        });
         key.zeroize();
         parsed?;
         return Ok(result);
     }
-    match walk_headers_from(
-        reader,
-        password,
-        kdf_cache,
-        HeaderParseOptions {
-            allow_quick_open: false,
-        },
-        scan,
-        &mut None,
-        result,
-        &mut 0,
-    )? {
+    let options = HeaderParseOptions {
+        allow_quick_open: false,
+    };
+    match window::walk(reader, scan, |reader| {
+        walk_headers_from(
+            reader, password, kdf_cache, options, scan, &mut None, result, &mut 0,
+        )
+    })? {
         HeaderWalk::Parsed(parsed) => Ok(parsed),
         HeaderWalk::HeaderEncrypted(_) => Err(RarError::EncryptedArchive),
     }
@@ -381,29 +381,33 @@ pub(crate) fn resume_headers_for_facts<R: Read + Seek>(
         }
         let mut key = kdf_cache.derive_key_rar5(password, &enc.salt, enc.kdf_count)?;
         reader.seek(SeekFrom::Start(at)).map_err(RarError::from)?;
-        let parsed =
-            parse_encrypted_headers(reader, &key, &mut result, HeaderScan::ForFacts, short, stop);
+        let parsed = window::walk(reader, HeaderScan::ForFacts, |reader| {
+            parse_encrypted_headers(reader, &key, &mut result, HeaderScan::ForFacts, short, stop)
+        });
         key.zeroize();
         parsed?;
         return Ok(result);
     }
-    if options.allow_quick_open
-        && let Some(quick_open) =
-            try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
-    {
-        return Ok(quick_open);
-    }
-    reader.seek(SeekFrom::Start(at)).map_err(RarError::from)?;
-    match walk_headers_from(
-        reader,
-        password,
-        kdf_cache,
-        options,
-        HeaderScan::ForFacts,
-        short,
-        result,
-        stop,
-    )? {
+    let walk = window::walk(reader, HeaderScan::ForFacts, |reader| {
+        if options.allow_quick_open
+            && let Some(quick_open) =
+                try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
+        {
+            return Ok(HeaderWalk::Parsed(quick_open));
+        }
+        reader.seek(SeekFrom::Start(at)).map_err(RarError::from)?;
+        walk_headers_from(
+            reader,
+            password,
+            kdf_cache,
+            options,
+            HeaderScan::ForFacts,
+            short,
+            result,
+            stop,
+        )
+    })?;
+    match walk {
         HeaderWalk::Parsed(parsed) => Ok(parsed),
         HeaderWalk::HeaderEncrypted(_) => Err(RarError::EncryptedArchive),
     }
@@ -478,16 +482,18 @@ fn walk_all_headers<R: Read + Seek>(
     scan: HeaderScan,
     short: &mut Option<ShortRead>,
 ) -> RarResult<HeaderWalk> {
-    walk_headers_from(
-        reader,
-        password,
-        kdf_cache,
-        options,
-        scan,
-        short,
-        empty_parsed_headers(),
-        &mut 0,
-    )
+    window::walk(reader, scan, |reader| {
+        walk_headers_from(
+            reader,
+            password,
+            kdf_cache,
+            options,
+            scan,
+            short,
+            empty_parsed_headers(),
+            &mut 0,
+        )
+    })
 }
 
 /// The plaintext walk from wherever `reader` stands, adding to `result`.
@@ -499,7 +505,7 @@ fn walk_all_headers<R: Read + Seek>(
 /// would have added past it.
 #[allow(clippy::too_many_arguments)]
 fn walk_headers_from<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut HeaderWindow<'_, R>,
     password: Option<&str>,
     kdf_cache: &crate::crypto::KdfCache,
     options: HeaderParseOptions,
@@ -626,7 +632,7 @@ fn walk_headers_from<R: Read + Seek>(
 /// `stop` is left at the start of the header the walk stopped at, as
 /// [`walk_headers_from`] leaves it.
 fn parse_encrypted_headers<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut HeaderWindow<'_, R>,
     key: &[u8; 32],
     result: &mut ParsedHeaders,
     scan: HeaderScan,
@@ -845,7 +851,7 @@ fn dispatch_header(raw: &RawHeader, data_offset: u64, result: &mut ParsedHeaders
 }
 
 fn try_parse_quick_open_headers<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut HeaderWindow<'_, R>,
     parsed: &ParsedHeaders,
     password: Option<&str>,
     kdf_cache: &crate::crypto::KdfCache,
@@ -860,6 +866,7 @@ fn try_parse_quick_open_headers<R: Read + Seek>(
     let restore_pos = reader.stream_position().map_err(RarError::from)?;
     let attempt =
         parse_quick_open_headers_at(reader, quick_open_offset, main.clone(), password, kdf_cache);
+    reader.narrow();
     reader
         .seek(SeekFrom::Start(restore_pos))
         .map_err(RarError::from)?;
@@ -877,7 +884,7 @@ fn try_parse_quick_open_headers<R: Read + Seek>(
 }
 
 fn parse_quick_open_headers_at<R: Read + Seek>(
-    reader: &mut R,
+    reader: &mut HeaderWindow<'_, R>,
     quick_open_offset: u64,
     main: main_archive::MainArchiveHeader,
     password: Option<&str>,
@@ -902,6 +909,11 @@ fn parse_quick_open_headers_at<R: Read + Seek>(
     if qopen_service.header.inner.compression.method != crate::types::CompressionMethod::Store {
         return Ok(None);
     }
+
+    // The payload is headers end to end, plaintext or encrypted, and the
+    // caller seeks back from it: read it in larger pieces. An encrypted one
+    // is read as ciphertext here, below the cipher and its blocks.
+    reader.widen_for_quick_open(qopen_raw.data_area_size);
 
     if qopen_service.is_encrypted {
         return parse_encrypted_quick_open_records(
@@ -2263,17 +2275,261 @@ mod tests {
             headers_from_quick_open: false,
         };
 
-        let result = parse_encrypted_headers(
-            &mut cursor,
-            &key,
-            &mut parsed,
-            HeaderScan::ForDecode,
-            &mut None,
-            &mut 0,
-        );
+        let scan = HeaderScan::ForDecode;
+        let result = window::walk(&mut cursor, scan, |reader| {
+            parse_encrypted_headers(reader, &key, &mut parsed, scan, &mut None, &mut 0)
+        });
         assert!(
             matches!(result, Err(RarError::CorruptArchive { ref detail }) if detail.contains("header size vint")),
             "expected non-canonical header-size vint to be rejected, got: {result:?}"
         );
+    }
+
+    /// A strict parse and a facts walk of `archive`, cut at every length, must
+    /// report the same with a read window as without one.
+    fn assert_walks_match_unbuffered(what: &str, archive: &[u8], password: Option<&str>) {
+        let start = RAR5_SIGNATURE.len();
+        let cache = crate::crypto::KdfCache::new();
+        for len in start..=archive.len() {
+            window::testing::assert_window_changes_nothing(
+                &format!("{what} cut at {len}"),
+                &archive[..len],
+                start as u64,
+                &|mut reader| {
+                    let strict = parse_all_headers_with_kdf_cache(&mut reader, password, &cache);
+                    let end = reader.stream_position().unwrap();
+                    let mut short = None;
+                    let mut stop = 0;
+                    let facts = resume_headers_for_facts(
+                        &mut reader,
+                        password,
+                        &cache,
+                        HeaderParseOptions::default(),
+                        &mut short,
+                        start as u64,
+                        None,
+                        None,
+                        &mut stop,
+                    );
+                    format!("{strict:?} to {end}; {facts:?} {short:?} at {stop}")
+                },
+            );
+        }
+    }
+
+    fn build_test_plain_archive() -> Vec<u8> {
+        let mut archive = RAR5_SIGNATURE.to_vec();
+        archive.extend_from_slice(&build_test_raw_header(
+            1,
+            0,
+            &vint::encode_vint(0),
+            &[],
+            None,
+        ));
+        archive.extend_from_slice(&build_test_file_header("a.bin", 30, 30));
+        archive.extend_from_slice(&[0xA5; 30]);
+        // An unknown header that may be skipped, with data.
+        archive.extend_from_slice(&build_test_raw_header(
+            9,
+            common::flags::SKIP_IF_UNKNOWN,
+            &[],
+            &[],
+            Some(5),
+        ));
+        archive.extend_from_slice(&[0x5A; 5]);
+        archive.extend_from_slice(&build_test_file_header("empty", 0, 0));
+        // Longer than the smaller test windows.
+        archive.extend_from_slice(&build_test_file_header(&"n".repeat(150), 1, 1));
+        archive.push(7);
+        archive.extend_from_slice(&build_test_end_header());
+        archive.extend_from_slice(b"trailing bytes");
+        archive
+    }
+
+    #[test]
+    fn header_window_matches_the_unbuffered_plaintext_walk_at_every_cut() {
+        assert_walks_match_unbuffered("plaintext", &build_test_plain_archive(), None);
+    }
+
+    #[test]
+    fn header_window_matches_the_unbuffered_walk_over_hostile_sizes() {
+        for size in [
+            1 << 40,
+            i64::MAX as u64 - 60,
+            i64::MAX as u64,
+            i64::MAX as u64 + 1,
+            u64::MAX,
+        ] {
+            let mut archive = RAR5_SIGNATURE.to_vec();
+            archive.extend_from_slice(&build_test_file_header("big", 1, size));
+            archive.extend_from_slice(&build_test_end_header());
+            assert_walks_match_unbuffered(&format!("data size {size}"), &archive, None);
+        }
+        // Header sizes that are zero, over the limit, and past the end.
+        for size in [
+            &[0x00][..],
+            &[0x81, 0x80, 0x80, 0x01],
+            &[0x81, 0x80, 0x80, 0x00],
+            &[0xFF, 0xFF, 0x7F],
+        ] {
+            let mut archive = RAR5_SIGNATURE.to_vec();
+            archive.extend_from_slice(&[0; 4]);
+            archive.extend_from_slice(size);
+            archive.extend_from_slice(&[1; 40]);
+            assert_walks_match_unbuffered(&format!("header size {size:x?}"), &archive, None);
+        }
+    }
+
+    #[test]
+    fn header_window_matches_the_unbuffered_encrypted_walk_at_every_cut() {
+        let salt = [0x37; 16];
+        let (key, _) = crate::crypto::derive_key("pw", &salt, 4).unwrap();
+        let mut archive = RAR5_SIGNATURE.to_vec();
+        archive.extend_from_slice(&build_test_crypt_header(4, salt, None));
+        let main = build_test_raw_header(1, 0, &vint::encode_vint(0), &[], None);
+        let file = build_test_file_header("hidden.bin", 20, 20);
+        let headers = [(main, 0), (file, 20), (build_test_end_header(), 0)];
+        for (index, (header, data)) in headers.into_iter().enumerate() {
+            let iv = [index as u8 + 1; 16];
+            archive.extend_from_slice(&iv);
+            archive.extend_from_slice(&encrypt_cbc_blocks(&key, &iv, &header));
+            archive.resize(archive.len() + data, 0xC3);
+        }
+        let parsed =
+            parse_all_headers(&mut std::io::Cursor::new(&archive[8..]), Some("pw")).unwrap();
+        assert_eq!(parsed.files.len(), 1);
+        assert!(parsed.end.is_some());
+
+        assert_walks_match_unbuffered("-hp", &archive, Some("pw"));
+        assert_walks_match_unbuffered("-hp, no password", &archive, None);
+    }
+
+    /// Header key, salt, IV and KDF count of a test archive with `-hp`.
+    type TestHeaderKey<'a> = (&'a [u8; 32], &'a [u8; 16], &'a [u8; 16], u8);
+
+    /// `files` stored members of `data` bytes each, physically and again in a
+    /// Quick Open cache when `quick_open` holds, encrypted when keyed.
+    fn build_test_many_member_archive(
+        files: usize,
+        data: usize,
+        quick_open: bool,
+        key: Option<TestHeaderKey<'_>>,
+    ) -> Vec<u8> {
+        // The locator's length depends on the offset it states, so settle it.
+        let mut qopen_offset = 1u64 << 14;
+        loop {
+            let mut archive = RAR5_SIGNATURE.to_vec();
+            archive.extend_from_slice(&if quick_open {
+                build_test_main_with_qopen_locator(qopen_offset - 8)
+            } else {
+                build_test_raw_header(1, 0, &vint::encode_vint(0), &[], None)
+            });
+            let mut headers = Vec::new();
+            for index in 0..files {
+                let name = format!("member-{index:05}");
+                let header = build_test_file_header(&name, data as u64, data as u64);
+                headers.push((archive.len() as u64, header.clone()));
+                archive.extend_from_slice(&header);
+                archive.resize(archive.len() + data, 0x11);
+            }
+            let end = build_test_end_header();
+            if !quick_open {
+                archive.extend_from_slice(&end);
+                return archive;
+            }
+            if archive.len() as u64 != qopen_offset {
+                qopen_offset = archive.len() as u64;
+                continue;
+            }
+            headers.push((qopen_offset, end.clone()));
+            let mut payload = Vec::new();
+            for (offset, header) in &headers {
+                payload.extend_from_slice(&build_test_qopen_record(qopen_offset, *offset, header));
+            }
+            if let Some((key, salt, iv, kdf_count)) = key {
+                let encrypted = encrypt_cbc_blocks(key, iv, &payload);
+                archive.extend_from_slice(&build_test_encrypted_qopen_service(
+                    &payload, &encrypted, salt, iv, kdf_count,
+                ));
+                archive.extend_from_slice(&encrypted);
+            } else {
+                archive.extend_from_slice(&build_test_qopen_service(&payload));
+                archive.extend_from_slice(&payload);
+            }
+            archive.extend_from_slice(&end);
+            return archive;
+        }
+    }
+
+    #[test]
+    fn header_window_matches_the_unbuffered_quick_open_walk_at_every_cut() {
+        let archive = build_test_many_member_archive(2, 9, true, None);
+        assert!(count_calls(&archive, None).0.headers_from_quick_open);
+        assert_walks_match_unbuffered("Quick Open", &archive, None);
+
+        let (salt, iv) = ([0x21; 16], [0x43; 16]);
+        let (key, _) = crate::crypto::derive_key("pw", &salt, 4).unwrap();
+        let archive = build_test_many_member_archive(2, 9, true, Some((&key, &salt, &iv, 4)));
+        assert!(count_calls(&archive, Some("pw")).0.headers_from_quick_open);
+        assert_walks_match_unbuffered("encrypted Quick Open", &archive, Some("pw"));
+    }
+
+    /// Parse `archive`, returning the result with the reads and seeks it took.
+    fn count_calls(archive: &[u8], password: Option<&str>) -> (ParsedHeaders, usize, usize) {
+        let mut probe = window::testing::Probe::new(archive);
+        probe
+            .seek(SeekFrom::Start(RAR5_SIGNATURE.len() as u64))
+            .unwrap();
+        probe.seeks = 0;
+        let parsed = parse_all_headers(&mut probe, password).unwrap();
+        (parsed, probe.reads, probe.seeks)
+    }
+
+    #[test]
+    fn header_window_reads_many_small_headers_together() {
+        let files = 1000;
+        let archive = build_test_many_member_archive(files, 10, false, None);
+        let (plain, plain_reads, plain_seeks) =
+            window::testing::with_capacity(0, || count_calls(&archive, None));
+        assert!(plain_reads >= 3 * files, "{plain_reads} reads");
+        assert!(plain_seeks >= 2 * files, "{plain_seeks} seeks");
+
+        let (parsed, reads, seeks) = count_calls(&archive, None);
+        assert_eq!(parsed.files.len(), files);
+        assert_eq!(format!("{parsed:?}"), format!("{plain:?}"));
+        assert!(reads <= archive.len() / 4096 + 2, "{reads} reads");
+        // At most one a window, for a data area that runs past its end.
+        assert!(seeks <= reads + 2, "{seeks} seeks");
+    }
+
+    #[test]
+    fn header_window_costs_one_read_and_one_seek_per_large_member() {
+        let files = 40;
+        let archive = build_test_many_member_archive(files, 20_000, false, None);
+        let (parsed, reads, seeks) = count_calls(&archive, None);
+        assert_eq!(parsed.files.len(), files);
+        assert!(reads <= files + 2, "{reads} reads");
+        assert!(seeks <= files + 2, "{seeks} seeks");
+    }
+
+    #[test]
+    fn quick_open_payload_is_read_in_large_pieces() {
+        let files = 3000;
+        let (salt, iv) = ([0x21; 16], [0x43; 16]);
+        let (key, _) = crate::crypto::derive_key("pw", &salt, 4).unwrap();
+        for (key, password) in [(None, None), (Some((&key, &salt, &iv, 4)), Some("pw"))] {
+            let archive = build_test_many_member_archive(files, 1, true, key);
+            let (plain, plain_reads, _) =
+                window::testing::with_capacity(0, || count_calls(&archive, password));
+            assert!(plain.headers_from_quick_open);
+            assert!(plain_reads >= files, "{plain_reads} reads");
+
+            let (parsed, reads, seeks) = count_calls(&archive, password);
+            assert!(parsed.headers_from_quick_open);
+            assert_eq!(parsed.files.len(), files);
+            assert_eq!(format!("{parsed:?}"), format!("{plain:?}"));
+            assert!(reads <= archive.len() / 32_768 + 4, "{reads} reads");
+            assert!(seeks <= 4, "{seeks} seeks");
+        }
     }
 }
