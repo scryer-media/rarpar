@@ -205,17 +205,18 @@ pub use column_repair::{
     execute_column_repair, plan_column_repair,
 };
 pub use create::{
-    BlockSizing, CreationBackend, CreationSource, CreationSourceAccess, CreationSourceId,
-    CreationSourceSnapshot, ForwardKernel, NamedCreationSource, PacketKind, Par2CreateOutcome,
-    Par2CreatePlan, Par2Creator, Par2CreatorOptions, Par2MemoryPlan, Par2PacketSink,
-    Par2StreamCreator, RecoveryAmount, RecoveryVolumePlan, StreamCreateOutcome,
-    StreamCreatorOptions, StreamFile, StripePolicy, VolumeScheme,
+    BlockSizing, CreationBackend, CreationInput, CreationOutput, CreationSource,
+    CreationSourceAccess, CreationSourceId, CreationSourceSnapshot, ForwardKernel, LocalFiles,
+    NamedCreationSource, OutputFile, PacketKind, Par2CreateOutcome, Par2CreatePlan, Par2Creator,
+    Par2CreatorOptions, Par2MemoryPlan, Par2PacketSink, Par2StreamCreator, ReadAt, RecoveryAmount,
+    RecoveryVolumePlan, StreamCreateOutcome, StreamCreatorOptions, StreamFile, StripePolicy,
+    VolumeScheme,
 };
 pub use disk::{
     DiskFileAccess, MultiDirectoryFileAccess, PlacementFileAccess, truncate_within_base,
 };
 pub use displaced::{DisplacedSlices, locate_displaced_slices};
-pub use error::{Par2Error, RebuiltSliceCheck, Result};
+pub use error::{ForwardSourceError, Par2Error, RebuiltSliceCheck, Result};
 pub use evidence::{CommittedFileEvidence, ContiguousAssemblyProof, FileStatFingerprint};
 pub use file_cache::CacheEvictionDeferral;
 pub use gf::{add as gf_add, input_slice_constants, inv as gf_inv, mul as gf_mul, pow as gf_pow};

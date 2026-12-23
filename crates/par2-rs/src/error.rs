@@ -163,6 +163,59 @@ pub enum Par2Error {
     MetalExecutionFailed { reason: String },
 }
 
+impl Par2Error {
+    /// What was wrong with a source read once from front to back
+    /// ([`CreationInput::forward`](crate::CreationInput::forward)), when that
+    /// is what failed the creation. It arrives inside [`Par2Error::Io`]; an
+    /// error the reader itself returned is that variant too and gives `None`
+    /// here.
+    pub fn forward_source(&self) -> Option<&ForwardSourceError> {
+        match self {
+            Self::Io(error) => error.get_ref()?.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// How a source read once from front to back
+/// ([`CreationInput::forward`](crate::CreationInput::forward)) broke its
+/// declaration. See [`Par2Error::forward_source`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum ForwardSourceError {
+    /// The reader ended before its declared length.
+    #[error("forward source {name} ended after {read} of the {declared} bytes declared")]
+    EndedEarly {
+        /// The source's name.
+        name: String,
+        /// The length it was declared with.
+        declared: u64,
+        /// The bytes it delivered.
+        read: u64,
+    },
+    /// The reader holds more than its declared length.
+    #[error("forward source {name} holds more than the {declared} bytes declared")]
+    RanLong {
+        /// The source's name.
+        name: String,
+        /// The length it was declared with.
+        declared: u64,
+    },
+    /// The reader's bytes were already used by a creation, or an earlier read
+    /// of it failed.
+    #[error("forward source {name} was already read")]
+    Spent {
+        /// The source's name.
+        name: String,
+    },
+}
+
+impl From<ForwardSourceError> for std::io::Error {
+    fn from(error: ForwardSourceError) -> Self {
+        Self::new(std::io::ErrorKind::InvalidData, error)
+    }
+}
+
 /// The check a rebuilt slice failed, in
 /// [`Par2Error::RebuiltSliceCheckFailed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

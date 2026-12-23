@@ -20,7 +20,7 @@ use super::access::{
 };
 use super::encode::{ForwardSourceObserver, ForwardSourceProvider};
 
-const FIRST_HASH_BYTES: u64 = 16 * 1024;
+pub(crate) const FIRST_HASH_BYTES: u64 = 16 * 1024;
 const MAX_PAR2_NAME_BYTES: usize = 100_000;
 /// Staging budget for one file's multi-buffer slice-hash batch.
 ///
@@ -344,6 +344,8 @@ pub(crate) struct CollectedSources {
 pub(crate) struct SourceIdentities {
     access: Arc<dyn CreationSourceAccess>,
     seen: std::collections::HashMap<FileId, (CreationSourceId, CreationSourceSnapshot)>,
+    /// The indexes of the zero-length inputs, which the set leaves out.
+    pub(crate) skipped_empty: Vec<usize>,
 }
 
 fn source_changed(source: &CreationSource) -> Par2Error {
@@ -369,7 +371,7 @@ impl SourceIdentities {
     }
 
     /// Refuses `source` unless it still is what the identity scan saw.
-    fn verify_unchanged(&self, source: &CreationSource) -> Result<()> {
+    pub(crate) fn verify_unchanged(&self, source: &CreationSource) -> Result<()> {
         let (id, seen) = self
             .seen
             .get(&source.file_id)
@@ -506,7 +508,10 @@ impl<'a> SourceInputs<'a> {
                 (path, snapshot, base.as_path(), name)
             }
             Self::Access(sources) => (
-                label.to_path_buf(),
+                match &sources.inputs {
+                    Some(inputs) => inputs.resolve(index)?,
+                    None => label.to_path_buf(),
+                },
                 sources
                     .access
                     .snapshot(sources.ids[index])
@@ -552,6 +557,7 @@ pub(crate) fn collect_sources(
     let mut resolved = Vec::with_capacity(inputs.len());
     let mut active_inputs = Vec::with_capacity(inputs.len());
     let mut skipped_empty = Vec::new();
+    let mut skipped_indexes = Vec::new();
     for index in 0..inputs.len() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
@@ -564,6 +570,7 @@ pub(crate) fn collect_sources(
             // file that is outside the base path or is not a regular file is
             // still an error, not a skip — and only then set aside.
             skipped_empty.push(inputs.label(index).to_path_buf());
+            skipped_indexes.push(index);
         }
         resolved.push(input);
     }
@@ -687,7 +694,11 @@ pub(crate) fn collect_sources(
     Ok(CollectedSources {
         sources,
         skipped_empty,
-        identities: SourceIdentities { access, seen },
+        identities: SourceIdentities {
+            access,
+            seen,
+            skipped_empty: skipped_indexes,
+        },
     })
 }
 

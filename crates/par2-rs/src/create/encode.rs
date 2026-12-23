@@ -3414,6 +3414,52 @@ fn admit_transform(
     transform::admit(slice_size, source_count, exponents, budget, policy)
 }
 
+/// The forward pass's memory when its sources can be read only once: whole
+/// slices, encoded and hashed from one read. Refused when a slice does not
+/// fit `memory_limit` whole beside every recovery row.
+pub(crate) fn estimate_one_read_memory(
+    slice_size: u64,
+    source_count: usize,
+    output_count: usize,
+    memory_limit: usize,
+    explicit_memory_limit: bool,
+    requested_kernel: ForwardKernel,
+) -> Result<ForwardMemoryEstimate> {
+    if output_count == 0 {
+        return Ok(ForwardMemoryEstimate {
+            factor_workspace_bytes: 0,
+            jit_workspace_bytes: 0,
+            stripe_buffer_bytes: 0,
+            processing_peak_bytes: 0,
+        });
+    }
+    let slice_size = usize::try_from(slice_size)
+        .map_err(|_| resource_limit("slice size exceeds addressable memory"))?;
+    let (kernel, buffers) = select_kernel_for_memory(
+        slice_size,
+        output_count,
+        source_count,
+        memory_limit,
+        explicit_memory_limit,
+        requested_kernel,
+        StripePolicy::SinglePass,
+    )?;
+    if buffers.chunk_len < slice_size {
+        return Err(Par2Error::ResourceLimitExceeded {
+            reason: format!(
+                "a forward source is read once, and {output_count} recovery blocks of \
+                 {slice_size} bytes do not fit one pass within {memory_limit} bytes"
+            ),
+        });
+    }
+    Ok(ForwardMemoryEstimate {
+        factor_workspace_bytes: factor_workspace_bytes(kernel, source_count, buffers.shape_len)?,
+        jit_workspace_bytes: buffers.jit_workspace_bytes,
+        stripe_buffer_bytes: buffers.data_bytes,
+        processing_peak_bytes: buffers.memory_bytes,
+    })
+}
+
 /// The forward pass's memory under `memory_limit`. A dense pass that walks
 /// each slice more than once counts the hashing read beside it (see
 /// [`plan_beside_hash`]) and plans its stripes within what that read leaves.

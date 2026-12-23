@@ -21,7 +21,6 @@ use crate::types::{
     ProgressCallback, RecoveryExponent, RecoverySetId,
 };
 
-#[cfg(feature = "blake3")]
 use super::CreateByteObserver;
 use super::encode::{
     EncodeAttempt, ForwardEncoder, ForwardEncoderOptions, ForwardKernel, ForwardRecoverySink,
@@ -136,7 +135,7 @@ pub trait Par2PacketSink {
     fn packet(&mut self, kind: PacketKind, parts: &[&[u8]]) -> Result<()>;
 }
 
-/// Result of a streamed creation.
+/// Result of a creation that handed its packets to a [`Par2PacketSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamCreateOutcome {
     /// Recovery set identifier written into every packet.
@@ -145,9 +144,10 @@ pub struct StreamCreateOutcome {
     pub source_slice_count: u32,
     /// Recovery packets emitted.
     pub recovery_count: u32,
-    /// Indexes into [`StreamCreatorOptions::files`] of the empty files, which
-    /// a PAR2 set does not describe (as [`Par2Creator`](super::Par2Creator)
-    /// skips them).
+    /// Indexes of the empty files, which a PAR2 set does not describe (as
+    /// [`Par2Creator`](super::Par2Creator) skips them): into
+    /// [`StreamCreatorOptions::files`], or into the inputs of the creator
+    /// whose [`create_packets`](super::Par2Creator::create_packets) ran.
     pub skipped_empty: Vec<usize>,
     /// Pin of the BLAKE3 index packet, when one was built.
     #[cfg(feature = "blake3")]
@@ -861,19 +861,7 @@ fn run_worker(shared: &Shared, job: Job) -> Result<()> {
             main_body.extend_from_slice(source.file_id.as_bytes());
         }
         let set_id = RecoverySetId::from_bytes(md5(&main_body));
-        let mut critical: Vec<(PacketKind, Vec<u8>)> =
-            critical_packets_for(slice_size, set_id, &set)?
-                .into_iter()
-                .map(|(expected, bytes)| {
-                    let kind = match expected {
-                        ExpectedPacket::Main => PacketKind::Main,
-                        ExpectedPacket::FileDescription => PacketKind::FileDescription,
-                        _ => PacketKind::SliceChecksums,
-                    };
-                    (kind, bytes)
-                })
-                .collect();
-        critical.push((PacketKind::Creator, encode_creator_packet(set_id)?));
+        let critical = critical_and_creator(slice_size, set_id, &set)?;
         #[cfg(feature = "blake3")]
         if let Some(capture) = &capture {
             capture.set_recovery_set_id(set_id);
@@ -960,6 +948,99 @@ impl ForwardSourceProvider for StreamProvider<'_> {
     }
 }
 
+/// The main, file description, slice checksum and creator packets of a set
+/// whose `sources` are hashed and in file-identifier order.
+pub(super) fn critical_and_creator(
+    slice_size: u64,
+    set_id: RecoverySetId,
+    sources: &[CreationSource],
+) -> Result<Vec<(PacketKind, Vec<u8>)>> {
+    let mut packets: Vec<_> = critical_packets_for(slice_size, set_id, sources)?
+        .into_iter()
+        .map(|(expected, bytes)| {
+            let kind = match expected {
+                ExpectedPacket::Main => PacketKind::Main,
+                ExpectedPacket::FileDescription => PacketKind::FileDescription,
+                _ => PacketKind::SliceChecksums,
+            };
+            (kind, bytes)
+        })
+        .collect();
+    packets.push((PacketKind::Creator, encode_creator_packet(set_id)?));
+    Ok(packets)
+}
+
+/// Hash a band that holds every recovery row whole and build each row's packet
+/// header, showing `observer` the rows and their digests.
+pub(super) fn recovery_headers<'d>(
+    set_id: RecoverySetId,
+    slice_size: usize,
+    rows: usize,
+    chunks: usize,
+    chunk: &(dyn Fn(usize, usize) -> (RecoveryExponent, u64, &'d [u8]) + Sync),
+    observer: Option<&dyn CreateByteObserver>,
+) -> Result<Vec<[u8; HEADER_SIZE]>> {
+    let packet_length = (HEADER_SIZE + 4 + slice_size) as u64;
+    let mut digests: Vec<Md5State> = (0..rows)
+        .map(|row| {
+            let mut hasher = start_streamed_hash(set_id, TYPE_RECOVERY);
+            hasher.update(&chunk(row, 0).0.to_le_bytes());
+            hasher
+        })
+        .collect();
+    // Two neighbouring rows take equally long chunks at the same offsets,
+    // which is what the paired MD5 kernel needs.
+    let hash_pair = |pair: usize, states: &mut [Md5State]| -> Result<()> {
+        let first = pair * 2;
+        for at in 0..chunks {
+            let (exponent, offset, left) = chunk(first, at);
+            let covered = offset as usize + left.len();
+            if covered > slice_size {
+                return Err(invalid("encoder supplied a chunk outside the slice"));
+            }
+            if let Some(observer) = observer {
+                observer.recovery_bytes(exponent, offset, left)?;
+            }
+            match states {
+                [a, b] => {
+                    let (exponent, offset, right) = chunk(first + 1, at);
+                    if let Some(observer) = observer {
+                        observer.recovery_bytes(exponent, offset, right)?;
+                    }
+                    a.update_two(b, left, right);
+                }
+                [a] => a.update(left),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    if reedsolomon_rs::threading::parallel_enabled()
+        && super::encode::configured_create_threads() > 1
+    {
+        use rayon::prelude::*;
+        digests
+            .par_chunks_mut(2)
+            .enumerate()
+            .try_for_each(|(pair, states)| hash_pair(pair, states))?;
+    } else {
+        for (pair, states) in digests.chunks_mut(2).enumerate() {
+            hash_pair(pair, states)?;
+        }
+    }
+    digests
+        .into_iter()
+        .enumerate()
+        .map(|(row, digest)| {
+            let md5 = digest.finalize();
+            if let Some(observer) = observer {
+                observer.recovery_header(chunk(row, 0).0, md5)?;
+            }
+            encode_header(TYPE_RECOVERY, set_id, packet_length, md5)
+        })
+        .collect()
+}
+
 /// Hashes the recovery rows, builds their headers and the BLAKE3 index, and
 /// lends the rows to the caller's `finish`; see [`RecoveryRow`].
 struct StreamSink<'a> {
@@ -994,82 +1075,26 @@ impl ForwardRecoverySink for StreamSink<'_> {
             .borrow_mut()
             .take()
             .ok_or_else(|| invalid("recovery rows arrived before the source hashes"))?;
-        let packet_length = (HEADER_SIZE + 4 + self.slice_size) as u64;
-        let mut digests: Vec<Md5State> = (0..rows)
-            .map(|row| {
-                let mut hasher = start_streamed_hash(set_id, TYPE_RECOVERY);
-                hasher.update(&chunk(row, 0).0.to_le_bytes());
-                hasher
-            })
-            .collect();
         #[cfg(feature = "blake3")]
-        let capture = self.capture;
-        let slice_size = self.slice_size;
-        // Two neighbouring rows take equally long chunks at the same offsets,
-        // which is what the paired MD5 kernel needs.
-        let hash_pair = |pair: usize, states: &mut [Md5State]| -> Result<()> {
-            let first = pair * 2;
-            for at in 0..chunks {
-                let (exponent, offset, left) = chunk(first, at);
-                let covered = offset as usize + left.len();
-                if covered > slice_size {
-                    return Err(invalid("encoder supplied a chunk outside the slice"));
-                }
-                #[cfg(feature = "blake3")]
-                if let Some(capture) = capture {
-                    capture.recovery_bytes(exponent, offset, left)?;
-                }
-                #[cfg(not(feature = "blake3"))]
-                let _ = exponent;
-                match states {
-                    [a, b] => {
-                        let (right_exponent, right_offset, right) = chunk(first + 1, at);
-                        #[cfg(feature = "blake3")]
-                        if let Some(capture) = capture {
-                            capture.recovery_bytes(right_exponent, right_offset, right)?;
-                        }
-                        #[cfg(not(feature = "blake3"))]
-                        let _ = (right_exponent, right_offset);
-                        a.update_two(b, left, right);
-                    }
-                    [a] => a.update(left),
-                    _ => {}
-                }
-            }
-            Ok(())
-        };
-        if reedsolomon_rs::threading::parallel_enabled()
-            && super::encode::configured_create_threads() > 1
-        {
-            use rayon::prelude::*;
-            digests
-                .par_chunks_mut(2)
-                .enumerate()
-                .try_for_each(|(pair, states)| hash_pair(pair, states))?;
-        } else {
-            for (pair, states) in digests.chunks_mut(2).enumerate() {
-                hash_pair(pair, states)?;
-            }
-        }
-        let mut recovery = Vec::with_capacity(rows);
-        for (row, digest) in digests.into_iter().enumerate() {
-            let exponent = chunk(row, 0).0;
-            let md5 = digest.finalize();
-            #[cfg(feature = "blake3")]
-            if let Some(capture) = self.capture {
-                capture.recovery_header(exponent, md5)?;
-            }
-            recovery.push(RecoveryRow {
-                header: encode_header(TYPE_RECOVERY, set_id, packet_length, md5)?,
-                exponent: exponent.to_le_bytes(),
+        let observer = self
+            .capture
+            .map(|capture| capture as &dyn CreateByteObserver);
+        #[cfg(not(feature = "blake3"))]
+        let observer = None;
+        let recovery = recovery_headers(set_id, self.slice_size, rows, chunks, chunk, observer)?
+            .into_iter()
+            .enumerate()
+            .map(|(row, header)| RecoveryRow {
+                header,
+                exponent: chunk(row, 0).0.to_le_bytes(),
                 chunks: (0..chunks)
                     .map(|at| {
                         let data = chunk(row, at).2;
                         (SendPtr(data.as_ptr().cast_mut()), data.len())
                     })
                     .collect(),
-            });
-        }
+            })
+            .collect();
         #[cfg(feature = "blake3")]
         let (index, pin) = match self.capture {
             Some(capture) => {

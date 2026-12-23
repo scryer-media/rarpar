@@ -9,6 +9,8 @@ use std::time::SystemTime;
 
 use crate::error::{Par2Error, Result};
 
+use super::input::{CreationInput, InputSources};
+
 /// Caller-assigned identity of one creation source, independent of its
 /// recorded name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -90,6 +92,22 @@ pub(crate) struct AccessSources {
     pub(crate) access: Arc<dyn CreationSourceAccess>,
     pub(crate) ids: Vec<CreationSourceId>,
     pub(crate) names: Vec<String>,
+    /// The inputs behind `access` when the creator was given
+    /// [`CreationInput`](super::CreationInput)s.
+    pub(crate) inputs: Option<Arc<InputSources>>,
+}
+
+impl AccessSources {
+    pub(crate) fn of_inputs(inputs: Vec<CreationInput>) -> Self {
+        let inputs = Arc::new(InputSources::new(inputs));
+        let names = inputs.names();
+        Self {
+            access: Arc::clone(&inputs) as Arc<dyn CreationSourceAccess>,
+            ids: (0..names.len() as u64).map(CreationSourceId).collect(),
+            names,
+            inputs: Some(inputs),
+        }
+    }
 }
 
 /// Where a creator's sources come from.
@@ -101,6 +119,17 @@ pub(crate) enum CreatorSources {
         names: Option<Vec<String>>,
     },
     Access(AccessSources),
+}
+
+impl CreatorSources {
+    /// The bytes held for the sources that can be read only once, or `None`
+    /// when every source can be read again.
+    pub(crate) fn forward_prefix_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Paths { .. } => None,
+            Self::Access(sources) => sources.inputs.as_ref()?.forward_prefix_bytes(),
+        }
+    }
 }
 
 /// The local-disk access behind the path constructors: source `i` is the
@@ -136,9 +165,9 @@ impl CreationSourceAccess for DiskCreationAccess {
 
 /// One open source file. Its snapshot is the handle's own metadata, so a file
 /// swapped under the path cannot pass for the one being read.
-struct OpenDiskSource {
-    source: CreationSourceId,
-    file: File,
+pub(crate) struct OpenDiskSource {
+    pub(crate) source: CreationSourceId,
+    pub(crate) file: File,
 }
 
 impl CreationSourceAccess for OpenDiskSource {
@@ -157,7 +186,7 @@ impl CreationSourceAccess for OpenDiskSource {
     }
 }
 
-fn unknown_source() -> io::Error {
+pub(crate) fn unknown_source() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "unregistered PAR2 source")
 }
 

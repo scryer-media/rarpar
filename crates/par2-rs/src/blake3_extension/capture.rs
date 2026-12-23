@@ -120,6 +120,12 @@ pub(crate) struct Capture {
 
 impl Capture {
     pub(crate) fn new(plan: &Par2CreatePlan) -> Result<Self> {
+        Self::for_outputs(plan, plan.output_paths.len())
+    }
+
+    /// A capture for `plan` written to `outputs` files, or handed over as one
+    /// run of packets.
+    pub(crate) fn for_outputs(plan: &Par2CreatePlan, outputs: usize) -> Result<Self> {
         if plan.recovery_exponents.len() != plan.recovery_count as usize {
             return Err(unavailable(
                 "inconsistent recovery layout or too many parity outputs",
@@ -137,7 +143,7 @@ impl Capture {
             plan.source_slice_count,
             plan.first_exponent,
             plan.recovery_count,
-            plan.output_paths.len(),
+            outputs,
         )?;
         capture.set_recovery_set_id(plan.recovery_set_id);
         Ok(capture)

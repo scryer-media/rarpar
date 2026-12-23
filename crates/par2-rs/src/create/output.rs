@@ -1,13 +1,16 @@
+use std::cell::Cell;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+#[cfg(test)]
+use std::io::Write;
 #[cfg(windows)]
 use std::mem::MaybeUninit;
 use std::mem::size_of;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::checksum::Md5State;
@@ -16,11 +19,13 @@ use crate::packet::encode::{encode_header, encode_packet, start_streamed_hash};
 use crate::packet::header::{HEADER_SIZE, TYPE_CREATOR};
 use crate::types::{CancellationToken, RecoveryExponent, RecoverySetId};
 
-use super::encode::{EncodeAttempt, ForwardEncoder, ForwardEncoderOptions, ForwardRecoverySink};
+use super::destination::{CreationOutput, OutputFile};
+use super::encode::ForwardRecoverySink;
 use super::metal::{SelectedBackend, selected_policy};
 use super::options::{CreationBackend, Par2CreatorOptions};
 use super::plan::Par2CreatePlan;
-use super::source::{CreationSource, SourceIdentities, SourceProvider};
+use super::run::{RecoveryTarget, encode_set};
+use super::source::{CreationSource, SourceIdentities};
 use super::volume::RecoveryVolumePlan;
 
 const CREATOR_ID: &[u8] = b"par2-rs";
@@ -179,7 +184,7 @@ pub(crate) fn estimate_transaction_workspace_bytes(
         total,
         checked_memory_product(
             output_paths.len(),
-            size_of::<VolumeState>(),
+            size_of::<VolumeState>() + size_of::<VolumeState<Box<dyn OutputFile>>>(),
             "staged volume estimate overflows",
         )?,
         "creation transaction estimate overflows",
@@ -456,10 +461,41 @@ struct RecoverySlot {
     hasher: Md5State,
 }
 
-struct VolumeState {
+/// The writes of one volume, wherever its bytes go.
+trait VolumeFile: Send + Sync + Sized {
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()>;
+
+    /// Give up volumes that were not published.
+    fn discard(volumes: Vec<VolumeState<Self>>);
+}
+
+impl VolumeFile for File {
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        crate::repairer::write_all_file_at(self, data, offset).map_err(Par2Error::Io)
+    }
+
+    fn discard(volumes: Vec<VolumeState>) {
+        cleanup_stage_files(volumes);
+    }
+}
+
+/// A destination removes its own files, when it is told to abort.
+impl VolumeFile for Box<dyn OutputFile> {
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_at(offset, data)
+    }
+
+    fn discard(volumes: Vec<VolumeState<Self>>) {
+        drop(volumes);
+    }
+}
+
+/// One output of a set: a stage file about to be published, or, while the set
+/// is written, a file of the [`CreationOutput`], whose name both paths hold.
+struct VolumeState<F: VolumeFile = File> {
     stage_path: PathBuf,
     target_path: PathBuf,
-    file: File,
+    file: F,
     /// Every packet staged into this volume, in file order, with its length.
     expected: Vec<(ExpectedPacket, u64)>,
     recovery_slots: Vec<RecoverySlot>,
@@ -487,8 +523,8 @@ struct CriticalLocation {
     len: usize,
 }
 
-struct StagedOutputs {
-    volumes: Vec<VolumeState>,
+struct StagedOutputs<F: VolumeFile = File> {
+    volumes: Vec<VolumeState<F>>,
     locations: Vec<RecoveryLocation>,
     /// Every staged copy of every critical packet, in write order.
     critical_offsets: Vec<CriticalLocation>,
@@ -974,46 +1010,67 @@ impl FileIdentity {
     }
 }
 
-impl StagedOutputs {
+/// How many bytes each output of `plan` holds, the main file first.
+fn output_lengths(
+    plan: &Par2CreatePlan,
+    critical: &[(ExpectedPacket, Vec<u8>)],
+    creator: &[u8],
+    index_len: u64,
+) -> Result<Vec<u64>> {
+    let critical_bytes: u64 = critical.iter().map(|(_, packet)| packet.len() as u64).sum();
+    let tail = (creator.len() as u64).checked_add(index_len);
+    let packet = recovery_packet_len(plan.slice_size)?;
+    std::iter::once(0)
+        .chain(plan.volumes.iter().map(|volume| volume.recovery_count))
+        .map(|rows| {
+            critical_copies(rows)
+                .checked_mul(critical_bytes)
+                .and_then(|bytes| bytes.checked_add(u64::from(rows).checked_mul(packet)?))
+                .and_then(|bytes| bytes.checked_add(tail?))
+                .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+                    reason: "output byte count overflows".to_string(),
+                })
+        })
+        .collect()
+}
+
+/// How often a volume of `rows` recovery packets repeats the critical packets.
+fn critical_copies(rows: u32) -> u64 {
+    u64::from(bit_length(rows)).max(1)
+}
+
+fn recovery_packet_len(slice_size: u64) -> Result<u64> {
+    (HEADER_SIZE as u64 + 4)
+        .checked_add(slice_size)
+        .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+            reason: "recovery packet length overflows".to_string(),
+        })
+}
+
+impl StagedOutputs<Box<dyn OutputFile>> {
+    /// Open every output of `plan` with its length in `lengths` and write all
+    /// but the recovery payloads.
     fn create(
         plan: &Par2CreatePlan,
         critical: &[(ExpectedPacket, Vec<u8>)],
         creator: &[u8],
+        output: &AbortUnlessCommitted<'_>,
+        lengths: &[u64],
         cancellation: &CancellationToken,
     ) -> Result<Self> {
-        // One descriptor per owned file is held for the whole transaction (see
-        // `InodePin`), so widen the soft limit toward the hard one before the
-        // first stage file is created.
-        raise_open_file_limit();
-        // Pinned before anything is staged: a target that vanishes between here
-        // and the commit check must not be able to hand its inode to a
-        // replacement that then reads as "unchanged since planning".
-        let planned_pins = plan
-            .output_paths
-            .iter()
-            .zip(plan.target_snapshots.iter())
-            .map(|(target, snapshot)| match snapshot {
-                TargetSnapshot::Absent => Ok(None),
-                _ => InodePin::open(target, plan.output_paths.len()).map(Some),
-            })
-            .collect::<Result<Vec<_>>>();
-        let mut volumes: Vec<VolumeState> = Vec::with_capacity(plan.output_paths.len());
-        for (index, target) in plan.output_paths.iter().enumerate() {
-            if cancellation.is_cancelled() {
-                cleanup_stage_files(volumes);
-                return Err(Par2Error::Cancelled);
-            }
-            let (stage_path, file) = match create_stage_file(target, index) {
-                Ok(result) => result,
-                Err(error) => {
-                    cleanup_stage_files(volumes);
-                    return Err(error);
-                }
-            };
+        let mut volumes = Vec::with_capacity(plan.output_paths.len());
+        for (path, &len) in plan.output_paths.iter().zip(lengths) {
+            check_cancel(cancellation)?;
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| Par2Error::InvalidCreationOptions {
+                    reason: "creation plan output has no file name".to_string(),
+                })?;
             volumes.push(VolumeState {
-                stage_path,
-                target_path: target.clone(),
-                file,
+                stage_path: path.clone(),
+                target_path: path.clone(),
+                file: output.create(name, len)?,
                 expected: Vec::new(),
                 recovery_slots: Vec::new(),
             });
@@ -1022,38 +1079,52 @@ impl StagedOutputs {
             volumes,
             locations: Vec::with_capacity(plan.recovery_count as usize),
             critical_offsets: Vec::new(),
-            planned_targets: plan.target_snapshots.clone(),
-            planned_pins: planned_pins?,
+            planned_targets: Vec::new(),
+            planned_pins: Vec::new(),
             committed: false,
         };
 
+        let mut offset = 0;
         for critical_index in 0..critical.len() {
             check_cancel(cancellation)?;
-            append_critical_packet(&mut staged, 0, critical_index, critical)?;
+            append_critical_packet(&mut staged, 0, &mut offset, critical_index, critical)?;
         }
         check_cancel(cancellation)?;
-        append_packet(&mut staged.volumes[0], ExpectedPacket::Creator, creator)?;
+        append_packet(
+            &mut staged.volumes[0],
+            &mut offset,
+            ExpectedPacket::Creator,
+            creator,
+        )?;
 
         for (volume_offset, volume_plan) in plan.volumes.iter().enumerate() {
             check_cancel(cancellation)?;
             let volume_index = volume_offset + 1;
+            let mut offset = 0;
             if volume_plan.recovery_count == 0 {
                 for critical_index in 0..critical.len() {
                     check_cancel(cancellation)?;
-                    append_critical_packet(&mut staged, volume_index, critical_index, critical)?;
+                    append_critical_packet(
+                        &mut staged,
+                        volume_index,
+                        &mut offset,
+                        critical_index,
+                        critical,
+                    )?;
                 }
             } else {
-                let copies = bit_length(volume_plan.recovery_count) as u64;
+                let copies = critical_copies(volume_plan.recovery_count);
                 let critical_count = critical.len() as u64;
                 let mut packet_count = 0u64;
                 let mut next_critical = 0usize;
-                for offset in 0..volume_plan.recovery_count {
+                for row in 0..volume_plan.recovery_count {
                     check_cancel(cancellation)?;
-                    let exponent = volume_plan.first_exponent + offset;
+                    let exponent = volume_plan.first_exponent + row;
                     let global_index = staged.locations.len();
                     append_recovery_slot(
                         &mut staged,
                         volume_index,
+                        &mut offset,
                         global_index,
                         exponent,
                         plan,
@@ -1070,7 +1141,13 @@ impl StagedOutputs {
                         })?;
                     while packet_count >= volume_plan.recovery_count as u64 {
                         check_cancel(cancellation)?;
-                        append_critical_packet(&mut staged, volume_index, next_critical, critical)?;
+                        append_critical_packet(
+                            &mut staged,
+                            volume_index,
+                            &mut offset,
+                            next_critical,
+                            critical,
+                        )?;
                         next_critical = (next_critical + 1) % critical.len();
                         packet_count -= volume_plan.recovery_count as u64;
                     }
@@ -1079,6 +1156,7 @@ impl StagedOutputs {
             check_cancel(cancellation)?;
             append_packet(
                 &mut staged.volumes[volume_index],
+                &mut offset,
                 ExpectedPacket::Creator,
                 creator,
             )?;
@@ -1086,6 +1164,71 @@ impl StagedOutputs {
         Ok(staged)
     }
 
+    /// Forget the recovery data written so far; the same files take it again
+    /// at the same offsets.
+    fn restart_recovery(&mut self, set_id: RecoverySetId) {
+        for slot in self
+            .volumes
+            .iter_mut()
+            .flat_map(|volume| &mut volume.recovery_slots)
+        {
+            slot.bytes_written = 0;
+            slot.hasher = recovery_hasher(set_id, slot.exponent);
+        }
+    }
+
+    /// Append the same packet to every output.
+    #[cfg(feature = "blake3")]
+    fn append_to_every_output(
+        &mut self,
+        expected: ExpectedPacket,
+        packet: &[u8],
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        for volume in &mut self.volumes {
+            check_cancel(cancellation)?;
+            let mut end = volume_len(volume)?;
+            append_packet(volume, &mut end, expected.clone(), packet)?;
+        }
+        Ok(())
+    }
+
+    /// Check every output against the layout it was written from, without
+    /// reading it back, then finish it.
+    ///
+    /// Every packet was built in memory with its MD5 taken from the same
+    /// bytes handed to the writer (critical packets when encoded, recovery
+    /// packets as their chunks were stored), and every write either wrote
+    /// all its bytes or failed the creation. What remains to prove is that
+    /// those writes add up to the planned volume: each recovery payload
+    /// received exactly `slice_size` bytes in order (`place_recovery_chunk`
+    /// refuses any other chunk), and the packets back to back are the length
+    /// the output was opened with.
+    fn finish(
+        mut self,
+        slice_size: u64,
+        lengths: &[u64],
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        for (volume, &length) in std::mem::take(&mut self.volumes).into_iter().zip(lengths) {
+            check_cancel(cancellation)?;
+            validate_staged_layout(&volume, slice_size, length)?;
+            volume.file.finish()?;
+        }
+        validation_checkpoint(cancellation);
+        check_cancel(cancellation)
+    }
+}
+
+fn volume_len<F: VolumeFile>(volume: &VolumeState<F>) -> Result<u64> {
+    volume
+        .expected
+        .iter()
+        .try_fold(0u64, |end, (_, length)| end.checked_add(*length))
+        .ok_or_else(|| validation_error(&volume.stage_path, "packet offsets overflow".to_string()))
+}
+
+impl<F: VolumeFile> StagedOutputs<F> {
     /// Replace every staged critical packet with the one built from the
     /// hydrated sources.
     ///
@@ -1110,21 +1253,14 @@ impl StagedOutputs {
                     reason: "critical packet set changed after staging".to_string(),
                 }
             })?;
-            let volume = &mut self.volumes[location.volume_index];
+            let volume = &self.volumes[location.volume_index];
             if packet.len() != location.len {
                 return Err(Par2Error::CreationValidation {
                     path: volume.stage_path.display().to_string(),
                     reason: "critical packet length changed after staging".to_string(),
                 });
             }
-            volume
-                .file
-                .seek(SeekFrom::Start(location.offset))
-                .map_err(Par2Error::Io)?;
-            volume.file.write_all(packet).map_err(Par2Error::Io)?;
-        }
-        for volume in &mut self.volumes {
-            volume.file.flush().map_err(Par2Error::Io)?;
+            volume.file.write_all_at(location.offset, packet)?;
         }
         Ok(())
     }
@@ -1148,12 +1284,7 @@ impl StagedOutputs {
                         ),
                     });
                 }
-                let packet_length = (HEADER_SIZE as u64)
-                    .checked_add(4)
-                    .and_then(|length| length.checked_add(slice_size as u64))
-                    .ok_or_else(|| Par2Error::ResourceLimitExceeded {
-                        reason: "recovery packet length overflows".to_string(),
-                    })?;
+                let packet_length = recovery_packet_len(slice_size as u64)?;
                 let hash = std::mem::replace(&mut slot.hasher, Md5State::new()).finalize();
                 if let Some(observer) = observer {
                     observer.recovery_header(slot.exponent, hash)?;
@@ -1164,33 +1295,14 @@ impl StagedOutputs {
                     packet_length,
                     hash,
                 )?;
-                volume.file.seek(SeekFrom::Start(slot.header_offset))?;
-                volume.file.write_all(&header)?;
+                volume.file.write_all_at(slot.header_offset, &header)?;
             }
         }
         Ok(())
     }
+}
 
-    /// Check every staged volume against the layout it was written from,
-    /// without reading it back.
-    ///
-    /// Every packet was built in memory with its MD5 taken from the same
-    /// bytes handed to the writer (critical packets when encoded, recovery
-    /// packets as their chunks were stored), and every write either wrote
-    /// all its bytes or failed the creation. What remains to prove is that
-    /// those writes add up to the planned volume: each recovery payload
-    /// received exactly `slice_size` bytes in order (`place_recovery_chunk`
-    /// refuses any other chunk), and the file holds exactly the staged
-    /// packets back to back, nothing more and nothing less.
-    fn validate(&mut self, plan: &Par2CreatePlan, cancellation: &CancellationToken) -> Result<()> {
-        for volume in &self.volumes {
-            check_cancel(cancellation)?;
-            validate_staged_layout(volume, plan.slice_size)?;
-        }
-        validation_checkpoint(cancellation);
-        check_cancel(cancellation)
-    }
-
+impl StagedOutputs {
     fn commit(self, overwrite: bool, cancellation: &CancellationToken) -> Result<()> {
         self.commit_with_publish_hook(overwrite, cancellation, |_, _| {
             publish_checkpoint(cancellation)
@@ -1520,30 +1632,14 @@ impl StagedOutputs {
         self.committed = true;
         cleanup_error.map_or(Ok(()), Err)
     }
-
-    fn bytes_written(&self) -> Result<u64> {
-        self.volumes.iter().try_fold(0u64, |total, volume| {
-            fs::metadata(&volume.stage_path)
-                .map(|metadata| metadata.len())
-                .or_else(|_| fs::metadata(&volume.target_path).map(|metadata| metadata.len()))
-                .map_err(Par2Error::Io)
-                .and_then(|length| {
-                    total
-                        .checked_add(length)
-                        .ok_or_else(|| Par2Error::ResourceLimitExceeded {
-                            reason: "output byte count overflows".to_string(),
-                        })
-                })
-        })
-    }
 }
 
-impl Drop for StagedOutputs {
+impl<F: VolumeFile> Drop for StagedOutputs<F> {
     fn drop(&mut self) {
         if self.committed {
             return;
         }
-        cleanup_stage_files(std::mem::take(&mut self.volumes));
+        F::discard(std::mem::take(&mut self.volumes));
     }
 }
 
@@ -1558,268 +1654,33 @@ fn cleanup_stage_files(volumes: Vec<VolumeState>) {
     }
 }
 
-pub(crate) fn write_outputs(
+/// Create `plan` into `output`: every file opened and laid out before the
+/// encode, filled in place by it, and committed once all of them are whole.
+pub(super) fn write_outputs(
     plan: &Par2CreatePlan,
-    mut sources: Vec<CreationSource>,
+    sources: Vec<CreationSource>,
     identities: &SourceIdentities,
     options: &Par2CreatorOptions,
     mut backend: SelectedBackend,
     observer: Option<&dyn super::CreateByteObserver>,
+    output: &dyn CreationOutput,
 ) -> Result<Par2CreateOutcome> {
-    if options.cancellation.is_cancelled() {
-        return Err(Par2Error::Cancelled);
-    }
-    // The transform arm checks its own arithmetic against the dense definition
-    // once per band (see `super::transform`). A disagreement is not something
-    // the staged volumes can be repaired from — the bytes already written are
-    // the suspect ones — so the whole staging is discarded and the create runs
-    // again with the arm switched off. It can happen at most once.
-    let mut transform_policy = super::transform::policy_from_env();
-    let mut hydrated = false;
-    let mut staged = loop {
-        // The plan's sources carry their identity but not their content hashes
-        // (see `CreationSource`). Dense single-stripe feeds can hash directly.
-        // Transform feeds use a file-parallel hashing sweep that also fills
-        // their first band (see `SourceProvider::hash_during_first_band`).
-        // Other feeds need a separate file-order scan.
-        let feed = if plan.recovery_count > 0 && matches!(backend, SelectedBackend::Cpu) {
-            Some(super::encode::plan_creation_feed(
-                plan.slice_size,
-                plan.source_slice_count as usize,
-                &plan.recovery_exponents,
-                sources.len(),
-                options
-                    .memory_limit
-                    .unwrap_or_else(super::plan::default_memory_limit),
-                options.memory_limit.is_some(),
-                options.forward_kernel,
-                options.stripe,
-                transform_policy,
-            )?)
-        } else {
-            None
-        };
-        let beside = feed.and_then(|feed| feed.beside);
-        let feed = feed.map(|feed| feed.shape);
-        let fuse_source_hashing = feed.is_some_and(|feed| !feed.transform && feed.passes == 1);
-        let hash_during_first_band = !hydrated && feed.is_some_and(|feed| feed.transform);
-        // A stripe-major dense encode cannot feed the ordered file digests, so
-        // the file-order hashing read runs on its own thread beside it, as
-        // the reference runs its reader and hasher beside the compute
-        // threads (one compute thread at `-t1`), rather than before it. Its
-        // read windows come out of the memory limit (see `plan_creation_feed`).
-        // Under `ReadStrategy::Sequential` the hashing read runs first, on its
-        // own, so one read of a file is in flight at a time.
-        let hash_beside = beside
-            .filter(|_| !hydrated && options.read_strategy != crate::ReadStrategy::Sequential);
-        let hash_beside_encode = hash_beside.is_some();
-        if let Some(observer) = observer {
-            observer.begin_attempt()?;
-        }
-        if !fuse_source_hashing && !hash_during_first_band && !hash_beside_encode && !hydrated {
-            super::source::hydrate_source_hashes(
-                &mut sources,
-                identities,
-                plan.slice_size,
-                &options.cancellation,
-                observer,
-            )?;
-            hydrated = true;
-        }
-        let critical = build_critical_packets(plan, &sources)?;
-        let creator = encode_creator_packet(plan.recovery_set_id)?;
-        let mut staged = StagedOutputs::create(plan, &critical, &creator, &options.cancellation)?;
-
-        if plan.recovery_count > 0 {
-            let slice_size =
-                usize::try_from(plan.slice_size).map_err(|_| Par2Error::ResourceLimitExceeded {
-                    reason: "slice size exceeds addressable memory".to_string(),
-                })?;
-            let mut provider =
-                SourceProvider::open(&sources, identities, slice_size, &options.cancellation)?;
-            if fuse_source_hashing {
-                provider.read_in_order();
-            }
-            if hash_during_first_band {
-                provider.hash_during_first_band(observer);
-            }
-            let attempt = {
-                let mut sink = RecoveryWriter {
-                    outputs: &mut staged,
-                    cancellation: &options.cancellation,
-                    slice_size,
-                    observer,
-                };
-                match &mut backend {
-                    SelectedBackend::Cpu => {
-                        let encoder =
-                            ForwardEncoder::new(slice_size, plan.recovery_exponents.clone())?;
-                        let encoder_options = ForwardEncoderOptions {
-                            memory_limit: options.memory_limit,
-                            cancel: Some(options.cancellation.clone()),
-                            progress: options.progress.clone(),
-                            kernel: options.forward_kernel,
-                            stripe: options.stripe,
-                            transform: transform_policy,
-                            beside_hash_bytes: hash_beside
-                                .map_or(0, super::source::HashReads::window_bytes),
-                        };
-                        if fuse_source_hashing {
-                            let mut hasher =
-                                super::source::FusedSourceHasher::new(&sources, plan.slice_size)?;
-                            hasher.observe_bytes(observer);
-                            let attempt = encoder.encode_attempt(
-                                &mut provider,
-                                &encoder_options,
-                                &mut sink,
-                                Some(&mut hasher),
-                            )?;
-                            match attempt {
-                                EncodeAttempt::Complete => (attempt, Some(hasher.finish()?)),
-                                EncodeAttempt::TransformProbeMismatch => (attempt, None),
-                            }
-                        } else {
-                            let mut encode = || {
-                                encoder.encode_attempt(
-                                    &mut provider,
-                                    &encoder_options,
-                                    &mut sink,
-                                    None,
-                                )
-                            };
-                            if let Some(reads) = hash_beside {
-                                // A scoped OS thread rather than `rayon::join`:
-                                // with a one-thread pool the join would run the
-                                // two halves one after the other.
-                                let (attempt, hashes) = std::thread::scope(|scope| {
-                                    let hashing = scope.spawn(|| {
-                                        super::source::hash_identified_sources(
-                                            &sources,
-                                            identities,
-                                            plan.slice_size,
-                                            reads,
-                                            &options.cancellation,
-                                            observer,
-                                        )
-                                    });
-                                    let attempt = encode();
-                                    let hashes = hashing.join().unwrap_or_else(|payload| {
-                                        std::panic::resume_unwind(payload)
-                                    });
-                                    (attempt, hashes)
-                                });
-                                (attempt?, Some(hashes?))
-                            } else {
-                                (encode()?, None)
-                            }
-                        }
-                    }
-                    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-                    SelectedBackend::Metal(state) => {
-                        state.encode(
-                            &mut provider,
-                            &plan.recovery_exponents,
-                            slice_size,
-                            &options.cancellation,
-                            options.progress.clone(),
-                            &mut sink,
-                        )?;
-                        (EncodeAttempt::Complete, None)
-                    }
-                }
-            };
-            let (attempt, fused) = attempt;
-            if attempt == EncodeAttempt::TransformProbeMismatch {
-                drop(provider);
-                drop(staged);
-                tracing::warn!(
-                    "PAR2 transform recovery arithmetic disagreed with the dense definition; \
-                     recreating the recovery volumes from the dense encoder"
-                );
-                transform_policy = super::transform::TransformPolicy::Never;
-                if observer.is_some() {
-                    hydrated = false;
-                }
-                continue;
-            }
-            provider.verify_unchanged()?;
-            let fused = match fused.or_else(|| provider.take_content_hashes()) {
-                Some(fused) => Some(fused),
-                // The first-band sweep was asked for but the encode did not
-                // take the transform arm it was planned against; read the
-                // hashes now rather than write placeholder packets.
-                None if hash_during_first_band => {
-                    drop(provider);
-                    super::source::hydrate_source_hashes(
-                        &mut sources,
-                        identities,
-                        plan.slice_size,
-                        &options.cancellation,
-                        observer,
-                    )?;
-                    let critical = build_critical_packets(plan, &sources)?;
-                    staged.rewrite_critical_packets(&critical, &options.cancellation)?;
-                    None
-                }
-                None => None,
-            };
-            if let Some(fused) = fused {
-                fused.apply(&mut sources)?;
-                // Same packets at the same offsets, now with the hashes the
-                // encode produced; the staged layout never depended on their
-                // values.
-                let critical = build_critical_packets(plan, &sources)?;
-                staged.rewrite_critical_packets(&critical, &options.cancellation)?;
-            }
-            staged.finish_recovery_headers(
-                slice_size,
-                plan.recovery_set_id,
-                &options.cancellation,
-                observer,
-            )?;
-        }
-        break staged;
+    check_cancel(&options.cancellation)?;
+    let output = AbortUnlessCommitted {
+        output,
+        created: Cell::new(false),
+        committed: Cell::new(false),
     };
-
-    if let Some(observer) = observer {
-        check_cancel(&options.cancellation)?;
-        #[cfg(feature = "blake3")]
-        {
-            if staged
-                .volumes
-                .iter()
-                .map(|volume| volume.expected.len() + 1)
-                .sum::<usize>()
-                > crate::blake3_extension::MAX_PACKETS
-            {
-                return Err(Par2Error::ResourceLimitExceeded {
-                    reason: "BLAKE3 index output exceeds one million packets".into(),
-                });
-            }
-            // Every digest the index records is final once the recovery
-            // headers are written.
-            let metadata = build_critical_packets(plan, &sources)?;
-            let packet =
-                observer.finish_attempt(&mut metadata.iter().map(|(_, bytes)| bytes.as_slice()))?;
-            // The same bytes end the index file and every recovery volume, so
-            // any one output carries a usable copy. Written before
-            // validation, whose layout check covers them.
-            for volume in &mut staged.volumes {
-                check_cancel(&options.cancellation)?;
-                volume.file.seek(SeekFrom::End(0))?;
-                append_packet(volume, ExpectedPacket::Blake3Index, &packet)?;
-            }
-        }
-        #[cfg(not(feature = "blake3"))]
-        let _ = observer;
-    }
-    #[cfg(test)]
-    if validation_fault::armed() {
-        staged.append_stray_byte_to_a_recovery_volume()?;
-    }
-    staged.validate(plan, &options.cancellation)?;
-    let bytes_written = staged.bytes_written()?;
-    staged.commit(options.overwrite, &options.cancellation)?;
+    let bytes_written = write_set(
+        plan,
+        sources,
+        identities,
+        options,
+        &mut backend,
+        observer,
+        &output,
+    )?;
+    output.commit()?;
     Ok(Par2CreateOutcome {
         recovery_set_id: plan.recovery_set_id,
         main_path: plan.main_path.clone(),
@@ -1829,9 +1690,328 @@ pub(crate) fn write_outputs(
         recovery_count: plan.recovery_count,
         bytes_written,
         dry_run: false,
-        requested_backend: options.backend,
+        requested_backend: plan.backend,
         selected_backend: selected_policy(&backend),
     })
+}
+
+/// Write and finish every output of `plan`; returns their bytes.
+fn write_set(
+    plan: &Par2CreatePlan,
+    mut sources: Vec<CreationSource>,
+    identities: &SourceIdentities,
+    options: &Par2CreatorOptions,
+    backend: &mut SelectedBackend,
+    observer: Option<&dyn super::CreateByteObserver>,
+    output: &AbortUnlessCommitted<'_>,
+) -> Result<u64> {
+    let cancellation = &options.cancellation;
+    let slice_size =
+        usize::try_from(plan.slice_size).map_err(|_| Par2Error::ResourceLimitExceeded {
+            reason: "slice size exceeds addressable memory".to_string(),
+        })?;
+    let mut writer = RecoveryWriter {
+        plan,
+        output,
+        cancellation,
+        slice_size,
+        observer,
+        lengths: Vec::new(),
+        staged: None,
+    };
+    let hashed_late = encode_set(
+        plan,
+        &mut sources,
+        identities,
+        options,
+        backend,
+        observer,
+        &mut writer,
+    )?;
+    let RecoveryWriter {
+        lengths, staged, ..
+    } = writer;
+    let mut staged = staged.ok_or_else(not_opened)?;
+    if hashed_late {
+        // Same packets at the same offsets, now with the hashes the
+        // encode produced; the staged layout never depended on their
+        // values.
+        let critical = build_critical_packets(plan, &sources)?;
+        staged.rewrite_critical_packets(&critical, cancellation)?;
+    }
+    staged.finish_recovery_headers(slice_size, plan.recovery_set_id, cancellation, observer)?;
+
+    #[cfg(feature = "blake3")]
+    if let Some(observer) = observer {
+        check_cancel(cancellation)?;
+        if staged
+            .volumes
+            .iter()
+            .map(|volume| volume.expected.len() + 1)
+            .sum::<usize>()
+            > crate::blake3_extension::MAX_PACKETS
+        {
+            return Err(Par2Error::ResourceLimitExceeded {
+                reason: "BLAKE3 index output exceeds one million packets".into(),
+            });
+        }
+        // Every digest the index records is final once the recovery
+        // headers are written.
+        let metadata = build_critical_packets(plan, &sources)?;
+        let packet =
+            observer.finish_attempt(&mut metadata.iter().map(|(_, bytes)| bytes.as_slice()))?;
+        // The same bytes end the index file and every recovery volume, so
+        // any one output carries a usable copy. Written before the layout
+        // check, which covers them.
+        staged.append_to_every_output(ExpectedPacket::Blake3Index, &packet, cancellation)?;
+    }
+    #[cfg(test)]
+    if validation_fault::armed() {
+        staged.append_stray_byte_to_a_recovery_volume()?;
+    }
+    staged.finish(plan.slice_size, &lengths, cancellation)?;
+    lengths
+        .iter()
+        .try_fold(0u64, |total, length| total.checked_add(*length))
+        .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+            reason: "output byte count overflows".to_string(),
+        })
+}
+
+/// A creation's destination, told to abort when the creation ends, however it
+/// ends, after opening a file and before committing.
+struct AbortUnlessCommitted<'a> {
+    output: &'a dyn CreationOutput,
+    created: Cell<bool>,
+    committed: Cell<bool>,
+}
+
+impl AbortUnlessCommitted<'_> {
+    fn create(&self, name: &str, len: u64) -> Result<Box<dyn OutputFile>> {
+        self.created.set(true);
+        self.output.create(name, len)
+    }
+
+    fn commit(&self) -> Result<()> {
+        self.committed.set(true);
+        self.output.commit()
+    }
+}
+
+impl Drop for AbortUnlessCommitted<'_> {
+    fn drop(&mut self) {
+        if self.created.get() && !self.committed.get() {
+            self.output.abort();
+        }
+    }
+}
+
+/// Files staged beside their targets on the local filesystem and published
+/// together; those not published are removed when this is dropped.
+#[derive(Default)]
+pub(super) struct LocalTransaction {
+    stages: Vec<LocalStage>,
+}
+
+struct LocalStage {
+    stage_path: PathBuf,
+    target_path: PathBuf,
+    /// What the target was when it was approved, and the pin on it.
+    planned: TargetSnapshot,
+    pin: Option<InodePin>,
+    /// The written file, once finished.
+    finished: Arc<Mutex<Option<File>>>,
+}
+
+struct StagedFile {
+    file: File,
+    stage_path: PathBuf,
+    len: u64,
+    finished: Arc<Mutex<Option<File>>>,
+}
+
+impl OutputFile for StagedFile {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<()> {
+        self.file.write_all_at(offset, data)
+    }
+
+    fn finish(self: Box<Self>) -> Result<()> {
+        let length = self.file.metadata().map_err(Par2Error::Io)?.len();
+        if length != self.len {
+            return Err(validation_error(
+                &self.stage_path,
+                format!(
+                    "packet stream ends at {}, file length is {length}",
+                    self.len
+                ),
+            ));
+        }
+        *lock(&self.finished) = Some(self.file);
+        Ok(())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Pin what stands at `target`, one of `count` outputs.
+fn pin_target(target: &Path, planned: TargetSnapshot, count: usize) -> Result<Option<InodePin>> {
+    match planned {
+        TargetSnapshot::Absent => Ok(None),
+        _ => InodePin::open(target, count).map(Some),
+    }
+}
+
+impl LocalTransaction {
+    /// Stage a file of `len` bytes for `target`, where `planned` was found.
+    pub(super) fn stage(
+        &mut self,
+        target: PathBuf,
+        planned: TargetSnapshot,
+        len: u64,
+    ) -> Result<Box<dyn OutputFile>> {
+        raise_open_file_limit();
+        let pin = pin_target(&target, planned, self.stages.len() + 1)?;
+        self.stage_pinned(target, planned, pin, len)
+    }
+
+    fn stage_pinned(
+        &mut self,
+        target_path: PathBuf,
+        planned: TargetSnapshot,
+        pin: Option<InodePin>,
+        len: u64,
+    ) -> Result<Box<dyn OutputFile>> {
+        let (stage_path, file) = create_stage_file(&target_path, self.stages.len())?;
+        let finished = Arc::new(Mutex::new(None));
+        self.stages.push(LocalStage {
+            stage_path: stage_path.clone(),
+            target_path,
+            planned,
+            pin,
+            finished: Arc::clone(&finished),
+        });
+        Ok(Box::new(StagedFile {
+            file,
+            stage_path,
+            len,
+            finished,
+        }))
+    }
+
+    /// Give every staged file its name.
+    pub(super) fn publish(
+        mut self,
+        overwrite: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let files = self
+            .stages
+            .iter()
+            .map(|stage| {
+                lock(&stage.finished).take().ok_or_else(|| {
+                    validation_error(&stage.stage_path, "output was not finished".to_string())
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut staged = StagedOutputs {
+            volumes: Vec::with_capacity(files.len()),
+            locations: Vec::new(),
+            critical_offsets: Vec::new(),
+            planned_targets: Vec::with_capacity(files.len()),
+            planned_pins: Vec::with_capacity(files.len()),
+            committed: false,
+        };
+        for (stage, file) in std::mem::take(&mut self.stages).into_iter().zip(files) {
+            staged.planned_targets.push(stage.planned);
+            staged.planned_pins.push(stage.pin);
+            staged.volumes.push(VolumeState {
+                stage_path: stage.stage_path,
+                target_path: stage.target_path,
+                file,
+                expected: Vec::new(),
+                recovery_slots: Vec::new(),
+            });
+        }
+        staged.commit(overwrite, cancellation)
+    }
+}
+
+impl Drop for LocalTransaction {
+    fn drop(&mut self) {
+        for stage in std::mem::take(&mut self.stages) {
+            // The handle goes before the name it is open under.
+            drop(lock(&stage.finished).take());
+            let _ = fs::remove_file(&stage.stage_path);
+        }
+    }
+}
+
+/// The outputs of a plan at the local paths it settled.
+pub(super) struct PlannedFiles<'a> {
+    overwrite: bool,
+    cancellation: &'a CancellationToken,
+    state: Mutex<PlannedState>,
+}
+
+struct PlannedState {
+    /// The planned outputs not opened yet, in the plan's order.
+    targets: std::vec::IntoIter<(PathBuf, TargetSnapshot, Option<InodePin>)>,
+    transaction: LocalTransaction,
+}
+
+impl<'a> PlannedFiles<'a> {
+    pub(super) fn new(
+        plan: &Par2CreatePlan,
+        overwrite: bool,
+        cancellation: &'a CancellationToken,
+    ) -> Result<Self> {
+        // One descriptor per owned file is held for the whole transaction (see
+        // `InodePin`), so widen the soft limit toward the hard one before the
+        // first is opened.
+        raise_open_file_limit();
+        // Pinned before anything is staged: a target that vanishes between here
+        // and the commit check must not be able to hand its inode to a
+        // replacement that then reads as "unchanged since planning".
+        let targets = plan
+            .output_paths
+            .iter()
+            .zip(&plan.target_snapshots)
+            .map(|(target, &planned)| {
+                let pin = pin_target(target, planned, plan.output_paths.len())?;
+                Ok((target.clone(), planned, pin))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            overwrite,
+            cancellation,
+            state: Mutex::new(PlannedState {
+                targets: targets.into_iter(),
+                transaction: LocalTransaction::default(),
+            }),
+        })
+    }
+}
+
+impl CreationOutput for PlannedFiles<'_> {
+    fn create(&self, name: &str, len: u64) -> Result<Box<dyn OutputFile>> {
+        let mut state = lock(&self.state);
+        let (target, planned, pin) = state
+            .targets
+            .next()
+            .ok_or_else(|| validation_error(Path::new(name), "output was not planned".into()))?;
+        state.transaction.stage_pinned(target, planned, pin, len)
+    }
+
+    fn commit(&self) -> Result<()> {
+        std::mem::take(&mut lock(&self.state).transaction)
+            .publish(self.overwrite, self.cancellation)
+    }
+
+    fn abort(&self) {
+        drop(std::mem::take(&mut lock(&self.state).transaction));
+    }
 }
 
 fn build_critical_packets(
@@ -1903,9 +2083,10 @@ pub(crate) fn encode_creator_packet(set_id: RecoverySetId) -> Result<Vec<u8>> {
 }
 
 /// Stage one copy of one critical packet and remember where it landed.
-fn append_critical_packet(
-    staged: &mut StagedOutputs,
+fn append_critical_packet<F: VolumeFile>(
+    staged: &mut StagedOutputs<F>,
     volume_index: usize,
+    end: &mut u64,
     critical_index: usize,
     critical: &[(ExpectedPacket, Vec<u8>)],
 ) -> Result<()> {
@@ -1918,8 +2099,8 @@ fn append_critical_packet(
                 path: "critical packet output".to_string(),
                 reason: "critical packet volume index is out of range".to_string(),
             })?;
-    let offset = volume.file.stream_position().map_err(Par2Error::Io)?;
-    append_packet(volume, expected.clone(), packet)?;
+    let offset = *end;
+    append_packet(volume, end, expected.clone(), packet)?;
     staged.critical_offsets.push(CriticalLocation {
         volume_index,
         offset,
@@ -1929,31 +2110,37 @@ fn append_critical_packet(
     Ok(())
 }
 
-fn append_packet(volume: &mut VolumeState, expected: ExpectedPacket, packet: &[u8]) -> Result<()> {
-    volume.file.write_all(packet).map_err(Par2Error::Io)?;
+/// Write `packet` at `end`, where the volume's packets end so far, and move
+/// `end` behind it.
+fn append_packet<F: VolumeFile>(
+    volume: &mut VolumeState<F>,
+    end: &mut u64,
+    expected: ExpectedPacket,
+    packet: &[u8],
+) -> Result<()> {
+    volume.file.write_all_at(*end, packet)?;
+    *end += packet.len() as u64;
     volume.expected.push((expected, packet.len() as u64));
     Ok(())
 }
 
-fn append_recovery_slot(
-    staged: &mut StagedOutputs,
+fn recovery_hasher(set_id: RecoverySetId, exponent: RecoveryExponent) -> Md5State {
+    let mut hasher = start_streamed_hash(set_id, crate::packet::header::TYPE_RECOVERY);
+    hasher.update(&exponent.to_le_bytes());
+    hasher
+}
+
+fn append_recovery_slot<F: VolumeFile>(
+    staged: &mut StagedOutputs<F>,
     volume_index: usize,
+    end: &mut u64,
     global_index: usize,
     exponent: RecoveryExponent,
     plan: &Par2CreatePlan,
     cancellation: &CancellationToken,
 ) -> Result<()> {
     check_cancel(cancellation)?;
-    let slice_size =
-        usize::try_from(plan.slice_size).map_err(|_| Par2Error::ResourceLimitExceeded {
-            reason: "slice size exceeds addressable memory".to_string(),
-        })?;
-    let packet_length = (HEADER_SIZE as u64)
-        .checked_add(4)
-        .and_then(|length| length.checked_add(slice_size as u64))
-        .ok_or_else(|| Par2Error::ResourceLimitExceeded {
-            reason: "recovery packet length overflows".to_string(),
-        })?;
+    let packet_length = recovery_packet_len(plan.slice_size)?;
     let volume =
         staged
             .volumes
@@ -1965,34 +2152,27 @@ fn append_recovery_slot(
                 ),
                 reason: "recovery volume index is out of range".to_string(),
             })?;
-    let header_offset = volume.file.stream_position().map_err(Par2Error::Io)?;
-    let header = encode_header(
+    let header_offset = *end;
+    let mut prologue = [0u8; HEADER_SIZE + 4];
+    prologue[..HEADER_SIZE].copy_from_slice(&encode_header(
         crate::packet::header::TYPE_RECOVERY,
         plan.recovery_set_id,
         packet_length,
         [0; 16],
-    )?;
-    volume.file.write_all(&header).map_err(Par2Error::Io)?;
-    volume
-        .file
-        .write_all(&exponent.to_le_bytes())
-        .map_err(Par2Error::Io)?;
-    let data_offset = volume.file.stream_position().map_err(Par2Error::Io)?;
-    // The payload is left as a hole for the next append to skip over, not
-    // zero-filled: `place_recovery_chunk` admits only the chunk that starts
-    // at `bytes_written`, and `finish_recovery_headers` refuses a slot short
-    // of `slice_size`, so every payload byte is written by the encode before
-    // validation reads it. Every volume ends with a creator packet, so no
-    // payload hole is ever the end of the file.
-    let data_end = data_offset.checked_add(slice_size as u64).ok_or_else(|| {
+    )?);
+    prologue[HEADER_SIZE..].copy_from_slice(&exponent.to_le_bytes());
+    volume.file.write_all_at(header_offset, &prologue)?;
+    let data_offset = header_offset + prologue.len() as u64;
+    // The payload is left for the encode to write: `place_recovery_chunk`
+    // admits only the chunk that starts at `bytes_written`, and
+    // `finish_recovery_headers` refuses a slot short of `slice_size`, so every
+    // payload byte is written before the output is finished. Every volume
+    // ends with a creator packet, so no payload is ever the end of the file.
+    *end = header_offset.checked_add(packet_length).ok_or_else(|| {
         Par2Error::ResourceLimitExceeded {
             reason: "recovery payload offset overflows".to_string(),
         }
     })?;
-    volume
-        .file
-        .seek(SeekFrom::Start(data_end))
-        .map_err(Par2Error::Io)?;
     check_cancel(cancellation)?;
     volume
         .expected
@@ -2004,12 +2184,7 @@ fn append_recovery_slot(
         header_offset,
         data_offset,
         bytes_written: 0,
-        hasher: {
-            let mut hasher =
-                start_streamed_hash(plan.recovery_set_id, crate::packet::header::TYPE_RECOVERY);
-            hasher.update(&exponent.to_le_bytes());
-            hasher
-        },
+        hasher: recovery_hasher(plan.recovery_set_id, exponent),
     });
     if global_index != staged.locations.len() {
         return Err(Par2Error::CreationValidation {
@@ -2024,7 +2199,11 @@ fn append_recovery_slot(
     Ok(())
 }
 
-fn validate_staged_layout(volume: &VolumeState, slice_size: u64) -> Result<()> {
+fn validate_staged_layout<F: VolumeFile>(
+    volume: &VolumeState<F>,
+    slice_size: u64,
+    length: u64,
+) -> Result<()> {
     for slot in &volume.recovery_slots {
         if slot.bytes_written != slice_size {
             return Err(validation_error(
@@ -2036,28 +2215,78 @@ fn validate_staged_layout(volume: &VolumeState, slice_size: u64) -> Result<()> {
             ));
         }
     }
-    let layout_end = volume
-        .expected
-        .iter()
-        .try_fold(0u64, |end, (_, length)| end.checked_add(*length))
-        .ok_or_else(|| {
-            validation_error(&volume.stage_path, "packet offsets overflow".to_string())
-        })?;
-    let file_length = volume.file.metadata().map_err(Par2Error::Io)?.len();
-    if file_length != layout_end {
+    let layout_end = volume_len(volume)?;
+    if length != layout_end {
         return Err(validation_error(
             &volume.stage_path,
-            format!("packet stream ends at {layout_end}, file length is {file_length}"),
+            format!("packet stream ends at {layout_end}, output length is {length}"),
         ));
     }
     Ok(())
 }
 
+/// The outputs of a creation as the target of its recovery rows.
 struct RecoveryWriter<'a> {
-    outputs: &'a mut StagedOutputs,
+    plan: &'a Par2CreatePlan,
+    output: &'a AbortUnlessCommitted<'a>,
     cancellation: &'a CancellationToken,
     slice_size: usize,
     observer: Option<&'a dyn super::CreateByteObserver>,
+    /// The bytes of each output, and the outputs, once opened.
+    lengths: Vec<u64>,
+    staged: Option<StagedOutputs<Box<dyn OutputFile>>>,
+}
+
+fn not_opened() -> Par2Error {
+    Par2Error::CreationValidation {
+        path: "recovery output".to_string(),
+        reason: "recovery data arrived before the outputs were opened".to_string(),
+    }
+}
+
+fn opened(
+    staged: &mut Option<StagedOutputs<Box<dyn OutputFile>>>,
+) -> Result<&mut StagedOutputs<Box<dyn OutputFile>>> {
+    staged.as_mut().ok_or_else(not_opened)
+}
+
+impl RecoveryWriter<'_> {
+    /// The length of the index packet that will end every output.
+    fn index_len(&self) -> Result<u64> {
+        #[cfg(feature = "blake3")]
+        if self.observer.is_some() {
+            return crate::blake3_extension::blake3_index_packet_len(
+                self.plan.sources.len(),
+                self.plan.source_slice_count as usize,
+                self.plan.recovery_count as usize,
+            )
+            .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+                reason: "BLAKE3 index packet is too large".to_string(),
+            });
+        }
+        Ok(0)
+    }
+}
+
+impl RecoveryTarget for RecoveryWriter<'_> {
+    fn begin(&mut self, sources: &[CreationSource]) -> Result<()> {
+        let critical = build_critical_packets(self.plan, sources)?;
+        if let Some(staged) = &mut self.staged {
+            staged.restart_recovery(self.plan.recovery_set_id);
+            return staged.rewrite_critical_packets(&critical, self.cancellation);
+        }
+        let creator = encode_creator_packet(self.plan.recovery_set_id)?;
+        self.lengths = output_lengths(self.plan, &critical, &creator, self.index_len()?)?;
+        self.staged = Some(StagedOutputs::create(
+            self.plan,
+            &critical,
+            &creator,
+            self.output,
+            &self.lengths,
+            self.cancellation,
+        )?);
+        Ok(())
+    }
 }
 
 impl ForwardRecoverySink for RecoveryWriter<'_> {
@@ -2075,14 +2304,16 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
             return Ok(());
         }
         check_chunk_bounds(self.slice_size, offset, data)?;
-        let location = *self.outputs.locations.get(output_index).ok_or_else(|| {
-            Par2Error::CreationValidation {
-                path: "recovery output".to_string(),
-                reason: "encoder supplied an unknown output index".to_string(),
-            }
-        })?;
-        let volume = self
-            .outputs
+        let outputs = opened(&mut self.staged)?;
+        let location =
+            *outputs
+                .locations
+                .get(output_index)
+                .ok_or_else(|| Par2Error::CreationValidation {
+                    path: "recovery output".to_string(),
+                    reason: "encoder supplied an unknown output index".to_string(),
+                })?;
+        let volume = outputs
             .volumes
             .get_mut(location.volume_index)
             .ok_or_else(|| Par2Error::CreationValidation {
@@ -2122,7 +2353,8 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         // A pinned single thread keeps the caller's own thread, as `validate`
         // does: handing the band to a pool worker would only add that worker's
         // stack and allocator arena to the peak.
-        if self.outputs.locations.len() != rows {
+        let outputs = opened(&mut self.staged)?;
+        if outputs.locations.len() != rows {
             return Err(Par2Error::CreationValidation {
                 path: "recovery output".to_string(),
                 reason: "encoder band does not cover every recovery output".to_string(),
@@ -2134,7 +2366,7 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         if !reedsolomon_rs::threading::parallel_enabled()
             || super::encode::configured_create_threads() == 1
         {
-            for volume in &mut self.outputs.volumes {
+            for volume in &mut outputs.volumes {
                 for pair in volume.recovery_slots.chunks_mut(2) {
                     store_slot_pair_chunks(
                         pair,
@@ -2152,7 +2384,7 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         use rayon::prelude::*;
         // Any one failure stops the band; nothing here is collected, so the
         // pool's threads allocate nothing.
-        self.outputs.volumes.par_iter_mut().try_for_each(|volume| {
+        outputs.volumes.par_iter_mut().try_for_each(|volume| {
             let VolumeState {
                 file,
                 stage_path,
@@ -2187,9 +2419,9 @@ type RecoveryBand<'a, 'd> = (
 /// packet digests advanced together: the slots of a band take equally long
 /// chunks at the same offsets, which is what the paired MD5 kernel needs. A
 /// lone slot at the end of a volume takes the single-stream path.
-fn store_slot_pair_chunks<'d>(
+fn store_slot_pair_chunks<'d, F: VolumeFile>(
     pair: &mut [RecoverySlot],
-    file: &File,
+    file: &F,
     stage_path: &Path,
     slice_size: usize,
     cancellation: &CancellationToken,
@@ -2247,9 +2479,9 @@ fn store_slot_pair_chunks<'d>(
 /// Every chunk of one slot's band, in order. Cancellation is polled before
 /// each chunk, as the sequential arm's `write_recovery_chunk` polls it, so
 /// both arms stop within one chunk of a cancel.
-fn store_slot_chunks<'d>(
+fn store_slot_chunks<'d, F: VolumeFile>(
     slot: &mut RecoverySlot,
-    file: &File,
+    file: &F,
     stage_path: &Path,
     slice_size: usize,
     cancellation: &CancellationToken,
@@ -2287,9 +2519,9 @@ fn check_chunk_bounds(slice_size: usize, offset: u64, data: &[u8]) -> Result<()>
 
 /// Append one in-order chunk to a recovery slot: write it in place and fold it
 /// into the packet digest.
-fn store_recovery_chunk(
+fn store_recovery_chunk<F: VolumeFile>(
     slot: &mut RecoverySlot,
-    file: &File,
+    file: &F,
     stage_path: &Path,
     exponent: RecoveryExponent,
     offset: u64,
@@ -2302,9 +2534,9 @@ fn store_recovery_chunk(
 
 /// Write one in-order chunk of a recovery slot in place. The caller folds the
 /// same bytes into the slot's packet digest.
-fn place_recovery_chunk(
+fn place_recovery_chunk<F: VolumeFile>(
     slot: &mut RecoverySlot,
-    file: &File,
+    file: &F,
     stage_path: &Path,
     exponent: RecoveryExponent,
     offset: u64,
@@ -2322,9 +2554,7 @@ fn place_recovery_chunk(
             .ok_or_else(|| Par2Error::ResourceLimitExceeded {
                 reason: "recovery write offset overflows".to_string(),
             })?;
-    // Positional: one syscall per chunk instead of a seek and a write, and
-    // every later write to this handle seeks explicitly first.
-    crate::repairer::write_all_file_at(file, data, write_offset)?;
+    file.write_all_at(write_offset, data)?;
     slot.bytes_written = slot
         .bytes_written
         .checked_add(data.len() as u64)
@@ -2816,7 +3046,7 @@ pub(crate) fn blake3_output_packets(plan: &Par2CreatePlan) -> u64 {
     let index_file = critical + 2;
     plan.volumes.iter().fold(index_file, |total, volume| {
         let rows = u64::from(volume.recovery_count);
-        let copies = u64::from(bit_length(volume.recovery_count)).max(1);
+        let copies = critical_copies(volume.recovery_count);
         total
             .saturating_add(rows)
             .saturating_add(copies.saturating_mul(critical))
@@ -2856,16 +3086,14 @@ pub(crate) mod validation_fault {
 }
 
 #[cfg(test)]
-impl StagedOutputs {
+impl<F: VolumeFile> StagedOutputs<F> {
     fn append_stray_byte_to_a_recovery_volume(&mut self) -> Result<()> {
         let volume = self
             .volumes
             .iter_mut()
             .find(|volume| !volume.recovery_slots.is_empty())
             .expect("a staged recovery slot");
-        let end = volume.file.metadata()?.len();
-        crate::repairer::write_all_file_at(&volume.file, &[0], end)?;
-        Ok(())
+        volume.file.write_all_at(volume_len(volume)?, &[0])
     }
 }
 
