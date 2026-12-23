@@ -2934,7 +2934,7 @@ impl crate::verify::FileAccess for RepairExecutionAccess {
 }
 
 #[cfg(unix)]
-fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
     file.read_at(dst, offset)
 }
 
@@ -2998,14 +2998,14 @@ pub(crate) fn write_all_file_at(file: &File, mut src: &[u8], mut offset: u64) ->
 }
 
 #[cfg(windows)]
-fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
     file.seek_read(dst, offset)
 }
 
 /// Positional read on wasi, via `libc::pread`; see [`write_file_at`] for why
 /// the `try_clone` fallback is unusable on this target.
 #[cfg(target_os = "wasi")]
-fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::fd::AsRawFd;
 
     // SAFETY: `dst` is a valid writable slice of `dst.len()` bytes and the fd is
@@ -3025,7 +3025,7 @@ fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
 }
 
 #[cfg(not(any(unix, windows, target_os = "wasi")))]
-fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+pub(crate) fn read_file_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut cloned = file.try_clone()?;
     cloned.seek(SeekFrom::Start(offset))?;
     cloned.read(dst)

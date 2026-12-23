@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::fs::{self, File, Metadata};
-use std::io;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::checksum::{self, FileHashState, Md5State, SliceChecksumState};
@@ -14,6 +14,10 @@ use crate::types::{
     ProgressCallback, ProgressStage, SliceChecksum,
 };
 
+use super::access::{
+    CreationSourceAccess, CreationSourceId, CreationSourceSnapshot, CreatorSources,
+    DiskCreationAccess, ForwardReader, OpenSource, disk_snapshot,
+};
 use super::encode::{ForwardSourceObserver, ForwardSourceProvider};
 
 const FIRST_HASH_BYTES: u64 = 16 * 1024;
@@ -167,7 +171,8 @@ pub(crate) fn beside_hash_ladder(input_count: usize, block_size: usize) -> Vec<H
 /// packet building never do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreationSource {
-    /// Canonical path read during creation.
+    /// Canonical path read during creation. For a source read through a
+    /// [`CreationSourceAccess`] it is the name the caller gave it.
     pub path: PathBuf,
     /// Safe path recorded in PAR2 packets, using `/` separators.
     pub par2_name: String,
@@ -240,25 +245,15 @@ pub(crate) struct InputLength {
     pub length: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SourceFingerprint {
-    length: u64,
-    modified: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-}
-
 /// Per-creator memo of the source scan, so one `Par2Creator` reads and hashes
 /// its inputs once instead of once per `build_plan` call.
 ///
 /// `Par2Creator::create` rebuilds the plan from the current inputs and compares
 /// it with the caller's, which means the whole input set is otherwise scanned
 /// twice for one creation: once in `plan()` and once in `create()`. An entry is
-/// only reused when a fresh `stat` of the same canonical path still yields the
-/// identical [`SourceFingerprint`] (length, mtime, and on unix device+inode)
-/// *and* the same block size, so what changes is which read the hashes come
+/// only reused when a fresh snapshot of the same source still yields the
+/// identical [`CreationSourceSnapshot`] (for a local file its length, mtime,
+/// and on unix device+inode) *and* the same block size, so what changes is which read the hashes come
 /// from, not whether the inputs are re-validated. A file that moved, was
 /// replaced, was rewritten in place, or whose length changed misses the memo
 /// and is rehashed exactly as before.
@@ -271,7 +266,7 @@ pub(crate) struct SourceScanCache {
 }
 
 struct CachedScan {
-    fingerprint: SourceFingerprint,
+    fingerprint: CreationSourceSnapshot,
     block_size: u64,
     source: CreationSource,
 }
@@ -287,7 +282,7 @@ impl SourceScanCache {
         &self,
         path: &Path,
         par2_name: &str,
-        fingerprint: &SourceFingerprint,
+        fingerprint: &CreationSourceSnapshot,
         block_size: u64,
     ) -> Option<CreationSource> {
         let mut entries = self
@@ -303,7 +298,7 @@ impl SourceScanCache {
         Some(entries.swap_remove(index).source)
     }
 
-    fn store(&self, fingerprint: SourceFingerprint, block_size: u64, source: &CreationSource) {
+    fn store(&self, fingerprint: CreationSourceSnapshot, block_size: u64, source: &CreationSource) {
         let mut entries = self
             .entries
             .lock()
@@ -314,22 +309,6 @@ impl SourceScanCache {
             block_size,
             source: source.clone(),
         });
-    }
-}
-
-impl SourceFingerprint {
-    fn from_metadata(metadata: &Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-
-        Self {
-            length: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            device: metadata.dev(),
-            #[cfg(unix)]
-            inode: metadata.ino(),
-        }
     }
 }
 
@@ -352,37 +331,207 @@ pub(crate) struct CollectedSources {
     pub(crate) identities: SourceIdentities,
 }
 
-/// The fingerprint (length, mtime, and on Unix device and inode) the identity
-/// scan read for each source, by [`FileId`].
+/// The access every source is read through, and the snapshot the identity scan
+/// took of each source, by [`FileId`].
 ///
-/// Every later open of a source for its bytes compares the handle's own
-/// metadata against this, so a file swapped for another of the same length
+/// Every later open of a source for its bytes compares the opened source's own
+/// snapshot against this, so a file swapped for another of the same length
 /// after the scan is refused with [`Par2Error::CreationSourceChanged`] rather
 /// than protected in the original's place. It is kept beside the plan rather
 /// than in [`CreationSource`], whose fields are public, so the public type's
 /// shape does not change.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct SourceIdentities(std::collections::HashMap<FileId, SourceFingerprint>);
+#[derive(Clone)]
+pub(crate) struct SourceIdentities {
+    access: Arc<dyn CreationSourceAccess>,
+    seen: std::collections::HashMap<FileId, (CreationSourceId, CreationSourceSnapshot)>,
+}
+
+fn source_changed(source: &CreationSource) -> Par2Error {
+    Par2Error::CreationSourceChanged {
+        path: source.path.display().to_string(),
+    }
+}
 
 impl SourceIdentities {
-    fn with_capacity(capacity: usize) -> Self {
-        Self(std::collections::HashMap::with_capacity(capacity))
+    /// Opens `source` for its bytes. Refuses it unless the opened source's own
+    /// snapshot has the planned length and matches the identity scan's.
+    fn open(&self, source: &CreationSource) -> Result<OpenSource<'_>> {
+        let (id, seen) = self
+            .seen
+            .get(&source.file_id)
+            .ok_or_else(|| source_changed(source))?;
+        let opened = OpenSource::open(self.access.as_ref(), *id).map_err(Par2Error::Io)?;
+        let now = opened.snapshot().map_err(Par2Error::Io)?;
+        if seen.len != source.file_length || now.as_ref() != Some(seen) {
+            return Err(source_changed(source));
+        }
+        Ok(opened)
     }
 
-    /// Refuses `source` unless `metadata`, read from a handle just opened on
-    /// it, is a regular file of the planned length and matches the identity
-    /// scan's fingerprint.
-    fn check(&self, source: &CreationSource, metadata: &Metadata) -> Result<SourceFingerprint> {
-        let fingerprint = SourceFingerprint::from_metadata(metadata);
-        if !metadata.is_file()
-            || metadata.len() != source.file_length
-            || self.0.get(&source.file_id) != Some(&fingerprint)
-        {
-            return Err(Par2Error::CreationSourceChanged {
-                path: source.path.display().to_string(),
+    /// Refuses `source` unless it still is what the identity scan saw.
+    fn verify_unchanged(&self, source: &CreationSource) -> Result<()> {
+        let (id, seen) = self
+            .seen
+            .get(&source.file_id)
+            .ok_or_else(|| source_changed(source))?;
+        if self.access.snapshot(*id).map_err(Par2Error::Io)?.as_ref() != Some(seen) {
+            return Err(source_changed(source));
+        }
+        Ok(())
+    }
+}
+
+/// The inputs of one plan build, by input index.
+pub(crate) enum SourceInputs<'a> {
+    /// Local paths, each recorded under its path below `base` or, when
+    /// given, under its entry in `names`.
+    Paths {
+        base: PathBuf,
+        inputs: &'a [PathBuf],
+        names: Option<&'a Vec<String>>,
+    },
+    /// Sources of a caller's access.
+    Access(&'a super::access::AccessSources),
+}
+
+/// One input found readable, with the name it is recorded under before PAR2
+/// name translation.
+struct ResolvedInput {
+    path: PathBuf,
+    name: String,
+    snapshot: CreationSourceSnapshot,
+}
+
+fn no_inputs() -> Par2Error {
+    Par2Error::InvalidCreationOptions {
+        reason: "at least one source file is required".to_string(),
+    }
+}
+
+impl<'a> SourceInputs<'a> {
+    /// The inputs of a creator with `options`, whose paths are resolved
+    /// against `base_path`.
+    pub(crate) fn new(
+        options: &'a super::Par2CreatorOptions,
+        sources: &'a CreatorSources,
+        base_path: &Path,
+    ) -> Result<Self> {
+        match sources {
+            CreatorSources::Paths { names } => {
+                Self::paths(base_path, &options.inputs, names.as_ref())
+            }
+            CreatorSources::Access(sources) => {
+                if !options.inputs.is_empty() || options.base_path.is_some() {
+                    return Err(Par2Error::InvalidCreationOptions {
+                        reason: "sources read through an access take no input paths and no base \
+                                 path"
+                            .to_string(),
+                    });
+                }
+                if sources.ids.is_empty() {
+                    return Err(no_inputs());
+                }
+                Ok(Self::Access(sources))
+            }
+        }
+    }
+
+    /// `names`, when given, holds the name each input is recorded under, by
+    /// input index; see [`check_source_names`].
+    pub(crate) fn paths(
+        base_path: &Path,
+        inputs: &'a [PathBuf],
+        names: Option<&'a Vec<String>>,
+    ) -> Result<Self> {
+        if inputs.is_empty() {
+            return Err(no_inputs());
+        }
+        let base = fs::canonicalize(base_path).map_err(Par2Error::Io)?;
+        let metadata = fs::metadata(&base).map_err(Par2Error::Io)?;
+        if !metadata.is_dir() {
+            return Err(Par2Error::UnsafeCreationSource {
+                path: base.display().to_string(),
+                reason: "base path is not a directory".to_string(),
             });
         }
-        Ok(fingerprint)
+        check_source_names(inputs, names)?;
+        Ok(Self::Paths {
+            base,
+            inputs,
+            names,
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Paths { inputs, .. } => inputs.len(),
+            Self::Access(sources) => sources.ids.len(),
+        }
+    }
+
+    /// The input as the caller spelled it.
+    fn label(&self, index: usize) -> &'a Path {
+        match self {
+            Self::Paths { inputs, .. } => &inputs[index],
+            Self::Access(sources) => Path::new(&sources.names[index]),
+        }
+    }
+
+    fn id(&self, index: usize) -> CreationSourceId {
+        match self {
+            Self::Paths { .. } => CreationSourceId(index as u64),
+            Self::Access(sources) => sources.ids[index],
+        }
+    }
+
+    /// The refusal of an input with no snapshot.
+    fn unreadable(&self, index: usize) -> Par2Error {
+        Par2Error::UnsafeCreationSource {
+            path: self.label(index).display().to_string(),
+            reason: match self {
+                Self::Paths { .. } => "source is not a regular file",
+                Self::Access(_) => "source is absent or is not a readable file",
+            }
+            .to_string(),
+        }
+    }
+
+    fn resolve(&self, index: usize) -> Result<ResolvedInput> {
+        let label = self.label(index);
+        let (path, snapshot, base, name) = match self {
+            Self::Paths { base, names, .. } => {
+                let path = resolve_input_path(base, label)?;
+                let snapshot = disk_snapshot(&path).map_err(Par2Error::Io)?;
+                let name = names.map(|names| names[index].as_str());
+                (path, snapshot, base.as_path(), name)
+            }
+            Self::Access(sources) => (
+                label.to_path_buf(),
+                sources
+                    .access
+                    .snapshot(sources.ids[index])
+                    .map_err(Par2Error::Io)?,
+                Path::new(""),
+                Some(sources.names[index].as_str()),
+            ),
+        };
+        let snapshot = snapshot.ok_or_else(|| self.unreadable(index))?;
+        let name = source_relative_name(base, &path, label, name)?.into_owned();
+        Ok(ResolvedInput {
+            path,
+            name,
+            snapshot,
+        })
+    }
+
+    /// The access the resolved inputs are read through.
+    fn access(&self, resolved: &[ResolvedInput]) -> Arc<dyn CreationSourceAccess> {
+        match self {
+            Self::Paths { .. } => Arc::new(DiskCreationAccess {
+                paths: resolved.iter().map(|input| input.path.clone()).collect(),
+            }),
+            Self::Access(sources) => Arc::clone(&sources.access),
+        }
     }
 }
 
@@ -392,59 +541,31 @@ impl SourceIdentities {
 /// The whole-file digest and the per-slice checksums are deliberately NOT read
 /// here — see [`CreationSource`] for what a planned source carries and who
 /// fills the rest in.
-///
-/// `names`, when given, holds the name each input is recorded under, by
-/// input index; see [`check_source_names`].
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_sources(
-    base_path: &Path,
-    inputs: &[PathBuf],
-    names: Option<&Vec<String>>,
+    inputs: &SourceInputs<'_>,
     block_size: u64,
     cancellation: &CancellationToken,
     progress: Option<&ProgressCallback>,
     total_bytes: u64,
     cache: Option<&SourceScanCache>,
 ) -> Result<CollectedSources> {
-    if inputs.is_empty() {
-        return Err(Par2Error::InvalidCreationOptions {
-            reason: "at least one source file is required".to_string(),
-        });
-    }
-    let base = fs::canonicalize(base_path).map_err(Par2Error::Io)?;
-    let metadata = fs::metadata(&base).map_err(Par2Error::Io)?;
-    if !metadata.is_dir() {
-        return Err(Par2Error::UnsafeCreationSource {
-            path: base.display().to_string(),
-            reason: "base path is not a directory".to_string(),
-        });
-    }
-
-    check_source_names(inputs, names)?;
+    let mut resolved = Vec::with_capacity(inputs.len());
     let mut active_inputs = Vec::with_capacity(inputs.len());
     let mut skipped_empty = Vec::new();
-    for (index, input) in inputs.iter().enumerate() {
+    for index in 0..inputs.len() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
-        let name = names.map(|names| names[index].as_str());
-        let path = resolve_input_path(&base, input)?;
-        let metadata = fs::metadata(&path).map_err(Par2Error::Io)?;
-        if !metadata.is_file() {
-            return Err(Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source is not a regular file".to_string(),
-            });
-        }
-        source_relative_name(&base, &path, input, name)?;
-        if metadata.len() > 0 {
-            active_inputs.push((input, name));
+        let input = inputs.resolve(index)?;
+        if input.snapshot.len > 0 {
+            active_inputs.push(index);
         } else {
             // Validated exactly like a protected input above — a zero-length
             // file that is outside the base path or is not a regular file is
             // still an error, not a skip — and only then set aside.
-            skipped_empty.push(input.clone());
+            skipped_empty.push(inputs.label(index).to_path_buf());
         }
+        resolved.push(input);
     }
     if active_inputs.is_empty() {
         return Err(Par2Error::InvalidCreationOptions {
@@ -461,26 +582,29 @@ pub(crate) fn collect_sources(
             reason: "source file count exceeds the supported progress range".to_string(),
         })?;
     let mut total_slices = 0usize;
+    let access = inputs.access(&resolved);
 
-    let hash_one =
-        |(index, (input, name)): (usize, &(&PathBuf, Option<&str>))| -> Result<(CreationSource, SourceFingerprint)> {
-            if cancellation.is_cancelled() {
-                return Err(Par2Error::Cancelled);
-            }
-            resolve_source_identity(
-                &base,
-                input,
-                *name,
-                block_size,
-                cancellation,
+    let hash_one = |(position, &index): (usize, &usize)| {
+        if cancellation.is_cancelled() {
+            return Err(Par2Error::Cancelled);
+        }
+        resolve_source_identity(
+            inputs,
+            index,
+            &resolved[index],
+            access.as_ref(),
+            block_size,
+            cancellation,
+            ScanProgress {
                 progress,
-                index as u32,
+                file_index: position as u32,
                 file_total,
-                &bytes_processed,
+                bytes_processed: &bytes_processed,
                 total_bytes,
-                cache,
-            )
-        };
+            },
+            cache,
+        )
+    };
     // Hash one file per rayon task; each file's scan is independent. The
     // shared byte counter is monotonic, but callbacks fire concurrently, so
     // DELIVERY to the progress callback is not ordered. The sequential arm
@@ -489,7 +613,7 @@ pub(crate) fn collect_sources(
     // parallel like native)
     // and the RARPAR_PAR2_CREATE_THREADS=1 pre-banding escape hatch.
     let width = concurrent_hash_reads(active_inputs.len());
-    let scanned: Vec<(CreationSource, SourceFingerprint)> =
+    let scanned: Vec<(CreationSource, CreationSourceSnapshot)> =
         if reedsolomon_rs::threading::parallel_enabled() && width > 1 {
             // Collect every per-file Result, then surface the FIRST error by
             // input order: rayon's Result collection reports an arbitrary
@@ -512,13 +636,14 @@ pub(crate) fn collect_sources(
     // through a Result adapter cannot skew the estimate. The exact-capacity
     // rebuild stays so the allocation itself matches what the plan admits.
     let mut sources = Vec::with_capacity(active_inputs.len());
-    let mut identities = SourceIdentities::with_capacity(active_inputs.len());
-    for (source, fingerprint) in scanned {
-        identities.0.insert(source.file_id, fingerprint);
+    let mut seen = std::collections::HashMap::with_capacity(active_inputs.len());
+    for ((source, fingerprint), &index) in scanned.into_iter().zip(&active_inputs) {
+        seen.insert(source.file_id, (inputs.id(index), fingerprint));
         sources.push(source);
     }
 
-    for (source, (input, _)) in sources.iter().zip(active_inputs.iter()) {
+    for (source, &index) in sources.iter().zip(&active_inputs) {
+        let input = inputs.label(index);
         if !names.insert(source.par2_name.clone()) {
             return Err(Par2Error::UnsafeCreationSource {
                 path: input.display().to_string(),
@@ -546,7 +671,8 @@ pub(crate) fn collect_sources(
     }
     // A name may not also be a folder of another name: `a` and `a/b.bin`
     // cannot both be laid out.
-    for (source, (input, _)) in sources.iter().zip(active_inputs.iter()) {
+    for (source, &index) in sources.iter().zip(&active_inputs) {
+        let input = inputs.label(index);
         let name = source.par2_name.as_str();
         if name
             .match_indices('/')
@@ -561,55 +687,23 @@ pub(crate) fn collect_sources(
     Ok(CollectedSources {
         sources,
         skipped_empty,
-        identities,
+        identities: SourceIdentities { access, seen },
     })
 }
 
 /// Resolve explicit inputs and collect their lengths before selecting a slice size.
 pub(crate) fn collect_input_lengths(
-    base_path: &Path,
-    inputs: &[PathBuf],
-    names: Option<&Vec<String>>,
+    inputs: &SourceInputs<'_>,
     cancellation: &CancellationToken,
 ) -> Result<Vec<InputLength>> {
-    if inputs.is_empty() {
-        return Err(Par2Error::InvalidCreationOptions {
-            reason: "at least one source file is required".to_string(),
-        });
-    }
-    let base = fs::canonicalize(base_path).map_err(Par2Error::Io)?;
-    let base_metadata = fs::metadata(&base).map_err(Par2Error::Io)?;
-    if !base_metadata.is_dir() {
-        return Err(Par2Error::UnsafeCreationSource {
-            path: base.display().to_string(),
-            reason: "base path is not a directory".to_string(),
-        });
-    }
-
-    check_source_names(inputs, names)?;
     let mut lengths = Vec::with_capacity(inputs.len());
-    for (index, input) in inputs.iter().enumerate() {
+    for index in 0..inputs.len() {
         if cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
-        let path = resolve_input_path(&base, input)?;
-        let metadata = fs::metadata(&path).map_err(Par2Error::Io)?;
-        if !metadata.is_file() {
-            return Err(Par2Error::UnsafeCreationSource {
-                path: input.display().to_string(),
-                reason: "source is not a regular file".to_string(),
-            });
-        }
-        source_relative_name(
-            &base,
-            &path,
-            input,
-            names.map(|names| names[index].as_str()),
-        )?;
-        if metadata.len() > 0 {
-            lengths.push(InputLength {
-                length: metadata.len(),
-            });
+        let length = inputs.resolve(index)?.snapshot.len;
+        if length > 0 {
+            lengths.push(InputLength { length });
         }
     }
     validate_main_file_count(lengths.len())?;
@@ -628,10 +722,10 @@ fn validate_main_file_count(file_count: usize) -> Result<()> {
 }
 
 /// Positional reads of source slices for one forward-encoding pass.
-pub(crate) struct DiskSourceProvider<'a> {
+pub(crate) struct SourceProvider<'a> {
     sources: &'a [CreationSource],
-    files: Vec<File>,
-    fingerprints: Vec<SourceFingerprint>,
+    identities: &'a SourceIdentities,
+    files: Vec<OpenSource<'a>>,
     slice_starts: Vec<usize>,
     slice_size: usize,
     cancellation: &'a CancellationToken,
@@ -641,17 +735,22 @@ pub(crate) struct DiskSourceProvider<'a> {
     /// What that sweep produced, once it has run.
     content_hashes: Option<FusedSourceHashes>,
     observer: Option<&'a dyn super::CreateByteObserver>,
+    /// Whether the encoder reads every file once, in order, so that an
+    /// access's forward reader serves it; see [`Self::read_in_order`].
+    in_order: bool,
+    /// The forward reader of one file, by file index.
+    forward: Option<(usize, ForwardReader)>,
 }
 
 type FileBand<'a> = (usize, &'a mut [u8], &'a mut [usize]);
 
-impl<'a> DiskSourceProvider<'a> {
+impl<'a> SourceProvider<'a> {
     /// Opens every source for the encoder. Each is checked through the
-    /// handle just opened, against the identity scan's fingerprint in
+    /// source just opened, against the identity scan's snapshot in
     /// `identities`, so the bytes read are the file the plan describes.
     pub(crate) fn open(
         sources: &'a [CreationSource],
-        identities: &SourceIdentities,
+        identities: &'a SourceIdentities,
         slice_size: usize,
         cancellation: &'a CancellationToken,
     ) -> Result<Self> {
@@ -661,16 +760,13 @@ impl<'a> DiskSourceProvider<'a> {
             });
         }
         let mut files = Vec::with_capacity(sources.len());
-        let mut fingerprints = Vec::with_capacity(sources.len());
         let mut slice_starts = Vec::with_capacity(sources.len());
         let mut next_start = 0usize;
         for source in sources {
             if cancellation.is_cancelled() {
                 return Err(Par2Error::Cancelled);
             }
-            let file = File::open(&source.path).map_err(Par2Error::Io)?;
-            let metadata = file.metadata().map_err(Par2Error::Io)?;
-            let fingerprint = identities.check(source, &metadata)?;
+            let file = identities.open(source)?;
             let slice_count = source.slice_checksums.len();
             slice_starts.push(next_start);
             next_start = next_start.checked_add(slice_count).ok_or_else(|| {
@@ -678,20 +774,27 @@ impl<'a> DiskSourceProvider<'a> {
                     reason: "source slice provider index overflows".to_string(),
                 }
             })?;
-            fingerprints.push(fingerprint);
             files.push(file);
         }
         Ok(Self {
             sources,
+            identities,
             files,
-            fingerprints,
             slice_starts,
             slice_size,
             cancellation,
             hash_first_band: false,
             content_hashes: None,
             observer: None,
+            in_order: false,
+            forward: None,
         })
+    }
+
+    /// Declare that the encoder reads every file once, front to back. Files
+    /// whose access has a forward reader are then read through it.
+    pub(crate) fn read_in_order(&mut self) {
+        self.in_order = true;
     }
 
     /// Serve the first band of a transform from one sequential,
@@ -820,45 +923,73 @@ impl<'a> DiskSourceProvider<'a> {
     }
 
     pub(crate) fn verify_unchanged(&self) -> Result<()> {
-        for (source, fingerprint) in self.sources.iter().zip(&self.fingerprints) {
-            let metadata = fs::metadata(&source.path).map_err(Par2Error::Io)?;
-            if SourceFingerprint::from_metadata(&metadata) != *fingerprint {
-                return Err(Par2Error::CreationSourceChanged {
-                    path: source.path.display().to_string(),
-                });
-            }
-        }
-        Ok(())
+        self.sources
+            .iter()
+            .try_for_each(|source| self.identities.verify_unchanged(source))
     }
 
-    fn read_chunk_at(
+    /// Where `offset` of a slice lies: its file, the byte offset there and
+    /// how many of `wanted` bytes the slice holds from it.
+    fn chunk_at(
         &self,
         source_index: usize,
         offset: usize,
-        destination: &mut [u8],
-    ) -> Result<usize> {
+        wanted: usize,
+    ) -> Result<(usize, u64, usize)> {
         if self.cancellation.is_cancelled() {
             return Err(Par2Error::Cancelled);
         }
         let (file_index, local_index) = self.source_location(source_index)?;
         let slice_len = self.source_slice_len(source_index)?;
         let start = offset.min(slice_len);
-        let take = destination.len().min(slice_len.saturating_sub(start));
-        if take == 0 {
-            return Ok(0);
-        }
-        let slice_offset = (local_index as u64)
+        let take = wanted.min(slice_len.saturating_sub(start));
+        let file_offset = (local_index as u64)
             .checked_mul(self.slice_size as u64)
             .and_then(|value| value.checked_add(start as u64))
             .ok_or_else(|| Par2Error::ResourceLimitExceeded {
                 reason: "source read offset overflows".to_string(),
             })?;
-        read_exact_at_or_changed(
-            &self.files[file_index],
-            &mut destination[..take],
-            slice_offset,
-            &self.sources[file_index].path,
-        )?;
+        Ok((file_index, file_offset, take))
+    }
+
+    /// Read the next range of a file the encoder walks in order through the
+    /// access's forward reader. `false` when there is none for this range.
+    fn read_forward(
+        &mut self,
+        file_index: usize,
+        offset: u64,
+        destination: &mut [u8],
+    ) -> Result<bool> {
+        if offset == 0 {
+            self.forward = self.files[file_index]
+                .forward()?
+                .map(|reader| (file_index, reader));
+        }
+        match &mut self.forward {
+            Some((at, reader)) if *at == file_index && reader.position() == offset => {
+                reader.read_exact(destination, &self.sources[file_index].path)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// A positional read of one slice range, for several threads at once.
+    fn read_chunk_at(
+        &self,
+        source_index: usize,
+        offset: usize,
+        destination: &mut [u8],
+    ) -> Result<usize> {
+        let (file_index, file_offset, take) =
+            self.chunk_at(source_index, offset, destination.len())?;
+        if take > 0 {
+            self.files[file_index].read_exact_at(
+                &mut destination[..take],
+                file_offset,
+                &self.sources[file_index].path,
+            )?;
+        }
         Ok(take)
     }
 
@@ -884,7 +1015,7 @@ impl<'a> DiskSourceProvider<'a> {
     }
 }
 
-impl ForwardSourceProvider for DiskSourceProvider<'_> {
+impl ForwardSourceProvider for SourceProvider<'_> {
     fn source_count(&self) -> usize {
         self.sources
             .iter()
@@ -916,7 +1047,14 @@ impl ForwardSourceProvider for DiskSourceProvider<'_> {
         offset: usize,
         destination: &mut [u8],
     ) -> Result<usize> {
-        self.read_chunk_at(source_index, offset, destination)
+        let (file_index, file_offset, take) =
+            self.chunk_at(source_index, offset, destination.len())?;
+        let range = &mut destination[..take];
+        if take > 0 && !(self.in_order && self.read_forward(file_index, file_offset, range)?) {
+            let label = &self.sources[file_index].path;
+            self.files[file_index].read_exact_at(range, file_offset, label)?;
+        }
+        Ok(take)
     }
 
     fn fill_band(
@@ -956,34 +1094,27 @@ impl ForwardSourceProvider for DiskSourceProvider<'_> {
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_source_identity(
-    base: &Path,
-    input: &Path,
-    name: Option<&str>,
+    inputs: &SourceInputs<'_>,
+    index: usize,
+    resolved: &ResolvedInput,
+    access: &dyn CreationSourceAccess,
     block_size: u64,
     cancellation: &CancellationToken,
-    progress: Option<&ProgressCallback>,
-    file_index: u32,
-    file_total: u32,
-    bytes_processed: &AtomicU64,
-    total_bytes: u64,
+    progress: ScanProgress<'_>,
     cache: Option<&SourceScanCache>,
-) -> Result<(CreationSource, SourceFingerprint)> {
+) -> Result<(CreationSource, CreationSourceSnapshot)> {
     if block_size == 0 || !block_size.is_multiple_of(4) {
         return Err(Par2Error::InvalidCreationOptions {
             reason: format!("source block size {block_size} is not a positive multiple of four"),
         });
     }
-    let path = resolve_input_path(base, input)?;
-    let metadata = fs::metadata(&path).map_err(Par2Error::Io)?;
-    if !metadata.is_file() {
-        return Err(Par2Error::UnsafeCreationSource {
-            path: input.display().to_string(),
-            reason: "source is not a regular file".to_string(),
-        });
-    }
-    let fingerprint = SourceFingerprint::from_metadata(&metadata);
-    let relative_name = source_relative_name(base, &path, input, name)?;
-    let par2_name = relative_name.replace('\\', "/");
+    let input = inputs.label(index);
+    let id = inputs.id(index);
+    let fingerprint = access
+        .snapshot(id)
+        .map_err(Par2Error::Io)?
+        .ok_or_else(|| inputs.unreadable(index))?;
+    let par2_name = resolved.name.replace('\\', "/");
     let par2_name = translate_par2_name_to_relative(&par2_name).map_err(|error| {
         Par2Error::UnsafeCreationSource {
             path: input.display().to_string(),
@@ -1007,17 +1138,11 @@ fn resolve_source_identity(
     // this file would produce, so the callback stream a caller sees does not
     // depend on which read the hashes came from.
     if let Some(source) =
-        cache.and_then(|cache| cache.take(&path, &par2_name, &fingerprint, block_size))
+        cache.and_then(|cache| cache.take(&resolved.path, &par2_name, &fingerprint, block_size))
     {
         report_scan_progress(
-            ScanProgress {
-                progress,
-                file_index,
-                file_total,
-                bytes_processed,
-                total_bytes,
-            },
-            fingerprint.length,
+            progress,
+            fingerprint.len,
             block_size,
             source.slice_checksums.len(),
             cancellation,
@@ -1025,17 +1150,15 @@ fn resolve_source_identity(
         return Ok((source, fingerprint));
     }
 
-    let file = File::open(&path).map_err(Par2Error::Io)?;
-    let slice_count = if fingerprint.length == 0 {
+    let source = OpenSource::open(access, id).map_err(Par2Error::Io)?;
+    let slice_count = if fingerprint.len == 0 {
         0
     } else {
-        fingerprint
-            .length
-            .checked_add(block_size - 1)
-            .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+        fingerprint.len.checked_add(block_size - 1).ok_or_else(|| {
+            Par2Error::ResourceLimitExceeded {
                 reason: "source slice count overflows".to_string(),
-            })?
-            / block_size
+            }
+        })? / block_size
     };
     if slice_count > MAX_SLICES_PER_FILE as u64 {
         return Err(Par2Error::ResourceLimitExceeded {
@@ -1051,19 +1174,20 @@ fn resolve_source_identity(
     // what the FileId is derived from, and the FileId is what planning needs.
     // The rest of the file is read exactly once, by the encoder, and hashed
     // there — see `CreationSource`.
-    let head_len = usize::try_from(FIRST_HASH_BYTES.min(fingerprint.length)).map_err(|_| {
+    let head_len = usize::try_from(FIRST_HASH_BYTES.min(fingerprint.len)).map_err(|_| {
         Par2Error::ResourceLimitExceeded {
             reason: "source head length exceeds addressable memory".to_string(),
         }
     })?;
     let mut head = vec![0u8; head_len];
-    read_exact_at_or_changed(&file, &mut head, 0, input)?;
+    source.read_exact_at(&mut head, 0, input)?;
     let mut first_hash = Md5State::new();
     first_hash.update(&head);
     drop(head);
 
-    let after = fs::metadata(&path).map_err(Par2Error::Io)?;
-    if SourceFingerprint::from_metadata(&after) != fingerprint {
+    drop(source);
+
+    if access.snapshot(id).map_err(Par2Error::Io)? != Some(fingerprint) {
         return Err(Par2Error::CreationSourceChanged {
             path: input.display().to_string(),
         });
@@ -1072,31 +1196,25 @@ fn resolve_source_identity(
     let hash_16k = first_hash.finalize();
     let mut file_id_hash = Md5State::new();
     file_id_hash.update(&hash_16k);
-    file_id_hash.update(&fingerprint.length.to_le_bytes());
+    file_id_hash.update(&fingerprint.len.to_le_bytes());
     file_id_hash.update(par2_name.as_bytes());
     let file_id = FileId::from_bytes(file_id_hash.finalize());
     // The same per-slice byte steps a content scan of this file would emit, so
     // the callback stream a caller sees does not depend on which pass the
     // hashes come from (the memo-hit arm above reports identically).
     report_scan_progress(
-        ScanProgress {
-            progress,
-            file_index,
-            file_total,
-            bytes_processed,
-            total_bytes,
-        },
-        fingerprint.length,
+        progress,
+        fingerprint.len,
         block_size,
         slice_count_usize,
         cancellation,
     )?;
 
     let source = CreationSource {
-        path,
+        path: resolved.path.clone(),
         par2_name,
         file_id,
-        file_length: fingerprint.length,
+        file_length: fingerprint.len,
         hash_full: [0; 16],
         hash_16k,
         slice_checksums: vec![DEFERRED_SLICE_CHECKSUM; slice_count_usize],
@@ -1349,7 +1467,7 @@ fn helper_stopped() -> Par2Error {
 /// same read through `on_bytes`.
 #[allow(clippy::too_many_arguments)]
 fn hash_source_contents(
-    file: &File,
+    source: &OpenSource<'_>,
     input: &Path,
     file_length: u64,
     block_size: u64,
@@ -1372,7 +1490,7 @@ fn hash_source_contents(
             None => Observing::None,
         };
         scan_source_contents(
-            file,
+            source,
             input,
             file_length,
             block_size,
@@ -1394,7 +1512,7 @@ enum Observing<'a, 'o> {
 
 #[allow(clippy::too_many_arguments)]
 fn scan_source_contents(
-    file: &File,
+    source: &OpenSource<'_>,
     input: &Path,
     file_length: u64,
     block_size: u64,
@@ -1409,6 +1527,11 @@ fn scan_source_contents(
             reason: format!("source block size {block_size} exceeds addressable memory"),
         })?;
     let window = window.unwrap_or_else(|| HashWindow::for_block(block_size_usize));
+    let mut forward = source.forward()?;
+    let mut read_next = |buffer: &mut [u8], offset: u64| match &mut forward {
+        Some(reader) => reader.read_exact(buffer, input),
+        None => source.read_exact_at(buffer, offset, input),
+    };
     // One read window is staged for the whole scan, whichever arm runs.
     #[cfg(test)]
     let _window = test_probe::window_staged(input);
@@ -1469,7 +1592,7 @@ fn scan_source_contents(
             .map_err(|_| Par2Error::ResourceLimitExceeded {
                 reason: "source read window exceeds addressable memory".to_string(),
             })?;
-            read_exact_at_or_changed(file, &mut window[..window_len], file_offset, input)?;
+            read_next(&mut window[..window_len], file_offset)?;
 
             // The observer takes each slice whole, so a digest of its own can
             // spread a large slice across the pool; beside, it does so on the
@@ -1573,7 +1696,7 @@ fn scan_source_contents(
                     return Err(Par2Error::Cancelled);
                 }
                 let take = (actual_len - done).min(buffer.len());
-                read_exact_at_or_changed(file, &mut buffer[..take], file_offset, input)?;
+                read_next(&mut buffer[..take], file_offset)?;
                 let lent = match observing {
                     Observing::Beside(helper) => {
                         Some(helper.lend(&mut buffer, vec![(slice_index, done, 0..take)])?)
@@ -1711,9 +1834,7 @@ pub(super) fn hash_identified_source(
     if cancellation.is_cancelled() {
         return Err(Par2Error::Cancelled);
     }
-    let file = File::open(&source.path).map_err(Par2Error::Io)?;
-    let metadata = file.metadata().map_err(Par2Error::Io)?;
-    identities.check(source, &metadata)?;
+    let file = identities.open(source)?;
     let hashes = hash_source_contents(
         &file,
         &source.path,
@@ -1734,7 +1855,7 @@ pub(super) fn hash_identified_source(
 }
 
 /// Reads every source for its content hashes, checking each through the
-/// handle just opened against the identity scan's fingerprint.
+/// source just opened against the identity scan's snapshot.
 pub(crate) fn hydrate_source_hashes(
     sources: &mut [CreationSource],
     identities: &SourceIdentities,
@@ -2238,25 +2359,6 @@ fn absorb_prefix(first_hash: &mut Md5State, first_bytes: &mut u64, chunk: &[u8])
     }
 }
 
-/// Positional `read_exact` of one source range; a short file means the source
-/// changed under the create.
-fn read_exact_at_or_changed(
-    file: &File,
-    buffer: &mut [u8],
-    offset: u64,
-    input: &Path,
-) -> Result<()> {
-    crate::repairer::read_exact_file_at(file, buffer, offset).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            Par2Error::CreationSourceChanged {
-                path: input.display().to_string(),
-            }
-        } else {
-            Par2Error::Io(error)
-        }
-    })
-}
-
 fn report_progress(
     progress: Option<&ProgressCallback>,
     current: u32,
@@ -2439,9 +2541,7 @@ mod tests {
         fs::write(&path, &payload).unwrap();
         let cancellation = CancellationToken::new();
         let collected = collect_sources(
-            dir.path(),
-            std::slice::from_ref(&path),
-            None,
+            &SourceInputs::paths(dir.path(), std::slice::from_ref(&path), None).unwrap(),
             16,
             &cancellation,
             None,
@@ -2453,7 +2553,7 @@ mod tests {
         let identities = collected.identities;
 
         // Unswapped, both reopens accept the source.
-        assert!(DiskSourceProvider::open(&sources, &identities, 16, &cancellation).is_ok());
+        assert!(SourceProvider::open(&sources, &identities, 16, &cancellation).is_ok());
         hydrate_source_hashes(&mut sources.clone(), &identities, 16, &cancellation, None).unwrap();
 
         let swapped = dir.path().join("swap.bin");
@@ -2461,7 +2561,7 @@ mod tests {
         fs::rename(&swapped, &path).unwrap();
 
         assert!(matches!(
-            DiskSourceProvider::open(&sources, &identities, 16, &cancellation),
+            SourceProvider::open(&sources, &identities, 16, &cancellation),
             Err(Par2Error::CreationSourceChanged { .. })
         ));
         assert!(matches!(
@@ -2528,10 +2628,13 @@ mod tests {
         observer: &ProbeObserver,
         beside: bool,
     ) -> Result<SourceContentHashes> {
-        let file = File::open(path).unwrap();
+        let access = DiskCreationAccess {
+            paths: vec![path.to_path_buf()],
+        };
+        let source = OpenSource::open(&access, CreationSourceId(0)).unwrap();
         let mut band = Vec::new();
         hash_source_contents(
-            &file,
+            &source,
             path,
             length,
             block,

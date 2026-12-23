@@ -69,7 +69,8 @@ pub struct Par2CreatorOptions {
     pub output: Option<PathBuf>,
     /// Directory against which source names are made relative.
     pub base_path: Option<PathBuf>,
-    /// Explicit source file paths.
+    /// Explicit source file paths. Empty for a creator made with
+    /// [`Par2Creator::with_source_access`](crate::create::Par2Creator::with_source_access).
     pub inputs: Vec<PathBuf>,
     /// Source slice-size selection.
     pub block_sizing: BlockSizing,

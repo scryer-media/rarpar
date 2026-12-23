@@ -6,6 +6,7 @@ pub mod options;
 pub mod source;
 pub mod volume;
 
+mod access;
 mod encode;
 mod metal;
 mod output;
@@ -13,6 +14,9 @@ mod plan;
 mod stream;
 mod transform;
 
+pub use access::{
+    CreationSourceAccess, CreationSourceId, CreationSourceSnapshot, NamedCreationSource,
+};
 /// The process-stable worker width, under a name that says why the repairer
 /// wants it: sizing rayon's global pool on wasm (see
 /// [`reedsolomon_rs::threading::ensure_pool`]). Repair has no width knob of its
@@ -35,6 +39,7 @@ pub use volume::RecoveryVolumePlan;
 
 use crate::error::{Par2Error, Result};
 
+use self::access::{AccessSources, CreatorSources};
 #[cfg(all(test, feature = "blake3"))]
 pub(crate) use self::output::blake3_output_packets;
 use self::output::write_outputs;
@@ -68,9 +73,8 @@ pub struct Par2Creator {
     /// entry still re-validates. Clones share it: a clone is the same creator
     /// over the same inputs, not a second opinion about them.
     scan: std::sync::Arc<self::source::SourceScanCache>,
-    /// The name each input is recorded under, by input index, when the
-    /// caller chose them; see [`Self::with_source_names`].
-    names: Option<Vec<String>>,
+    /// Where the sources come from and the names the caller chose for them.
+    sources: CreatorSources,
 }
 
 impl Par2Creator {
@@ -79,7 +83,7 @@ impl Par2Creator {
         Self {
             options,
             scan: std::sync::Arc::new(self::source::SourceScanCache::new()),
-            names: None,
+            sources: CreatorSources::Paths { names: None },
         }
     }
 
@@ -97,7 +101,34 @@ impl Par2Creator {
     /// list whose length differs from the inputs'.
     pub fn with_source_names(options: Par2CreatorOptions, names: Vec<String>) -> Self {
         Self {
-            names: Some(names),
+            sources: CreatorSources::Paths { names: Some(names) },
+            ..Self::new(options)
+        }
+    }
+
+    /// Construct a creator that reads its sources through `access` instead of
+    /// opening paths: each entry of `sources` is read by its id and recorded
+    /// under its name.
+    ///
+    /// Names follow the rules of [`Self::with_source_names`], and stand for
+    /// the source in errors, in [`CreationSource::path`] and in
+    /// [`Par2CreatePlan::skipped_empty`]. `options.inputs` must be empty and
+    /// `options.base_path` unset; planning refuses them otherwise. The outputs
+    /// are staged and published at `options.output` on the local filesystem,
+    /// and are the ones a set created from local files of the same names and
+    /// bytes would have. Creation cannot tell whether an output path names a
+    /// file `access` reads: with `overwrite` set, keep the two apart.
+    pub fn with_source_access(
+        options: Par2CreatorOptions,
+        access: std::sync::Arc<dyn CreationSourceAccess>,
+        sources: Vec<NamedCreationSource>,
+    ) -> Self {
+        let (ids, names) = sources
+            .into_iter()
+            .map(|source| (source.id, source.name))
+            .unzip();
+        Self {
+            sources: CreatorSources::Access(AccessSources { access, ids, names }),
             ..Self::new(options)
         }
     }
@@ -107,14 +138,18 @@ impl Par2Creator {
         &self.options
     }
 
-    /// The names given by [`Self::with_source_names`], by input index.
+    /// The names given by [`Self::with_source_names`] or
+    /// [`Self::with_source_access`], by input index.
     pub fn source_names(&self) -> Option<&[String]> {
-        self.names.as_deref()
+        match &self.sources {
+            CreatorSources::Paths { names } => names.as_deref(),
+            CreatorSources::Access(sources) => Some(&sources.names),
+        }
     }
 
     /// Validate inputs, hash sources, and allocate packets and output volumes.
     pub fn plan(&self) -> Result<Par2CreatePlan> {
-        build_plan_with_cache(&self.options, self.names.as_ref(), Some(&self.scan))
+        build_plan_with_cache(&self.options, &self.sources, Some(&self.scan))
     }
 
     /// Create the outputs described by a validated plan.
@@ -222,13 +257,10 @@ impl Par2Creator {
         // resolved and stat'ed again and every derived quantity recomputed.
         // What the memo removes is the second READ of bytes whose fingerprint
         // has not moved since `plan()` produced them.
-        // The identity scan's fingerprints come back with it: every later
+        // The identity scan's snapshots come back with it: every later
         // open of a source for its bytes is checked against them.
-        let (canonical, identities) = self::plan::build_plan_with_identities(
-            &self.options,
-            self.names.as_ref(),
-            Some(&self.scan),
-        )?;
+        let (canonical, identities) =
+            self::plan::build_plan_with_identities(&self.options, &self.sources, Some(&self.scan))?;
         if plan != &canonical {
             return Err(Par2Error::InvalidCreationOptions {
                 reason: "creation plan differs from creator options or current inputs".to_string(),

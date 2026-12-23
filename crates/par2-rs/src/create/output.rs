@@ -20,7 +20,7 @@ use super::encode::{EncodeAttempt, ForwardEncoder, ForwardEncoderOptions, Forwar
 use super::metal::{SelectedBackend, selected_policy};
 use super::options::{CreationBackend, Par2CreatorOptions};
 use super::plan::Par2CreatePlan;
-use super::source::{CreationSource, DiskSourceProvider, SourceIdentities};
+use super::source::{CreationSource, SourceIdentities, SourceProvider};
 use super::volume::RecoveryVolumePlan;
 
 const CREATOR_ID: &[u8] = b"par2-rs";
@@ -1580,7 +1580,7 @@ pub(crate) fn write_outputs(
         // The plan's sources carry their identity but not their content hashes
         // (see `CreationSource`). Dense single-stripe feeds can hash directly.
         // Transform feeds use a file-parallel hashing sweep that also fills
-        // their first band (see `DiskSourceProvider::hash_during_first_band`).
+        // their first band (see `SourceProvider::hash_during_first_band`).
         // Other feeds need a separate file-order scan.
         let feed = if plan.recovery_count > 0 && matches!(backend, SelectedBackend::Cpu) {
             Some(super::encode::plan_creation_feed(
@@ -1636,7 +1636,10 @@ pub(crate) fn write_outputs(
                     reason: "slice size exceeds addressable memory".to_string(),
                 })?;
             let mut provider =
-                DiskSourceProvider::open(&sources, identities, slice_size, &options.cancellation)?;
+                SourceProvider::open(&sources, identities, slice_size, &options.cancellation)?;
+            if fuse_source_hashing {
+                provider.read_in_order();
+            }
             if hash_during_first_band {
                 provider.hash_during_first_band(observer);
             }

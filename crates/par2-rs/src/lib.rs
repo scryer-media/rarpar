@@ -205,7 +205,8 @@ pub use column_repair::{
     execute_column_repair, plan_column_repair,
 };
 pub use create::{
-    BlockSizing, CreationBackend, CreationSource, ForwardKernel, PacketKind, Par2CreateOutcome,
+    BlockSizing, CreationBackend, CreationSource, CreationSourceAccess, CreationSourceId,
+    CreationSourceSnapshot, ForwardKernel, NamedCreationSource, PacketKind, Par2CreateOutcome,
     Par2CreatePlan, Par2Creator, Par2CreatorOptions, Par2MemoryPlan, Par2PacketSink,
     Par2StreamCreator, RecoveryAmount, RecoveryVolumePlan, StreamCreateOutcome,
     StreamCreatorOptions, StreamFile, StripePolicy, VolumeScheme,

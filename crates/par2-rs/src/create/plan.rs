@@ -6,6 +6,7 @@ use crate::checksum::md5;
 use crate::error::{Par2Error, Result};
 use crate::types::{FileId, RecoveryExponent, RecoverySetId, SliceChecksum};
 
+use super::access::CreatorSources;
 use super::encode::{ForwardKernel, estimate_forward_memory};
 use super::metal::estimate_processing_memory;
 use super::options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryAmount};
@@ -13,7 +14,9 @@ use super::output::{
     TargetSnapshot, capture_target_snapshot, estimate_critical_packet_bytes,
     estimate_packet_build_workspace_bytes, estimate_transaction_workspace_bytes,
 };
-use super::source::{CreationSource, InputLength, collect_input_lengths, collect_sources};
+use super::source::{
+    CreationSource, InputLength, SourceInputs, collect_input_lengths, collect_sources,
+};
 use super::volume::{RecoveryVolumePlan, allocate_volumes};
 
 const AUTO_SOURCE_SLICE_TARGET: u64 = 2_000;
@@ -543,23 +546,23 @@ fn checked_memory_mul(left: usize, right: usize, reason: &'static str) -> Result
 /// `Par2Creator` passes the same memo to `plan()` and to `create()`, so the
 /// canonical rebuild inside `create()` re-validates every input by `stat` but
 /// reads and hashes only what actually changed since planning. `None` is the
-/// unmemoized behavior: every input is read and hashed. `names`, when given,
-/// holds the name each of `options.inputs` is recorded under.
+/// unmemoized behavior: every input is read and hashed. `sources` says where
+/// the inputs come from and what they are recorded as.
 pub(crate) fn build_plan_with_cache(
     options: &Par2CreatorOptions,
-    names: Option<&Vec<String>>,
+    sources: &CreatorSources,
     cache: Option<&super::source::SourceScanCache>,
 ) -> Result<Par2CreatePlan> {
-    build_plan_with_identities(options, names, cache).map(|(plan, _)| plan)
+    build_plan_with_identities(options, sources, cache).map(|(plan, _)| plan)
 }
 
 /// [`build_plan_with_cache`], also handing back the identity scan's
-/// fingerprint of every source. `create()` keeps them beside its rebuilt plan
+/// snapshot of every source. `create()` keeps them beside its rebuilt plan
 /// and checks each source against them when it opens it for its bytes; they
 /// stay out of the plan itself so plan equality means what it always has.
 pub(crate) fn build_plan_with_identities(
     options: &Par2CreatorOptions,
-    names: Option<&Vec<String>>,
+    sources: &CreatorSources,
     cache: Option<&super::source::SourceScanCache>,
 ) -> Result<(Par2CreatePlan, super::source::SourceIdentities)> {
     if options.cancellation.is_cancelled() {
@@ -576,8 +579,8 @@ pub(crate) fn build_plan_with_identities(
         Some(path) => canonical_source_directory(path)?,
         None => output_parent.clone(),
     };
-    let input_lengths =
-        collect_input_lengths(&base_path, &options.inputs, names, &options.cancellation)?;
+    let inputs = SourceInputs::new(options, sources, &base_path)?;
+    let input_lengths = collect_input_lengths(&inputs, &options.cancellation)?;
     let total_bytes = input_lengths.iter().try_fold(0u64, |total, input| {
         total
             .checked_add(input.length)
@@ -587,9 +590,7 @@ pub(crate) fn build_plan_with_identities(
     })?;
     let block_size = choose_block_size(&input_lengths, options.block_sizing)?;
     let collected = collect_sources(
-        &base_path,
-        &options.inputs,
-        names,
+        &inputs,
         block_size,
         &options.cancellation,
         options.progress.as_ref(),

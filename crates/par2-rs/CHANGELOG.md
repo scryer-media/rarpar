@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.5
+
+- Add `Par2Creator::with_source_access`: creation reads its sources through a
+  caller's `CreationSourceAccess`, each addressed by a `CreationSourceId` and
+  recorded under a given name, instead of opening paths. Planning, creation
+  and the BLAKE3 index work as they do from paths and write the same bytes.
+  Outputs are still staged and published on the local filesystem.
+
 ## 0.15.4
 
 - The BLAKE3 index covers any slice size, file count and file names standard
