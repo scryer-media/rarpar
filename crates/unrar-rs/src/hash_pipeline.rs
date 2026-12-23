@@ -62,13 +62,21 @@ const LANE_STRIDE: u64 = (LANES * BLAKE_BLOCK) as u64;
 /// Below this size the thread spawn + channel overhead outweighs the win;
 /// callers should stay on the inline hashing path.
 pub(crate) const PIPELINE_MIN_BYTES: u64 = 8 * 1024 * 1024;
-/// [`PIPELINE_MIN_BYTES`] for a decoded member with a BLAKE2sp digest, which
-/// costs far more per byte than a CRC32 and so pays for a thread sooner. This
-/// is a starting point, to be tuned by measurement.
+/// [`PIPELINE_MIN_BYTES`] for a decoded member with a BLAKE2sp digest.
+///
+/// Equal to it: 1 MiB was measured on x86-64 over an archive of source text
+/// and cost 10% more processor time than hashing those members inline, the
+/// thread start and the smaller writes outweighing the overlap. A lower value
+/// has to show less processor time, not only less wall time, to be taken.
 ///
 /// A member between the two thresholds gets one thread, the coordinator, which
 /// computes every requested hash itself: the lanes would add one to eight more
 /// thread starts to a member that may be one of thousands.
+#[cfg(not(test))]
+pub(crate) const BLAKE_PIPELINE_MIN_BYTES: u64 = PIPELINE_MIN_BYTES;
+/// Unit tests keep a lower value so that the path between the two thresholds
+/// stays exercised while production does not take it.
+#[cfg(test)]
 pub(crate) const BLAKE_PIPELINE_MIN_BYTES: u64 = 1024 * 1024;
 /// How much of a member between the two thresholds is written and handed to
 /// the hash at a time. The decoder passes on up to 4 MiB in one write, which
