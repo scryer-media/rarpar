@@ -2,20 +2,44 @@
 
 ## 0.16.15
 
+Decoding speed. Output is unchanged. Figures are medians of interleaved
+runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
+
 - RAR5 multi-threaded decoding keeps its workers running across consecutive
   batches instead of starting and joining them once per batch. Workers claim
-  blocks in stream order and the calling thread applies them in order, and
+  blocks in stream order; the calling thread applies them in order and
   decodes a block itself when the next one is not ready. The number of
-  threads and the bound on decoded blocks held are unchanged. On an Apple
-  M-series machine busy with other work, an 82 MB solid member of video
-  extracts in 0.06 to 0.11 s instead of 0.28 to 0.68 s, with 15 to 25% less
-  processor time.
-- RAR 2.9 to 4.x LZ decoding looks codes up in a one-level table (12 bits
-  for literals and lengths, 10 for distances), refills its bit buffer
-  without a branch, and decodes up to four literals per refill. An 82 MB
-  solid RAR4 member of video takes 13% less processor time on the same
-  machine.
+  threads and the bound on decoded blocks held are unchanged. A member
+  decoding on the per-batch path at the same time is counted as a user of
+  the pool, so the two share its threads.
+- The RAR5 symbol loops, multi-threaded and single-threaded, look codes up
+  in a one-level table (12 bits for literals and lengths, 10 for distances),
+  refill the bit buffer without a branch and decode up to four literals per
+  refill. The wide tables are built only for blocks with at least 8,192
+  compressed bits left. x86-64 has an x86-64-v3 clone of the multi-threaded
+  loop, picked at runtime.
+- Together: an 82 MB solid RAR5 member of video extracts in half the wall
+  time on both machines, with 39% (M1 Max) and 43% (i5-1240P) less processor
+  time; a repetitive 69 MB solid member is 1.4x as fast in wall time.
+- RAR 2.9 to 4.x LZ decoding uses the same one-level tables, branch-free
+  refill and four literals per refill: 27% (M1 Max) and 40% (i5-1240P) less
+  time on an 82 MB solid RAR4 member of video.
+- The decode thread pool is started only by a round that can dispatch to
+  it; a member that decodes inline no longer starts it. A 200-archive loop
+  over a small RAR5 LZ archive takes 41% less time on the i5-1240P.
 - `HuffmanTable::build` fills its quick table one run per symbol.
+- An encrypted stored member of 8 MiB or more is decrypted in place: one
+  buffer carries each span through decryption, writing and hashing, where
+  every span was copied once before it was decrypted.
+- A stored member's spans are filled across short reads and volume
+  boundaries, so a multi-volume member is written in full spans instead of
+  one short span per volume tail. Output near a volume boundary can wait for
+  the next volume's first bytes, up to one span.
+- On Apple silicon the hash coordinator computes a stored member's CRC-32
+  itself instead of handing it to two lane threads. BLAKE2sp keeps its lanes.
+- Stored-copy buffers are sized to the member when it is smaller than the
+  buffer, pooled buffers are reused most-recent-first, and a full hash queue
+  no longer holds the lock the reader needs for its next buffer.
 
 ## 0.16.14
 

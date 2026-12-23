@@ -6,7 +6,8 @@
 //!
 //! - CRC32 uses two chunk workers for completed archives. Results are folded
 //!   in stream order as they arrive, with bounded outstanding work and no
-//!   end-of-member result accumulation or sorting.
+//!   end-of-member result accumulation or sorting. On Apple silicon the
+//!   coordinator computes it itself (see [`COORDINATOR_CRC`]).
 //! - BLAKE2sp is parallelized by construction: the format defines 8
 //!   independent BLAKE2s leaf streams, interleaved in 64-byte blocks. Each
 //!   incoming chunk is shared with the lane workers, and every worker walks
@@ -26,6 +27,7 @@
 //! Pipelines spawn threads per instance, so callers should only use them for
 //! members large enough to amortize spawn cost (see [`PIPELINE_MIN_BYTES`]).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, mpsc};
@@ -59,6 +61,12 @@ const LANE_STRIDE: u64 = (LANES * BLAKE_BLOCK) as u64;
 /// Below this size the thread spawn + channel overhead outweighs the win;
 /// callers should stay on the inline hashing path.
 pub(crate) const PIPELINE_MIN_BYTES: u64 = 8 * 1024 * 1024;
+/// Whether the coordinator computes the CRC32 itself instead of fanning chunks
+/// out to [`CrcLanes`]. One Apple silicon core folds CRC32 many times faster
+/// than the kernel copies the same bytes in and out, so there a lane only adds
+/// a wakeup in each direction per chunk and holds its buffer for longer.
+/// Elsewhere one core may not keep up, and the lanes stay.
+const COORDINATOR_CRC: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
 
 pub(crate) struct HashPipelineOutputs {
     pub crc32: Option<u32>,
@@ -87,6 +95,9 @@ enum LaneMsg {
 pub(crate) struct HashPipeline {
     chunk_tx: Option<mpsc::SyncSender<ChunkMsg>>,
     free_rx: mpsc::Receiver<Vec<u8>>,
+    /// Buffers taken off `free_rx`, most recently hashed last. Reusing that
+    /// one first keeps the copy on the buffers most likely still in cache.
+    free: RefCell<Vec<Vec<u8>>>,
     coordinator: Option<JoinHandle<io::Result<CoordinatorResult>>>,
     compute_crc: bool,
     compute_blake: bool,
@@ -116,7 +127,10 @@ impl HashPipeline {
                     free_tx,
                     compute_crc,
                     compute_blake,
-                    parallel_lanes,
+                    LaneChoice {
+                        crc: parallel_lanes && !COORDINATOR_CRC,
+                        blake: parallel_lanes,
+                    },
                 )
             })
             .expect("spawn hash pipeline coordinator");
@@ -124,6 +138,7 @@ impl HashPipeline {
         Self {
             chunk_tx: Some(chunk_tx),
             free_rx,
+            free: RefCell::new(Vec::new()),
             coordinator: Some(coordinator),
             compute_crc,
             compute_blake,
@@ -139,24 +154,29 @@ impl HashPipeline {
     }
 
     /// Fetch a recycled chunk buffer without clearing it (recycled contents
-    /// are stale chunk data, useful when the caller overwrites in place).
+    /// are stale chunk data, useful when the caller overwrites in place). A
+    /// new one comes zeroed at full length straight from the allocator.
     fn take_buffer_raw(&self) -> Vec<u8> {
-        match self.free_rx.try_recv() {
-            Ok(buf) => buf,
-            Err(_) => Vec::with_capacity(CHUNK_CAPACITY),
-        }
+        let mut free = self.free.borrow_mut();
+        free.extend(self.free_rx.try_iter());
+        free.pop().unwrap_or_else(|| vec![0u8; CHUNK_CAPACITY])
+    }
+
+    /// A sender for one [`send_chunk`] outside the stream's lock.
+    fn chunk_sender(&self) -> mpsc::SyncSender<ChunkMsg> {
+        self.chunk_tx
+            .clone()
+            .expect("hash pipeline already finalized")
     }
 
     /// Submit the next chunk of the stream, in order.
     pub(crate) fn submit(&self, chunk: Vec<u8>) -> io::Result<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.chunk_tx
-            .as_ref()
-            .expect("hash pipeline already finalized")
-            .send(ChunkMsg::Data(chunk))
-            .map_err(|_| RarError::internal("hash pipeline worker terminated early").into_io())
+        send_chunk(
+            self.chunk_tx
+                .as_ref()
+                .expect("hash pipeline already finalized"),
+            chunk,
+        )
     }
 
     /// Copy `data` into a pooled buffer and submit it. Convenience for
@@ -201,25 +221,44 @@ impl Drop for HashPipeline {
     }
 }
 
+/// Queue one chunk for the coordinator, waiting while [`MAX_IN_FLIGHT`] are
+/// already queued.
+fn send_chunk(chunk_tx: &mpsc::SyncSender<ChunkMsg>, chunk: Vec<u8>) -> io::Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    chunk_tx
+        .send(ChunkMsg::Data(chunk))
+        .map_err(|_| RarError::internal("hash pipeline worker terminated early").into_io())
+}
+
+/// Which requested hashes run on lane threads. The coordinator computes the
+/// others itself.
+#[derive(Clone, Copy)]
+struct LaneChoice {
+    crc: bool,
+    blake: bool,
+}
+
 fn coordinator_loop(
     chunk_rx: mpsc::Receiver<ChunkMsg>,
     free_tx: mpsc::Sender<Vec<u8>>,
     compute_crc: bool,
     compute_blake: bool,
-    parallel_lanes: bool,
+    on_lanes: LaneChoice,
 ) -> io::Result<CoordinatorResult> {
     // Input-limited chases keep hashing off the decoder but need no fan-out.
-    let mut inline_crc = (compute_crc && !parallel_lanes).then(crate::crc::Crc32::new);
+    let mut inline_crc = (compute_crc && !on_lanes.crc).then(crate::crc::Crc32::new);
     let mut inline_blake =
-        (compute_blake && !parallel_lanes).then(crate::crypto::Blake2spHasher::new);
-    let mut crc_lanes = (compute_crc && parallel_lanes).then(CrcLanes::spawn);
-    let mut blake = (compute_blake && parallel_lanes).then(BlakeLanes::spawn);
+        (compute_blake && !on_lanes.blake).then(crate::crypto::Blake2spHasher::new);
+    let mut crc_lanes = (compute_crc && on_lanes.crc).then(CrcLanes::spawn);
+    let mut blake = (compute_blake && on_lanes.blake).then(BlakeLanes::spawn);
     // Chunks handed to the lanes, oldest first. Every lane reads the chunk in
     // place, so a buffer only becomes recyclable once they have all let go.
     let mut in_flight: VecDeque<SharedChunk> = VecDeque::new();
 
     while let Ok(ChunkMsg::Data(chunk)) = chunk_rx.recv() {
-        if !parallel_lanes {
+        if crc_lanes.is_none() && blake.is_none() {
             if let Some(crc) = &mut inline_crc {
                 crc.update(&chunk);
             }
@@ -229,12 +268,19 @@ fn coordinator_loop(
             let _ = free_tx.send(chunk);
             continue;
         }
+        // The lanes start on the chunk before the coordinator hashes it.
         let shared: SharedChunk = Arc::new(chunk);
         if let Some(ref mut lanes) = blake {
             lanes.dispatch(&shared)?;
         }
         if let Some(ref mut lanes) = crc_lanes {
             lanes.submit(Arc::clone(&shared))?;
+        }
+        if let Some(crc) = &mut inline_crc {
+            crc.update(&shared);
+        }
+        if let Some(blake) = &mut inline_blake {
+            blake.update(&shared);
         }
         in_flight.push_back(shared);
         recycle_spent_chunks(&mut in_flight, &free_tx);
@@ -922,7 +968,10 @@ impl SharedHashStream {
                 StreamState::Finished => Vec::new(),
             }
         };
-        if buf.len() < len {
+        if buf.capacity() < len {
+            // Nothing in a buffer this small is worth copying to a larger one.
+            buf = vec![0u8; len];
+        } else if buf.len() < len {
             buf.resize(len, 0);
         } else {
             buf.truncate(len);
@@ -934,7 +983,7 @@ impl SharedHashStream {
     /// [`Self::take_buffer_len`]. Do not mix with [`Self::update`].
     pub(crate) fn submit(&self, chunk: Vec<u8>) -> io::Result<()> {
         let mut state = self.lock();
-        match &mut *state {
+        let chunk_tx = match &mut *state {
             StreamState::Inline {
                 crc,
                 rar14,
@@ -945,13 +994,17 @@ impl SharedHashStream {
                 if pool.len() < MAX_IN_FLIGHT {
                     pool.push(chunk);
                 }
-                Ok(())
+                return Ok(());
             }
-            StreamState::Pipelined { pipeline, .. } => pipeline.submit(chunk),
+            StreamState::Pipelined { pipeline, .. } => pipeline.chunk_sender(),
             StreamState::Finished => {
-                Err(RarError::internal("hash stream already finalized").into_io())
+                return Err(RarError::internal("hash stream already finalized").into_io());
             }
-        }
+        };
+        // The send waits while the hash is behind. The reader thread takes
+        // its next buffer through the same lock, so do not wait under it.
+        drop(state);
+        send_chunk(&chunk_tx, chunk)
     }
 
     /// Finish the stream and return the digests.
@@ -1382,12 +1435,16 @@ mod scheduling_tests {
 
     #[test]
     fn single_hash_worker_and_parallel_lanes_agree_on_irregular_chunks() {
-        for parallel in [false, true] {
+        for on_lanes in [(false, false), (false, true), (true, false), (true, true)] {
+            let on_lanes = LaneChoice {
+                crc: on_lanes.0,
+                blake: on_lanes.1,
+            };
             for (crc, blake) in [(true, false), (false, true), (true, true)] {
                 let (tx, rx) = mpsc::sync_channel(MAX_IN_FLIGHT);
                 let (free_tx, _free_rx) = mpsc::channel();
                 let worker =
-                    std::thread::spawn(move || coordinator_loop(rx, free_tx, crc, blake, parallel));
+                    std::thread::spawn(move || coordinator_loop(rx, free_tx, crc, blake, on_lanes));
                 let mut expected = Vec::new();
                 for seq in 0..128 {
                     let chunk = vec![seq as u8; 1 + (seq * 107) % 8192];
@@ -1401,6 +1458,39 @@ mod scheduling_tests {
                     result.blake2sp,
                     blake.then(|| *blake2s_simd::blake2sp::blake2sp(&expected).as_array())
                 );
+            }
+        }
+    }
+
+    /// A returned buffer is handed out again before any other, whatever its
+    /// last length was, and comes back at the length asked for.
+    #[test]
+    fn the_last_returned_buffer_is_reused_first() {
+        let (free_tx, free_rx) = mpsc::channel();
+        let pipeline = HashPipeline {
+            chunk_tx: None,
+            free_rx,
+            free: RefCell::new(Vec::new()),
+            coordinator: None,
+            compute_crc: true,
+            compute_blake: false,
+        };
+        for marker in 1..=3u8 {
+            free_tx.send(vec![marker; 8]).unwrap();
+        }
+        assert_eq!(pipeline.take_buffer_raw(), [3; 8]);
+        free_tx.send(vec![4; 5]).unwrap();
+        assert_eq!(pipeline.take_buffer_raw(), [4; 5]);
+        assert_eq!(pipeline.take_buffer_raw(), [2; 8]);
+        assert_eq!(pipeline.take_buffer_raw(), [1; 8]);
+        assert_eq!(pipeline.take_buffer_raw().len(), CHUNK_CAPACITY);
+
+        for expected_len in [0, PIPELINE_MIN_BYTES] {
+            let stream = SharedHashStream::new(true, false, false, expected_len);
+            for len in [10usize, 0, CHUNK_CAPACITY, 3, 4096] {
+                let buf = stream.take_buffer_len(len);
+                assert_eq!(buf.len(), len);
+                stream.submit(buf).unwrap();
             }
         }
     }

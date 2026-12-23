@@ -3107,6 +3107,26 @@ impl<R: Read> DecryptingReader<R> {
         };
         Self::new_with_decryptor(inner, decryptor)
     }
+
+    /// Decrypt the next `data.len()` ciphertext bytes of the member in place,
+    /// for a caller that owns the buffers the ciphertext was read into and so
+    /// needs no copy through [`Read::read`]. Returns how many bytes at the
+    /// start of `data` are plaintext: all of them, except that a block cipher
+    /// leaves the bytes after the last whole block untouched.
+    ///
+    /// The cipher state carries over to the next call, but a partial block
+    /// does not, so only the member's last span may end inside one. Do not mix
+    /// with `read` on the same reader.
+    pub(crate) fn decrypt_in_place(&mut self, data: &mut [u8]) -> usize {
+        let whole = match self.decryptor.mode() {
+            DecryptorMode::Streaming => data.len(),
+            DecryptorMode::BlockAligned => data.len() - data.len() % AES_BLOCK,
+        };
+        if whole > 0 {
+            self.decryptor.decrypt(&mut data[..whole]);
+        }
+        whole
+    }
 }
 
 impl<R: Read> Read for DecryptingReader<R> {
