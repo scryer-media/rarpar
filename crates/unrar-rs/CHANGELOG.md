@@ -64,6 +64,9 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   multi-threaded apply stage, rebuilds a block's tables in the storage of
   the previous set, and has an x86-64-v3 clone on x86-64: 10 to 12% less
   processor time on one processor of the i5-1240P.
+- RAR 3.x to 4.x key derivation assembles 64 iterations at a time and
+  compresses them in place when the password and salt fit one SHA-1 block.
+  The derived key and IV are unchanged.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

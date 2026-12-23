@@ -1053,6 +1053,15 @@ pub(crate) fn encrypt_rar20_for_test(password: &str, data: &mut [u8]) {
 /// RAR4 key derivation iteration count.
 const RAR4_KDF_ITERATIONS: u32 = 0x40000; // 262144
 
+/// RAR4 KDF iterations absorbed per batch on the fused path. An iteration of
+/// `n` bytes repeated 64 times is exactly `n` 64-byte SHA-1 blocks whatever `n`
+/// is, so every batch starts and ends on a block boundary.
+const RAR4_KDF_BATCH: u32 = 64;
+
+/// Longest password+salt the RAR29 write-back can never touch; see
+/// [`rar4_derive_key_material`].
+const RAR4_KDF_FUSED_MAX: usize = 64;
+
 /// Copy a compile-time-constant `N`-byte window at `off`. Constant width, so
 /// this lowers to plain loads/stores — never a `memcpy` call.
 #[inline(always)]
@@ -1066,8 +1075,9 @@ fn cp<const N: usize>(dst: &mut [u8], src: &[u8], off: usize) {
 
 /// Copy `src` into `dst` (equal lengths, `n <= 64`) without reaching libc.
 ///
-/// The RAR3/RAR4 KDF drives `Rar29Sha1` through 262144 rounds of 1..63-byte
-/// partial-block fills. Expressed as `copy_from_slice` those become one
+/// For a password+salt too long for the batched path, the RAR3/RAR4 KDF drives
+/// `Rar29Sha1` through 262144 rounds of 1..63-byte partial-block fills.
+/// Expressed as `copy_from_slice` those become one
 /// dynamic-length `memcpy` call each. musl services short copies with
 /// `rep movs`, whose startup cost is severely penalized on Intel Golden Cove
 /// (Alder Lake / Sapphire Rapids): profiling a musl-static build put 53% of
@@ -1222,15 +1232,28 @@ impl Rar29Sha1 {
         self.state
     }
 
+    /// Absorb whole blocks straight from `blocks`, with nothing buffered.
+    fn process_blocks(&mut self, blocks: &[[u8; 64]]) {
+        debug_assert_eq!(self.count & 63, 0, "a partial block is buffered");
+        self.count += blocks.as_flattened().len() as u64;
+        Self::compress(&mut self.state, blocks);
+    }
+
     fn transform_buffer(&mut self) -> [u32; 16] {
-        let block = self.buffer;
-        self.transform_block(&block)
+        Self::compress(&mut self.state, core::slice::from_ref(&self.buffer))
     }
 
     /// One SHA-1 block. Returns the final 16 message-schedule words
     /// W[64..80) — `process_rar29` writes them back over the input to
     /// replicate WinRAR's buggy in-place RAR29 SHA-1.
     fn transform_block(&mut self, block: &[u8; 64]) -> [u32; 16] {
+        Self::compress(&mut self.state, core::slice::from_ref(block))
+    }
+
+    /// SHA-1 over whole blocks, on the best path this CPU has, chosen once per
+    /// call. Returns the last block's schedule words W[64..80), or zeros when
+    /// there is no block.
+    fn compress(state: &mut [u32; 5], blocks: &[[u8; 64]]) -> [u32; 16] {
         #[cfg(any(
             target_arch = "aarch64",
             target_arch = "x86_64",
@@ -1240,9 +1263,10 @@ impl Rar29Sha1 {
         {
             if sha1_hw_enabled() {
                 // SAFETY: the required target features were verified at runtime.
-                return unsafe { sha1_hw::transform_block(&mut self.state, block) };
+                return unsafe { sha1_hw::transform_blocks(state, blocks) };
             }
         }
+        let mut workspace = [0u32; 16];
         // Below the SHA-extension line x86 gets the interleaved vector
         // schedule ported from AWS-LC (see `sha1_x86_vec`). The shape is
         // load-bearing: an earlier SSSE3 variant with the schedule computed
@@ -1255,18 +1279,33 @@ impl Rar29Sha1 {
         #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
         {
             match sha1_x86_vec::tier() {
-                // SAFETY: `tier()` proved the CPU carries the exact feature
-                // set each entry point is declared with.
                 sha1_x86_vec::Tier::Avx2 => {
-                    return unsafe { sha1_x86_vec::transform_block_avx2(&mut self.state, block) };
+                    for block in blocks {
+                        // SAFETY: `tier()` proved the CPU carries the exact
+                        // feature set this entry point is declared with.
+                        workspace = unsafe { sha1_x86_vec::transform_block_avx2(state, block) };
+                    }
+                    return workspace;
                 }
                 sha1_x86_vec::Tier::Ssse3 => {
-                    return unsafe { sha1_x86_vec::transform_block_ssse3(&mut self.state, block) };
+                    for block in blocks {
+                        // SAFETY: as above.
+                        workspace = unsafe { sha1_x86_vec::transform_block_ssse3(state, block) };
+                    }
+                    return workspace;
                 }
                 sha1_x86_vec::Tier::None => {}
             }
         }
-        self.transform_block_scalar(block)
+        for block in blocks {
+            workspace = Self::compress_block_scalar(state, block);
+        }
+        workspace
+    }
+
+    #[cfg(test)]
+    fn transform_block_scalar(&mut self, block: &[u8; 64]) -> [u32; 16] {
+        Self::compress_block_scalar(&mut self.state, block)
     }
 
     /// Fully unrolled: the KDF spends 79-93% of encrypted rar3/rar4 wall time
@@ -1279,13 +1318,13 @@ impl Rar29Sha1 {
     /// rotation is absorbed by static argument order, the section constants
     /// are baked, and the W ring uses literal indices so its addressing folds
     /// to constant offsets.
-    fn transform_block_scalar(&mut self, block: &[u8; 64]) -> [u32; 16] {
+    fn compress_block_scalar(state: &mut [u32; 5], block: &[u8; 64]) -> [u32; 16] {
         let mut w = [0u32; 16];
         for (word, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0.iter()) {
             *word = u32::from_be_bytes(*chunk);
         }
 
-        let [mut a, mut b, mut c, mut d, mut e] = self.state;
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
 
         macro_rules! sched {
             ($i:literal) => {{
@@ -1428,17 +1467,17 @@ impl Rar29Sha1 {
         r4!(c, d, e, a, b, sched!(78));
         r4!(b, c, d, e, a, sched!(79));
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
 
         w
     }
 
     /// The pre-unroll rolled loop, kept verbatim as the differential-test
-    /// reference for `transform_block_scalar` — including the RAR29 contract
+    /// reference for `compress_block_scalar` — including the RAR29 contract
     /// that the returned array is the final schedule words W[64..80).
     #[cfg(test)]
     fn transform_block_scalar_reference(&mut self, block: &[u8; 64]) -> [u32; 16] {
@@ -1578,10 +1617,11 @@ mod sha1_hw {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    /// Process one 64-byte block, updating `state` and returning the final
-    /// 16 message-schedule words W[64..80).
+    /// Process `blocks` in order, updating `state` and returning the last
+    /// block's final 16 message-schedule words W[64..80). The digest state
+    /// stays in registers from one block to the next.
     #[target_feature(enable = "sha,sse4.1,ssse3")]
-    pub fn transform_block(state: &mut [u32; 5], block: &[u8; 64]) -> [u32; 16] {
+    pub fn transform_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) -> [u32; 16] {
         unsafe {
             // Byte shuffle producing big-endian dwords with W0 in the high
             // lane: each message register holds [W3, W2, W1, W0].
@@ -1590,148 +1630,157 @@ mod sha1_hw {
             let mut abcd = _mm_loadu_si128(state.as_ptr() as *const __m128i);
             abcd = _mm_shuffle_epi32::<0x1B>(abcd);
             let mut e0 = _mm_set_epi32(state[4] as i32, 0, 0, 0);
-            let abcd_save = abcd;
-            let e_save = e0;
-            let mut e1;
+            let mut m0 = _mm_setzero_si128();
+            let mut m1 = m0;
+            let mut m2 = m0;
+            let mut m3 = m0;
 
-            let ptr = block.as_ptr() as *const __m128i;
-            let mut m0 = _mm_shuffle_epi8(_mm_loadu_si128(ptr), mask);
-            let mut m1 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(1)), mask);
-            let mut m2 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(2)), mask);
-            let mut m3 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(3)), mask);
+            for block in blocks {
+                let abcd_save = abcd;
+                let e_save = e0;
+                let mut e1;
 
-            // Rounds 0-3
-            e0 = _mm_add_epi32(e0, m0);
-            e1 = abcd;
-            abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
-            // Rounds 4-7
-            e1 = _mm_sha1nexte_epu32(e1, m1);
-            e0 = abcd;
-            abcd = _mm_sha1rnds4_epu32::<0>(abcd, e1);
-            m0 = _mm_sha1msg1_epu32(m0, m1);
-            // Rounds 8-11
-            e0 = _mm_sha1nexte_epu32(e0, m2);
-            e1 = abcd;
-            abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
-            m1 = _mm_sha1msg1_epu32(m1, m2);
-            m0 = _mm_xor_si128(m0, m2);
-            // Rounds 12-15
-            e1 = _mm_sha1nexte_epu32(e1, m3);
-            e0 = abcd;
-            m0 = _mm_sha1msg2_epu32(m0, m3);
-            abcd = _mm_sha1rnds4_epu32::<0>(abcd, e1);
-            m2 = _mm_sha1msg1_epu32(m2, m3);
-            m1 = _mm_xor_si128(m1, m3);
-            // Rounds 16-19
-            e0 = _mm_sha1nexte_epu32(e0, m0);
-            e1 = abcd;
-            m1 = _mm_sha1msg2_epu32(m1, m0);
-            abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
-            m3 = _mm_sha1msg1_epu32(m3, m0);
-            m2 = _mm_xor_si128(m2, m0);
-            // Rounds 20-23
-            e1 = _mm_sha1nexte_epu32(e1, m1);
-            e0 = abcd;
-            m2 = _mm_sha1msg2_epu32(m2, m1);
-            abcd = _mm_sha1rnds4_epu32::<1>(abcd, e1);
-            m0 = _mm_sha1msg1_epu32(m0, m1);
-            m3 = _mm_xor_si128(m3, m1);
-            // Rounds 24-27
-            e0 = _mm_sha1nexte_epu32(e0, m2);
-            e1 = abcd;
-            m3 = _mm_sha1msg2_epu32(m3, m2);
-            abcd = _mm_sha1rnds4_epu32::<1>(abcd, e0);
-            m1 = _mm_sha1msg1_epu32(m1, m2);
-            m0 = _mm_xor_si128(m0, m2);
-            // Rounds 28-31
-            e1 = _mm_sha1nexte_epu32(e1, m3);
-            e0 = abcd;
-            m0 = _mm_sha1msg2_epu32(m0, m3);
-            abcd = _mm_sha1rnds4_epu32::<1>(abcd, e1);
-            m2 = _mm_sha1msg1_epu32(m2, m3);
-            m1 = _mm_xor_si128(m1, m3);
-            // Rounds 32-35
-            e0 = _mm_sha1nexte_epu32(e0, m0);
-            e1 = abcd;
-            m1 = _mm_sha1msg2_epu32(m1, m0);
-            abcd = _mm_sha1rnds4_epu32::<1>(abcd, e0);
-            m3 = _mm_sha1msg1_epu32(m3, m0);
-            m2 = _mm_xor_si128(m2, m0);
-            // Rounds 36-39
-            e1 = _mm_sha1nexte_epu32(e1, m1);
-            e0 = abcd;
-            m2 = _mm_sha1msg2_epu32(m2, m1);
-            abcd = _mm_sha1rnds4_epu32::<1>(abcd, e1);
-            m0 = _mm_sha1msg1_epu32(m0, m1);
-            m3 = _mm_xor_si128(m3, m1);
-            // Rounds 40-43
-            e0 = _mm_sha1nexte_epu32(e0, m2);
-            e1 = abcd;
-            m3 = _mm_sha1msg2_epu32(m3, m2);
-            abcd = _mm_sha1rnds4_epu32::<2>(abcd, e0);
-            m1 = _mm_sha1msg1_epu32(m1, m2);
-            m0 = _mm_xor_si128(m0, m2);
-            // Rounds 44-47
-            e1 = _mm_sha1nexte_epu32(e1, m3);
-            e0 = abcd;
-            m0 = _mm_sha1msg2_epu32(m0, m3);
-            abcd = _mm_sha1rnds4_epu32::<2>(abcd, e1);
-            m2 = _mm_sha1msg1_epu32(m2, m3);
-            m1 = _mm_xor_si128(m1, m3);
-            // Rounds 48-51
-            e0 = _mm_sha1nexte_epu32(e0, m0);
-            e1 = abcd;
-            m1 = _mm_sha1msg2_epu32(m1, m0);
-            abcd = _mm_sha1rnds4_epu32::<2>(abcd, e0);
-            m3 = _mm_sha1msg1_epu32(m3, m0);
-            m2 = _mm_xor_si128(m2, m0);
-            // Rounds 52-55
-            e1 = _mm_sha1nexte_epu32(e1, m1);
-            e0 = abcd;
-            m2 = _mm_sha1msg2_epu32(m2, m1);
-            abcd = _mm_sha1rnds4_epu32::<2>(abcd, e1);
-            m0 = _mm_sha1msg1_epu32(m0, m1);
-            m3 = _mm_xor_si128(m3, m1);
-            // Rounds 56-59
-            e0 = _mm_sha1nexte_epu32(e0, m2);
-            e1 = abcd;
-            m3 = _mm_sha1msg2_epu32(m3, m2);
-            abcd = _mm_sha1rnds4_epu32::<2>(abcd, e0);
-            m1 = _mm_sha1msg1_epu32(m1, m2);
-            m0 = _mm_xor_si128(m0, m2);
-            // Rounds 60-63
-            e1 = _mm_sha1nexte_epu32(e1, m3);
-            e0 = abcd;
-            m0 = _mm_sha1msg2_epu32(m0, m3);
-            abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
-            m2 = _mm_sha1msg1_epu32(m2, m3);
-            m1 = _mm_xor_si128(m1, m3);
-            // Rounds 64-67
-            e0 = _mm_sha1nexte_epu32(e0, m0);
-            e1 = abcd;
-            m1 = _mm_sha1msg2_epu32(m1, m0);
-            abcd = _mm_sha1rnds4_epu32::<3>(abcd, e0);
-            m3 = _mm_sha1msg1_epu32(m3, m0);
-            m2 = _mm_xor_si128(m2, m0);
-            // Rounds 68-71
-            e1 = _mm_sha1nexte_epu32(e1, m1);
-            e0 = abcd;
-            m2 = _mm_sha1msg2_epu32(m2, m1);
-            abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
-            m3 = _mm_xor_si128(m3, m1);
-            // Rounds 72-75
-            e0 = _mm_sha1nexte_epu32(e0, m2);
-            e1 = abcd;
-            m3 = _mm_sha1msg2_epu32(m3, m2);
-            abcd = _mm_sha1rnds4_epu32::<3>(abcd, e0);
-            // Rounds 76-79
-            e1 = _mm_sha1nexte_epu32(e1, m3);
-            e0 = abcd;
-            abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
+                let ptr = block.as_ptr() as *const __m128i;
+                m0 = _mm_shuffle_epi8(_mm_loadu_si128(ptr), mask);
+                m1 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(1)), mask);
+                m2 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(2)), mask);
+                m3 = _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(3)), mask);
 
-            // Combine with saved state.
-            e0 = _mm_sha1nexte_epu32(e0, e_save);
-            abcd = _mm_add_epi32(abcd, abcd_save);
+                // Rounds 0-3
+                e0 = _mm_add_epi32(e0, m0);
+                e1 = abcd;
+                abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
+                // Rounds 4-7
+                e1 = _mm_sha1nexte_epu32(e1, m1);
+                e0 = abcd;
+                abcd = _mm_sha1rnds4_epu32::<0>(abcd, e1);
+                m0 = _mm_sha1msg1_epu32(m0, m1);
+                // Rounds 8-11
+                e0 = _mm_sha1nexte_epu32(e0, m2);
+                e1 = abcd;
+                abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
+                m1 = _mm_sha1msg1_epu32(m1, m2);
+                m0 = _mm_xor_si128(m0, m2);
+                // Rounds 12-15
+                e1 = _mm_sha1nexte_epu32(e1, m3);
+                e0 = abcd;
+                m0 = _mm_sha1msg2_epu32(m0, m3);
+                abcd = _mm_sha1rnds4_epu32::<0>(abcd, e1);
+                m2 = _mm_sha1msg1_epu32(m2, m3);
+                m1 = _mm_xor_si128(m1, m3);
+                // Rounds 16-19
+                e0 = _mm_sha1nexte_epu32(e0, m0);
+                e1 = abcd;
+                m1 = _mm_sha1msg2_epu32(m1, m0);
+                abcd = _mm_sha1rnds4_epu32::<0>(abcd, e0);
+                m3 = _mm_sha1msg1_epu32(m3, m0);
+                m2 = _mm_xor_si128(m2, m0);
+                // Rounds 20-23
+                e1 = _mm_sha1nexte_epu32(e1, m1);
+                e0 = abcd;
+                m2 = _mm_sha1msg2_epu32(m2, m1);
+                abcd = _mm_sha1rnds4_epu32::<1>(abcd, e1);
+                m0 = _mm_sha1msg1_epu32(m0, m1);
+                m3 = _mm_xor_si128(m3, m1);
+                // Rounds 24-27
+                e0 = _mm_sha1nexte_epu32(e0, m2);
+                e1 = abcd;
+                m3 = _mm_sha1msg2_epu32(m3, m2);
+                abcd = _mm_sha1rnds4_epu32::<1>(abcd, e0);
+                m1 = _mm_sha1msg1_epu32(m1, m2);
+                m0 = _mm_xor_si128(m0, m2);
+                // Rounds 28-31
+                e1 = _mm_sha1nexte_epu32(e1, m3);
+                e0 = abcd;
+                m0 = _mm_sha1msg2_epu32(m0, m3);
+                abcd = _mm_sha1rnds4_epu32::<1>(abcd, e1);
+                m2 = _mm_sha1msg1_epu32(m2, m3);
+                m1 = _mm_xor_si128(m1, m3);
+                // Rounds 32-35
+                e0 = _mm_sha1nexte_epu32(e0, m0);
+                e1 = abcd;
+                m1 = _mm_sha1msg2_epu32(m1, m0);
+                abcd = _mm_sha1rnds4_epu32::<1>(abcd, e0);
+                m3 = _mm_sha1msg1_epu32(m3, m0);
+                m2 = _mm_xor_si128(m2, m0);
+                // Rounds 36-39
+                e1 = _mm_sha1nexte_epu32(e1, m1);
+                e0 = abcd;
+                m2 = _mm_sha1msg2_epu32(m2, m1);
+                abcd = _mm_sha1rnds4_epu32::<1>(abcd, e1);
+                m0 = _mm_sha1msg1_epu32(m0, m1);
+                m3 = _mm_xor_si128(m3, m1);
+                // Rounds 40-43
+                e0 = _mm_sha1nexte_epu32(e0, m2);
+                e1 = abcd;
+                m3 = _mm_sha1msg2_epu32(m3, m2);
+                abcd = _mm_sha1rnds4_epu32::<2>(abcd, e0);
+                m1 = _mm_sha1msg1_epu32(m1, m2);
+                m0 = _mm_xor_si128(m0, m2);
+                // Rounds 44-47
+                e1 = _mm_sha1nexte_epu32(e1, m3);
+                e0 = abcd;
+                m0 = _mm_sha1msg2_epu32(m0, m3);
+                abcd = _mm_sha1rnds4_epu32::<2>(abcd, e1);
+                m2 = _mm_sha1msg1_epu32(m2, m3);
+                m1 = _mm_xor_si128(m1, m3);
+                // Rounds 48-51
+                e0 = _mm_sha1nexte_epu32(e0, m0);
+                e1 = abcd;
+                m1 = _mm_sha1msg2_epu32(m1, m0);
+                abcd = _mm_sha1rnds4_epu32::<2>(abcd, e0);
+                m3 = _mm_sha1msg1_epu32(m3, m0);
+                m2 = _mm_xor_si128(m2, m0);
+                // Rounds 52-55
+                e1 = _mm_sha1nexte_epu32(e1, m1);
+                e0 = abcd;
+                m2 = _mm_sha1msg2_epu32(m2, m1);
+                abcd = _mm_sha1rnds4_epu32::<2>(abcd, e1);
+                m0 = _mm_sha1msg1_epu32(m0, m1);
+                m3 = _mm_xor_si128(m3, m1);
+                // Rounds 56-59
+                e0 = _mm_sha1nexte_epu32(e0, m2);
+                e1 = abcd;
+                m3 = _mm_sha1msg2_epu32(m3, m2);
+                abcd = _mm_sha1rnds4_epu32::<2>(abcd, e0);
+                m1 = _mm_sha1msg1_epu32(m1, m2);
+                m0 = _mm_xor_si128(m0, m2);
+                // Rounds 60-63
+                e1 = _mm_sha1nexte_epu32(e1, m3);
+                e0 = abcd;
+                m0 = _mm_sha1msg2_epu32(m0, m3);
+                abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
+                m2 = _mm_sha1msg1_epu32(m2, m3);
+                m1 = _mm_xor_si128(m1, m3);
+                // Rounds 64-67
+                e0 = _mm_sha1nexte_epu32(e0, m0);
+                e1 = abcd;
+                m1 = _mm_sha1msg2_epu32(m1, m0);
+                abcd = _mm_sha1rnds4_epu32::<3>(abcd, e0);
+                m3 = _mm_sha1msg1_epu32(m3, m0);
+                m2 = _mm_xor_si128(m2, m0);
+                // Rounds 68-71
+                e1 = _mm_sha1nexte_epu32(e1, m1);
+                e0 = abcd;
+                m2 = _mm_sha1msg2_epu32(m2, m1);
+                abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
+                m3 = _mm_xor_si128(m3, m1);
+                // Rounds 72-75
+                e0 = _mm_sha1nexte_epu32(e0, m2);
+                e1 = abcd;
+                m3 = _mm_sha1msg2_epu32(m3, m2);
+                abcd = _mm_sha1rnds4_epu32::<3>(abcd, e0);
+                // Rounds 76-79
+                e1 = _mm_sha1nexte_epu32(e1, m3);
+                e0 = abcd;
+                abcd = _mm_sha1rnds4_epu32::<3>(abcd, e1);
+
+                // Combine with saved state. `e0`'s low lanes stay zero, as the
+                // next block's first addition needs.
+                e0 = _mm_sha1nexte_epu32(e0, e_save);
+                abcd = _mm_add_epi32(abcd, abcd_save);
+            }
+
             abcd = _mm_shuffle_epi32::<0x1B>(abcd);
             _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, abcd);
             state[4] = _mm_extract_epi32::<3>(e0) as u32;
@@ -1786,7 +1835,7 @@ mod sha1_hw {
 /// available to fill that slack. A vector schedule computed *up front* takes
 /// the slack away instead of filling it — which is exactly what the deleted
 /// 0.788x/0.860x variant did (see the note in
-/// `Rar29Sha1::transform_block`). Every group here is therefore emitted
+/// `Rar29Sha1::compress`). Every group here is therefore emitted
 /// against the four rounds it runs beside, and the group is written to the
 /// frame slot the same quad has just finished reading, so the read-then-write
 /// order is what keeps a 16-word frame sufficient.
@@ -1799,15 +1848,11 @@ mod sha1_hw {
 /// need the 4-step form, whose shortest back-reference is `W[i-12]` and which
 /// is only reachable from `W[64]` on — too late to pay for itself. AWS-LC
 /// gets its 256 bits the only other way there is: by scheduling *two blocks*
-/// at once, one per 128-bit lane. That needs two blocks in hand, and the sole
-/// consumer of this transform is the RAR3/RAR4 KDF: its fast path absorbs
-/// 1..63 bytes per round, so a block can only ever complete inside the
-/// buffered path, one at a time. (The long-password path can present a
-/// multi-block absorb, but only from about 61 password units up, which is not
-/// the shape to build a second kernel around. Batching the fast path's
-/// absorbs would change that, and *is* the prerequisite for porting AWS-LC's
-/// two-block shape — a separate change, with its own equivalence argument and
-/// its own measurements.) So the AVX2 tier here is the same kernel
+/// at once, one per 128-bit lane. That needs two blocks in hand, which the
+/// RAR3/RAR4 KDF now has for every password+salt of up to 64 bytes (it hands
+/// over `n` blocks per 64 rounds), but a longer one completes blocks one at a
+/// time and needs W[64..80) of each. AWS-LC's two-block shape is not ported;
+/// it would need its own measurements. So the AVX2 tier here is the same kernel
 /// codegenned against a richer ISA, which is exactly the two levers AWS-LC
 /// pulls in the same file: its AVX path is the SSSE3 kernel re-encoded VEX,
 /// and its AVX2 path is the one that also switches the round bodies to BMI.
@@ -1942,7 +1987,7 @@ mod sha1_x86_vec {
     ///
     /// `wk` carries W+K for the four rounds, so no round constant is added
     /// here. The four-position rotation SHA-1 applies to `a..e` is absorbed by
-    /// static argument order exactly as in `Rar29Sha1::transform_block_scalar`
+    /// static argument order exactly as in `Rar29Sha1::compress_block_scalar`
     /// — the returned array is the canonical `[a, b, c, d, e]` again, because
     /// four rounds rotate the five roles by four.
     #[inline(always)]
@@ -2313,144 +2358,155 @@ mod sha1_x86_vec {
 mod sha1_hw {
     use std::arch::aarch64::*;
 
-    /// Process one 64-byte block, updating `state` and returning the final
-    /// 16 message-schedule words W[64..80).
+    /// Process `blocks` in order, updating `state` and returning the last
+    /// block's final 16 message-schedule words W[64..80). The digest state
+    /// stays in registers from one block to the next.
     #[target_feature(enable = "sha2")]
-    pub fn transform_block(state: &mut [u32; 5], block: &[u8; 64]) -> [u32; 16] {
+    pub fn transform_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) -> [u32; 16] {
         unsafe {
             let k0 = vdupq_n_u32(0x5a82_7999);
             let k1 = vdupq_n_u32(0x6ed9_eba1);
             let k2 = vdupq_n_u32(0x8f1b_bcdc);
             let k3 = vdupq_n_u32(0xca62_c1d6);
 
-            let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
-            let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
-            let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
-            let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+            let mut abcd = vld1q_u32(state.as_ptr());
+            let mut e0 = state[4];
+            let mut m0 = vdupq_n_u32(0);
+            let mut m1 = m0;
+            let mut m2 = m0;
+            let mut m3 = m0;
 
-            let abcd_saved = vld1q_u32(state.as_ptr());
-            let e_saved = state[4];
-            let mut abcd = abcd_saved;
-            let mut e0 = e_saved;
-            let mut e1;
+            for block in blocks {
+                m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+                m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+                m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+                m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
 
-            let mut t0 = vaddq_u32(m0, k0);
-            let mut t1 = vaddq_u32(m1, k0);
+                let abcd_saved = abcd;
+                let e_saved = e0;
+                let mut e1;
 
-            // Rounds 0-3
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1cq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m2, k0);
-            m0 = vsha1su0q_u32(m0, m1, m2);
-            // Rounds 4-7
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1cq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m3, k0);
-            m0 = vsha1su1q_u32(m0, m3);
-            m1 = vsha1su0q_u32(m1, m2, m3);
-            // Rounds 8-11
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1cq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m0, k0);
-            m1 = vsha1su1q_u32(m1, m0);
-            m2 = vsha1su0q_u32(m2, m3, m0);
-            // Rounds 12-15
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1cq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m1, k1);
-            m2 = vsha1su1q_u32(m2, m1);
-            m3 = vsha1su0q_u32(m3, m0, m1);
-            // Rounds 16-19
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1cq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m2, k1);
-            m3 = vsha1su1q_u32(m3, m2);
-            m0 = vsha1su0q_u32(m0, m1, m2);
-            // Rounds 20-23
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m3, k1);
-            m0 = vsha1su1q_u32(m0, m3);
-            m1 = vsha1su0q_u32(m1, m2, m3);
-            // Rounds 24-27
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m0, k1);
-            m1 = vsha1su1q_u32(m1, m0);
-            m2 = vsha1su0q_u32(m2, m3, m0);
-            // Rounds 28-31
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m1, k1);
-            m2 = vsha1su1q_u32(m2, m1);
-            m3 = vsha1su0q_u32(m3, m0, m1);
-            // Rounds 32-35
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m2, k2);
-            m3 = vsha1su1q_u32(m3, m2);
-            m0 = vsha1su0q_u32(m0, m1, m2);
-            // Rounds 36-39
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m3, k2);
-            m0 = vsha1su1q_u32(m0, m3);
-            m1 = vsha1su0q_u32(m1, m2, m3);
-            // Rounds 40-43
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1mq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m0, k2);
-            m1 = vsha1su1q_u32(m1, m0);
-            m2 = vsha1su0q_u32(m2, m3, m0);
-            // Rounds 44-47
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1mq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m1, k2);
-            m2 = vsha1su1q_u32(m2, m1);
-            m3 = vsha1su0q_u32(m3, m0, m1);
-            // Rounds 48-51
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1mq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m2, k2);
-            m3 = vsha1su1q_u32(m3, m2);
-            m0 = vsha1su0q_u32(m0, m1, m2);
-            // Rounds 52-55
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1mq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m3, k3);
-            m0 = vsha1su1q_u32(m0, m3);
-            m1 = vsha1su0q_u32(m1, m2, m3);
-            // Rounds 56-59
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1mq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m0, k3);
-            m1 = vsha1su1q_u32(m1, m0);
-            m2 = vsha1su0q_u32(m2, m3, m0);
-            // Rounds 60-63
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m1, k3);
-            m2 = vsha1su1q_u32(m2, m1);
-            m3 = vsha1su0q_u32(m3, m0, m1);
-            // Rounds 64-67
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e0, t0);
-            t0 = vaddq_u32(m2, k3);
-            m3 = vsha1su1q_u32(m3, m2);
-            // Rounds 68-71
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e1, t1);
-            t1 = vaddq_u32(m3, k3);
-            // Rounds 72-75
-            e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e0, t0);
-            // Rounds 76-79
-            e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
-            abcd = vsha1pq_u32(abcd, e1, t1);
+                let mut t0 = vaddq_u32(m0, k0);
+                let mut t1 = vaddq_u32(m1, k0);
+
+                // Rounds 0-3
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1cq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m2, k0);
+                m0 = vsha1su0q_u32(m0, m1, m2);
+                // Rounds 4-7
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1cq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m3, k0);
+                m0 = vsha1su1q_u32(m0, m3);
+                m1 = vsha1su0q_u32(m1, m2, m3);
+                // Rounds 8-11
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1cq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m0, k0);
+                m1 = vsha1su1q_u32(m1, m0);
+                m2 = vsha1su0q_u32(m2, m3, m0);
+                // Rounds 12-15
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1cq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m1, k1);
+                m2 = vsha1su1q_u32(m2, m1);
+                m3 = vsha1su0q_u32(m3, m0, m1);
+                // Rounds 16-19
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1cq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m2, k1);
+                m3 = vsha1su1q_u32(m3, m2);
+                m0 = vsha1su0q_u32(m0, m1, m2);
+                // Rounds 20-23
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m3, k1);
+                m0 = vsha1su1q_u32(m0, m3);
+                m1 = vsha1su0q_u32(m1, m2, m3);
+                // Rounds 24-27
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m0, k1);
+                m1 = vsha1su1q_u32(m1, m0);
+                m2 = vsha1su0q_u32(m2, m3, m0);
+                // Rounds 28-31
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m1, k1);
+                m2 = vsha1su1q_u32(m2, m1);
+                m3 = vsha1su0q_u32(m3, m0, m1);
+                // Rounds 32-35
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m2, k2);
+                m3 = vsha1su1q_u32(m3, m2);
+                m0 = vsha1su0q_u32(m0, m1, m2);
+                // Rounds 36-39
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m3, k2);
+                m0 = vsha1su1q_u32(m0, m3);
+                m1 = vsha1su0q_u32(m1, m2, m3);
+                // Rounds 40-43
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1mq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m0, k2);
+                m1 = vsha1su1q_u32(m1, m0);
+                m2 = vsha1su0q_u32(m2, m3, m0);
+                // Rounds 44-47
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1mq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m1, k2);
+                m2 = vsha1su1q_u32(m2, m1);
+                m3 = vsha1su0q_u32(m3, m0, m1);
+                // Rounds 48-51
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1mq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m2, k2);
+                m3 = vsha1su1q_u32(m3, m2);
+                m0 = vsha1su0q_u32(m0, m1, m2);
+                // Rounds 52-55
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1mq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m3, k3);
+                m0 = vsha1su1q_u32(m0, m3);
+                m1 = vsha1su0q_u32(m1, m2, m3);
+                // Rounds 56-59
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1mq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m0, k3);
+                m1 = vsha1su1q_u32(m1, m0);
+                m2 = vsha1su0q_u32(m2, m3, m0);
+                // Rounds 60-63
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m1, k3);
+                m2 = vsha1su1q_u32(m2, m1);
+                m3 = vsha1su0q_u32(m3, m0, m1);
+                // Rounds 64-67
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e0, t0);
+                t0 = vaddq_u32(m2, k3);
+                m3 = vsha1su1q_u32(m3, m2);
+                // Rounds 68-71
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e1, t1);
+                t1 = vaddq_u32(m3, k3);
+                // Rounds 72-75
+                e1 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e0, t0);
+                // Rounds 76-79
+                e0 = vsha1h_u32(vgetq_lane_u32::<0>(abcd));
+                abcd = vsha1pq_u32(abcd, e1, t1);
+
+                abcd = vaddq_u32(abcd_saved, abcd);
+                e0 = e_saved.wrapping_add(e0);
+            }
 
             let mut new_state = [0u32; 5];
-            vst1q_u32(new_state.as_mut_ptr(), vaddq_u32(abcd_saved, abcd));
-            new_state[4] = e_saved.wrapping_add(e0);
+            vst1q_u32(new_state.as_mut_ptr(), abcd);
+            new_state[4] = e0;
             *state = new_state;
 
             // Final schedule words: m0..m3 hold W[64..80) after their last
@@ -2496,6 +2552,21 @@ mod sha1_hw {
         }
     }
 
+    /// [`transform_block`] over `blocks` in order, returning the last block's
+    /// schedule words.
+    ///
+    /// # Safety
+    ///
+    /// The CPU has the SHA-1 instructions (`AT_HWCAP2` bit 2).
+    pub unsafe fn transform_blocks(state: &mut [u32; 5], blocks: &[[u8; 64]]) -> [u32; 16] {
+        let mut workspace = [0u32; 16];
+        for block in blocks {
+            // SAFETY: the caller's contract.
+            workspace = unsafe { transform_block(state, block) };
+        }
+        workspace
+    }
+
     /// `r0` the state, `r1` the block, `r2` the schedule words out. NEON
     /// registers only below `d8`, no stack.
     #[unsafe(naked)]
@@ -2538,10 +2609,9 @@ fn rar4_derive_key_material(password: &str, salt: Option<&[u8; 8]>) -> ([u8; 16]
     let password = rar_password_compat(password);
     // Encode password as UTF-16LE, then append salt if present for both salted
     // and saltless RAR30 members.
-    let mut raw_psw: Vec<u8> = password
-        .encode_utf16()
-        .flat_map(|c| c.to_le_bytes())
-        .collect();
+    // Sized for the longest input up front, so no reallocation leaves a copy.
+    let mut raw_psw: Vec<u8> = Vec::with_capacity(RAR_PASSWORD_MAX_UNITS * 2 + 8);
+    raw_psw.extend(password.encode_utf16().flat_map(|c| c.to_le_bytes()));
     if let Some(salt) = salt {
         raw_psw.extend_from_slice(salt);
     }
@@ -2550,36 +2620,47 @@ fn rar4_derive_key_material(password: &str, salt: Option<&[u8; 8]>) -> ([u8; 16]
     let mut iv = [0u8; 16];
     let mut sha = Rar29Sha1::new();
 
-    // Fast path: when password+salt plus the 3 counter bytes fit in one SHA-1
-    // block, `process_rar29`'s in-place RAR29 write-back loop provably cannot
-    // fire — reaching a full block from `data` itself needs >= 65 input bytes,
-    // since `i` starts at `64 - j >= 1` and the loop requires `i + 63 < len`.
-    // So `raw_psw` is invariant across rounds, and the two absorbs can be fused
-    // into one contiguous absorb over a buffer whose only per-round mutation is
-    // the 3-byte counter tail. The absorbed byte stream and the `count`
-    // progression are identical to the two-call form, so SHA-1 reaches an
-    // identical state at every block boundary: same IV bytes, same key.
-    // Halves the per-round partial-block copies.
-    if raw_psw.len() + 3 <= 64 {
-        let mut round = raw_psw.clone();
-        round.extend_from_slice(&[0u8; 3]);
-        let tail = round.len() - 3;
-
-        for i in 0..RAR4_KDF_ITERATIONS {
-            round[tail] = i as u8;
-            round[tail + 1] = (i >> 8) as u8;
-            round[tail + 2] = (i >> 16) as u8;
-            sha.process(&round);
-
-            // Extract one IV byte at each interval boundary.
-            if i % iv_interval == 0 {
-                let intermediate = sha.clone().finish_words();
-                let iv_index = (i / iv_interval) as usize;
-                iv[iv_index] = intermediate[4] as u8;
-            }
+    // Fused path: `process_rar29`'s in-place RAR29 write-back needs a full
+    // block out of `data` itself starting past its first byte (`i` starts at
+    // `64 - j >= 1` and the loop requires `i + 63 < len`), so at least 65 bytes
+    // of password+salt. Below that `raw_psw` is the same in every round and
+    // the whole KDF hashes one fixed byte stream, of which only the counters
+    // change. Lay out 64 rounds of it — a whole number of blocks — patch the
+    // counters, and compress the batch in place: no per-round copy into the
+    // hasher's buffer, and the compression function runs over whole batches.
+    if raw_psw.len() <= RAR4_KDF_FUSED_MAX {
+        let psw_len = raw_psw.len();
+        let round_len = psw_len + 3;
+        let mut storage = [[0u8; 64]; RAR4_KDF_FUSED_MAX + 3];
+        let batch = &mut storage[..round_len];
+        for round in batch.as_flattened_mut().chunks_exact_mut(round_len) {
+            round[..psw_len].copy_from_slice(&raw_psw);
         }
 
-        round.zeroize();
+        for base in (0..RAR4_KDF_ITERATIONS).step_by(RAR4_KDF_BATCH as usize) {
+            let [low, mid, high, _] = base.to_le_bytes();
+            let rounds = batch.as_flattened_mut().chunks_exact_mut(round_len);
+            for (index, round) in rounds.enumerate() {
+                let counter = &mut round[psw_len..];
+                counter[0] = low + index as u8;
+                // The upper counter bytes only move every 256 rounds.
+                if low == 0 {
+                    counter[1] = mid;
+                    counter[2] = high;
+                }
+            }
+
+            // Every IV byte is taken after a batch's first round.
+            if base % iv_interval == 0 {
+                let mut snapshot = sha.clone();
+                snapshot.process(&batch.as_flattened()[..round_len]);
+                iv[(base / iv_interval) as usize] = snapshot.finish_words()[4] as u8;
+            }
+
+            sha.process_blocks(batch);
+        }
+
+        storage.zeroize();
     } else {
         for i in 0..RAR4_KDF_ITERATIONS {
             sha.process_rar29(&mut raw_psw);
@@ -3274,7 +3355,8 @@ mod tests {
 
             let ws_scalar = scalar.transform_block_scalar(&block);
             // SAFETY: sha2 availability checked above.
-            let ws_hw = unsafe { sha1_hw::transform_block(&mut hw.state, &block) };
+            let ws_hw =
+                unsafe { sha1_hw::transform_blocks(&mut hw.state, core::slice::from_ref(&block)) };
 
             assert_eq!(scalar.state, hw.state, "state diverged at round {round}");
             assert_eq!(ws_scalar, ws_hw, "schedule diverged at round {round}");
@@ -3547,6 +3629,34 @@ mod tests {
                 ws_unrolled, ws_reference,
                 "schedule diverged at round {round}"
             );
+        }
+    }
+
+    /// A run of blocks handed over at once must leave the state, and return the
+    /// last block's schedule words, that one rolled reference block at a time
+    /// gives — on whichever path this host selects.
+    #[test]
+    fn rar29_sha1_multi_block_compress_matches_rolled_reference() {
+        let mut seed = 0x0ddb_a11c_afe5_5eedu64;
+        for len in 1..=67usize {
+            let mut blocks = vec![[0u8; 64]; len];
+            for byte in blocks.as_flattened_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *byte = seed as u8;
+            }
+
+            let mut reference = Rar29Sha1::new();
+            let mut ws_reference = [0u32; 16];
+            for block in &blocks {
+                ws_reference = reference.transform_block_scalar_reference(block);
+            }
+            let mut state = Rar29Sha1::new().state;
+            let ws = Rar29Sha1::compress(&mut state, &blocks);
+
+            assert_eq!(state, reference.state, "state diverged over {len} blocks");
+            assert_eq!(ws, ws_reference, "schedule diverged over {len} blocks");
         }
     }
 
@@ -4292,6 +4402,157 @@ mod tests {
 
         let decrypted = rar4_decrypt_data(&key, &iv, &ciphertext).unwrap();
         assert_eq!(&decrypted, plaintext);
+    }
+
+    /// RAR29's SHA-1 one byte at a time on the rolled block function.
+    #[derive(Clone)]
+    struct NaiveRar29Sha1 {
+        sha: Rar29Sha1,
+        pending: Vec<u8>,
+        total: u64,
+    }
+
+    impl NaiveRar29Sha1 {
+        /// `write_back` is WinRAR's in-place bug: a block taken whole from
+        /// `data`, other than from its first byte, is overwritten there by the
+        /// schedule words W[64..80).
+        fn update(&mut self, data: &mut [u8], write_back: bool) {
+            for end in 1..=data.len() {
+                self.pending.push(data[end - 1]);
+                self.total += 1;
+                if self.pending.len() == 64 {
+                    let block: [u8; 64] = self.pending[..].try_into().unwrap();
+                    let words = self.sha.transform_block_scalar_reference(&block);
+                    self.pending.clear();
+                    if write_back && end > 64 {
+                        for (index, word) in words.iter().enumerate() {
+                            let at = end - 64 + index * 4;
+                            data[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+
+        fn digest(mut self) -> [u32; 5] {
+            let bits = self.total * 8;
+            self.update(&mut [0x80], false);
+            while self.pending.len() != 56 {
+                self.update(&mut [0], false);
+            }
+            self.update(&mut bits.to_be_bytes(), false);
+            self.sha.state
+        }
+    }
+
+    fn naive_rar4_kdf(password: &str, salt: Option<&[u8; 8]>) -> ([u8; 16], [u8; 16]) {
+        let mut raw = Vec::new();
+        for unit in password.encode_utf16() {
+            raw.extend_from_slice(&unit.to_le_bytes());
+        }
+        if let Some(salt) = salt {
+            raw.extend_from_slice(salt);
+        }
+
+        let mut sha = NaiveRar29Sha1 {
+            sha: Rar29Sha1::new(),
+            pending: Vec::new(),
+            total: 0,
+        };
+        let mut iv = [0u8; 16];
+        for i in 0..0x40000u32 {
+            sha.update(&mut raw, true);
+            sha.update(&mut i.to_le_bytes()[..3], false);
+            if i % 0x4000 == 0 {
+                iv[(i / 0x4000) as usize] = sha.clone().digest()[4] as u8;
+            }
+        }
+
+        let digest = sha.digest();
+        let mut key = [0u8; 16];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = digest[index / 4].to_le_bytes()[index % 4];
+        }
+        (key, iv)
+    }
+
+    /// Key and IV against the naive reference: an empty password, a non-ASCII
+    /// one, one whose UTF-16 form is over 64 bytes, and the password+salt
+    /// lengths either side of the batched path's 64-byte limit.
+    #[test]
+    fn rar4_kdf_matches_a_naive_reference() {
+        let salt = [0x9E, 0x00, 0xFF, 0x41, 0x07, 0x80, 0x3C, 0xD2];
+        let ascii = "correct-horse-battery-staple-and-then-some";
+        let cases = [
+            ("", None),
+            ("", Some(&salt)),
+            ("password", Some(&salt)),
+            ("Grüße😀 ключ", Some(&salt)),
+            // 62, 64 and 66 bytes of password+salt.
+            (&ascii[..27], Some(&salt)),
+            (&ascii[..28], Some(&salt)),
+            (&ascii[..29], Some(&salt)),
+            // 84 bytes of UTF-16 on its own.
+            (ascii, Some(&salt)),
+            (ascii, None),
+        ];
+        for (password, salt) in cases {
+            assert_eq!(
+                rar4_derive_key(password, salt),
+                naive_rar4_kdf(password, salt),
+                "password {password:?}, salt {salt:?}"
+            );
+        }
+    }
+
+    /// RAR5's three outputs against three separate textbook PBKDF2 runs of
+    /// `count`, `count + 16` and `count + 32` iterations.
+    #[test]
+    fn rar5_kdf_matches_a_naive_pbkdf2() {
+        fn naive_hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
+            let mut block = [0u8; 64];
+            if key.len() > 64 {
+                block[..32].copy_from_slice(&sha256_digest(key));
+            } else {
+                block[..key.len()].copy_from_slice(key);
+            }
+            let mut inner: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).collect();
+            inner.extend_from_slice(data);
+            let mut outer: Vec<u8> = block.iter().map(|byte| byte ^ 0x5C).collect();
+            outer.extend_from_slice(&sha256_digest(&inner));
+            sha256_digest(&outer)
+        }
+        fn naive_pbkdf2(password: &[u8], salt: &[u8; 16], iterations: u32) -> [u8; 32] {
+            let mut message = salt.to_vec();
+            message.extend_from_slice(&1u32.to_be_bytes());
+            let mut u = naive_hmac(password, &message);
+            let mut out = u;
+            for _ in 1..iterations {
+                u = naive_hmac(password, &u);
+                for (acc, byte) in out.iter_mut().zip(u) {
+                    *acc ^= byte;
+                }
+            }
+            out
+        }
+
+        let salt: [u8; 16] = core::array::from_fn(|index| (index as u8).wrapping_mul(29) ^ 0x6B);
+        let long = "long-password-".repeat(6);
+        for password in ["", "password", "Grüße😀 ключ", long.as_str()] {
+            for lg2 in [0u8, 1, 3, 7] {
+                let count = 1u32 << lg2;
+                let material = derive_rar5_material(password, &salt, lg2).unwrap();
+                let run = |extra| naive_pbkdf2(password.as_bytes(), &salt, count + extra);
+                let check = run(32);
+                let folded: [u8; 8] = core::array::from_fn(|index| {
+                    check[index] ^ check[index + 8] ^ check[index + 16] ^ check[index + 24]
+                });
+                let case = format!("password {password:?}, lg2 {lg2}");
+                assert_eq!(material.key, run(0), "key: {case}");
+                assert_eq!(material.hash_key, run(16), "hash key: {case}");
+                assert_eq!(material.psw_check, folded, "password check: {case}");
+            }
+        }
     }
 
     #[test]
