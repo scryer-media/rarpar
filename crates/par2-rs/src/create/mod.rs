@@ -173,7 +173,7 @@ impl Par2Creator {
     /// let creator = Par2Creator::with_inputs(
     ///     options,
     ///     vec![
-    ///         CreationInput::path("notes.txt", "/home/me/notes.txt"),
+    ///         CreationInput::path("notes.txt", "docs/notes.txt"),
     ///         CreationInput::positioned("photo.raw", vec![1u8, 2, 3]),
     ///         CreationInput::forward("dump.sql", len, stream),
     ///     ],

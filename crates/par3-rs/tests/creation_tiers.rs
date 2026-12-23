@@ -492,7 +492,7 @@ struct Stuttering {
 impl ReadAt for Stuttering {
     fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<usize> {
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        if call % 2 == 0 {
+        if call.is_multiple_of(2) {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let take = out.len().min(1 + call % self.most);

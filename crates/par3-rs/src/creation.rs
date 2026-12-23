@@ -1471,14 +1471,12 @@ impl CreationPlan {
         // the sliding search's window. A wide read buffer or kept sources
         // never take that room.
         let later = sliding_window_bytes(&options);
-        if later > options.execution.memory.available() {
-            if _scratch.bytes() > small {
-                drop(_scratch);
-                _scratch = options
-                    .execution
-                    .memory
-                    .reserve_as(MemoryCategory::SourceScratch, small)?;
-            }
+        if later > options.execution.memory.available() && _scratch.bytes() > small {
+            drop(_scratch);
+            _scratch = options
+                .execution
+                .memory
+                .reserve_as(MemoryCategory::SourceScratch, small)?;
         }
         let stripe = _scratch.bytes().max(1);
         let mut buffer = vec![0; stripe];

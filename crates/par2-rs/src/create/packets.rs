@@ -160,9 +160,13 @@ fn emit_from_encoder(
     }
 }
 
+// The critical packets: set once the sources are hashed, taken when the
+// recovery rows are written.
+type HeldCritical = RefCell<Option<Vec<(PacketKind, Vec<u8>)>>>;
+
 struct EncoderRows<'a, 's> {
     emitter: &'a Emitter<'a>,
-    critical: &'a RefCell<Option<Vec<(PacketKind, Vec<u8>)>>>,
+    critical: &'a HeldCritical,
     sink: &'s mut dyn Par2PacketSink,
 }
 
