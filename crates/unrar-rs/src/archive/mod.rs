@@ -623,7 +623,7 @@ impl RarArchive {
         let members: Vec<MemberInfo> = self
             .members
             .iter()
-            .filter(|entry| !entry.file_header.split_before || entry.segments.len() > 1)
+            .filter(|entry| Self::is_listed(entry))
             .map(|entry| self.make_member_info(entry))
             .collect();
 
@@ -759,6 +759,23 @@ impl RarArchive {
         self.members
             .get(index)
             .map(|entry| self.make_member_info(entry))
+    }
+
+    /// Whether [`metadata`](Self::metadata) lists `entry`. A continuation entry
+    /// whose starting volume has not been added is left out.
+    fn is_listed(entry: &MemberEntry) -> bool {
+        !entry.file_header.split_before || entry.segments.len() > 1
+    }
+
+    /// The members [`metadata`](Self::metadata) lists, in the same order, each
+    /// with the index [`by_index`](Self::by_index) takes.
+    ///
+    /// A member's position in `metadata().members` is not its index: entries
+    /// that list leaves out still count towards the index.
+    pub fn listed_member_infos(&self) -> Vec<IndexedMemberInfo> {
+        let mut members = self.indexed_member_infos();
+        members.retain(|member| Self::is_listed(&self.members[member.index]));
+        members
     }
 
     /// List member metadata with stable indices suitable for extraction calls.
@@ -1421,6 +1438,31 @@ mod tests {
             assert!(!info.data_hash_uses_mac);
             assert_eq!(info.crc32, Some(0x1234_5678));
         }
+    }
+
+    #[test]
+    fn listed_members_keep_their_archive_index_past_an_unlisted_entry() {
+        let mut archive = archive_with_member(ArchiveFormat::Rar5, HostOs::Unix, "tail.bin");
+        let mut later = archive_with_member(ArchiveFormat::Rar5, HostOs::Unix, "later.bin");
+        archive.members.push(later.members.remove(0));
+        // The first entry continues a member whose starting volume is absent.
+        archive.members[0].file_header.split_before = true;
+        assert!(archive.members[0].segments.len() <= 1);
+
+        let names: Vec<String> = archive
+            .metadata()
+            .members
+            .into_iter()
+            .map(|member| member.name)
+            .collect();
+        assert_eq!(names, ["later.bin"]);
+
+        let listed = archive.listed_member_infos();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].index, 1);
+        assert_eq!(listed[0].info.name, "later.bin");
+        assert_eq!(archive.member_info(listed[0].index).unwrap().name, "later.bin");
+        assert_eq!(archive.indexed_member_infos().len(), 2);
     }
 
     #[test]

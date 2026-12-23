@@ -50,6 +50,10 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - Stored-copy buffers are sized to the member when it is smaller than the
   buffer, pooled buffers are reused most-recent-first, and a full hash queue
   no longer holds the lock the reader needs for its next buffer.
+- `RarArchive::listed_member_infos` returns the members `metadata()` lists,
+  each with the index `by_index` takes. A position in `metadata().members`
+  is not that index when the archive holds a continuation entry whose first
+  volume is absent.
 - Fix: `Entry::copy_to_volumes` without a provider, on a stored member of a
   solid multi-volume archive, gave the first bytes read from each later
   volume to the previous volume's writer and could omit the last volume from

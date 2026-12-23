@@ -141,9 +141,12 @@ pub fn extract_set(
     with_password_retry(set, passwords, |mut archive| {
         // One metadata build per extraction: it walks every member and
         // allocates a name per entry, so the preflight reuses this list.
-        let members = archive.metadata().members;
+        // A member's index is not its position in this list: a continuation
+        // entry whose first volume is absent is not listed but still counts.
+        let members = archive.listed_member_infos();
         preflight_outputs(&members, output_dir, cli.overwrite)?;
-        for (index, member) in members.iter().enumerate() {
+        for listed in &members {
+            let (index, member) = (listed.index, &listed.info);
             let out_path = output_dir.join(&member.name);
             if !cli.json && !cli.quiet {
                 safe_println!(
@@ -709,14 +712,14 @@ pub(crate) fn file_names<'a>(paths: impl Iterator<Item = &'a Path>) -> String {
 }
 
 fn preflight_outputs(
-    members: &[unrar_rs::MemberInfo],
+    members: &[unrar_rs::types::IndexedMemberInfo],
     output_dir: &Path,
     overwrite: bool,
 ) -> Result<(), RarparError> {
     if overwrite {
         return Ok(());
     }
-    for member in members {
+    for member in members.iter().map(|listed| &listed.info) {
         let path = output_dir.join(&member.name);
         if member.is_directory {
             if path.exists() && !path.is_dir() {
