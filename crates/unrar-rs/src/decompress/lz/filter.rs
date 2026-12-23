@@ -77,17 +77,62 @@ pub fn apply_delta(data: &mut [u8], channels: u8) {
     }
 
     let src = data.to_vec();
-    let mut src_pos = 0usize;
-    for channel in 0..ch {
+    apply_delta_into(&src, data, channels);
+}
+
+/// [`apply_delta`] from the encoded bytes in `src` into `out`, which has the
+/// same length and is overwritten whole.
+pub(crate) fn apply_delta_into(src: &[u8], out: &mut [u8], channels: u8) {
+    assert_eq!(src.len(), out.len());
+    match channels {
+        0 => out.copy_from_slice(src),
+        1 => delta_rows::<1>(src, out),
+        2 => delta_rows::<2>(src, out),
+        3 => delta_rows::<3>(src, out),
+        4 => delta_rows::<4>(src, out),
+        _ => delta_columns(src, out, channels as usize),
+    }
+}
+
+/// Undo a delta with few channels one output row at a time.
+///
+/// Each byte depends on the one before it in its own channel only, so a row's
+/// channels are computed side by side instead of one per pass over `out`.
+fn delta_rows<const CHANNELS: usize>(src: &[u8], out: &mut [u8]) {
+    let (rows, last_row) = out.as_chunks_mut::<CHANNELS>();
+    let mut rest = src;
+    let lanes: [&[u8]; CHANNELS] = std::array::from_fn(|channel| {
+        let (lane, after) = rest.split_at(rows.len() + usize::from(channel < last_row.len()));
+        rest = after;
+        lane
+    });
+
+    let mut prev = [0u8; CHANNELS];
+    let full = lanes.map(|lane| &lane[..rows.len()]);
+    for (index, row) in rows.iter_mut().enumerate() {
+        for (value, lane) in prev.iter_mut().zip(&full) {
+            *value = value.wrapping_sub(lane[index]);
+        }
+        *row = prev;
+    }
+    for ((byte, value), lane) in last_row.iter_mut().zip(prev).zip(lanes) {
+        *byte = value.wrapping_sub(lane[lane.len() - 1]);
+    }
+}
+
+/// Undo a delta with any number of channels, one channel at a time.
+fn delta_columns(src: &[u8], out: &mut [u8], channels: usize) {
+    let mut rest = src;
+    for channel in 0..channels.min(out.len()) {
+        let column = &mut out[channel..];
+        // The channels partition `out` by residue class, so the lanes add up to
+        // exactly `src.len()`.
+        let (lane, after) = rest.split_at(column.len().div_ceil(channels));
+        rest = after;
         let mut prev = 0u8;
-        let mut dest = channel;
-        // The channels partition 0..len by residue class, so the writes consume
-        // exactly `src.len()` source bytes; only the dest bound can terminate.
-        while dest < data.len() {
-            prev = prev.wrapping_sub(src[src_pos]);
-            data[dest] = prev;
-            src_pos += 1;
-            dest += ch;
+        for (byte, &delta) in column.iter_mut().step_by(channels).zip(lane) {
+            prev = prev.wrapping_sub(delta);
+            *byte = prev;
         }
     }
 }
@@ -180,30 +225,22 @@ fn apply_e8e9_inner(data: &mut [u8], offset_mode: X86FilterOffsetMode, include_e
 /// Scans for ARM BL instructions at 4-byte aligned positions and converts
 /// absolute branch targets back to relative offsets.
 pub fn apply_arm(data: &mut [u8], file_offset: u64) {
-    if data.len() < 4 {
-        return;
-    }
-
-    let mut i = 0usize;
-    while i + 3 < data.len() {
-        if data[i + 3] == 0xEB {
-            // Extract 24-bit signed offset from bytes [i..i+3].
-            let b0 = data[i] as u32;
-            let b1 = data[i + 1] as u32;
-            let b2 = data[i + 2] as u32;
-            let offset = b0 | (b1 << 8) | (b2 << 16);
-
-            // RAR truncates WrittenFileSize to uint and relies on wraparound
-            // (unpack50.cpp:477); a checked add would panic in debug builds
-            // for outputs crossing 4 GiB.
-            let cur_pos = (file_offset as u32).wrapping_add(i as u32) / 4;
-            let relative = offset.wrapping_sub(cur_pos) & 0x00FF_FFFF;
-
-            data[i] = relative as u8;
-            data[i + 1] = (relative >> 8) as u8;
-            data[i + 2] = (relative >> 16) as u8;
-        }
-        i += 4;
+    // RAR truncates WrittenFileSize to uint and relies on wraparound
+    // (unpack50.cpp:477); a checked add would panic in debug builds for outputs
+    // crossing 4 GiB.
+    let mut position = file_offset as u32;
+    // Every word is stored back, changed or not, so the loop vectorises.
+    for word in data.as_chunks_mut::<4>().0 {
+        let value = u32::from_le_bytes(*word);
+        let target = value.wrapping_sub(position / 4) & 0x00FF_FFFF;
+        let is_branch = value >> 24 == 0xEB;
+        let fixed = if is_branch {
+            0xEB00_0000 | target
+        } else {
+            value
+        };
+        *word = fixed.to_le_bytes();
+        position = position.wrapping_add(4);
     }
 }
 
@@ -494,5 +531,71 @@ mod tests {
         let original = data;
         apply_arm(&mut data, 0);
         assert_eq!(data, original);
+    }
+
+    fn filter_bytes(state: &mut u64) -> u8 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (*state >> 40) as u8
+    }
+
+    #[test]
+    fn delta_matches_the_byte_loop_for_every_channel_count() {
+        let mut state = 7u64;
+        for len in (0..70usize).chain([255, 256, 1021]) {
+            let src: Vec<u8> = (0..len).map(|_| filter_bytes(&mut state)).collect();
+            for channels in 1..=32u8 {
+                let mut expected = vec![0u8; len];
+                let mut src_pos = 0;
+                for channel in 0..usize::from(channels) {
+                    let mut prev = 0u8;
+                    let mut dest = channel;
+                    while dest < len {
+                        prev = prev.wrapping_sub(src[src_pos]);
+                        expected[dest] = prev;
+                        src_pos += 1;
+                        dest += usize::from(channels);
+                    }
+                }
+                let mut out = vec![0xAAu8; len];
+                apply_delta_into(&src, &mut out, channels);
+                assert_eq!(out, expected, "len {len} channels {channels}");
+                let mut in_place = src.clone();
+                apply_delta(&mut in_place, channels);
+                assert_eq!(in_place, expected, "len {len} channels {channels}");
+            }
+        }
+    }
+
+    #[test]
+    fn arm_matches_the_byte_loop() {
+        let mut state = 11u64;
+        for len in (0..40usize).chain([1021, 4096]) {
+            let mut data: Vec<u8> = (0..len).map(|_| filter_bytes(&mut state)).collect();
+            for word in data.as_chunks_mut::<4>().0.iter_mut().step_by(2) {
+                word[3] = 0xEB;
+            }
+            for file_offset in [0u64, 3, 16, 0xFFFF_FFF0, 0x1_2345_6789] {
+                let mut expected = data.clone();
+                let mut i = 0;
+                while i + 3 < len {
+                    if expected[i + 3] == 0xEB {
+                        let offset = u32::from(expected[i])
+                            | (u32::from(expected[i + 1]) << 8)
+                            | (u32::from(expected[i + 2]) << 16);
+                        let position = (file_offset as u32).wrapping_add(i as u32) / 4;
+                        let relative = offset.wrapping_sub(position);
+                        expected[i] = relative as u8;
+                        expected[i + 1] = (relative >> 8) as u8;
+                        expected[i + 2] = (relative >> 16) as u8;
+                    }
+                    i += 4;
+                }
+                let mut out = data.clone();
+                apply_arm(&mut out, file_offset);
+                assert_eq!(out, expected, "len {len} offset {file_offset}");
+            }
+        }
     }
 }

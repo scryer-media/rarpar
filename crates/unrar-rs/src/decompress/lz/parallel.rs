@@ -52,9 +52,9 @@ const MAX_RUN_BLOCKS: usize = 2;
 
 /// How long a worker waits for ring space before it gives its pool thread back.
 ///
-/// Waiting here costs one park; returning to rayon costs a burst of
-/// `yield_now` and steal scans before it parks anyway. The bound keeps a
-/// member whose writer is stalled from holding the shared pool.
+/// Short of that the worker keeps its table state, and a wake costs no new
+/// job. The bound keeps a member whose writer is stalled from holding the
+/// shared pool; past it the thread waits in [`PoolIdle`] like any idle one.
 const RING_PARK: Duration = Duration::from_millis(2);
 
 /// Runs a worker decodes before it requeues when another ring wants the pool.
@@ -93,11 +93,25 @@ pub enum DecodedItem {
     /// Inline match (sym >= 262): length and distance fully resolved.
     /// Distance is 1-based. Length includes distance-based adjustment.
     /// Distance must be u64: RAR7 (`extra_dist`) match distances exceed 4 GiB.
-    Match { length: u32, distance: u64 },
+    ///
+    /// `literals` is the length of the literal run in front of the match, the
+    /// next bytes of the block's literal storage. Carried here, a run and its
+    /// match are one item, and replaying them needs no branch on whether there
+    /// was a run at all.
+    Match {
+        literals: u16,
+        length: u32,
+        distance: u64,
+    },
     /// Repeat previous match (sym 257), using `last_length` and `dist_cache[0]`.
     RepeatPrev,
     /// Cache reference (sym 258–261). Distance resolved from cache during apply.
-    CacheRef { cache_idx: u8, length: u32 },
+    /// `literals` as in [`Self::Match`].
+    CacheRef {
+        cache_idx: u8,
+        literals: u16,
+        length: u32,
+    },
     /// Filter marker (sym 256). `block_start_delta` is relative to output_size
     /// at the point this item is applied (NOT an absolute offset).
     Filter {
@@ -201,6 +215,20 @@ impl DecodedItems {
             });
             *start = self.literals.len();
         }
+    }
+
+    /// Close the literal run in front of a match or cache reference and return
+    /// the length to store in that item; a run too long for its field is pushed
+    /// as an item of its own.
+    #[inline(always)]
+    fn fuse_literals(&mut self, start: &mut usize) -> u16 {
+        let end = self.literals.len();
+        if let Ok(count) = u16::try_from(end - *start) {
+            *start = end;
+            return count;
+        }
+        self.finish_literals(start);
+        0
     }
 }
 
@@ -828,9 +856,8 @@ fn decode_block_symbols_inner<R: DecodeBits, const DIAGNOSTICS: bool>(
             continue;
         }
 
-        items.finish_literals(&mut literal_start);
-
         if sym >= 262 {
+            let literals = items.fuse_literals(&mut literal_start);
             if DIAGNOSTICS {
                 counters.record_symbol(SymbolKind::Match);
             }
@@ -845,6 +872,7 @@ fn decode_block_symbols_inner<R: DecodeBits, const DIAGNOSTICS: bool>(
             )?;
             let length = adjust_length_for_distance(length, distance);
             items.push(DecodedItem::Match {
+                literals,
                 length: length as u32,
                 distance: distance as u64,
             });
@@ -852,6 +880,7 @@ fn decode_block_symbols_inner<R: DecodeBits, const DIAGNOSTICS: bool>(
         }
 
         if sym == 256 {
+            items.finish_literals(&mut literal_start);
             if DIAGNOSTICS {
                 counters.record_symbol(SymbolKind::Filter);
             }
@@ -870,10 +899,12 @@ fn decode_block_symbols_inner<R: DecodeBits, const DIAGNOSTICS: bool>(
             counters.record_symbol(SymbolKind::Repeat);
         }
         if sym == 257 {
+            items.finish_literals(&mut literal_start);
             items.push(DecodedItem::RepeatPrev);
             continue;
         }
 
+        let literals = items.fuse_literals(&mut literal_start);
         let cache_idx = (sym - 258) as u8;
         let (slot, quick) = reader.decode_symbol::<DIAGNOSTICS>(&tables.rc)?;
         if DIAGNOSTICS {
@@ -886,6 +917,7 @@ fn decode_block_symbols_inner<R: DecodeBits, const DIAGNOSTICS: bool>(
         let length = slot_to_length(reader, slot as usize)?;
         items.push(DecodedItem::CacheRef {
             cache_idx,
+            literals,
             length: length as u32,
         });
     }
@@ -1087,24 +1119,29 @@ fn decode_block_symbols_wide_body(
             continue;
         }
 
-        items.finish_literals(&mut literal_start);
         let item = if symbol >= 262 {
+            let literals = items.fuse_literals(&mut literal_start);
             let length = span_length(&mut bits, symbol - 262);
             bits.refill();
             let distance = span_distance(&mut bits, tables);
             DecodedItem::Match {
+                literals,
                 length: adjust_length_for_distance(length, distance) as u32,
                 distance: distance as u64,
             }
         } else if symbol == 256 {
+            items.finish_literals(&mut literal_start);
             span_filter_descriptor(&mut bits)
         } else if symbol == 257 {
+            items.finish_literals(&mut literal_start);
             DecodedItem::RepeatPrev
         } else {
+            let literals = items.fuse_literals(&mut literal_start);
             let (slot, code_bits) = tables.rc.lookup(bits.bit_field());
             bits.consume(code_bits);
             DecodedItem::CacheRef {
                 cache_idx: (symbol - 258) as u8,
+                literals,
                 length: span_length(&mut bits, usize::from(slot)) as u32,
             }
         };
@@ -1256,13 +1293,13 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
                 items.literals.commit(written);
                 sym = next;
             }
-            items.finish_literals(&mut literal_start);
             if sym == RUN_ENDS_BLOCK {
                 break;
             }
         }
 
         if sym >= 262 {
+            let literals = items.fuse_literals(&mut literal_start);
             if DIAGNOSTICS {
                 counters.record_symbol(SymbolKind::Match);
             }
@@ -1279,6 +1316,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
             );
             let length = adjust_length_for_distance(length, distance);
             items.push(DecodedItem::Match {
+                literals,
                 length: length as u32,
                 distance: distance as u64,
             });
@@ -1286,6 +1324,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
         }
 
         if sym == 256 {
+            items.finish_literals(&mut literal_start);
             if DIAGNOSTICS {
                 counters.record_symbol(SymbolKind::Filter);
             }
@@ -1304,10 +1343,12 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
             counters.record_symbol(SymbolKind::Repeat);
         }
         if sym == 257 {
+            items.finish_literals(&mut literal_start);
             items.push(DecodedItem::RepeatPrev);
             continue;
         }
 
+        let literals = items.fuse_literals(&mut literal_start);
         let cache_idx = (sym - 258) as u8;
         let (slot, quick) = tables.rc.decode_cursor(&mut cur, data, end);
         if DIAGNOSTICS {
@@ -1320,6 +1361,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
         let length = slot_to_length_cursor(&mut cur, data, end, slot as usize);
         items.push(DecodedItem::CacheRef {
             cache_idx,
+            literals,
             length: length as u32,
         });
     }
@@ -2056,7 +2098,7 @@ fn spawn_batch_assignments<'scope>(
         } else {
             inherited_tables.cloned()
         };
-        scope.spawn(move |_| {
+        spawn_decode_job(scope, move || {
             worker_result[0] = Some(decode_worker_assignment(
                 input,
                 blocks,
@@ -2705,8 +2747,77 @@ fn decoded_item_buffers(buffers: &mut Vec<DecodedItems>, active_len: usize) -> &
     &mut buffers[..active_len]
 }
 
+/// Where the decode pool's threads wait while there is no job for them.
+///
+/// rayon's own idle loop yields the processor over thirty times before it
+/// parks a thread, and every job it picks up wakes up to two more sleeping
+/// threads to do the same. Decode work comes in bursts of a few milliseconds,
+/// so its threads would spend more time in that loop than decoding. Instead
+/// each pool thread runs [`Self::host`] for the life of the pool: it executes
+/// the pool's jobs and parks at once when there are none.
+///
+/// rayon does not know that these threads are waiting, so a job reaches them
+/// only through a permit. Every job for the pool must be spawned with
+/// [`spawn_decode_job`].
+struct PoolIdle {
+    /// One permit per job, posted once the job is queued.
+    permits: Mutex<usize>,
+    posted: Condvar,
+    #[cfg(test)]
+    parked: AtomicUsize,
+}
+
+static POOL_IDLE: PoolIdle = PoolIdle::new();
+
+impl PoolIdle {
+    const fn new() -> Self {
+        Self {
+            permits: Mutex::new(0),
+            posted: Condvar::new(),
+            #[cfg(test)]
+            parked: AtomicUsize::new(0),
+        }
+    }
+
+    /// Wake a thread for a job that is already in the pool's queue.
+    fn post(&self) {
+        *self.permits.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.posted.notify_one();
+    }
+
+    /// Run the pool's jobs on this pool thread, forever.
+    ///
+    /// No job is left behind: its permit is posted after it is queued, and
+    /// whoever takes a permit looks through the queues afterwards, until they
+    /// are empty. A job found without its permit leaves one over, which costs
+    /// a later look at empty queues.
+    fn host(&self) {
+        loop {
+            while let Some(rayon::Yield::Executed) = rayon::yield_now() {}
+            let mut permits = self.permits.lock().unwrap_or_else(PoisonError::into_inner);
+            while *permits == 0 {
+                #[cfg(test)]
+                self.parked.fetch_add(1, Ordering::Relaxed);
+                permits = self
+                    .posted
+                    .wait(permits)
+                    .unwrap_or_else(PoisonError::into_inner);
+                #[cfg(test)]
+                self.parked.fetch_sub(1, Ordering::Relaxed);
+            }
+            *permits -= 1;
+        }
+    }
+}
+
+/// Queue `body` on the decode pool and wake a thread for it.
+fn spawn_decode_job<'scope>(scope: &rayon::Scope<'scope>, body: impl FnOnce() + Send + 'scope) {
+    scope.spawn(move |_| body());
+    POOL_IDLE.post();
+}
+
 /// Dedicated bounded pool for RAR block decode. Keeps decode fan-out off the
-/// shared global pool and bounds wake/park churn.
+/// shared global pool. Its threads idle in [`PoolIdle`].
 fn rar_decode_pool() -> Option<&'static ThreadPool> {
     use std::sync::OnceLock;
 
@@ -2719,11 +2830,15 @@ fn rar_decode_pool() -> Option<&'static ThreadPool> {
         if threads <= 1 {
             return None;
         }
-        rayon::ThreadPoolBuilder::new()
+        let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("unrar-rs-dec-{i}"))
             .build()
-            .ok()
+            .ok()?;
+        // Exactly one per thread, and never returning: the pool is never
+        // dropped either.
+        pool.spawn_broadcast(|_| POOL_IDLE.host());
+        Some(pool)
     })
     .as_ref()
 }
@@ -3075,7 +3190,7 @@ impl LzDecoder {
             let _stop = StopRing(job.ring);
             let spawn = |count: usize| {
                 for _ in 0..count {
-                    scope.spawn(move |_| run_ring_worker(job));
+                    spawn_decode_job(scope, move || run_ring_worker(job));
                 }
             };
             let dispatch_started = job.options.diagnostics_enabled.then(Instant::now);
@@ -3352,8 +3467,38 @@ impl LzDecoder {
         output_size: &mut u64,
         writer: &mut W,
     ) -> RarResult<()> {
+        self.apply_items::<W, true>(all_items, decode_limit, output_size, writer)
+    }
+
+    /// The item loop. With `SPANS` it hands every stretch of items that can
+    /// reach no stop position to [`Self::replay_span`]; the arms below are the
+    /// reference that has to match, and replay what it leaves: items at a flush
+    /// border, the declared size or the end of the ring, and filters.
+    fn apply_items<W: std::io::Write + ?Sized, const SPANS: bool>(
+        &mut self,
+        all_items: &[DecodedItems],
+        decode_limit: &mut u64,
+        output_size: &mut u64,
+        writer: &mut W,
+    ) -> RarResult<()> {
         for block_items in all_items {
-            for item in block_items {
+            let mut next = 0usize;
+            // Where the next fused run starts in the block's literals.
+            let mut literal_pos = 0usize;
+            loop {
+                if SPANS {
+                    next += self.replay_span(
+                        block_items,
+                        next,
+                        &mut literal_pos,
+                        *decode_limit,
+                        output_size,
+                    );
+                }
+                let Some(item) = block_items.ops.get(next) else {
+                    break;
+                };
+                next += 1;
                 if *output_size >= *decode_limit {
                     return Ok(());
                 }
@@ -3364,34 +3509,28 @@ impl LzDecoder {
                     self.flush_stream_output(writer)?;
                 }
 
+                // A fused run is replayed as the item of its own it stands for,
+                // with the same checks before the match that follows it.
+                if let DecodedItem::Match { literals, .. } | DecodedItem::CacheRef { literals, .. } =
+                    *item
+                    && literals != 0
+                {
+                    let run = &block_items.literals[literal_pos..][..usize::from(literals)];
+                    self.replay_literals(run, *decode_limit, output_size, writer)?;
+                    literal_pos += run.len();
+                    if *output_size >= *decode_limit {
+                        return Ok(());
+                    }
+                    if self.window.total_written() >= self.flush_at {
+                        self.flush_stream_output(writer)?;
+                    }
+                }
+
                 match *item {
                     DecodedItem::LiteralRun { start, len } => {
-                        let mut bytes = &block_items.literals[start as usize..][..len as usize];
-                        while !bytes.is_empty() && *output_size < *decode_limit {
-                            if self.window.total_written() >= self.flush_at {
-                                self.flush_stream_output(writer)?;
-                            }
-                            let room = literal_run_room(
-                                self.flush_at,
-                                self.window.total_written(),
-                                self.window.total_flushed(),
-                                self.window.dict_size(),
-                            );
-                            if room == 0 {
-                                return Err(RarError::CorruptArchive {
-                                    detail: "RAR5 literal replay cannot advance within dictionary window".into(),
-                                });
-                            }
-                            let take =
-                                bytes
-                                    .len()
-                                    .min(room)
-                                    .min((*decode_limit - *output_size).min(usize::MAX as u64)
-                                        as usize);
-                            self.window.put_bytes(&bytes[..take]);
-                            *output_size += take as u64;
-                            bytes = &bytes[take..];
-                        }
+                        let run = &block_items.literals[start as usize..][..len as usize];
+                        self.replay_literals(run, *decode_limit, output_size, writer)?;
+                        literal_pos = start as usize + len as usize;
                     }
                     #[cfg(test)]
                     DecodedItem::Literals { bytes, count } => {
@@ -3399,7 +3538,9 @@ impl LzDecoder {
                         self.window.put_literal_batch(&bytes, n);
                         *output_size += n as u64;
                     }
-                    DecodedItem::Match { length, distance } => {
+                    DecodedItem::Match {
+                        length, distance, ..
+                    } => {
                         let full_len = length as usize;
 
                         self.insert_old_dist(distance as usize);
@@ -3414,7 +3555,9 @@ impl LzDecoder {
                             self.replay_match(distance, full_len, output_size, writer)?;
                         }
                     }
-                    DecodedItem::CacheRef { cache_idx, length } => {
+                    DecodedItem::CacheRef {
+                        cache_idx, length, ..
+                    } => {
                         let idx = cache_idx as usize;
                         let distance = self.promote_old_dist(idx)?;
 
@@ -3449,6 +3592,147 @@ impl LzDecoder {
             }
         }
 
+        Ok(())
+    }
+
+    /// Replay items from `next` on for as long as none of them can reach the
+    /// write border, `decode_limit` or the end of the ring, and return how many
+    /// were applied, 0 included.
+    ///
+    /// Below the write border the ring has room for a longest match on top of
+    /// everything unflushed ([`LzDecoder::flush_border`]), so nothing in here
+    /// can overwrite output that is still to be written.
+    #[inline]
+    fn replay_span(
+        &mut self,
+        block: &DecodedItems,
+        next: usize,
+        literal_pos: &mut usize,
+        decode_limit: u64,
+        output_size: &mut u64,
+    ) -> usize {
+        let to_flush = self.flush_at.saturating_sub(self.window.total_written());
+        let budget = decode_limit.saturating_sub(*output_size).min(to_flush);
+        if budget == 0 {
+            return 0;
+        }
+        if self.window.has_wrapped() {
+            self.replay_span_on::<false>(block, next, literal_pos, budget, output_size)
+        } else {
+            self.replay_span_on::<true>(block, next, literal_pos, budget, output_size)
+        }
+    }
+
+    fn replay_span_on<const FIRST_LAP: bool>(
+        &mut self,
+        block: &DecodedItems,
+        next: usize,
+        literal_pos: &mut usize,
+        budget: u64,
+        output_size: &mut u64,
+    ) -> usize {
+        // The whole storage, not the committed part: a rounded copy may load
+        // past a run.
+        let tape = block.literals.bytes.as_slice();
+        let mut at = *literal_pos;
+        let mut dist_cache = self.dist_cache;
+        let mut last_length = self.last_length;
+        let mut span = self.window.replay_span::<FIRST_LAP>(budget);
+        let mut applied = 0usize;
+
+        for item in &block.ops[next..] {
+            match *item {
+                DecodedItem::Match {
+                    literals,
+                    length,
+                    distance,
+                } => {
+                    let literals = usize::from(literals);
+                    let (distance, length) = (distance as usize, length as usize);
+                    if !span.literals_and_match(tape, at, literals, distance, length) {
+                        break;
+                    }
+                    at += literals;
+                    dist_cache = [distance, dist_cache[0], dist_cache[1], dist_cache[2]];
+                    last_length = length;
+                }
+                DecodedItem::LiteralRun { start, len } => {
+                    let (start, len) = (start as usize, len as usize);
+                    if !span.literals(tape, start, len) {
+                        break;
+                    }
+                    at = start + len;
+                }
+                DecodedItem::CacheRef {
+                    cache_idx,
+                    literals,
+                    length,
+                } => {
+                    let [a, b, c, d] = dist_cache;
+                    let rotated = match cache_idx {
+                        0 => [a, b, c, d],
+                        1 => [b, a, c, d],
+                        2 => [c, a, b, d],
+                        _ => [d, a, b, c],
+                    };
+                    let (literals, length) = (usize::from(literals), length as usize);
+                    if !span.literals_and_match(tape, at, literals, rotated[0], length) {
+                        break;
+                    }
+                    at += literals;
+                    dist_cache = rotated;
+                    last_length = length;
+                }
+                DecodedItem::RepeatPrev => {
+                    // With no earlier match the length is 0, which is refused.
+                    if !span.literals_and_match(tape, at, 0, dist_cache[0], last_length) {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            applied += 1;
+        }
+
+        let written = span.written();
+        self.window.commit_replay(written);
+        *output_size += written as u64;
+        *literal_pos = at;
+        self.dist_cache = dist_cache;
+        self.last_length = last_length;
+        applied
+    }
+
+    fn replay_literals<W: std::io::Write + ?Sized>(
+        &mut self,
+        mut bytes: &[u8],
+        decode_limit: u64,
+        output_size: &mut u64,
+        writer: &mut W,
+    ) -> RarResult<()> {
+        while !bytes.is_empty() && *output_size < decode_limit {
+            if self.window.total_written() >= self.flush_at {
+                self.flush_stream_output(writer)?;
+            }
+            let room = literal_run_room(
+                self.flush_at,
+                self.window.total_written(),
+                self.window.total_flushed(),
+                self.window.dict_size(),
+            );
+            if room == 0 {
+                return Err(RarError::CorruptArchive {
+                    detail: "RAR5 literal replay cannot advance within dictionary window".into(),
+                });
+            }
+            let take = bytes
+                .len()
+                .min(room)
+                .min((decode_limit - *output_size).min(usize::MAX as u64) as usize);
+            self.window.put_bytes(&bytes[..take]);
+            *output_size += take as u64;
+            bytes = &bytes[take..];
+        }
         Ok(())
     }
 
@@ -3938,7 +4222,10 @@ mod tests {
         assert_eq!(padded_reader_selection_count(), 1);
 
         assert_eq!(items.len(), 1);
-        let DecodedItem::Match { length, distance } = items[0] else {
+        let DecodedItem::Match {
+            length, distance, ..
+        } = items[0]
+        else {
             panic!("expected a match item");
         };
         let expected = (2u64 << 32) + 3 + 1;
@@ -3953,6 +4240,7 @@ mod tests {
         let DecodedItem::Match {
             length: checked_length,
             distance: checked_distance,
+            ..
         } = checked_items[0]
         else {
             panic!("expected a checked-reader match item");
@@ -3977,6 +4265,7 @@ mod tests {
         let DecodedItem::Match {
             length: shifted_length,
             distance: shifted_distance,
+            ..
         } = shifted_items[0]
         else {
             panic!("expected an unaligned fast-reader match item");
@@ -4016,27 +4305,48 @@ mod tests {
         Filter(u8, u64, u32, u8),
     }
 
-    /// A decoded item reduced to everything the apply phase can observe.
+    /// Decoded items reduced to everything the apply phase can observe.
     ///
-    /// Compare literal bytes, independent of their offset in recycled storage.
-    fn item_shape(item: &DecodedItem, block: &DecodedItems) -> ItemShape {
-        match *item {
-            DecodedItem::LiteralRun { start, len } => {
-                ItemShape::Literals(block.literals[start as usize..][..len as usize].to_vec())
+    /// Compare literal bytes, independent of their offset in recycled storage
+    /// and of whether a run is an item of its own.
+    fn item_shapes(block: &DecodedItems) -> Vec<ItemShape> {
+        let mut shapes = Vec::new();
+        let mut literal_pos = 0usize;
+        for item in block {
+            if let DecodedItem::Match { literals, .. } | DecodedItem::CacheRef { literals, .. } =
+                *item
+                && literals != 0
+            {
+                let run = &block.literals[literal_pos..][..usize::from(literals)];
+                shapes.push(ItemShape::Literals(run.to_vec()));
+                literal_pos += run.len();
             }
-            DecodedItem::Literals { bytes, count } => {
-                ItemShape::Literals(bytes[..=count as usize].to_vec())
-            }
-            DecodedItem::Match { length, distance } => ItemShape::Match(length, distance),
-            DecodedItem::RepeatPrev => ItemShape::RepeatPrev,
-            DecodedItem::CacheRef { cache_idx, length } => ItemShape::CacheRef(cache_idx, length),
-            DecodedItem::Filter {
-                filter_type,
-                block_start_delta,
-                block_length,
-                channels,
-            } => ItemShape::Filter(filter_type, block_start_delta, block_length, channels),
+            shapes.push(match *item {
+                DecodedItem::LiteralRun { start, len } => {
+                    assert_eq!(start as usize, literal_pos, "runs are in storage order");
+                    literal_pos += len as usize;
+                    ItemShape::Literals(block.literals[start as usize..literal_pos].to_vec())
+                }
+                DecodedItem::Literals { bytes, count } => {
+                    ItemShape::Literals(bytes[..=count as usize].to_vec())
+                }
+                DecodedItem::Match {
+                    length, distance, ..
+                } => ItemShape::Match(length, distance),
+                DecodedItem::RepeatPrev => ItemShape::RepeatPrev,
+                DecodedItem::CacheRef {
+                    cache_idx, length, ..
+                } => ItemShape::CacheRef(cache_idx, length),
+                DecodedItem::Filter {
+                    filter_type,
+                    block_start_delta,
+                    block_length,
+                    channels,
+                } => ItemShape::Filter(filter_type, block_start_delta, block_length, channels),
+            });
         }
+        assert_eq!(literal_pos, block.literals.len(), "literals left over");
+        shapes
     }
 
     /// The wide loop has to produce the items, the final position and the end
@@ -4055,7 +4365,7 @@ mod tests {
             (
                 result.map_err(|error| error.to_string()),
                 reader.position(),
-                items.iter().map(|item| item_shape(item, items)).collect(),
+                item_shapes(items),
             )
         }
 
@@ -4273,13 +4583,8 @@ mod tests {
                 .unwrap();
 
                 assert_eq!(
-                    v3.iter()
-                        .map(|item| item_shape(item, &v3))
-                        .collect::<Vec<ItemShape>>(),
-                    baseline
-                        .iter()
-                        .map(|item| item_shape(item, &baseline))
-                        .collect::<Vec<ItemShape>>(),
+                    item_shapes(&v3),
+                    item_shapes(&baseline),
                     "block {index}: v3 clone diverged from the baseline body"
                 );
             }
@@ -4308,12 +4613,8 @@ mod tests {
             );
             assert_eq!(padded_reader_selection_count(), 0);
 
-            let fast_shapes: Vec<ItemShape> =
-                fast.iter().map(|item| item_shape(item, &fast)).collect();
-            let checked_shapes: Vec<ItemShape> = checked
-                .iter()
-                .map(|item| item_shape(item, &checked))
-                .collect();
+            let fast_shapes = item_shapes(&fast);
+            let checked_shapes = item_shapes(&checked);
             assert_eq!(fast_shapes, checked_shapes, "block {index}");
 
             // The diagnostics instantiation of the fast loop decodes the same
@@ -4333,20 +4634,17 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                diagnostic
-                    .iter()
-                    .map(|item| item_shape(item, &diagnostic))
-                    .collect::<Vec<ItemShape>>(),
+                item_shapes(&diagnostic),
                 fast_shapes,
                 "block {index} under diagnostics"
             );
 
             assert!(!fast.is_empty(), "block {index} decoded nothing");
-            total_items += fast.len();
-            for item in &fast {
-                match item {
-                    DecodedItem::Literals { .. } | DecodedItem::LiteralRun { .. } => {}
-                    DecodedItem::Match { .. } => {
+            total_items += fast_shapes.len();
+            for shape in &fast_shapes {
+                match shape {
+                    ItemShape::Literals(_) => {}
+                    ItemShape::Match(..) => {
                         matches += 1;
                         non_literals += 1;
                     }
@@ -4538,12 +4836,14 @@ mod tests {
     fn match_variants_finish_a_retained_filter_before_reusing_window_space() {
         for item in [
             DecodedItem::Match {
+                literals: 0,
                 length: 8,
                 distance: 1,
             },
             DecodedItem::RepeatPrev,
             DecodedItem::CacheRef {
                 cache_idx: 0,
+                literals: 0,
                 length: 8,
             },
         ] {
@@ -4576,6 +4876,234 @@ mod tests {
         }
     }
 
+    /// One operation of a random stream, with the literal runs unfused.
+    enum StreamOp {
+        Literals(Vec<u8>),
+        Item(DecodedItem),
+    }
+
+    /// Pack a stream as the workers do, or with every run an item of its own.
+    fn pack_ops(ops: &[StreamOp], fuse: bool) -> DecodedItems {
+        let mut items = DecodedItems::new();
+        let mut start = 0usize;
+        for op in ops {
+            let mut item = match op {
+                StreamOp::Literals(bytes) => {
+                    for &byte in bytes {
+                        items.literals.push(byte);
+                    }
+                    continue;
+                }
+                StreamOp::Item(item) => *item,
+            };
+            match &mut item {
+                DecodedItem::Match { literals, .. } | DecodedItem::CacheRef { literals, .. }
+                    if fuse =>
+                {
+                    *literals = items.fuse_literals(&mut start);
+                }
+                _ => items.finish_literals(&mut start),
+            }
+            items.push(item);
+        }
+        items.finish_literals(&mut start);
+        items
+    }
+
+    fn random_ops(state: &mut u64, dict_size: usize, position: &mut usize) -> Vec<StreamOp> {
+        let mut below = |bound: usize| (differential_xorshift(state) >> 11) as usize % bound;
+        let mut ops = Vec::new();
+        for _ in 0..below(400) {
+            let kind = below(100);
+            if below(2) == 0 {
+                let count = match below(200) {
+                    0 => 1 + below(70_000),
+                    1..=20 => 17 + below(120),
+                    _ => 1 + below(17),
+                };
+                ops.push(StreamOp::Literals(
+                    (0..count).map(|_| below(256) as u8).collect(),
+                ));
+                *position += count;
+            }
+            let length = match below(60) {
+                0 => 0x1004,
+                1..=6 => 2 + below(0x1002),
+                7..=20 => 2 + below(70),
+                _ => 2 + below(16),
+            } as u32;
+            let history = (*position).clamp(1, dict_size);
+            let distance = match below(300) {
+                0 => dict_size + 1 + below(4),
+                1 => usize::MAX / 3,
+                // Around everything written so far, where the ring is empty.
+                2 => (*position + below(4)).max(1),
+                3..=20 => dict_size - below(40),
+                21..=140 => 1 + below(40).min(history - 1),
+                _ => 1 + below(history),
+            } as u64;
+            ops.push(StreamOp::Item(match kind {
+                0..=69 => DecodedItem::Match {
+                    literals: 0,
+                    length,
+                    distance,
+                },
+                70..=91 => DecodedItem::CacheRef {
+                    cache_idx: below(4) as u8,
+                    literals: 0,
+                    length,
+                },
+                92..=98 => DecodedItem::RepeatPrev,
+                _ => {
+                    let filter_type = below(5) as u8;
+                    DecodedItem::Filter {
+                        filter_type,
+                        block_start_delta: below(3_000) as u64,
+                        block_length: match below(4) {
+                            0 => below(dict_size + 10),
+                            _ => below(20_000),
+                        } as u32,
+                        channels: if filter_type == 0 {
+                            1 + below(32) as u8
+                        } else {
+                            0
+                        },
+                    }
+                }
+            }));
+            // Close enough to aim distances with; repeats are not tracked.
+            *position += length as usize;
+        }
+        ops
+    }
+
+    /// Replaying spans of fused items has to leave the output, the size of
+    /// every write, the errors and the decoder where replaying one unfused item
+    /// at a time through the window's own copies does, on every lap of the ring
+    /// and over a window that still holds another member's bytes.
+    #[test]
+    fn span_replay_matches_item_replay_on_random_streams() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            writes: Vec<usize>,
+        }
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                self.writes.push(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut state = 0xa409_3822_299f_31d0u64;
+        let (mut wrapped, mut clamped, mut spans_applied) = (0usize, 0usize, 0usize);
+        for trial in 0..48usize {
+            // One ring too small to lend a span, and three it wraps often.
+            let dict_size = [4096usize, 6000, 16 * 1024, 128 * 1024][trial % 4];
+            let mut spans = LzDecoder::new(dict_size, 1);
+            let mut items = LzDecoder::new(dict_size, 1);
+            for decoder in [&mut spans, &mut items] {
+                decoder.window.put_bytes(&vec![0xEE; dict_size]);
+                decoder.prepare_reuse(dict_size, 1).unwrap();
+            }
+
+            for member in 0..3usize {
+                let mut position = spans.window.total_written() as usize;
+                let blocks: Vec<Vec<StreamOp>> = (0..6)
+                    .map(|_| random_ops(&mut state, dict_size, &mut position))
+                    .collect();
+                let fused: Vec<_> = blocks.iter().map(|ops| pack_ops(ops, true)).collect();
+                let unfused: Vec<_> = blocks.iter().map(|ops| pack_ops(ops, false)).collect();
+                let declared = if member == 1 {
+                    differential_xorshift(&mut state) % 60_000
+                } else {
+                    u64::MAX
+                };
+                spans.begin_file_decode(declared);
+                items.begin_file_decode(declared);
+
+                let (mut span_out, mut item_out) = (Sink::default(), Sink::default());
+                let (mut span_size, mut item_size) = (0u64, 0u64);
+                let (mut span_limit, mut item_limit) = (spans.decode_limit(), items.decode_limit());
+                for (fused, unfused) in fused.iter().zip(&unfused) {
+                    let context = format!("trial {trial} member {member}");
+                    let spanned = spans.apply_block_items(
+                        std::slice::from_ref(fused),
+                        &mut span_limit,
+                        &mut span_size,
+                        &mut span_out,
+                    );
+                    let itemised = items.apply_items::<_, false>(
+                        std::slice::from_ref(unfused),
+                        &mut item_limit,
+                        &mut item_size,
+                        &mut item_out,
+                    );
+                    assert_eq!(
+                        spanned.as_ref().map_err(ToString::to_string),
+                        itemised.as_ref().map_err(ToString::to_string),
+                        "{context}"
+                    );
+                    assert_eq!(span_size, item_size, "{context}");
+                    assert_eq!(span_limit, item_limit, "{context}");
+                    assert_eq!(spans.dist_cache, items.dist_cache, "{context}");
+                    assert_eq!(spans.last_length, items.last_length, "{context}");
+                    assert_eq!(spans.flush_at, items.flush_at, "{context}");
+                    assert_eq!(
+                        spans.window.position(),
+                        items.window.position(),
+                        "{context}"
+                    );
+                    if spanned.is_err() {
+                        break;
+                    }
+                }
+                clamped += usize::from(span_size >= declared);
+                let flushed = (
+                    spans
+                        .flush_filters_and_write(&mut span_out)
+                        .map_err(|error| error.to_string()),
+                    items
+                        .flush_filters_and_write(&mut item_out)
+                        .map_err(|error| error.to_string()),
+                );
+                assert_eq!(flushed.0, flushed.1, "trial {trial} member {member}");
+                assert!(
+                    span_out.bytes == item_out.bytes,
+                    "trial {trial} member {member}: output differs"
+                );
+                assert_eq!(
+                    span_out.writes, item_out.writes,
+                    "trial {trial} member {member}"
+                );
+                // All the history a later match could still read.
+                let total = spans.window.total_written();
+                let history = total.min(dict_size as u64);
+                assert!(
+                    spans.window.copy_output(total - history, history as usize)
+                        == items.window.copy_output(total - history, history as usize),
+                    "trial {trial} member {member}: history differs"
+                );
+                wrapped += usize::from(spans.window.has_wrapped());
+            }
+
+            // The comparison proves nothing if the span loop never ran.
+            let mut probe = LzDecoder::new(dict_size, 1);
+            probe.begin_file_decode(u64::MAX);
+            let block = pack_ops(&[StreamOp::Literals(vec![7; 9])], true);
+            spans_applied += probe.replay_span(&block, 0, &mut 0, u64::MAX, &mut 0);
+        }
+        assert!(
+            wrapped > 0 && clamped > 0,
+            "{wrapped} wrapped, {clamped} clamped"
+        );
+        assert_eq!(spans_applied, 36, "every ring but the smallest lends spans");
+    }
+
     #[test]
     fn decoded_match_flushes_before_crossing_write_border() {
         let mut decoder = LzDecoder::new(8, 0);
@@ -4586,6 +5114,7 @@ mod tests {
         decoder
             .apply_decoded_items_parallel(
                 &[vec![DecodedItem::Match {
+                    literals: 0,
                     length: 3,
                     distance: 1,
                 }]
@@ -5100,6 +5629,211 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Runs `before` ahead of every write, with the number of writes so far.
+    struct PacedWriter<F> {
+        output: Vec<u8>,
+        writes: usize,
+        before: F,
+    }
+
+    impl<F: FnMut(usize) -> std::io::Result<()>> std::io::Write for PacedWriter<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            (self.before)(self.writes)?;
+            self.writes += 1;
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Enough literal blocks that the smallest window is written out more than
+    /// once while the ring is open.
+    const PACED_BLOCKS: usize = 40_000;
+
+    /// Drive one ring into a [`PacedWriter`], without the closing flush.
+    fn run_paced_ring(
+        input: &[u8],
+        blocks: &[BlockInfo],
+        unpacked_size: u64,
+        before: impl FnMut(usize) -> std::io::Result<()>,
+    ) -> (RarResult<()>, u64, LzDecoder, Vec<u8>, usize) {
+        let mut decoder = LzDecoder::new(128 * 1024, 1);
+        decoder.install_inline_tables(&rar7_tables());
+        let mut writer = PacedWriter {
+            output: Vec::new(),
+            writes: 0,
+            before,
+        };
+        let mut output_size = 0u64;
+        let result = decoder.run_block_controller(
+            input,
+            blocks,
+            unpacked_size,
+            &mut output_size,
+            &mut writer,
+            true,
+        );
+        (result, output_size, decoder, writer.output, writer.writes)
+    }
+
+    #[test]
+    fn idle_pool_runs_every_job_and_parks_every_thread() {
+        const THREADS: usize = 3;
+        let idle: &'static PoolIdle = Box::leak(Box::new(PoolIdle::new()));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(THREADS)
+            .build()
+            .unwrap();
+        pool.spawn_broadcast(move |_| idle.host());
+
+        // Every scope joins, so a job nobody was woken for hangs the test.
+        std::thread::scope(|threads| {
+            for caller in 0..4usize {
+                let pool = &pool;
+                threads.spawn(move || {
+                    for round in 0..200usize {
+                        let jobs = (caller + round) % 5 + 1;
+                        let ran = AtomicUsize::new(0);
+                        pool.in_place_scope(|scope| {
+                            for _ in 0..jobs {
+                                scope.spawn(|_| {
+                                    ran.fetch_add(1, Ordering::Relaxed);
+                                });
+                                idle.post();
+                            }
+                        });
+                        assert_eq!(ran.load(Ordering::Relaxed), jobs);
+                    }
+                });
+            }
+        });
+
+        // A panicking job reaches its own scope and costs the pool no thread.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.in_place_scope(|scope| {
+                scope.spawn(|_| std::panic::resume_unwind(Box::new("job")));
+                idle.post();
+            });
+        }));
+        assert!(unwound.is_err());
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while idle.parked.load(Ordering::Relaxed) != THREADS {
+            assert!(Instant::now() < deadline, "a pool thread did not park");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The ring's writer decodes a whole member on the per-batch path before
+    /// it returns, so that member can only finish on threads the ring gave up.
+    #[test]
+    fn per_batch_member_finishes_inside_a_ring_with_a_stalled_writer() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        let (input, blocks, expected) = literal_block_stream(PACED_BLOCKS);
+        let (other_input, other_blocks, other_expected) = literal_block_stream(500);
+        let (result, size, mut decoder, mut output, writes) =
+            run_paced_ring(&input, &blocks, expected.len() as u64, |_| {
+                let (result, _, output, overlaps) = run_controller(
+                    &other_input,
+                    &other_blocks,
+                    other_expected.len() as u64,
+                    false,
+                );
+                result.unwrap();
+                assert_eq!(overlaps, 0);
+                assert_eq!(output, other_expected);
+                Ok(())
+            });
+        result.unwrap();
+        assert!(writes > 0, "the ring never wrote while it was open");
+        assert_eq!(size, expected.len() as u64);
+        decoder.flush_filters_and_write(&mut output).unwrap();
+        assert_eq!(output, expected);
+    }
+
+    #[test]
+    fn rings_and_per_batch_members_share_the_pool() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let start = &start;
+                scope.spawn(move || {
+                    let (input, blocks, expected) = literal_block_stream(700 + thread * 37);
+                    start.wait();
+                    for _ in 0..8 {
+                        let (result, _, output, _) =
+                            run_controller(&input, &blocks, expected.len() as u64, thread % 2 == 0);
+                        result.unwrap();
+                        assert_eq!(output, expected);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Writes far longer than [`RING_PARK`] retire every worker, and the
+    /// controller has to bring them back; writes that take no time never do.
+    #[test]
+    fn ring_keeps_order_and_errors_at_any_writer_pace() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        let (input, blocks, expected) = literal_block_stream(PACED_BLOCKS);
+        let unpacked_size = expected.len() as u64;
+        let mut failing_blocks = blocks.clone();
+        let failing_index = PACED_BLOCKS * 3 / 4;
+        failing_blocks[failing_index].payload_bit_offset = (input.len() + 1) * 8;
+
+        for pause in [Duration::ZERO, RING_PARK * 5] {
+            let pace = |_: usize| -> std::io::Result<()> {
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+                Ok(())
+            };
+
+            let (result, size, mut decoder, mut output, writes) =
+                run_paced_ring(&input, &blocks, unpacked_size, pace);
+            result.unwrap();
+            assert!(writes > 1);
+            assert_eq!(size, unpacked_size);
+            decoder.flush_filters_and_write(&mut output).unwrap();
+            assert_eq!(output, expected);
+
+            // A block that does not decode: everything before it is applied.
+            let (result, size, mut decoder, mut output, _) =
+                run_paced_ring(&input, &failing_blocks, unpacked_size, pace);
+            assert!(matches!(
+                result.unwrap_err(),
+                RarError::CorruptArchive { .. }
+            ));
+            assert_eq!(size, failing_index as u64 * 8);
+            decoder.flush_filters_and_write(&mut output).unwrap();
+            assert_eq!(output, expected[..failing_index * 8]);
+
+            // A writer that fails partway: the ring stops and its jobs join.
+            let (result, _, _, output, writes) =
+                run_paced_ring(&input, &blocks, unpacked_size, |write| {
+                    pace(write)?;
+                    if write == 1 {
+                        return Err(std::io::Error::other("writer"));
+                    }
+                    Ok(())
+                });
+            assert!(result.is_err());
+            assert_eq!(writes, 1);
+            assert_eq!(output, expected[..output.len()]);
+        }
     }
 
     /// Existence is the wrong guard under partial Git LFS hydration (see

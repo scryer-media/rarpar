@@ -240,6 +240,8 @@ pub struct LzDecoder {
     /// Kept sorted by `block_start` by [`filter::push_pending_filter`], so the
     /// flush path can drain completed filters off the front without sorting.
     pending_filters: Vec<PendingFilter>,
+    /// Recycled output of one filter block, at most [`MAX_FILTER_BLOCK_SIZE`].
+    filter_output: Vec<u8>,
     /// Precomputed absolute output offset at which the next write happens.
     ///
     /// RAR compares one precomputed `WriteBorder` per symbol instead of
@@ -336,6 +338,7 @@ impl LzDecoder {
             block_bits_remaining: 0,
             is_last_block: false,
             pending_filters: Vec::new(),
+            filter_output: Vec::new(),
             flush_at: 0,
             current_file_base_total: 0,
             current_file_written_size: 0,
@@ -2149,20 +2152,33 @@ impl LzDecoder {
             }
 
             let file_block_start = self.current_file_written_size;
-            let mut buf = self.window.try_copy_output(block_start, block_length)?;
-            match filter_type {
-                FilterType::Delta => filter::apply_delta(&mut buf, channels),
-                FilterType::E8 => filter::apply_e8(&mut buf, file_block_start),
-                FilterType::E8E9 => filter::apply_e8e9(&mut buf, file_block_start),
-                FilterType::Arm => filter::apply_arm(&mut buf, file_block_start),
-                FilterType::Unsupported(_) => {}
+            let buf = &mut self.filter_output;
+            if filter_type == FilterType::Delta
+                && let Some(encoded) = self.window.contiguous_output(block_start, block_length)
+            {
+                // Delta reads and writes different places, so it takes the
+                // window's own bytes; the others patch a copy.
+                buf.resize(block_length, 0);
+                filter::apply_delta_into(encoded, buf, channels);
+            } else {
+                self.window
+                    .copy_output_into(block_start, block_length, buf)?;
+                match filter_type {
+                    FilterType::Delta => filter::apply_delta(buf, channels),
+                    FilterType::E8 => filter::apply_e8(buf, file_block_start),
+                    FilterType::E8E9 => filter::apply_e8e9(buf, file_block_start),
+                    FilterType::Arm => filter::apply_arm(buf, file_block_start),
+                    FilterType::Unsupported(_) => {}
+                }
             }
             if filter_type.emits_output() {
                 // No clamp: the oracle hands the whole block to `UnpWrite` and
                 // adds all of it to `WrittenFileSize` (unpack50.cpp:355-360),
                 // so a filtered block is emitted in full even when it carries
                 // the member past its declared size.
-                writer.write_all(&buf).map_err(RarError::from)?;
+                writer
+                    .write_all(&self.filter_output)
+                    .map_err(RarError::from)?;
                 self.current_file_emitted = self
                     .current_file_emitted
                     .saturating_add(block_length as u64);

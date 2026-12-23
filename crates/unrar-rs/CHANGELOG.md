@@ -28,6 +28,16 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   it; a member that decodes inline no longer starts it. A 200-archive loop
   over a small RAR5 LZ archive takes 41% less time on the i5-1240P.
 - `HuffmanTable::build` fills its quick table one run per symbol.
+- Idle decode-pool threads park on a condition variable instead of running
+  the pool's yield loop between jobs, so a member no longer spends processor
+  time yielding while its decoded blocks are applied or its input is read.
+- The stage that replays decoded RAR5 items into the window takes a literal
+  run and the match after it as one item, keeps its cursor and distance
+  history in locals, and stores short literals and matches with fixed-width
+  copies until the dictionary first wraps.
+- RAR5 filters reuse one output buffer between blocks. The delta filter
+  decodes straight from the window when its block does not wrap, and the ARM
+  filter is one branch-free loop.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.
@@ -40,6 +50,10 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - Stored-copy buffers are sized to the member when it is smaller than the
   buffer, pooled buffers are reused most-recent-first, and a full hash queue
   no longer holds the lock the reader needs for its next buffer.
+- Fix: `Entry::copy_to_volumes` without a provider, on a stored member of a
+  solid multi-volume archive, gave the first bytes read from each later
+  volume to the previous volume's writer and could omit the last volume from
+  its result. Each volume's writer now receives that volume's bytes.
 
 ## 0.16.14
 

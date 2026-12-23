@@ -153,6 +153,315 @@ unsafe fn copy_chunked(src: *const u8, dst: *mut u8, gap: usize, length: usize) 
     }
 }
 
+/// Copy a match whose runs do not wrap the ring; see
+/// [`Window::copy_no_wrap_fast`] for the dispatch.
+///
+/// # Safety
+///
+/// `[src, src + length)` and `[dst, dst + length)` must be in bounds of the
+/// allocation behind `buf_ptr`, which must be valid for reads and writes, and
+/// `length` must not be 0.
+#[inline(always)]
+unsafe fn copy_no_wrap(buf_ptr: *mut u8, src: usize, dst: usize, length: usize) {
+    // `gap == 0` is legal: `distance == dict_size` is the largest distance
+    // the oracle accepts, and it resolves to `src == dst`, i.e. the window
+    // copied onto itself.
+    let gap = dst.abs_diff(src);
+
+    // SAFETY: the caller guarantees both runs are inside one allocation, so
+    // every pointer formed here stays in bounds. The helper safety contracts
+    // (store width vs `gap`, `length` band) are discharged by the branch
+    // conditions.
+    unsafe {
+        let src_ptr = buf_ptr.add(src);
+        let dst_ptr = buf_ptr.add(dst);
+
+        if gap >= 8 {
+            if length <= 16 {
+                copy_short_exact(src_ptr, dst_ptr, length);
+            } else if gap >= length && length > INLINE_COPY_MAX {
+                // Provably disjoint runs (`gap >= length`) that are long
+                // enough to amortize the call.
+                ptr::copy_nonoverlapping(src_ptr, dst_ptr, length);
+            } else {
+                copy_chunked(src_ptr, dst_ptr, gap, length);
+            }
+        } else if src < dst {
+            // Repeating pattern with a 2..=7 byte period (`distance == 1`
+            // is served by the byte-fill path in `copy_advance`).
+            if length <= 16 {
+                // Short repeats: a byte loop of at most 16 iterations beats
+                // both a `memcpy` call and the expansion bookkeeping.
+                for i in 0..length {
+                    *dst_ptr.add(i) = *src_ptr.add(i);
+                }
+            } else {
+                // Long repeats: seed the period once, then double the
+                // just-written prefix. This beats the oracle's byte-wise
+                // loop by a wide margin, so it is preserved as-is; only the
+                // small seed/first chunks avoid the `memcpy` call now.
+                let mut copied = gap;
+                copy_short_exact(src_ptr, dst_ptr, copied);
+
+                while copied < length {
+                    let chunk = copied.min(length - copied);
+                    if chunk <= 16 {
+                        copy_short_exact(dst_ptr, dst_ptr.add(copied), chunk);
+                    } else {
+                        ptr::copy_nonoverlapping(dst_ptr, dst_ptr.add(copied), chunk);
+                    }
+                    copied += chunk;
+                }
+            }
+        } else {
+            // Wrapped source sitting fewer than 8 bytes ahead of the write
+            // cursor. Only reachable for `distance` within 8 bytes of
+            // `dict_size`, which no real archive emits (the oracle notes
+            // the same at unpackinline.cpp:83-85). Block loads here would
+            // pick up bytes this copy has already written, so fall back to
+            // the oracle's exact forward byte loop.
+            for i in 0..length {
+                *dst_ptr.add(i) = *src_ptr.add(i);
+            }
+        }
+    }
+}
+
+/// Bytes a [`ReplaySpan`] keeps free between the last position an item may
+/// start at and the end of the ring: the longest match, and the whole blocks
+/// its copies are rounded up to.
+const REPLAY_MARGIN: usize = MAX_INC_LZ_MATCH + REPLAY_ROUNDING;
+
+/// Longest copy a [`ReplaySpan`] rounds up to whole blocks.
+const REPLAY_ROUNDING: usize = 64;
+
+/// Bytes a [`ReplaySpan`] moves at a time.
+const REPLAY_BLOCK: usize = 16;
+
+/// `REPEAT_BLOCK[d]` spreads a `d`-byte pattern over a whole block.
+static REPEAT_BLOCK: [u128; REPLAY_BLOCK] = {
+    let mut spread = [0u128; REPLAY_BLOCK];
+    let mut distance = 1;
+    while distance < REPLAY_BLOCK {
+        let mut at = 0;
+        while at < REPLAY_BLOCK {
+            spread[distance] |= 1 << (8 * at);
+            at += distance;
+        }
+        distance += 1;
+    }
+    spread
+};
+
+/// The block that repeats the first `distance` bytes of `block`, for a
+/// `distance` in `1..REPLAY_BLOCK`.
+#[inline(always)]
+fn repeat_block(block: [u8; REPLAY_BLOCK], distance: usize) -> [u8; REPLAY_BLOCK] {
+    debug_assert!((1..REPLAY_BLOCK).contains(&distance));
+    let distance = distance % REPLAY_BLOCK;
+    let pattern = u128::from_le_bytes(block) & ((1u128 << (8 * distance)) - 1);
+    // The multiplier's set bits are `distance` bytes apart, so nothing carries
+    // from one copy of the pattern into the next.
+    pattern.wrapping_mul(REPEAT_BLOCK[distance]).to_le_bytes()
+}
+
+/// Copy `src` into an `out` of the same length, 1 to 16 bytes, and touch
+/// nothing else: the safe twin of [`copy_short_exact`] for a source outside
+/// the window.
+#[inline(always)]
+fn copy_short_slice(out: &mut [u8], src: &[u8]) {
+    #[inline(always)]
+    fn ends<const WIDTH: usize>(out: &mut [u8], src: &[u8]) -> bool {
+        let (Some(&head), Some(&tail)) = (src.first_chunk::<WIDTH>(), src.last_chunk::<WIDTH>())
+        else {
+            return false;
+        };
+        if let Some(out) = out.first_chunk_mut::<WIDTH>() {
+            *out = head;
+        }
+        if let Some(out) = out.last_chunk_mut::<WIDTH>() {
+            *out = tail;
+        }
+        true
+    }
+
+    debug_assert_eq!(out.len(), src.len());
+    debug_assert!((1..=REPLAY_BLOCK).contains(&src.len()));
+    if !ends::<8>(out, src) && !ends::<4>(out, src) && !ends::<2>(out, src) {
+        ends::<1>(out, src);
+    }
+}
+
+/// A stretch of the ring that decoded items can be replayed into with no wrap,
+/// flush or size check between them.
+///
+/// An item starts only below `stop`, which lies [`REPLAY_MARGIN`] short of the
+/// end of the ring, so no destination wraps. Every method either applies its
+/// item whole or changes nothing and returns false, and the caller then replays
+/// that item through [`Window::put_bytes`] and [`Window::copy`], which handle
+/// every case.
+///
+/// `FIRST_LAP` says the ring has not wrapped since its last reset. The bytes
+/// past the cursor are then unwritten, a match that reaches them is zero-filled
+/// instead of read, and so short copies may round up to whole blocks and leave
+/// anything there. On later laps those bytes are the oldest history, which a
+/// distance close to the dictionary size still reads, so every copy is exact.
+///
+/// Only [`copy_no_wrap`] is reached through a pointer, behind bounds that are
+/// asserted; everything else indexes the ring as a slice.
+pub(crate) struct ReplaySpan<'a, const FIRST_LAP: bool> {
+    /// The logical dictionary.
+    ring: &'a mut [u8],
+    pos: usize,
+    start: usize,
+    stop: usize,
+}
+
+impl<const FIRST_LAP: bool> ReplaySpan<'_, FIRST_LAP> {
+    /// Bytes replayed so far, for [`Window::commit_replay`].
+    pub(crate) fn written(&self) -> usize {
+        self.pos - self.start
+    }
+
+    #[inline(always)]
+    fn load(&self, at: usize) -> [u8; REPLAY_BLOCK] {
+        let mut block = [0; REPLAY_BLOCK];
+        block.copy_from_slice(&self.ring[at..at + REPLAY_BLOCK]);
+        block
+    }
+
+    #[inline(always)]
+    fn store(&mut self, at: usize, block: [u8; REPLAY_BLOCK]) {
+        self.ring[at..at + REPLAY_BLOCK].copy_from_slice(&block);
+    }
+
+    /// Replay the `count` literals at `tape[at..]`.
+    ///
+    /// `tape` is the whole initialised storage: a rounded copy may load bytes
+    /// past the run, which then land past the cursor.
+    #[inline(always)]
+    pub(crate) fn literals(&mut self, tape: &[u8], at: usize, count: usize) -> bool {
+        if count > self.stop.saturating_sub(self.pos) {
+            return false;
+        }
+        self.store_literals(tape, at, count);
+        self.pos += count;
+        true
+    }
+
+    /// Replay `literals` literals at `tape[at..]` and the match after them.
+    ///
+    /// False, with nothing changed, unless the match also starts below `stop`,
+    /// has a legal length, and reads history that is written and does not wrap.
+    #[inline(always)]
+    pub(crate) fn literals_and_match(
+        &mut self,
+        tape: &[u8],
+        at: usize,
+        literals: usize,
+        distance: usize,
+        length: usize,
+    ) -> bool {
+        let dst = self.pos + literals;
+        if dst >= self.stop || length.wrapping_sub(1) >= MAX_INC_LZ_MATCH {
+            return false;
+        }
+        // Distance 0 wraps to the largest value and fails both tests.
+        let src = if distance.wrapping_sub(1) < dst {
+            dst - distance
+        } else if !FIRST_LAP && distance.wrapping_sub(1) < self.ring.len() {
+            let src = self.ring.len() - (distance - dst);
+            if src >= self.ring.len().saturating_sub(REPLAY_MARGIN) {
+                return false;
+            }
+            src
+        } else {
+            return false;
+        };
+
+        self.store_literals(tape, at, literals);
+
+        if length <= REPLAY_BLOCK {
+            // The whole block is loaded before any of it is stored, so a source
+            // ahead of the cursor is read as the byte loop reads it. One behind
+            // it by less than a block repeats; that one never comes from a
+            // wrapped source, which the margin above keeps out.
+            let mut block = self.load(src);
+            if distance < REPLAY_BLOCK {
+                block = repeat_block(block, distance);
+            }
+            if FIRST_LAP {
+                self.store(dst, block);
+            } else {
+                copy_short_slice(&mut self.ring[dst..dst + length], &block[..length]);
+            }
+        } else if FIRST_LAP && length <= 2 * REPLAY_BLOCK && distance >= REPLAY_BLOCK {
+            let block = self.load(src);
+            self.store(dst, block);
+            // Loaded after the first store, which it may read from.
+            let block = self.load(src + REPLAY_BLOCK);
+            self.store(dst + REPLAY_BLOCK, block);
+        } else {
+            self.copy_long(src, dst, distance, length);
+        }
+        self.pos = dst + length;
+        true
+    }
+
+    /// Store literals at the cursor without moving it. The caller has checked
+    /// that they end at or below `stop`.
+    #[inline(always)]
+    fn store_literals(&mut self, tape: &[u8], at: usize, count: usize) {
+        if FIRST_LAP
+            && count <= REPLAY_BLOCK
+            && let Some(&block) = tape.get(at..).and_then(<[u8]>::first_chunk)
+        {
+            self.store(self.pos, block);
+        } else if count != 0 {
+            self.store_long_literals(tape, at, count);
+        }
+    }
+
+    #[inline]
+    fn store_long_literals(&mut self, tape: &[u8], at: usize, count: usize) {
+        if FIRST_LAP
+            && count <= REPLAY_ROUNDING
+            && let Some(rounded) = tape.get(at..at + REPLAY_ROUNDING)
+        {
+            let blocks = rounded.as_chunks::<REPLAY_BLOCK>().0;
+            for (index, block) in blocks.iter().enumerate() {
+                let offset = index * REPLAY_BLOCK;
+                if offset >= count {
+                    break;
+                }
+                self.store(self.pos + offset, *block);
+            }
+            return;
+        }
+        let run = &tape[at..at + count];
+        let out = &mut self.ring[self.pos..self.pos + count];
+        if count <= REPLAY_BLOCK {
+            copy_short_slice(out, run);
+        } else {
+            out.copy_from_slice(run);
+        }
+    }
+
+    #[inline]
+    fn copy_long(&mut self, src: usize, dst: usize, distance: usize, length: usize) {
+        if distance == 1 {
+            let byte = self.ring[src];
+            self.ring[dst..dst + length].fill(byte);
+            return;
+        }
+        assert!(length != 0 && src.max(dst) + length <= self.ring.len());
+        // SAFETY: `ring` is exclusively borrowed and the assertion puts both
+        // runs inside it; the sum cannot overflow, `src` and `dst` being indices
+        // of `ring` and `length` at most `MAX_INC_LZ_MATCH`.
+        unsafe { copy_no_wrap(self.ring.as_mut_ptr(), src, dst, length) };
+    }
+}
+
 // Weaver only targets 64-bit, so the dictionary is always one contiguous
 // allocation; the fragmented-window fallback for 32-bit address spaces is
 // intentionally not ported.
@@ -770,6 +1079,46 @@ impl Window {
         self.total_written += length as u64;
     }
 
+    /// Whether the ring has wrapped since its last reset, which selects the
+    /// kind of [`ReplaySpan`] it can lend.
+    #[inline]
+    pub(crate) fn has_wrapped(&self) -> bool {
+        self.first_win_done
+    }
+
+    /// Lend the ring from the cursor on, for items that start within the next
+    /// `budget` bytes. The caller must hand [`ReplaySpan::written`] to
+    /// [`Window::commit_replay`] before it uses the window again.
+    #[inline]
+    pub(crate) fn replay_span<const FIRST_LAP: bool>(
+        &mut self,
+        budget: u64,
+    ) -> ReplaySpan<'_, FIRST_LAP> {
+        assert_ne!(FIRST_LAP, self.first_win_done);
+        let start = self.pos;
+        let budget = usize::try_from(budget).unwrap_or(usize::MAX);
+        let ring = &mut self.buf.as_mut_slice()[..self.dict_size];
+        let stop = ring
+            .len()
+            .saturating_sub(REPLAY_MARGIN)
+            .min(start.saturating_add(budget));
+        ReplaySpan {
+            ring,
+            pos: start,
+            start,
+            stop,
+        }
+    }
+
+    /// Advance the cursor over what a [`ReplaySpan`] wrote.
+    #[inline]
+    pub(crate) fn commit_replay(&mut self, written: usize) {
+        // Holds by the span's margin; `put_byte` depends on it.
+        assert!(written < self.dict_size - self.pos);
+        self.pos += written;
+        self.total_written += written as u64;
+    }
+
     /// Copy a match that is guaranteed not to wrap the ring.
     ///
     /// Callers must have checked `length <= MAX_INC_LZ_MATCH`, `src <
@@ -795,70 +1144,10 @@ impl Window {
         debug_assert!(src + length <= self.dict_size);
         debug_assert!(dst + length <= self.dict_size);
 
-        // `gap == 0` is legal: `distance == dict_size` is the largest distance
-        // the oracle accepts, and it resolves to `src == dst`, i.e. the window
-        // copied onto itself.
-        let gap = dst.abs_diff(src);
-
         // SAFETY: the debug assertions above restate the caller's guarantees:
         // `src`, `dst` and both `+ length` ends are inside the single window
-        // allocation, so every pointer formed here stays in bounds. The helper
-        // safety contracts (store width vs `gap`, `length` band) are discharged
-        // by the branch conditions.
-        unsafe {
-            let buf_ptr = self.buf.as_mut_ptr();
-            let src_ptr = buf_ptr.add(src);
-            let dst_ptr = buf_ptr.add(dst);
-
-            if gap >= 8 {
-                if length <= 16 {
-                    copy_short_exact(src_ptr, dst_ptr, length);
-                } else if gap >= length && length > INLINE_COPY_MAX {
-                    // Provably disjoint runs (`gap >= length`) that are long
-                    // enough to amortize the call.
-                    ptr::copy_nonoverlapping(src_ptr, dst_ptr, length);
-                } else {
-                    copy_chunked(src_ptr, dst_ptr, gap, length);
-                }
-            } else if src < dst {
-                // Repeating pattern with a 2..=7 byte period (`distance == 1`
-                // is served by the byte-fill path in `copy_advance`).
-                if length <= 16 {
-                    // Short repeats: a byte loop of at most 16 iterations beats
-                    // both a `memcpy` call and the expansion bookkeeping.
-                    for i in 0..length {
-                        *dst_ptr.add(i) = *src_ptr.add(i);
-                    }
-                } else {
-                    // Long repeats: seed the period once, then double the
-                    // just-written prefix. This beats the oracle's byte-wise
-                    // loop by a wide margin, so it is preserved as-is; only the
-                    // small seed/first chunks avoid the `memcpy` call now.
-                    let mut copied = gap;
-                    copy_short_exact(src_ptr, dst_ptr, copied);
-
-                    while copied < length {
-                        let chunk = copied.min(length - copied);
-                        if chunk <= 16 {
-                            copy_short_exact(dst_ptr, dst_ptr.add(copied), chunk);
-                        } else {
-                            ptr::copy_nonoverlapping(dst_ptr, dst_ptr.add(copied), chunk);
-                        }
-                        copied += chunk;
-                    }
-                }
-            } else {
-                // Wrapped source sitting fewer than 8 bytes ahead of the write
-                // cursor. Only reachable for `distance` within 8 bytes of
-                // `dict_size`, which no real archive emits (the oracle notes
-                // the same at unpackinline.cpp:83-85). Block loads here would
-                // pick up bytes this copy has already written, so fall back to
-                // the oracle's exact forward byte loop.
-                for i in 0..length {
-                    *dst_ptr.add(i) = *src_ptr.add(i);
-                }
-            }
-        }
+        // allocation.
+        unsafe { copy_no_wrap(self.buf.as_mut_ptr(), src, dst, length) };
 
         self.pos = dst + length;
         self.total_written += length as u64;
@@ -1142,6 +1431,23 @@ impl Window {
         }
 
         Ok(result)
+    }
+
+    /// Borrow output bytes in place: `None` when the range wraps the ring or is
+    /// one [`Window::copy_output_into`] would refuse.
+    pub(crate) fn contiguous_output(&self, start_total: u64, len: usize) -> Option<&[u8]> {
+        let end_total = start_total.checked_add(len as u64)?;
+        let distance = self.total_written.checked_sub(start_total)?;
+        if end_total > self.total_written || distance > self.dict_size as u64 {
+            return None;
+        }
+        let distance = distance as usize;
+        let start = if distance <= self.pos {
+            self.pos - distance
+        } else {
+            self.dict_size - (distance - self.pos)
+        };
+        self.buf.as_slice()[..self.dict_size].get(start..start.checked_add(len)?)
     }
 
     /// Copy output bytes from the window into a caller-owned buffer.
