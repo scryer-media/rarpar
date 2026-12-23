@@ -76,7 +76,7 @@ pub fn validate_extracted_outputs(
     output_dir: &Path,
     passwords: &mut PasswordResolver,
 ) -> Result<(), RarparError> {
-    crate::rar::with_password_retry(rar, passwords, |mut archive| {
+    crate::rar::with_password_retry(rar, passwords, |archive| {
         let tempdir = tempfile::tempdir()?;
         let members = archive.listed_member_infos();
         for listed in &members {
