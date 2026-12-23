@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.15.5
+
+- Add `Par2Creator::with_source_access`: creation reads its sources through a
+  caller's `CreationSourceAccess`, each addressed by a `CreationSourceId` and
+  recorded under a given name, instead of opening paths. Planning, creation
+  and the BLAKE3 index work as they do from paths and write the same bytes.
+- Add `Par2Creator::with_inputs`: each source is a `CreationInput`, which is a
+  local path, a reader that can be read at any offset (`ReadAt`, implemented
+  for files, byte vectors and slices), or a `Read` stream that is read once.
+  The three can be mixed, and the set is the one local files of the same names
+  and bytes would give. A set with a stream is encoded in one pass on the CPU
+  and refused while planning when that does not fit the memory limit. A stream
+  that ends early, runs past its declared length or is used twice fails with a
+  `ForwardSourceError`, read with `Par2Error::forward_source`.
+- Add `Par2Creator::with_named_outputs`, with `create_to` for a caller's
+  `CreationOutput` and `create_packets` for a `Par2PacketSink`, and
+  `create_blake3_to` and `create_blake3_packets` for the same with the BLAKE3
+  index. `LocalFiles` is the destination that stages and publishes a set in a
+  local directory.
+- Creating a set without recovery blocks checks that its sources did not
+  change while they were hashed, as creating one with recovery blocks does.
+
 ## 0.15.4
 
 - The BLAKE3 index covers any slice size, file count and file names standard

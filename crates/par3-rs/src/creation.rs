@@ -8,6 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::create::{MetadataRepeats, metadata_repeats};
+use crate::creation_forward::{
+    FileSpan, ForwardEncoder, ForwardLayout, ForwardReader, ForwardWalk, HeldRows, Tap,
+};
+pub use crate::creation_input::{CreationInput, ReadAt};
+use crate::creation_output::{CallerTarget, CarrierTarget, LocalTarget, OutputOrder, SinkTarget};
+pub use crate::creation_output::{
+    CarrierSink, CreationOutput, CreationScratch, LocalFiles, OutputFile,
+};
 use crate::fft::{FftCodec, FftGeometry};
 use crate::gf::MulAccBatch;
 use crate::packet::{
@@ -16,6 +24,7 @@ use crate::packet::{
     PacketBody, PacketHeader, PacketType, RootPacket, StartPacket,
 };
 use crate::placement::{CrcFilter, SlidingCrc, SlidingWindow};
+pub use crate::runtime::ForwardUnsupported;
 use crate::runtime::{EngineError, EngineResult, ExecutionOptions, Reservation};
 use crate::source::{
     OwedChecks, SourceAccess, SourceId, SourceSnapshot, ensure_snapshot, read_exact_at,
@@ -406,7 +415,9 @@ struct PlannedFile {
 
 /// Where encoded recovery rows wait for their carriers. Either way row `r`
 /// of the requested range starts at byte `r * block_size`.
-enum RecoverySpool {
+enum RecoverySpool<'p> {
+    /// Rows the plan has held since it was built in one pass.
+    Held(&'p [u8]),
     /// Every row resident, charged to the budget until the carriers are built.
     Memory {
         rows: Vec<u8>,
@@ -419,9 +430,10 @@ enum RecoverySpool {
     },
 }
 
-impl RecoverySpool {
+impl RecoverySpool<'_> {
     fn write(&mut self, at: u64, bytes: &[u8]) -> EngineResult<()> {
         match self {
+            Self::Held(_) => return Err(EngineError::InvalidState("rows already encoded")),
             Self::Memory { rows, .. } => {
                 let at = at as usize;
                 rows[at..at + bytes.len()].copy_from_slice(bytes);
@@ -479,7 +491,8 @@ pub struct CreationRequirements {
 #[non_exhaustive]
 pub struct CreationMemory {
     /// Bytes the plan holds now: its metadata and layout, and the sources it
-    /// kept from the hash pass, if it kept them.
+    /// kept from the hash pass, if it kept them, or the recovery data of a
+    /// set with a [`CreationInput::forward`] input.
     pub retained_bytes: usize,
     /// The most of the budget execution holds at once, `retained_bytes`
     /// included, and never more than the budget's limit. It is an upper
@@ -541,7 +554,8 @@ impl CreationShape {
 /// [`CreationMemory::minimum_bytes`] for any such set. It bounds the
 /// metadata, the output count and the codec geometry from the counts, so it
 /// can exceed what a given set needs, most for sets with many
-/// deduplicated blocks. `options.memory` is not used: an FFT codec's tables
+/// deduplicated blocks. It is not for a set with a
+/// [`CreationInput::forward`] input, which is encoded whole blocks at a time. `options.memory` is not used: an FFT codec's tables
 /// are built once here, outside it.
 pub fn minimum_creation_memory(
     options: &CreationOptions,
@@ -742,6 +756,7 @@ pub fn minimum_creation_memory(
         widest,
         sliding: sliding_window_bytes(options),
         owed: files.saturating_mul(OWED_BYTES),
+        resident: None,
         codec,
     };
     floor.minimum(&execution, options.block_size)
@@ -760,7 +775,17 @@ struct Floor {
     widest: usize,
     sliding: usize,
     owed: usize,
+    /// Set when the recovery rows may only be in memory.
+    resident: Option<ResidentFloor>,
     codec: CodecFloor,
+}
+
+/// What rows held in memory change about a [`Floor`].
+struct ResidentFloor {
+    /// Bytes of every recovery row, held from the encode to the last carrier.
+    rows: usize,
+    /// Whether any carrier still streams its payloads: a data carrier does.
+    streams: bool,
 }
 
 /// The codec an encode builds, for its floor.
@@ -785,21 +810,29 @@ impl Floor {
             .saturating_add(self.plan)
             .saturating_add(self.stripe)
             .saturating_add(self.sliding);
-        let fixed = self.plan.saturating_add(self.paths);
+        let rows = self.resident.as_ref().map_or(0, |resident| resident.rows);
+        let fixed = self.plan.saturating_add(self.paths).saturating_add(rows);
         let block = usize::try_from(block_size).unwrap_or(usize::MAX);
-        let writing = writing_floor_bytes(self.stripe, self.claims, self.widest, block);
+        let streamed = match &self.resident {
+            Some(ResidentFloor { streams: false, .. }) => 0,
+            Some(ResidentFloor { streams: true, .. }) | None => block,
+        };
+        let writing = writing_floor_bytes(self.stripe, self.claims, self.widest, streamed);
         let mut budget = build.max(fixed.saturating_add(writing));
         match &self.codec {
             CodecFloor::None => {}
             CodecFloor::Cauchy(field) => {
-                // The field, one row and its stripe buffer, and one source
-                // stripe.
+                // The field, one row, and one source stripe; a row that is
+                // not in memory already also takes a stripe buffer.
                 let unit = if field.size == 2 { 2 } else { 1 };
                 let stripe = self.stripe.min(block) / unit * unit;
                 let encode = self
                     .owed
                     .saturating_add(crate::gf::construction_cost(field))
-                    .saturating_add(stripe.saturating_mul(2))
+                    .saturating_add(stripe.saturating_mul(match self.resident {
+                        Some(_) => 1,
+                        None => 2,
+                    }))
                     .saturating_add(64);
                 budget = budget.max(fixed.saturating_add(encode));
             }
@@ -929,6 +962,9 @@ pub struct CreationPlan {
     /// Every source as the hash pass read it, when all of them fit; the
     /// encode then reads them from here rather than from the provider.
     resident: std::sync::RwLock<Option<ResidentSources>>,
+    /// The recovery rows, when a forward input had them encoded as it was
+    /// read.
+    held: Option<HeldRows>,
     _reservation: Reservation,
 }
 
@@ -945,6 +981,105 @@ fn cauchy_stripe(stripe_bytes: usize, block_size: u64, unit: usize) -> EngineRes
         ));
     }
     Ok(stripe)
+}
+
+/// What a build does with its sources' bytes.
+enum Walk {
+    /// Hash them, and keep them for the encode when they fit.
+    Hash,
+    /// Nothing: settle the set from its lengths, every hash a placeholder.
+    Lengths,
+    /// Hash them and encode the recovery rows from the same read.
+    Encode(ForwardWalk),
+}
+
+/// The field of a set of `blocks` blocks in `cohorts` cohorts whose recovery
+/// indices end before `last`, once the codec's geometry is settled, or the
+/// refusal of a geometry no field holds.
+fn settled_field(
+    options: &CreationOptions,
+    blocks: u64,
+    cohorts: u64,
+    last: u64,
+) -> EngineResult<GaloisField> {
+    let field = match options.codec {
+        CreationCodec::FftAuto => {
+            return Err(EngineError::InvalidState("unresolved FFT geometry"));
+        }
+        CreationCodec::Cauchy => {
+            let total = blocks
+                .checked_add(last)
+                .ok_or(EngineError::InvalidState("Cauchy geometry overflow"))?;
+            if total > 65536 {
+                return Err(EngineError::Unsupported("Cauchy geometry exceeds field"));
+            }
+            if blocks == 0 {
+                GaloisField {
+                    size: 0,
+                    generator: 0,
+                }
+            } else if total <= 256 {
+                GaloisField {
+                    size: 1,
+                    generator: 0x1d,
+                }
+            } else {
+                GaloisField {
+                    size: 2,
+                    generator: 0x100b,
+                }
+            }
+        }
+        CreationCodec::Fft { capacity_log2, .. } => {
+            let geometry = FftGeometry::new(blocks.div_ceil(cohorts), capacity_log2)?;
+            if last
+                > (geometry.capacity() as u64)
+                    .checked_mul(cohorts)
+                    .ok_or(EngineError::InvalidState("FFT capacity overflow"))?
+            {
+                return Err(EngineError::InvalidState(
+                    "requested recovery exceeds FFT capacity",
+                ));
+            }
+            if geometry.field_bytes() == 2
+                && !geometry.is_trivial()
+                && !options.block_size.is_multiple_of(2)
+            {
+                return Err(EngineError::InvalidState(
+                    "creation block is not field aligned",
+                ));
+            }
+            if last == 1 {
+                // The reference records no field when the set carries a
+                // single recovery block, whatever capacity the matrix
+                // reserves. (Its other case, a requested capacity of one
+                // with no recovery blocks, is not expressible here: a set
+                // without recovery records the geometry's field.) The block
+                // is still the first transform parity of the reserved
+                // capacity: the XOR of the inputs only when that capacity
+                // is one.
+                GaloisField {
+                    size: 0,
+                    generator: 0,
+                }
+            } else {
+                GaloisField {
+                    size: geometry.field_bytes() as u8,
+                    generator: if geometry.field_bytes() == 1 {
+                        0x1d
+                    } else {
+                        0x2d
+                    },
+                }
+            }
+        }
+    };
+    if field.size == 2 && !options.block_size.is_multiple_of(2) {
+        return Err(EngineError::InvalidState(
+            "creation block is not field aligned",
+        ));
+    }
+    Ok(field)
 }
 
 impl CreationPlan {
@@ -979,7 +1114,7 @@ impl CreationPlan {
         sources: &[CreationSource],
         options: CreationOptions,
     ) -> EngineResult<Self> {
-        Self::build_ordered(access, sources, &[], options, true, None)
+        Self::build_ordered(access, sources, &[], options, true, None, Walk::Hash)
     }
 
     /// [`Self::build`], or [`Self::build_with_recovery_percent`] when
@@ -1009,7 +1144,158 @@ impl CreationPlan {
             options,
             true,
             recovery_percent,
+            Walk::Hash,
         )
+    }
+
+    /// [`Self::build`] from what the caller holds: files by path, readers at
+    /// any offset, streams that can be read once, or a mixture. Source ids in
+    /// errors are the index into `inputs`.
+    /// Without a stream every input is read and checked as [`Self::build`] and
+    /// [`Self::execute`] read theirs. The set is the same bytes whichever kind
+    /// each input is.
+    ///
+    /// With an input that can only be read forward ([`CreationInput::forward`])
+    /// the whole set is made in one pass: every input is read once, here, and
+    /// the recovery data is encoded as it is hashed. The plan then holds the
+    /// recovery data, charged to [`ExecutionOptions::memory`] until it is
+    /// dropped, and can be executed more than once, to any output; `scratch`
+    /// is not used. Inputs that are not forward are still checked, when it is
+    /// executed, to be the files that were read.
+    ///
+    /// The encode holds whole blocks beside the recovery data: for Cauchy a
+    /// batch of them, usually 32 and fewer in a small budget; for the FFT
+    /// codecs one block for each recovery block their capacity allows, which
+    /// is a power of two at least the count asked for, and as many again when
+    /// the set has more input blocks than that. A budget without room is
+    /// refused as [`EngineError::ResourceLimit`] before any input is read.
+    /// Where files can be opened at any offset, [`CreationInput::path`] and
+    /// [`CreationInput::positioned`] make the same set in much less memory.
+    pub fn from_inputs(inputs: Vec<CreationInput>, options: CreationOptions) -> EngineResult<Self> {
+        Self::from_inputs_with_directories(inputs, &[], options, None)
+    }
+
+    /// [`Self::from_inputs`] for a set that also describes `directories`, and
+    /// sizes its recovery by `recovery_percent` when that is given: see
+    /// [`Self::build_with_directories`].
+    pub fn from_inputs_with_directories(
+        inputs: Vec<CreationInput>,
+        directories: &[String],
+        options: CreationOptions,
+        recovery_percent: Option<u32>,
+    ) -> EngineResult<Self> {
+        let provided = crate::creation_input::provide(inputs, &options)?;
+        let (access, sources) = (provided.access, provided.sources);
+        if provided.streams.is_empty() {
+            return Self::build_with_directories(
+                access,
+                &sources,
+                directories,
+                options,
+                recovery_percent,
+            );
+        }
+        Self::build_forward(
+            access,
+            &sources,
+            provided.streams,
+            directories,
+            options,
+            recovery_percent,
+        )
+    }
+
+    /// Build a set some of whose sources can be read only once. The build
+    /// runs first over the lengths alone, which settles the layout, the
+    /// codec's geometry and the sizes and refuses whatever cannot be made;
+    /// the streams are read by the second, which encodes as it hashes.
+    fn build_forward(
+        access: Arc<dyn SourceAccess>,
+        sources: &[CreationSource],
+        streams: BTreeMap<SourceId, ForwardReader>,
+        directories: &[String],
+        mut options: CreationOptions,
+        recovery_percent: Option<u32>,
+    ) -> EngineResult<Self> {
+        let mut lengths = options.clone();
+        if recovery_percent.is_some() {
+            lengths.recovery_count = 0;
+        }
+        // The build that reads reports; this one is not a scope of its own.
+        lengths.execution.progress = None;
+        lengths.execution.diagnostics = crate::runtime::ExecutionDiagnostics::default();
+        let layout = Self::build_ordered(
+            Arc::clone(&access),
+            sources,
+            directories,
+            lengths,
+            true,
+            recovery_percent,
+            Walk::Lengths,
+        )?
+        .forward_layout()?;
+        options.codec = layout.codec;
+        options.recovery_count = layout.recovery_count;
+        Self::build_ordered(
+            access,
+            sources,
+            directories,
+            options,
+            true,
+            None,
+            Walk::Encode(ForwardWalk { streams, layout }),
+        )
+    }
+
+    /// What a plan built from lengths settled, for the build that reads.
+    fn forward_layout(&self) -> EngineResult<ForwardLayout> {
+        let files = self
+            .files
+            .iter()
+            .map(|file| {
+                let mut span = FileSpan {
+                    source: file.source,
+                    snapshot: file.snapshot,
+                    first: 0,
+                    tail: None,
+                };
+                for chunk in &file.packet.chunks {
+                    if let ChunkDescription::Protected {
+                        first_block_index,
+                        tail,
+                        ..
+                    } = chunk
+                    {
+                        span.first = first_block_index.unwrap_or(span.first);
+                        if let ChunkTail::Described {
+                            block_index,
+                            offset,
+                            ..
+                        } = tail
+                        {
+                            span.tail = Some((*block_index, *offset));
+                        }
+                    }
+                }
+                span
+            })
+            .collect();
+        // The stem is not known yet, so the longest file name stands in.
+        let stem = "x".repeat(255);
+        let scratch = CreationScratch::Memory;
+        Ok(ForwardLayout {
+            files,
+            blocks: self.requirements.blocks,
+            block_size: self.options.block_size,
+            codec: self.options.codec,
+            first_recovery: self.options.first_recovery,
+            recovery_count: self.options.recovery_count,
+            cohorts: self.requirements.cohorts,
+            field: self.requirements.field,
+            writing: self
+                .writing_floor(scratch)
+                .saturating_add(self.path_cost(Path::new(&stem), scratch)?),
+        })
     }
 
     /// Size recovery as a percentage of the blocks left after deduplication and
@@ -1022,7 +1308,15 @@ impl CreationPlan {
         percent: u32,
     ) -> EngineResult<Self> {
         options.recovery_count = 0;
-        Self::build_ordered(access, sources, &[], options, true, Some(percent))
+        Self::build_ordered(
+            access,
+            sources,
+            &[],
+            options,
+            true,
+            Some(percent),
+            Walk::Hash,
+        )
     }
 
     /// Plan the sources in the order given. An embedded carrier lays its body
@@ -1032,9 +1326,12 @@ impl CreationPlan {
         sources: &[CreationSource],
         options: CreationOptions,
     ) -> EngineResult<Self> {
-        Self::build_ordered(access, sources, &[], options, false, None)
+        Self::build_ordered(access, sources, &[], options, false, None, Walk::Hash)
     }
 
+    /// The one build behind every constructor. `walk` says what it does with
+    /// the sources' bytes; the layout, the codec's geometry, the volumes and
+    /// every size follow from the lengths alone and are the same for each.
     fn build_ordered(
         access: Arc<dyn SourceAccess>,
         sources: &[CreationSource],
@@ -1042,7 +1339,17 @@ impl CreationPlan {
         mut options: CreationOptions,
         reference_order: bool,
         recovery_percent: Option<u32>,
+        walk: Walk,
     ) -> EngineResult<Self> {
+        let (reads, keeps) = match &walk {
+            Walk::Hash => (true, true),
+            Walk::Lengths => (false, false),
+            Walk::Encode(_) => (true, false),
+        };
+        let mut forward = match walk {
+            Walk::Encode(forward) => Some(forward),
+            Walk::Hash | Walk::Lengths => None,
+        };
         // Advanced by the bytes each chunk of the walk covers, so it ends at
         // the sum of the source lengths whatever the deduplication mode.
         let mut progress = options.execution.stage(crate::runtime::Stage::Create)?;
@@ -1122,20 +1429,54 @@ impl CreationPlan {
             .map(|snapshot| snapshot.len)
             .max()
             .unwrap_or(0);
-        let mut _scratch = crate::evidence::verification_buffer(&options.execution, longest)?;
+        let small = options.execution.stripe_bytes.min(64 << 10);
+        let mut _scratch = if forward.is_some() {
+            // The encode comes first; a wider window follows from what is
+            // left.
+            options
+                .execution
+                .memory
+                .reserve_as(MemoryCategory::SourceScratch, small)?
+        } else {
+            crate::evidence::verification_buffer(&options.execution, longest)?
+        };
+        // A forward set's recovery rows and everything their encode needs
+        // are admitted here, before any source is read.
+        let mut build_floor = 0;
+        let mut encoder = match &forward {
+            None => None,
+            Some(walk) => {
+                // Both builds must see the same files.
+                for file in &walk.layout.files {
+                    ensure_snapshot(access.as_ref(), file.source, file.snapshot)?;
+                }
+                let spare = if longest >= crate::hash::PARALLEL_SOURCE_BYTES {
+                    3 * crate::evidence::WIDE_VERIFY_BYTES
+                } else {
+                    2 << 20
+                };
+                let held = entry_bytes + small;
+                let encoder = ForwardEncoder::new(&walk.layout, &options.execution, held, spare)?;
+                let floor = encoder.as_ref().map_or(0, ForwardEncoder::floor);
+                build_floor = held.saturating_add(estimate).saturating_add(floor);
+                match crate::evidence::verification_buffer(&options.execution, longest) {
+                    Ok(wide) if wide.bytes() > small => _scratch = wide,
+                    Ok(_) | Err(EngineError::ResourceLimit(_)) => {}
+                    Err(error) => return Err(error),
+                }
+                encoder
+            }
+        };
         // What a build must still be able to reserve once the walk starts:
         // the sliding search's window. A wide read buffer or kept sources
         // never take that room.
         let later = sliding_window_bytes(&options);
-        if later > options.execution.memory.available() {
-            let small = options.execution.stripe_bytes.min(64 << 10);
-            if _scratch.bytes() > small {
-                drop(_scratch);
-                _scratch = options
-                    .execution
-                    .memory
-                    .reserve_as(MemoryCategory::SourceScratch, small)?;
-            }
+        if later > options.execution.memory.available() && _scratch.bytes() > small {
+            drop(_scratch);
+            _scratch = options
+                .execution
+                .memory
+                .reserve_as(MemoryCategory::SourceScratch, small)?;
         }
         let stripe = _scratch.bytes().max(1);
         let mut buffer = vec![0; stripe];
@@ -1145,22 +1486,26 @@ impl CreationPlan {
         // second buffer, taken only from what is left, lets the next read
         // overlap the hash. Sliding deduplication searches between chunks,
         // so its walk is not known in advance and stays serial.
-        let large = options.deduplication != Deduplication::Sliding
+        let large = reads
+            && options.deduplication != Deduplication::Sliding
             && snapshots
                 .iter()
                 .any(|snapshot| snapshot.len >= crate::hash::PARALLEL_SOURCE_BYTES);
-        let pool = if large {
+        let shared = encoder.as_ref().and_then(ForwardEncoder::pool);
+        let pool = if !large {
+            None
+        } else if shared.is_some() {
+            shared
+        } else {
             match crate::runtime::WorkerPool::for_work(
                 &options.execution,
                 usize::MAX,
                 crate::hash::PARALLEL_HASH_BYTES + (128 << 10),
             ) {
-                Ok(pool) => pool,
+                Ok(pool) => pool.map(Arc::new),
                 Err(EngineError::ResourceLimit(_)) => None,
                 Err(error) => return Err(error),
             }
-        } else {
-            None
         };
         // Each buffer is as wide as verification's, so every pool thread
         // takes a share of the file hash and the blocks in it; a budget with
@@ -1208,7 +1553,8 @@ impl CreationPlan {
         // Taken after the planning buffers, so keeping the sources never
         // narrows the hash pass.
         let mut resident = match usize::try_from(source_bytes).ok().filter(|&bytes| {
-            bytes != 0
+            keeps
+                && bytes != 0
                 && estimate
                     .checked_add(bytes)
                     .is_some_and(|need| need <= options.execution.retained_bytes)
@@ -1276,7 +1622,7 @@ impl CreationPlan {
                 return Err(EngineError::InvalidState("duplicate creation path"));
             }
             let ahead_pool = pool
-                .as_ref()
+                .as_deref()
                 .filter(|_| snapshot.len >= crate::hash::PARALLEL_SOURCE_BYTES);
             let positioned = match ahead_pool {
                 Some(pool) => PositionedReads::plan(
@@ -1289,6 +1635,12 @@ impl CreationPlan {
                 )?,
                 None => None,
             };
+            let stream = forward
+                .as_mut()
+                .and_then(|forward| forward.streams.remove(&source.source));
+            let span = forward
+                .as_ref()
+                .and_then(|forward| forward.layout.files.get(files.len()).copied());
             let mut reader = PlanningReader {
                 access: access.as_ref(),
                 source: source.source,
@@ -1297,13 +1649,16 @@ impl CreationPlan {
                 // Sliding searches may need a second handle; keep that mode
                 // usable with a one-handle shared budget. Positioned reads
                 // go through the provider's cached handle instead.
-                forward: if options.deduplication != Deduplication::Sliding
+                input: if let Some(stream) = stream {
+                    WalkInput::Once(stream)
+                } else if reads
+                    && options.deduplication != Deduplication::Sliding
                     && snapshot.len != 0
                     && positioned.is_none()
                 {
-                    access.open_sequential(source.source)?
+                    WalkInput::Provider(access.open_sequential(source.source)?)
                 } else {
-                    None
+                    WalkInput::Provider(None)
                 },
                 position: 0,
                 file_hash: FingerprintHasher::new(),
@@ -1323,6 +1678,11 @@ impl CreationPlan {
                 window_at: 0,
                 window_len: 0,
                 block_size: options.block_size,
+                tap: match (&mut encoder, span) {
+                    (Some(encoder), Some(span)) => Some(Tap { encoder, span }),
+                    _ => None,
+                },
+                reads,
             };
             let mut chunks = Vec::new();
             let mut at = 0;
@@ -1382,6 +1742,9 @@ impl CreationPlan {
                         }
                         index
                     };
+                    if span.is_some_and(|span| span.first + at / options.block_size != index) {
+                        return Err(EngineError::InvalidState("forward layout changed"));
+                    }
                     append_full(&mut chunks, index, options.block_size);
                 } else if length < 40 {
                     let mut bytes = vec![0; length as usize];
@@ -1409,6 +1772,9 @@ impl CreationPlan {
                         tails.insert((length, hash), (index as u64, offset));
                         (index as u64, offset)
                     };
+                    if span.is_some_and(|span| span.tail != Some((index, offset))) {
+                        return Err(EngineError::InvalidState("forward layout changed"));
+                    }
                     append_tail(
                         &mut chunks,
                         length,
@@ -1424,7 +1790,16 @@ impl CreationPlan {
                 at += length;
                 progress.advance(length);
             }
+            if let WalkInput::Once(stream) = reader.input {
+                stream.finish(&options.execution)?;
+            }
             ensure_snapshot(access.as_ref(), source.source, snapshot)?;
+            let mut fingerprint = reader.file_hash.finalize();
+            if !reads && snapshot.len != 0 {
+                // Files with the same packet share it, so a set whose bytes
+                // are not known is sized as if no two were alike.
+                fingerprint[..8].copy_from_slice(&(files.len() as u64 + 1).to_le_bytes());
+            }
             if let Some(bytes) = reader.keep.take() {
                 kept.insert(source.source, bytes);
             }
@@ -1440,12 +1815,20 @@ impl CreationPlan {
                         .expect("validated path")
                         .to_owned(),
                     quick_rolling_hash: reader.quick_crc.finalize(),
-                    fingerprint: reader.file_hash.finalize(),
+                    fingerprint,
                     option_hashes: Vec::new(),
                     chunks,
                 },
             });
         }
+        let held = match encoder {
+            Some(encoder) => {
+                let mut held = encoder.finish()?;
+                held.build_floor = build_floor;
+                Some(held)
+            }
+            None => None,
+        };
         for file in &files {
             let mut ancestor = parent(&file.name);
             while !ancestor.is_empty() {
@@ -1554,84 +1937,7 @@ impl CreationPlan {
             .ok_or(EngineError::InvalidState(
                 "creation recovery range overflow",
             ))?;
-        let field = match options.codec {
-            CreationCodec::FftAuto => {
-                return Err(EngineError::InvalidState("unresolved FFT geometry"));
-            }
-            CreationCodec::Cauchy => {
-                let total = (blocks.len() as u64)
-                    .checked_add(last)
-                    .ok_or(EngineError::InvalidState("Cauchy geometry overflow"))?;
-                if total > 65536 {
-                    return Err(EngineError::Unsupported("Cauchy geometry exceeds field"));
-                }
-                if blocks.is_empty() {
-                    GaloisField {
-                        size: 0,
-                        generator: 0,
-                    }
-                } else if total <= 256 {
-                    GaloisField {
-                        size: 1,
-                        generator: 0x1d,
-                    }
-                } else {
-                    GaloisField {
-                        size: 2,
-                        generator: 0x100b,
-                    }
-                }
-            }
-            CreationCodec::Fft { capacity_log2, .. } => {
-                let geometry =
-                    FftGeometry::new((blocks.len() as u64).div_ceil(cohorts), capacity_log2)?;
-                if last
-                    > (geometry.capacity() as u64)
-                        .checked_mul(cohorts)
-                        .ok_or(EngineError::InvalidState("FFT capacity overflow"))?
-                {
-                    return Err(EngineError::InvalidState(
-                        "requested recovery exceeds FFT capacity",
-                    ));
-                }
-                if geometry.field_bytes() == 2
-                    && !geometry.is_trivial()
-                    && !options.block_size.is_multiple_of(2)
-                {
-                    return Err(EngineError::InvalidState(
-                        "creation block is not field aligned",
-                    ));
-                }
-                if last == 1 {
-                    // The reference records no field when the set carries a
-                    // single recovery block, whatever capacity the matrix
-                    // reserves. (Its other case, a requested capacity of one
-                    // with no recovery blocks, is not expressible here: a set
-                    // without recovery records the geometry's field.) The block
-                    // is still the first transform parity of the reserved
-                    // capacity: the XOR of the inputs only when that capacity
-                    // is one.
-                    GaloisField {
-                        size: 0,
-                        generator: 0,
-                    }
-                } else {
-                    GaloisField {
-                        size: geometry.field_bytes() as u8,
-                        generator: if geometry.field_bytes() == 1 {
-                            0x1d
-                        } else {
-                            0x2d
-                        },
-                    }
-                }
-            }
-        };
-        if field.size == 2 && !options.block_size.is_multiple_of(2) {
-            return Err(EngineError::InvalidState(
-                "creation block is not field aligned",
-            ));
-        }
+        let field = settled_field(&options, blocks.len() as u64, cohorts, last)?;
         if blocks.is_empty() && options.recovery_count != 0 {
             return Err(EngineError::InvalidState(
                 "recovery requested for a set with no blocks",
@@ -1671,6 +1977,7 @@ impl CreationPlan {
                 sources: kept,
                 _reservation: reservation,
             })),
+            held,
             _reservation: reservation,
         };
         plan.build_metadata()?;
@@ -1694,20 +2001,28 @@ impl CreationPlan {
     /// `rows * C` Recovery Data packets. Both numbers are zero padded to the
     /// width the largest of each reaches, so a set's names sort as text.
     pub fn output_paths<'a>(&'a self, stem: &'a Path) -> impl Iterator<Item = PathBuf> + 'a {
+        self.output_suffixes().map(move |end| suffix(stem, &end))
+    }
+
+    /// [`Self::output_paths`] as names, for outputs that are not paths:
+    /// `stem` followed by each output's suffix, in the same order.
+    #[must_use]
+    pub fn output_names(&self, stem: &str) -> Vec<String> {
+        self.output_suffixes()
+            .map(|end| format!("{stem}{end}"))
+            .collect()
+    }
+
+    /// What each output's name adds to the stem.
+    fn output_suffixes(&self) -> impl Iterator<Item = String> + '_ {
         let (recovery_start, recovery_count) = number_widths(&self.volumes);
         let (data_start, data_count) = number_widths(&self.data_volumes);
-        std::iter::once(suffix(stem, ".par3"))
+        std::iter::once(".par3".to_owned())
             .chain(self.volumes.iter().map(move |(first, count)| {
-                suffix(
-                    stem,
-                    &format!(".vol{first:0recovery_start$}+{count:0recovery_count$}.par3"),
-                )
+                format!(".vol{first:0recovery_start$}+{count:0recovery_count$}.par3")
             }))
             .chain(self.data_volumes.iter().map(move |(first, count)| {
-                suffix(
-                    stem,
-                    &format!(".part{first:0data_start$}+{count:0data_count$}.par3"),
-                )
+                format!(".part{first:0data_start$}+{count:0data_count$}.par3")
             }))
     }
 
@@ -1760,7 +2075,7 @@ impl CreationPlan {
         let sizes = &self.requirements.output_sizes;
         let mut held = 0u64;
         let mut peak = self.requirements.scratch_bytes;
-        for number in self.writing_order() {
+        for number in self.writing_order(OutputOrder::SpoolShrinks) {
             held = held.saturating_add(sizes[number]);
             let spool = match (number, self.spool_start(number)) {
                 // The index goes first, beside the whole spool.
@@ -1780,13 +2095,15 @@ impl CreationPlan {
     }
 
     /// The order execution writes its outputs in: the index, the recovery
-    /// carriers last first, then the data carriers.
-    fn writing_order(&self) -> impl Iterator<Item = usize> + use<> {
+    /// carriers, last first when that is what `order` asks, then the data
+    /// carriers.
+    fn writing_order(&self, order: OutputOrder) -> impl Iterator<Item = usize> + use<> {
         let recovery = self.volumes.len();
         let total = self.requirements.output_sizes.len();
-        std::iter::once(0)
-            .chain((1..=recovery).rev())
-            .chain(recovery + 1..total)
+        (0..total).map(move |at| match order {
+            OutputOrder::SpoolShrinks if (1..=recovery).contains(&at) => recovery + 1 - at,
+            OutputOrder::SpoolShrinks | OutputOrder::Named => at,
+        })
     }
 
     /// Where recovery carrier `number`'s rows start in the spool, or `None`
@@ -2085,7 +2402,7 @@ impl CreationPlan {
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
         }
-        let mut spool = self.encode(scratch_directory)?;
+        let mut spool = self.encode(CreationScratch::Directory(scratch_directory))?;
         for (index, out) in outs.iter_mut().enumerate() {
             before(index, out)?;
             self.write_output(index + 1, &mut spool, out)?;
@@ -2133,11 +2450,68 @@ impl CreationPlan {
     /// outputs installed. An encode the budget refuses beside the plan's
     /// kept sources runs again from the start in a new scope.
     pub fn execute(&self, stem: &Path, scratch_directory: &Path) -> EngineResult<Vec<PathBuf>> {
-        let mut progress = self
+        // One for a source, one for the spool, one for the output.
+        let (mut progress, _paths) =
+            self.begin_set(stem, CreationScratch::Directory(scratch_directory), 3)?;
+        let destinations: Vec<_> = self.output_paths(stem).collect();
+        self.write_set(
+            LocalTarget::new(&destinations, &self.options.execution),
+            CreationScratch::Directory(scratch_directory),
+            &mut progress,
+        )?;
+        Ok(destinations)
+    }
+
+    /// Execute into `output`, returning the names of the files it was given,
+    /// in the order of [`Self::output_names`]. The set, its carriers and
+    /// their bytes are those [`Self::execute`] writes.
+    ///
+    /// Each file is written front to back, its packets proven as they are
+    /// written, one file at a time. `output` is committed once every file is
+    /// finished and no source has changed; any failure before that, a cancel
+    /// included, aborts it: see [`CreationOutput`]. A cancel is not honoured
+    /// once the commit has begun. Progress is reported as [`Self::execute`]
+    /// reports it, with the outputs counted together when the commit returns.
+    pub fn execute_to(
+        &self,
+        stem: &str,
+        output: &dyn CreationOutput,
+        scratch: CreationScratch<'_>,
+    ) -> EngineResult<Vec<String>> {
+        let (mut progress, _paths) = self.begin_set(Path::new(stem), scratch, 0)?;
+        let names = self.output_names(stem);
+        self.write_set(CallerTarget::new(output, &names), scratch, &mut progress)?;
+        Ok(names)
+    }
+
+    /// Execute into `sink`: every carrier in the order of
+    /// [`Self::output_names`], each front to back. A sink cannot undo what it
+    /// was given, and the sources are checked for a last time after the last
+    /// carrier, so after an error the carriers it holds are not a set.
+    pub fn write_carriers(
+        &self,
+        stem: &str,
+        sink: &mut dyn CarrierSink,
+        scratch: CreationScratch<'_>,
+    ) -> EngineResult<()> {
+        let (mut progress, _paths) = self.begin_set(Path::new(stem), scratch, 0)?;
+        let names = self.output_names(stem);
+        self.write_set(SinkTarget::new(sink, &names), scratch, &mut progress)
+    }
+
+    /// Open an execution: its progress scope, the checks that come before
+    /// anything is named, and the room its output names take.
+    fn begin_set(
+        &self,
+        stem: &Path,
+        scratch: CreationScratch<'_>,
+        handles: usize,
+    ) -> EngineResult<(crate::runtime::StageGuard, Reservation)> {
+        let progress = self
             .options
             .execution
             .stage(crate::runtime::Stage::Create)?;
-        if self.options.execution.open_handles < 3 {
+        if self.options.execution.open_handles < handles {
             return Err(EngineError::resource_limit(
                 "creation requires three open handles",
             ));
@@ -2145,49 +2519,38 @@ impl CreationPlan {
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
         }
-        let path_cost = self.path_cost(stem, scratch_directory)?;
-        let _paths = self
-            .options
-            .execution
-            .memory
-            .reserve_as(MemoryCategory::OutputStaging, path_cost)?;
-        let destinations: Vec<_> = self.output_paths(stem).collect();
-        for destination in &destinations {
-            match std::fs::symlink_metadata(destination) {
-                Ok(_) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("output exists: {}", destination.display()),
-                    )
-                    .into());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let mut spool = self.encode_sources(scratch_directory)?;
+        let paths = self.options.execution.memory.reserve_as(
+            MemoryCategory::OutputStaging,
+            self.path_cost(stem, scratch)?,
+        )?;
+        Ok((progress, paths))
+    }
+
+    /// Encode, write every output through `target`, and commit it.
+    fn write_set<T: CarrierTarget>(
+        &self,
+        mut target: T,
+        scratch: CreationScratch<'_>,
+        progress: &mut crate::runtime::StageGuard,
+    ) -> EngineResult<()> {
+        target.prepare()?;
+        let mut spool = self.encode_sources(scratch)?;
         // Sources kept for the data carriers give way to what writing needs.
-        if self.options.execution.memory.available() < self.writing_floor() {
+        if self.options.execution.memory.available() < self.writing_floor(scratch) {
             self.release_resident();
         }
-        // The spool is scratch this process reads back and deletes; nothing
-        // makes it durable.
-        let mut staged: Vec<Option<crate::session_repair::ScratchFile>> =
-            destinations.iter().map(|_| None).collect();
-        // Bytes handed to the staged outputs, ending at the sum of
+        // Bytes handed to the outputs, ending at the sum of
         // `requirements().output_sizes`.
         let mut writing = self
             .options
             .execution
             .stage(crate::runtime::Stage::Carrier)?;
-        // Recovery carriers are written last first, so a spooled file gives
-        // back each carrier's rows, the end of what it holds, once that
-        // carrier is staged; see `Self::peak_disk_bytes`.
-        for number in self.writing_order() {
-            let destination = &destinations[number];
+        // The spool is scratch this process reads back and deletes; nothing
+        // makes it durable. Written last first, recovery carriers let a
+        // spooled file give back each carrier's rows, the end of what it
+        // holds, once that carrier is staged; see `Self::peak_disk_bytes`.
+        for number in self.writing_order(T::ORDER) {
             self.options.execution.cancel.check()?;
-            let temporary =
-                crate::session_repair::ScratchFile::new(destination, &self.options.execution)?;
             let buffer_size = self.options.execution.stripe_bytes.min(64 << 10);
             let _output_buffer = self
                 .options
@@ -2200,18 +2563,17 @@ impl CreationPlan {
                 .execution
                 .memory
                 .reserve_as(MemoryCategory::OutputStaging, self.claim_bytes())?;
-            let file = OpenOptions::new()
-                .write(true)
-                .open_budgeted(temporary.path(), &self.options.execution)?;
-            // Packets are authenticated as the buffer hands them to the file,
-            // so the staged carrier is never read back. A streamed payload is
+            let len = self.requirements.output_sizes[number];
+            target.begin(number, len)?;
+            // Packets are authenticated as the buffer hands them to the
+            // output, so a carrier is never read back. A streamed payload is
             // read twice, once to hash and once to write; this is what proves
             // the second read wrote what the first one hashed.
             let mut out = std::io::BufWriter::with_capacity(
                 buffer_size,
                 crate::ingest::AuthenticatingWriter::new(
                     CountedWrites {
-                        inner: file,
+                        inner: &mut target,
                         progress: &mut writing,
                     },
                     self.id,
@@ -2220,17 +2582,26 @@ impl CreationPlan {
                 .with_known(&self.metadata)
                 .with_streamed(self.external_headers()),
             );
-            self.write_output(number, &mut spool, &mut out)?;
-            let out = out
-                .into_inner()
-                .map_err(std::io::IntoInnerError::into_error)?;
-            // The temporary was created empty and written from its start, so
-            // the bytes counted are its length.
-            out.finish(self.requirements.output_sizes[number])?;
-            drop(out);
-            drop(_output_buffer);
-            staged[number] = Some(temporary);
-            if let RecoverySpool::File { file, .. } = &mut spool
+            // An output that failed is not written to again: taking the
+            // buffer apart drops what it holds, where dropping it whole would
+            // try to write that.
+            if let Err(error) = self.write_output(number, &mut spool, &mut out) {
+                drop(out.into_parts());
+                return Err(error);
+            }
+            match out.into_inner() {
+                // An output starts empty and is written from its start, so
+                // the bytes counted are its length.
+                Ok(out) => out.finish(len)?,
+                Err(error) => {
+                    let (error, out) = error.into_parts();
+                    drop(out.into_parts());
+                    return Err(error.into());
+                }
+            }
+            target.finish()?;
+            if T::ORDER == OutputOrder::SpoolShrinks
+                && let RecoverySpool::File { file, .. } = &mut spool
                 && let Some(start) = self.spool_start(number)
             {
                 file.set_len(start)?;
@@ -2238,46 +2609,29 @@ impl CreationPlan {
         }
         drop(writing);
         drop(spool);
-        let staged: Vec<_> = staged.into_iter().flatten().collect();
         self.release_resident();
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
         }
         // The last point a cancel is honoured. Once the first output is
-        // linked the rest follow: stopping part way would leave a partial
+        // published the rest follow: stopping part way would leave a partial
         // set at the destinations, so a cancel from here on is not honoured
         // and the call completes, as `par2-rs` creation does.
         self.options.execution.cancel.check()?;
         publish_checkpoint(&self.options.execution.cancel);
-        let mut installed = Vec::new();
-        for (temporary, destination) in staged.iter().zip(&destinations) {
-            let result =
-                std::fs::hard_link(temporary.path(), destination).map_err(EngineError::from);
-            if let Err(cause) = result {
-                return if installed.is_empty() {
-                    Err(cause)
-                } else {
-                    Err(EngineError::OutputInterrupted {
-                        installed,
-                        cause: Box::new(cause),
-                    })
-                };
-            }
-            installed.push(destination.clone());
-            progress.advance(1);
-        }
-        Ok(destinations)
+        target.commit(progress)
     }
 
     /// [`Self::encode`], from the resident sources when the plan kept them.
     /// An encode the budget refuses beside them runs again reading the
     /// sources, so keeping them never refuses a creation. They stay only
     /// while data carriers still need their blocks.
-    fn encode_sources(&self, scratch_directory: &Path) -> EngineResult<RecoverySpool> {
-        let spool = match self.encode(scratch_directory) {
-            Err(EngineError::ResourceLimit(_)) if self.release_resident() => {
-                self.encode(scratch_directory)
-            }
+    fn encode_sources(&self, scratch: CreationScratch<'_>) -> EngineResult<RecoverySpool<'_>> {
+        if let Some(held) = &self.held {
+            return Ok(RecoverySpool::Held(&held.rows));
+        }
+        let spool = match self.encode(scratch) {
+            Err(EngineError::ResourceLimit(_)) if self.release_resident() => self.encode(scratch),
             spool => spool,
         }?;
         if self.data_volumes.is_empty() {
@@ -2296,8 +2650,8 @@ impl CreationPlan {
     }
 
     /// Encode the recovery rows into a spool: resident when they fit the
-    /// budget, otherwise a scratch file in `scratch_directory`.
-    fn encode(&self, scratch_directory: &Path) -> EngineResult<RecoverySpool> {
+    /// budget, otherwise a file where `scratch` allows one.
+    fn encode(&self, scratch: CreationScratch<'_>) -> EngineResult<RecoverySpool<'_>> {
         // A pass owes a check of every source it read, so the owed set can
         // hold one entry per source.
         let _owed = if self.options.recovery_count == 0 {
@@ -2328,12 +2682,8 @@ impl CreationPlan {
                     crate::gf::construction_cost(&self.requirements.field),
                 )?;
                 match crate::gf::for_set(&self.requirements.field)? {
-                    crate::gf::AnyField::Gf8(field) => {
-                        self.encode_cauchy(field, scratch_directory)?
-                    }
-                    crate::gf::AnyField::Gf16(field) => {
-                        self.encode_cauchy(field, scratch_directory)?
-                    }
+                    crate::gf::AnyField::Gf8(field) => self.encode_cauchy(field, scratch)?,
+                    crate::gf::AnyField::Gf16(field) => self.encode_cauchy(field, scratch)?,
                 }
             }
             CreationCodec::FftAuto => {
@@ -2344,10 +2694,21 @@ impl CreationPlan {
                 let geometry =
                     FftGeometry::new((self.blocks.len() as u64).div_ceil(cohorts), capacity_log2)?;
                 let codec = FftCodec::new(geometry, self.options.execution.clone())?;
-                let mut spool = self.recovery_spool(
-                    codec.encode_stripe_bytes(self.options.block_size),
-                    scratch_directory,
-                )?;
+                let admitted = self
+                    .recovery_spool(codec.encode_stripe_bytes(self.options.block_size), scratch)?;
+                let (codec, mut spool) = match admitted {
+                    Some(spool) => (codec, spool),
+                    None => {
+                        // The rows come first, and the codec sizes its pool
+                        // and stripes to the room they leave.
+                        drop(codec);
+                        let spool = self.resident_rows(self.owed_bytes())?;
+                        (
+                            FftCodec::new(geometry, self.options.execution.clone())?,
+                            spool,
+                        )
+                    }
+                };
                 let end = self.options.first_recovery + self.options.recovery_count;
                 for cohort in 0..cohorts.min(self.options.recovery_count) {
                     let cohort = (cohort + self.options.first_recovery) % cohorts;
@@ -2395,7 +2756,7 @@ impl CreationPlan {
     fn write_output(
         &self,
         number: usize,
-        spool: &mut RecoverySpool,
+        spool: &mut RecoverySpool<'_>,
         out: &mut impl Write,
     ) -> EngineResult<()> {
         for packet in &self.metadata {
@@ -2446,17 +2807,21 @@ impl CreationPlan {
                 prefix.extend_from_slice(&self.matrix);
                 prefix.extend_from_slice(&index.to_le_bytes());
                 let at = (index - self.options.first_recovery) * self.options.block_size;
-                match spool {
-                    RecoverySpool::Memory { rows, .. } => {
-                        let at = at as usize;
-                        self.write_resident(
-                            out,
-                            PacketType::RecoveryData,
-                            &prefix,
-                            &rows[at..at + self.options.block_size as usize],
-                        )?;
-                    }
-                    RecoverySpool::File { file, .. } => self.write_payload(
+                let resident = match spool {
+                    RecoverySpool::Held(rows) => Some(*rows),
+                    RecoverySpool::Memory { rows, .. } => Some(rows.as_slice()),
+                    RecoverySpool::File { .. } => None,
+                };
+                if let Some(rows) = resident {
+                    let at = at as usize;
+                    self.write_resident(
+                        out,
+                        PacketType::RecoveryData,
+                        &prefix,
+                        &rows[at..at + self.options.block_size as usize],
+                    )?;
+                } else if let RecoverySpool::File { file, .. } = spool {
+                    self.write_payload(
                         out,
                         PacketType::RecoveryData,
                         &prefix,
@@ -2466,7 +2831,7 @@ impl CreationPlan {
                             file.read_exact(bytes)?;
                             Ok(())
                         },
-                    )?,
+                    )?;
                 }
                 if (index - first + 1).is_multiple_of(cohorts) {
                     repeats
@@ -2577,7 +2942,7 @@ impl CreationPlan {
         for file in &self.files {
             ensure_snapshot(self.access.as_ref(), file.source, file.snapshot)?;
         }
-        let mut spool = self.encode_sources(scratch_directory)?;
+        let mut spool = self.encode_sources(CreationScratch::Directory(scratch_directory))?;
         self.write_output(1, &mut spool, out)?;
         drop(spool);
         self.release_resident();
@@ -2649,8 +3014,8 @@ impl CreationPlan {
     fn encode_cauchy<F: MulAccBatch + Sync>(
         &self,
         field: F,
-        scratch_directory: &Path,
-    ) -> EngineResult<RecoverySpool> {
+        scratch: CreationScratch<'_>,
+    ) -> EngineResult<RecoverySpool<'_>> {
         use rayon::prelude::*;
         let mut progress = self
             .options
@@ -2673,7 +3038,7 @@ impl CreationPlan {
         // every row is in the one batch that walks the source once. They are
         // admitted only with room for the pool that single pass asks for, so
         // holding them never narrows the workers either.
-        let mut spool = self.recovery_spool(
+        let admitted = self.recovery_spool(
             count
                 .saturating_mul(64)
                 .saturating_add(stripe)
@@ -2681,8 +3046,15 @@ impl CreationPlan {
                     &self.options.execution,
                     count.saturating_mul(stripe) / MIN_WORKER_BYTES,
                 )),
-            scratch_directory,
+            scratch,
         )?;
+        let mut spool = match admitted {
+            Some(spool) => spool,
+            None => self.resident_rows(
+                self.owed_bytes()
+                    .saturating_add(crate::gf::construction_cost(&self.requirements.field)),
+            )?,
+        };
         let resident_rows = matches!(spool, RecoverySpool::Memory { .. });
         let per_row = if resident_rows { 64 } else { stripe + 64 };
         // Rows that fit beside a group of `sources` source stripes, each also
@@ -2777,6 +3149,9 @@ impl CreationPlan {
         )?;
         tracing::debug!(group, batch, staged, "PAR3 Cauchy encode admitted");
         let (mut resident, mut file) = match &mut spool {
+            RecoverySpool::Held(_) => {
+                return Err(EngineError::InvalidState("rows already encoded"));
+            }
             RecoverySpool::Memory { rows, .. } => (Some(rows), None),
             RecoverySpool::File { file, .. } => (None, Some(file)),
         };
@@ -2903,13 +3278,15 @@ impl CreationPlan {
     /// Keep every recovery row in memory when all of them fit beside what the
     /// encode (`encode` bytes) and then the carrier stage will reserve, so no
     /// scratch file is made and no payload is written out and read back.
-    /// Otherwise spool them to a scratch file as before. Decided once, before
-    /// the encode, and never revisited part-way.
+    /// Otherwise spool them to a scratch file, or return `None` where
+    /// `scratch` allows no file: the caller then takes [`Self::resident_rows`]
+    /// and encodes in the room they leave. Decided once, before the encode,
+    /// and never revisited part-way.
     fn recovery_spool(
         &self,
         encode: usize,
-        scratch_directory: &Path,
-    ) -> EngineResult<RecoverySpool> {
+        scratch: CreationScratch<'_>,
+    ) -> EngineResult<Option<RecoverySpool<'_>>> {
         let memory = &self.options.execution.memory;
         // Resident sources never push the rows out to a scratch file: rows
         // that would fit without them are kept, and the sources read again.
@@ -2922,15 +3299,19 @@ impl CreationPlan {
                 && let Ok(reservation) = memory.reserve_as(MemoryCategory::OutputStaging, bytes)
             {
                 tracing::debug!(bytes, "PAR3 recovery rows held resident");
-                return Ok(RecoverySpool::Memory {
+                return Ok(Some(RecoverySpool::Memory {
                     rows: vec![0; bytes],
                     _reservation: reservation,
-                });
+                }));
             }
             if !self.release_resident() {
                 break;
             }
         }
+        let scratch_directory = match scratch {
+            CreationScratch::Directory(directory) => directory,
+            CreationScratch::Memory => return Ok(None),
+        };
         let path = crate::session_repair::ScratchFile::new(
             &scratch_directory.join("recovery-spool"),
             &self.options.execution,
@@ -2940,7 +3321,34 @@ impl CreationPlan {
             .write(true)
             .open_budgeted(path.path(), &self.options.execution)?;
         file.set_len(self.requirements.scratch_bytes)?;
-        Ok(RecoverySpool::File { file, _path: path })
+        Ok(Some(RecoverySpool::File { file, _path: path }))
+    }
+
+    /// Every recovery row in memory, whatever that leaves the encode, or a
+    /// refusal when they do not fit beside what writing the carriers takes at
+    /// the least. `held` is what the encode has reserved and gives back
+    /// before the carriers are written.
+    fn resident_rows(&self, held: usize) -> EngineResult<RecoverySpool<'_>> {
+        const ROWS: &str = "resident recovery rows";
+        let memory = &self.options.execution.memory;
+        let bytes = usize::try_from(self.requirements.scratch_bytes)
+            .map_err(|_| EngineError::resource_limit(ROWS))?;
+        let need = bytes.saturating_add(self.writing_floor(CreationScratch::Memory));
+        let available = memory.available().saturating_add(held);
+        if need > available {
+            return Err(EngineError::budget_limit(
+                ROWS,
+                need,
+                memory.limit(),
+                available,
+            ));
+        }
+        let reservation = memory.reserve_as(MemoryCategory::OutputStaging, bytes)?;
+        tracing::debug!(bytes, "PAR3 recovery rows held resident");
+        Ok(RecoverySpool::Memory {
+            rows: vec![0; bytes],
+            _reservation: reservation,
+        })
     }
 
     /// What the carrier stage reserves at its peak while resident rows are
@@ -2962,12 +3370,19 @@ impl CreationPlan {
 
     /// The least the carrier stage reserves for one output: its buffer, the
     /// writer's index of the metadata, and the larger of a metadata packet
-    /// held for authentication and a streamed payload's stripe.
-    fn writing_floor(&self) -> usize {
+    /// held for authentication and a streamed payload's stripe. Rows that can
+    /// only be in memory are written from there.
+    fn writing_floor(&self, scratch: CreationScratch<'_>) -> usize {
         let stripe = self.options.execution.stripe_bytes.min(64 << 10);
         let packet = self.metadata.iter().map(Vec::len).max().unwrap_or(0);
-        let block = usize::try_from(self.options.block_size).unwrap_or(usize::MAX);
-        writing_floor_bytes(stripe, self.claim_bytes(), packet, block)
+        let streamed = match scratch {
+            _ if self.held.is_some() => 0,
+            CreationScratch::Memory if self.data_volumes.is_empty() => 0,
+            CreationScratch::Memory | CreationScratch::Directory(_) => {
+                usize::try_from(self.options.block_size).unwrap_or(usize::MAX)
+            }
+        };
+        writing_floor_bytes(stripe, self.claim_bytes(), packet, streamed)
     }
 
     /// What the authenticating writer's index of the metadata packets takes:
@@ -2983,7 +3398,7 @@ impl CreationPlan {
     }
 
     /// What [`Self::execute`] reserves for its destination and staging paths.
-    fn path_cost(&self, stem: &Path, scratch_directory: &Path) -> EngineResult<usize> {
+    fn path_cost(&self, stem: &Path, scratch: CreationScratch<'_>) -> EngineResult<usize> {
         let output_count = self
             .volumes
             .len()
@@ -2993,7 +3408,7 @@ impl CreationPlan {
         stem.as_os_str()
             .len()
             .checked_mul(4)
-            .and_then(|n| n.checked_add(scratch_directory.as_os_str().len().checked_mul(2)?))
+            .and_then(|n| n.checked_add(scratch.path_len().checked_mul(2)?))
             .and_then(|n| n.checked_add(1024))
             .and_then(|n| n.checked_mul(output_count))
             .ok_or(EngineError::resource_limit("output paths"))
@@ -3011,6 +3426,26 @@ impl CreationPlan {
         stem: &Path,
         scratch_directory: &Path,
     ) -> EngineResult<CreationMemory> {
+        self.memory_for(stem, CreationScratch::Directory(scratch_directory))
+    }
+
+    /// [`Self::memory_requirements`] for [`Self::execute_to`] and
+    /// [`Self::write_carriers`] with the same `stem` and `scratch`. Under
+    /// [`CreationScratch::Memory`] every recovery row is part of both
+    /// figures. What an output or a sink allocates itself is not counted.
+    pub fn memory_requirements_to(
+        &self,
+        stem: &str,
+        scratch: CreationScratch<'_>,
+    ) -> EngineResult<CreationMemory> {
+        self.memory_for(Path::new(stem), scratch)
+    }
+
+    fn memory_for(
+        &self,
+        stem: &Path,
+        scratch: CreationScratch<'_>,
+    ) -> EngineResult<CreationMemory> {
         let execution = &self.options.execution;
         let plan = self._reservation.bytes();
         let resident = self
@@ -3020,7 +3455,7 @@ impl CreationPlan {
             .as_ref()
             .map_or(0, |resident| resident._reservation.bytes());
         let retained = plan.saturating_add(resident);
-        let paths = self.path_cost(stem, scratch_directory)?;
+        let paths = self.path_cost(stem, scratch)?;
         let stripe = execution.stripe_bytes.min(64 << 10);
         let block = usize::try_from(self.options.block_size).unwrap_or(usize::MAX);
         // One output at a time: its buffer, a payload held whole or a
@@ -3029,7 +3464,11 @@ impl CreationPlan {
             .saturating_add(block.max(stripe.saturating_add(512)))
             .saturating_add(self.carrier_stage_bytes());
         let count = usize::try_from(self.options.recovery_count).unwrap_or(usize::MAX);
-        let (encoding, rows) = if count == 0 {
+        let held = self.held.as_ref();
+        let (encoding, rows) = if let Some(held) = held {
+            // Encoded when the plan was built, and part of what it retains.
+            (0, held.rows.len())
+        } else if count == 0 {
             (0, 0)
         } else {
             let encoding = match self.options.codec {
@@ -3076,10 +3515,13 @@ impl CreationPlan {
                 .saturating_sub(plan)
                 .saturating_sub(paths)
                 .saturating_sub(self.owed_bytes());
-            let rows = usize::try_from(self.requirements.scratch_bytes)
-                .ok()
-                .filter(|&rows| rows.saturating_add(self.carrier_stage_bytes()) <= room)
-                .unwrap_or(0);
+            let rows = usize::try_from(self.requirements.scratch_bytes).ok();
+            let rows = match scratch {
+                CreationScratch::Memory => rows.unwrap_or(usize::MAX),
+                CreationScratch::Directory(_) => rows
+                    .filter(|&rows| rows.saturating_add(self.carrier_stage_bytes()) <= room)
+                    .unwrap_or(0),
+            };
             (self.owed_bytes().saturating_add(encoding), rows)
         };
         let peak = retained
@@ -3096,8 +3538,19 @@ impl CreationPlan {
             widest: self.metadata.iter().map(Vec::len).max().unwrap_or(0),
             sliding: sliding_window_bytes(&self.options),
             owed: self.owed_bytes(),
+            resident: match scratch {
+                _ if held.is_some() => Some(ResidentFloor {
+                    rows,
+                    streams: false,
+                }),
+                CreationScratch::Memory => Some(ResidentFloor {
+                    rows,
+                    streams: !self.data_volumes.is_empty(),
+                }),
+                CreationScratch::Directory(_) => None,
+            },
             codec: match self.options.codec {
-                _ if count == 0 => CodecFloor::None,
+                _ if count == 0 || held.is_some() => CodecFloor::None,
                 CreationCodec::Fft { capacity_log2, .. } => CodecFloor::Fft(FftGeometry::new(
                     (self.blocks.len() as u64).div_ceil(self.requirements.cohorts),
                     capacity_log2,
@@ -3106,9 +3559,11 @@ impl CreationPlan {
             },
         };
         Ok(CreationMemory {
-            retained_bytes: retained,
+            retained_bytes: retained.saturating_add(held.map_or(0, |held| held.rows.len())),
             peak_bytes: peak,
-            minimum_bytes: floor.minimum(execution, self.options.block_size)?,
+            minimum_bytes: floor
+                .minimum(execution, self.options.block_size)?
+                .max(held.map_or(0, |held| held.build_floor)),
         })
     }
 
@@ -3713,7 +4168,7 @@ struct PlanningReader<'a> {
     source: SourceId,
     snapshot: SourceSnapshot,
     options: &'a ExecutionOptions,
-    forward: Option<Box<dyn Read + Send>>,
+    input: WalkInput,
     position: u64,
     file_hash: FingerprintHasher,
     quick_crc: RollingHasher,
@@ -3729,6 +4184,20 @@ struct PlanningReader<'a> {
     window_at: u64,
     window_len: usize,
     block_size: u64,
+    /// Given every byte once it is hashed, when the build also encodes.
+    tap: Option<Tap<'a>>,
+    /// Unset for a build that has only the lengths, whose hashes are of
+    /// nothing.
+    reads: bool,
+}
+
+/// How the walk reads a source front to back.
+enum WalkInput {
+    /// Through the provider: its forward reader while that lasts, then
+    /// positioned reads.
+    Provider(Option<Box<dyn Read + Send>>),
+    /// Through a reader that is all there is.
+    Once(ForwardReader),
 }
 
 /// Copy bytes just read at `start` into the kept source, if there is one.
@@ -3738,16 +4207,20 @@ fn keep_read(keep: &mut Option<Vec<u8>>, start: u64, bytes: &[u8]) {
     }
 }
 
-/// Fill `out` from `start`, through the forward reader while it lasts and
-/// positionally after it. Hashes nothing.
+/// Fill `out` from `start`, through the forward reader while it lasts and,
+/// where there is a provider, positionally after it. Hashes nothing.
 fn fetch(
     access: &dyn SourceAccess,
     source: SourceId,
     options: &ExecutionOptions,
-    forward: &mut Option<Box<dyn Read + Send>>,
+    input: &mut WalkInput,
     start: u64,
     out: &mut [u8],
 ) -> EngineResult<()> {
+    let forward = match input {
+        WalkInput::Provider(forward) => forward,
+        WalkInput::Once(stream) => return stream.fill(options, start, out),
+    };
     let mut done = 0;
     while done < out.len() {
         options.cancel.check()?;
@@ -4107,6 +4580,9 @@ fn fill_ahead(
 
 impl PlanningReader<'_> {
     fn read(&mut self, start: u64, out: &mut [u8]) -> EngineResult<()> {
+        if !self.reads {
+            return Ok(());
+        }
         if start != self.position {
             return Err(EngineError::InvalidState(
                 "creation hash frontier is discontinuous",
@@ -4130,13 +4606,13 @@ impl PlanningReader<'_> {
             let used = (self.position - self.window_at) as usize;
             if used == self.window_len {
                 let (access, source, options) = (self.access, self.source, self.options);
-                let forward = &mut self.forward;
+                let input = &mut self.input;
                 let stripe = self.window.len();
                 let mut next = self.window_at + self.window_len as u64;
                 self.window_at = next;
                 self.window_len = 0;
                 self.window_len = fill_ahead(
-                    &mut |at, out| fetch(access, source, options, forward, at, out),
+                    &mut |at, out| fetch(access, source, options, input, at, out),
                     self.window,
                     &mut next,
                     self.snapshot.len,
@@ -4159,6 +4635,9 @@ impl PlanningReader<'_> {
                 .min(take as u64) as usize;
             self.quick_crc.update(&bytes[..quick]);
             each(bytes);
+            if let Some(tap) = &mut self.tap {
+                tap.write(self.position, bytes)?;
+            }
             self.position += take as u64;
             want -= take;
         }
@@ -4182,6 +4661,9 @@ impl PlanningReader<'_> {
         length: u64,
         crc_length: u64,
     ) -> EngineResult<(Fingerprint, u64)> {
+        if !self.reads {
+            return Ok(([0; 16], 0));
+        }
         // Planning writes nothing: the check after the file's last chunk
         // vouches for every chunk hash, and execution checks again before
         // reading. A failed read is reported as the change behind it, if any.
@@ -4286,17 +4768,15 @@ impl PlanningReader<'_> {
     fn step(&mut self) -> EngineResult<()> {
         let (access, source, options, len) =
             (self.access, self.source, self.options, self.snapshot.len);
-        let (forward, keep) = (&mut self.forward, &mut self.keep);
-        let read = |forward: &mut Option<Box<dyn Read + Send>>,
-                    keep: &mut Option<Vec<u8>>,
-                    at: u64,
-                    out: &mut [u8]| {
-            fetch(access, source, options, forward, at, out)?;
+        let (input, keep) = (&mut self.input, &mut self.keep);
+        let read = |input: &mut WalkInput, keep: &mut Option<Vec<u8>>, at: u64, out: &mut [u8]| {
+            fetch(access, source, options, input, at, out)?;
             keep_read(keep, at, out);
             Ok(())
         };
         let file_hash = &mut self.file_hash;
         let quick_crc = &mut self.quick_crc;
+        let tap = &mut self.tap;
         let ahead = self.ahead.as_mut().expect("pooled planning");
         if let Some(error) = ahead.failed.take() {
             return Err(error);
@@ -4328,7 +4808,7 @@ impl PlanningReader<'_> {
                 let start = ahead.read;
                 let buffer = &mut ahead.buffers[0];
                 let filled = fill_ahead(
-                    &mut |at, out| read(forward, keep, at, out),
+                    &mut |at, out| read(input, keep, at, out),
                     buffer,
                     &mut ahead.read,
                     len,
@@ -4364,6 +4844,7 @@ impl PlanningReader<'_> {
         let mut fingerprints = Vec::new();
         let mut finished = Vec::new();
         let mut next = None;
+        let mut encoded = Ok(());
         ahead.pool.in_place_scope(|scope| {
             // The reads go to the pool first: tasks from this thread are taken
             // in the order given, so idle workers start the reads and the rest
@@ -4425,6 +4906,11 @@ impl PlanningReader<'_> {
                         }
                     },
                 );
+                // Encoded after it is hashed, so the workers do one and then
+                // the other while the next buffer is read.
+                if let Some(tap) = tap {
+                    encoded = tap.write(start, data);
+                }
             });
             if ahead.read < len
                 && let Some(spare) = spare
@@ -4432,7 +4918,7 @@ impl PlanningReader<'_> {
                 let at = ahead.read;
                 next = Some(
                     fill_ahead(
-                        &mut |at, out| read(forward, keep, at, out),
+                        &mut |at, out| read(input, keep, at, out),
                         spare,
                         &mut ahead.read,
                         len,
@@ -4475,6 +4961,7 @@ impl PlanningReader<'_> {
                     }),
             );
         }
+        encoded?;
         ahead.chunk_hash = chunk_hash;
         for ((chunk, length, rolling), fingerprint) in finished.into_iter().zip(fingerprints) {
             if !inline_tail(length, block_size) {

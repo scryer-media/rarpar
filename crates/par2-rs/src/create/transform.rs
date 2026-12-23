@@ -1366,9 +1366,17 @@ mod tests {
         options.first_exponent = shape.first_exponent;
         options.memory_limit = shape.memory_limit;
 
+        create_with(&Par2Creator::new(options), output_directory, policy)
+    }
+
+    /// Run `creator` under a pinned policy, and hand back what [`create`] does.
+    fn create_with(
+        creator: &Par2Creator,
+        output_directory: &Path,
+        policy: TransformPolicy,
+    ) -> (BTreeMap<String, Vec<u8>>, usize) {
         let (outcome, passes) = test_probe::counted(|| {
             test_policy::with(policy, || {
-                let creator = Par2Creator::new(options.clone());
                 let plan = creator.plan().unwrap();
                 creator.create(&plan)
             })
@@ -1475,6 +1483,43 @@ mod tests {
         };
         let passes = compare_arms(&shape, "tight limit");
         assert!(passes > 1, "expected a multi-pass arm, ran {passes}");
+    }
+
+    #[test]
+    fn sources_read_through_an_access_transform_to_the_same_set() {
+        use crate::create::access::DiskCreationAccess;
+        use crate::create::{CreationSourceId, NamedCreationSource};
+
+        let shape = Shape {
+            lengths: vec![50 * 65_536, 50 * 65_536 + 9],
+            slice_size: 65_536,
+            recovery: 48,
+            first_exponent: 0,
+            memory_limit: Some(6 * 1024 * 1024),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("sources");
+        let inputs = write_sources(&base, &shape.lengths);
+        let force = TransformPolicy::Force;
+        let (expected, _) = create(&shape, &inputs, &base, &root.path().join("paths"), force);
+
+        let output = root.path().join("access");
+        std::fs::create_dir(&output).unwrap();
+        let mut options = Par2CreatorOptions::with_output(output.join("set.par2"), None, vec![]);
+        options.block_sizing = BlockSizing::Bytes(shape.slice_size);
+        options.recovery_amount = RecoveryAmount::Count(shape.recovery);
+        options.memory_limit = shape.memory_limit;
+        let sources = (0..inputs.len())
+            .map(|at| NamedCreationSource {
+                id: CreationSourceId(at as u64),
+                name: format!("source-{at}.bin"),
+            })
+            .collect();
+        let access = std::sync::Arc::new(DiskCreationAccess { paths: inputs });
+        let creator = Par2Creator::with_source_access(options, access, sources);
+        let (actual, passes) = create_with(&creator, &output, force);
+        assert!(passes > 1, "expected a multi-pass arm, ran {passes}");
+        assert!(actual == expected, "the two sets differ");
     }
 
     #[test]

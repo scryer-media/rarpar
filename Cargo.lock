@@ -2048,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "par2-rs"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "blake3",
  "blake3-scryer-media",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "par3-rs"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "blake3",
  "blake3-scryer-media",

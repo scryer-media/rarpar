@@ -1,19 +1,26 @@
+use std::borrow::Cow;
 use std::fs;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::checksum::md5;
 use crate::error::{Par2Error, Result};
 use crate::types::{FileId, RecoveryExponent, RecoverySetId, SliceChecksum};
 
-use super::encode::{ForwardKernel, estimate_forward_memory};
+use super::access::CreatorSources;
+use super::encode::{
+    ForwardKernel, ForwardMemoryEstimate, StripePolicy, estimate_forward_memory,
+    estimate_one_read_memory,
+};
 use super::metal::estimate_processing_memory;
 use super::options::{BlockSizing, CreationBackend, Par2CreatorOptions, RecoveryAmount};
 use super::output::{
     TargetSnapshot, capture_target_snapshot, estimate_critical_packet_bytes,
     estimate_packet_build_workspace_bytes, estimate_transaction_workspace_bytes,
 };
-use super::source::{CreationSource, InputLength, collect_input_lengths, collect_sources};
+use super::source::{
+    CreationSource, InputLength, SourceInputs, collect_input_lengths, collect_sources,
+};
 use super::volume::{RecoveryVolumePlan, allocate_volumes};
 
 const AUTO_SOURCE_SLICE_TARGET: u64 = 2_000;
@@ -59,7 +66,8 @@ pub struct Par2MemoryPlan {
     /// Retained source descriptions, hashes, names, and per-slice checksums.
     /// This does not include source file contents.
     pub source_metadata_bytes: usize,
-    /// Temporary hashing buffers and source-index collections.
+    /// Temporary hashing buffers and source-index collections, and the first
+    /// 16 KiB of every source that can be read only once.
     pub source_hash_workspace_bytes: usize,
     /// Critical packet bytes retained while staged outputs are assembled.
     pub critical_packet_bytes: usize,
@@ -135,6 +143,12 @@ pub struct Par2CreatePlan {
     pub memory: Par2MemoryPlan,
     pub(crate) explicit_memory_limit: bool,
     pub(crate) stripe: super::StripePolicy,
+    /// The bytes held for the sources that can be read only once, or `None`
+    /// when every source can be read again.
+    pub(crate) forward_prefix_bytes: Option<usize>,
+    /// Whether the outputs are named for a caller's destination instead of
+    /// lying on the local filesystem.
+    pub(crate) named_outputs: bool,
     /// Whether the caller requested a write-free operation.
     pub dry_run: bool,
     /// Inputs excluded from the set because they are zero-length, in input
@@ -211,26 +225,19 @@ impl Par2CreatePlan {
                 reason: "creation plan source slice count differs from sources".to_string(),
             });
         }
-        let cpu_memory = estimate_forward_memory(
-            self.slice_size,
-            self.source_slice_count as usize,
-            &self.recovery_exponents,
-            self.sources.len(),
-            self.memory.processing_buffer_limit_bytes,
-            self.explicit_memory_limit,
-            self.forward_kernel,
-            self.stripe,
-        )?;
-        let forward_memory = estimate_processing_memory(
-            self.backend,
-            usize::try_from(self.slice_size).map_err(|_| Par2Error::ResourceLimitExceeded {
-                reason: "slice size exceeds addressable memory".to_string(),
-            })?,
-            self.source_slice_count as usize,
-            self.recovery_count as usize,
-            self.memory.processing_buffer_limit_bytes,
-            cpu_memory,
-        )?;
+        let forward_memory = Processing {
+            slice_size: self.slice_size,
+            source_slices: self.source_slice_count as usize,
+            exponents: &self.recovery_exponents,
+            input_count: self.sources.len(),
+            memory_limit: self.memory.processing_buffer_limit_bytes,
+            explicit_memory_limit: self.explicit_memory_limit,
+            kernel: self.forward_kernel,
+            stripe: self.stripe,
+            backend: self.backend,
+            read_once: self.forward_prefix_bytes.is_some(),
+        }
+        .estimate()?;
         let expected_memory = memory_plan_for(
             &self.sources,
             self.sources.len(),
@@ -245,6 +252,7 @@ impl Par2CreatePlan {
             &self.volumes,
             self.memory.processing_buffer_limit_bytes,
             forward_memory,
+            self.forward_prefix_bytes.unwrap_or(0),
         )?;
         if self.memory != expected_memory {
             return Err(Par2Error::InvalidCreationOptions {
@@ -321,6 +329,56 @@ impl Par2CreatePlan {
     }
 }
 
+/// What the memory of the arithmetic follows from.
+struct Processing<'a> {
+    slice_size: u64,
+    source_slices: usize,
+    exponents: &'a [RecoveryExponent],
+    input_count: usize,
+    memory_limit: usize,
+    explicit_memory_limit: bool,
+    kernel: ForwardKernel,
+    stripe: StripePolicy,
+    backend: CreationBackend,
+    /// Some source can be read only once, which takes one pass on the CPU.
+    read_once: bool,
+}
+
+impl Processing<'_> {
+    fn estimate(&self) -> Result<ForwardMemoryEstimate> {
+        if self.read_once {
+            return estimate_one_read_memory(
+                self.slice_size,
+                self.source_slices,
+                self.exponents.len(),
+                self.memory_limit,
+                self.explicit_memory_limit,
+                self.kernel,
+            );
+        }
+        let cpu_memory = estimate_forward_memory(
+            self.slice_size,
+            self.source_slices,
+            self.exponents,
+            self.input_count,
+            self.memory_limit,
+            self.explicit_memory_limit,
+            self.kernel,
+            self.stripe,
+        )?;
+        estimate_processing_memory(
+            self.backend,
+            usize::try_from(self.slice_size).map_err(|_| Par2Error::ResourceLimitExceeded {
+                reason: "slice size exceeds addressable memory".to_string(),
+            })?,
+            self.source_slices,
+            self.exponents.len(),
+            self.memory_limit,
+            cpu_memory,
+        )
+    }
+}
+
 struct MemoryPlanPaths<'a> {
     base_path: &'a Path,
     output_stem: &'a Path,
@@ -337,7 +395,8 @@ fn memory_plan_for(
     paths: MemoryPlanPaths<'_>,
     volumes: &[RecoveryVolumePlan],
     processing_buffer_limit_bytes: usize,
-    forward_memory: super::encode::ForwardMemoryEstimate,
+    forward_memory: ForwardMemoryEstimate,
+    forward_prefix_bytes: usize,
 ) -> Result<Par2MemoryPlan> {
     if processing_buffer_limit_bytes == 0 {
         return Err(Par2Error::ResourceLimitExceeded {
@@ -345,7 +404,11 @@ fn memory_plan_for(
         });
     }
     let source_metadata_bytes = estimate_source_metadata_bytes(sources, input_count)?;
-    let source_hash_workspace_bytes = estimate_source_hash_workspace(input_count, block_size)?;
+    let source_hash_workspace_bytes = checked_memory_add(
+        estimate_source_hash_workspace(input_count, block_size)?,
+        forward_prefix_bytes,
+        "source prefix estimate overflows",
+    )?;
     let critical_packet_bytes = estimate_critical_packet_bytes(sources)?;
     let main_file_id_workspace_bytes = estimate_main_file_id_workspace_bytes(sources)?;
     let packet_build_workspace_bytes = estimate_packet_build_workspace_bytes(sources)?;
@@ -543,25 +606,74 @@ fn checked_memory_mul(left: usize, right: usize, reason: &'static str) -> Result
 /// `Par2Creator` passes the same memo to `plan()` and to `create()`, so the
 /// canonical rebuild inside `create()` re-validates every input by `stat` but
 /// reads and hashes only what actually changed since planning. `None` is the
-/// unmemoized behavior: every input is read and hashed. `names`, when given,
-/// holds the name each of `options.inputs` is recorded under.
+/// unmemoized behavior: every input is read and hashed. `sources` says where
+/// the inputs come from and what they are recorded as, and `named_outputs`
+/// that the outputs go to a caller's destination, so that `options.output` is
+/// the set's name and no output path is looked at.
 pub(crate) fn build_plan_with_cache(
     options: &Par2CreatorOptions,
-    names: Option<&Vec<String>>,
+    sources: &CreatorSources,
+    named_outputs: bool,
     cache: Option<&super::source::SourceScanCache>,
 ) -> Result<Par2CreatePlan> {
-    build_plan_with_identities(options, names, cache).map(|(plan, _)| plan)
+    build_plan_with_identities(options, sources, named_outputs, cache).map(|(plan, _)| plan)
+}
+
+/// The options a creation runs with: the caller's, unless some source can be
+/// read only once. That leaves one way to encode, a single pass on the CPU,
+/// within what the prefixes held for those sources leave of the memory limit.
+pub(crate) fn effective_options<'a>(
+    options: &'a Par2CreatorOptions,
+    sources: &CreatorSources,
+) -> Result<Cow<'a, Par2CreatorOptions>> {
+    let Some(prefix_bytes) = forward_prefix_bytes(sources) else {
+        return Ok(Cow::Borrowed(options));
+    };
+    if options.backend == CreationBackend::Metal {
+        return Err(Par2Error::InvalidCreationOptions {
+            reason: "forward sources are encoded on the CPU; the Metal backend cannot read them"
+                .to_string(),
+        });
+    }
+    let mut options = options.clone();
+    options.backend = CreationBackend::Cpu;
+    options.stripe = StripePolicy::SinglePass;
+    if let Some(limit) = options.memory_limit {
+        options.memory_limit = Some(without_prefixes(limit, prefix_bytes)?);
+    }
+    Ok(Cow::Owned(options))
+}
+
+fn forward_prefix_bytes(sources: &CreatorSources) -> Option<usize> {
+    let bytes = sources.forward_prefix_bytes()?;
+    Some(usize::try_from(bytes).unwrap_or(usize::MAX))
+}
+
+fn without_prefixes(limit: usize, prefix_bytes: usize) -> Result<usize> {
+    limit
+        .checked_sub(prefix_bytes)
+        .filter(|&rest| rest > 0)
+        .ok_or_else(|| Par2Error::ResourceLimitExceeded {
+            reason: format!(
+                "the {prefix_bytes} bytes held of the forward sources leave nothing of the \
+                 {limit}-byte memory limit"
+            ),
+        })
 }
 
 /// [`build_plan_with_cache`], also handing back the identity scan's
-/// fingerprint of every source. `create()` keeps them beside its rebuilt plan
+/// snapshot of every source. `create()` keeps them beside its rebuilt plan
 /// and checks each source against them when it opens it for its bytes; they
 /// stay out of the plan itself so plan equality means what it always has.
 pub(crate) fn build_plan_with_identities(
     options: &Par2CreatorOptions,
-    names: Option<&Vec<String>>,
+    sources: &CreatorSources,
+    named_outputs: bool,
     cache: Option<&super::source::SourceScanCache>,
 ) -> Result<(Par2CreatePlan, super::source::SourceIdentities)> {
+    let requested_backend = options.backend;
+    let options = &*effective_options(options, sources)?;
+    let forward_prefix_bytes = forward_prefix_bytes(sources);
     if options.cancellation.is_cancelled() {
         return Err(Par2Error::Cancelled);
     }
@@ -571,13 +683,21 @@ pub(crate) fn build_plan_with_identities(
         .ok_or_else(|| Par2Error::InvalidCreationOptions {
             reason: "an output path or stem is required".to_string(),
         })?;
-    let (output_parent, output_stem, main_path, stem_name) = normalize_output(output)?;
-    let base_path = match &options.base_path {
-        Some(path) => canonical_source_directory(path)?,
-        None => output_parent.clone(),
+    let (output_parent, output_stem, main_path, stem_name) = if named_outputs {
+        named_output(output)?
+    } else {
+        normalize_output(output)?
     };
-    let input_lengths =
-        collect_input_lengths(&base_path, &options.inputs, names, &options.cancellation)?;
+    let base_path = match (&options.base_path, sources) {
+        (Some(path), _) => canonical_source_directory(path)?,
+        // There is no output directory to take the inputs' names below.
+        (None, CreatorSources::Paths { .. }) if named_outputs => {
+            canonical_source_directory(Path::new("."))?
+        }
+        (None, _) => output_parent.clone(),
+    };
+    let inputs = SourceInputs::new(options, sources, &base_path)?;
+    let input_lengths = collect_input_lengths(&inputs, &options.cancellation)?;
     let total_bytes = input_lengths.iter().try_fold(0u64, |total, input| {
         total
             .checked_add(input.length)
@@ -587,9 +707,7 @@ pub(crate) fn build_plan_with_identities(
     })?;
     let block_size = choose_block_size(&input_lengths, options.block_sizing)?;
     let collected = collect_sources(
-        &base_path,
-        &options.inputs,
-        names,
+        &inputs,
         block_size,
         &options.cancellation,
         options.progress.as_ref(),
@@ -621,32 +739,29 @@ pub(crate) fn build_plan_with_identities(
         .map(|offset| options.first_exponent + offset)
         .collect();
 
-    let forward_memory_limit = options.memory_limit.unwrap_or_else(default_memory_limit);
+    let forward_memory_limit = match (options.memory_limit, forward_prefix_bytes) {
+        (Some(limit), _) => limit,
+        (None, Some(prefix_bytes)) => without_prefixes(default_memory_limit(), prefix_bytes)?,
+        (None, None) => default_memory_limit(),
+    };
     if forward_memory_limit == 0 {
         return Err(Par2Error::ResourceLimitExceeded {
             reason: "memory limit must be greater than zero".to_string(),
         });
     }
-    let cpu_memory = estimate_forward_memory(
-        block_size,
-        source_slice_count as usize,
-        &recovery_exponents,
-        sources.len(),
-        forward_memory_limit,
-        options.memory_limit.is_some(),
-        options.forward_kernel,
-        options.stripe,
-    )?;
-    let forward_memory = estimate_processing_memory(
-        options.backend,
-        usize::try_from(block_size).map_err(|_| Par2Error::ResourceLimitExceeded {
-            reason: "slice size exceeds addressable memory".to_string(),
-        })?,
-        source_slice_count as usize,
-        recovery_count as usize,
-        forward_memory_limit,
-        cpu_memory,
-    )?;
+    let forward_memory = Processing {
+        slice_size: block_size,
+        source_slices: source_slice_count as usize,
+        exponents: &recovery_exponents,
+        input_count: sources.len(),
+        memory_limit: forward_memory_limit,
+        explicit_memory_limit: options.memory_limit.is_some(),
+        kernel: options.forward_kernel,
+        stripe: options.stripe,
+        backend: requested_backend,
+        read_once: forward_prefix_bytes.is_some(),
+    }
+    .estimate()?;
     let volumes = allocate_volumes(
         options.first_exponent,
         recovery_count,
@@ -667,7 +782,12 @@ pub(crate) fn build_plan_with_identities(
     let mut output_paths = Vec::with_capacity(volume_paths.len() + 1);
     output_paths.push(main_path.clone());
     output_paths.extend(volume_paths.iter().cloned());
-    let target_snapshots = validate_output_targets(&output_paths, &sources, options.overwrite)?;
+    let target_snapshots = if named_outputs {
+        check_unique(&output_paths)?;
+        vec![TargetSnapshot::Absent; output_paths.len()]
+    } else {
+        validate_output_targets(&output_paths, &sources, options.overwrite)?
+    };
 
     let mut main_body = Vec::with_capacity(12 + sources.len() * 16);
     main_body.extend_from_slice(&block_size.to_le_bytes());
@@ -690,6 +810,7 @@ pub(crate) fn build_plan_with_identities(
         &volumes,
         forward_memory_limit,
         forward_memory,
+        forward_prefix_bytes.unwrap_or(0),
     )?;
 
     let plan = Par2CreatePlan {
@@ -709,10 +830,12 @@ pub(crate) fn build_plan_with_identities(
         recovery_exponents,
         recovery_set_id,
         forward_kernel: options.forward_kernel,
-        backend: options.backend,
+        backend: requested_backend,
         memory,
         explicit_memory_limit: options.memory_limit.is_some(),
         stripe: options.stripe,
+        forward_prefix_bytes,
+        named_outputs,
         dry_run: options.dry_run,
         skipped_empty,
     };
@@ -747,7 +870,43 @@ fn canonical_source_directory(path: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
+/// The output directory, stem path, main path and stem of a set on the local
+/// filesystem.
 fn normalize_output(output: &Path) -> Result<(PathBuf, PathBuf, PathBuf, String)> {
+    let (stem_name, main_name) = output_names(output)?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = canonical_directory(parent, "output directory")?;
+    let stem_path = parent.join(&stem_name);
+    let main_path = parent.join(main_name);
+    Ok((parent, stem_path, main_path, stem_name))
+}
+
+/// [`normalize_output`] for a set whose files have names and no directory.
+fn named_output(output: &Path) -> Result<(PathBuf, PathBuf, PathBuf, String)> {
+    let mut components = output.components();
+    if !matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(Par2Error::UnsafeCreationOutput {
+            path: output.display().to_string(),
+            reason: "a named output is a file name without a directory".to_string(),
+        });
+    }
+    let (stem_name, main_name) = output_names(output)?;
+    Ok((
+        PathBuf::new(),
+        PathBuf::from(&stem_name),
+        PathBuf::from(main_name),
+        stem_name,
+    ))
+}
+
+/// The set's stem and the name of its main file.
+fn output_names(output: &Path) -> Result<(String, String)> {
     let file_name = output
         .file_name()
         .and_then(|name| name.to_str())
@@ -761,12 +920,7 @@ fn normalize_output(output: &Path) -> Result<(PathBuf, PathBuf, PathBuf, String)
             reason: "output filename is empty or unsafe".to_string(),
         });
     }
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let parent = canonical_directory(parent, "output directory")?;
-    let (stem_name, main_name) = match file_name.rsplit_once('.') {
+    Ok(match file_name.rsplit_once('.') {
         Some((stem, extension)) if extension.eq_ignore_ascii_case("par2") => {
             if stem.is_empty() {
                 return Err(Par2Error::UnsafeCreationOutput {
@@ -777,10 +931,19 @@ fn normalize_output(output: &Path) -> Result<(PathBuf, PathBuf, PathBuf, String)
             (stem.to_string(), file_name.to_string())
         }
         _ => (file_name.to_string(), format!("{file_name}.par2")),
-    };
-    let stem_path = parent.join(&stem_name);
-    let main_path = parent.join(main_name);
-    Ok((parent, stem_path, main_path, stem_name))
+    })
+}
+
+fn check_unique(output_paths: &[PathBuf]) -> Result<()> {
+    for (index, target) in output_paths.iter().enumerate() {
+        if output_paths[..index].contains(target) {
+            return Err(Par2Error::UnsafeCreationOutput {
+                path: target.display().to_string(),
+                reason: "output paths are not unique".to_string(),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_output_targets(
@@ -788,50 +951,38 @@ pub(crate) fn validate_output_targets(
     sources: &[CreationSource],
     overwrite: bool,
 ) -> Result<Vec<TargetSnapshot>> {
+    check_unique(output_paths)?;
     let mut snapshots = Vec::with_capacity(output_paths.len());
-    for (index, target) in output_paths.iter().enumerate() {
-        if output_paths[..index].iter().any(|other| other == target) {
-            return Err(Par2Error::UnsafeCreationOutput {
-                path: target.display().to_string(),
-                reason: "output paths are not unique".to_string(),
-            });
-        }
+    for target in output_paths {
         if sources.iter().any(|source| source.path == *target) {
             return Err(Par2Error::UnsafeCreationOutput {
                 path: target.display().to_string(),
                 reason: "output would replace an explicit source file".to_string(),
             });
         }
-        let snapshot = capture_target_snapshot(target).map_err(Par2Error::Io)?;
-        match snapshot {
-            TargetSnapshot::Directory => {
-                return Err(Par2Error::UnsafeCreationOutput {
-                    path: target.display().to_string(),
-                    reason: "output path is a directory".to_string(),
-                });
-            }
-            TargetSnapshot::Symlink => {
-                return Err(Par2Error::UnsafeCreationOutput {
-                    path: target.display().to_string(),
-                    reason: "output path is a symlink".to_string(),
-                });
-            }
-            TargetSnapshot::Special => {
-                return Err(Par2Error::UnsafeCreationOutput {
-                    path: target.display().to_string(),
-                    reason: "output path is not a regular file".to_string(),
-                });
-            }
-            TargetSnapshot::File(_) if !overwrite => {
-                return Err(Par2Error::CreationOutputExists {
-                    path: target.display().to_string(),
-                });
-            }
-            TargetSnapshot::Absent | TargetSnapshot::File(_) => {}
-        }
-        snapshots.push(snapshot);
+        snapshots.push(writable_target(target, overwrite)?);
     }
     Ok(snapshots)
+}
+
+/// What stands at `target`, unless a set must not be published over it.
+pub(crate) fn writable_target(target: &Path, overwrite: bool) -> Result<TargetSnapshot> {
+    let snapshot = capture_target_snapshot(target).map_err(Par2Error::Io)?;
+    let refused = match snapshot {
+        TargetSnapshot::Directory => "output path is a directory",
+        TargetSnapshot::Symlink => "output path is a symlink",
+        TargetSnapshot::Special => "output path is not a regular file",
+        TargetSnapshot::File(_) if !overwrite => {
+            return Err(Par2Error::CreationOutputExists {
+                path: target.display().to_string(),
+            });
+        }
+        TargetSnapshot::Absent | TargetSnapshot::File(_) => return Ok(snapshot),
+    };
+    Err(Par2Error::UnsafeCreationOutput {
+        path: target.display().to_string(),
+        reason: refused.to_string(),
+    })
 }
 
 fn choose_block_size(lengths: &[InputLength], sizing: BlockSizing) -> Result<u64> {
