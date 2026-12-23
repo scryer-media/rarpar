@@ -57,6 +57,9 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   volumes in parallel.
 - x86-64 has an x86-64-v3 clone of the RAR 2.9 to 4.x span loop, picked at
   runtime; `RARPAR_LZ_DECODE_V3=0` turns it off with the RAR5 one.
+- Huffman decode tables are rebuilt with fewer branches and wider fills,
+  and the lazily built wide table is no longer pre-filled before it is
+  written.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.
