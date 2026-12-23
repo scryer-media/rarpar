@@ -1432,8 +1432,106 @@ fn run_fast_symbols<S: Rar4Sink>(
 /// [`run_fast_symbols`] into a stretch of the window lent for as long as it
 /// takes every item. Whatever stops it, the window's cursor has moved over
 /// exactly the bytes `output_size` has.
+///
+/// On x86 the loop is compiled twice from the same source, once at the crate's
+/// baseline and once as the [`x86_v3`] clone, selected here on a cached CPU
+/// probe. A stretch covers many symbols, so the probe is not a per-symbol cost.
 #[inline(never)]
 fn run_span_symbols<const FIRST_LAP: bool>(
+    span: &LzSpan<'_>,
+    tables: &Rar4FastTables<'_>,
+    state: &mut Rar4FastState,
+    window: &mut Window,
+    yield_room: u64,
+    decode_limit: u64,
+    output_size: &mut u64,
+) -> (usize, Result<Rar4FastExit, Rar4Refused>) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    if x86_v3::available() {
+        // SAFETY: `available` proved every feature the clone is compiled with.
+        return unsafe {
+            x86_v3::run_span_symbols::<FIRST_LAP>(
+                span,
+                tables,
+                state,
+                window,
+                yield_room,
+                decode_limit,
+                output_size,
+            )
+        };
+    }
+    run_span_symbols_body::<FIRST_LAP>(
+        span,
+        tables,
+        state,
+        window,
+        yield_room,
+        decode_limit,
+        output_size,
+    )
+}
+
+/// x86-64-v3 clone of the span symbol loop, after the RAR5 one in
+/// `lz/parallel.rs`.
+///
+/// The clone is [`run_span_symbols_body`] compiled under the v3 feature set, so
+/// only instruction selection differs: `shlx`/`shrx` for the variable shifts in
+/// [`SpanBits`], which the shipped baseline cannot use because it must run on
+/// any x86-64.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+mod x86_v3 {
+    use super::{LzSpan, Rar4FastExit, Rar4FastState, Rar4FastTables, Rar4Refused, Window};
+    use std::sync::OnceLock;
+
+    /// Set to `0` to pin the baseline loop on a capable CPU. The same knob as
+    /// the RAR5 clone's, and like it only able to turn the clone off.
+    const FORCE_ENV: &str = "RARPAR_LZ_DECODE_V3";
+
+    pub(super) fn available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            if std::env::var_os(FORCE_ENV).is_some_and(|value| value == "0") {
+                return false;
+            }
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("lzcnt")
+                && is_x86_feature_detected!("popcnt")
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support every feature named in the attribute, which is
+    /// exactly the set [`available`] tests.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn run_span_symbols<const FIRST_LAP: bool>(
+        span: &LzSpan<'_>,
+        tables: &Rar4FastTables<'_>,
+        state: &mut Rar4FastState,
+        window: &mut Window,
+        yield_room: u64,
+        decode_limit: u64,
+        output_size: &mut u64,
+    ) -> (usize, Result<Rar4FastExit, Rar4Refused>) {
+        super::run_span_symbols_body::<FIRST_LAP>(
+            span,
+            tables,
+            state,
+            window,
+            yield_room,
+            decode_limit,
+            output_size,
+        )
+    }
+}
+
+/// The body of [`run_span_symbols`]. `inline(always)` so that each caller
+/// compiles the loop under its own feature set.
+#[inline(always)]
+fn run_span_symbols_body<const FIRST_LAP: bool>(
     span: &LzSpan<'_>,
     tables: &Rar4FastTables<'_>,
     state: &mut Rar4FastState,
@@ -6291,6 +6389,172 @@ mod tests {
             assert_eq!(fast.0, slow.0, "trial {trial}: rounds differ");
             assert!(fast.1 == slow.1, "trial {trial}: output differs");
         }
+    }
+
+    /// The baseline span loop, the one picked at run time and, where the CPU
+    /// has its features, the x86-64-v3 clone have to agree on every stop, the
+    /// state they leave and every byte.
+    #[test]
+    fn span_loop_clones_agree_on_random_streams() {
+        type Run = fn(
+            &LzSpan<'_>,
+            &Rar4FastTables<'_>,
+            &mut Rar4FastState,
+            &mut Window,
+            u64,
+            u64,
+            &mut u64,
+        ) -> (usize, Result<Rar4FastExit, Rar4Refused>);
+        /// End bit, output position and why the stretch stopped.
+        type Stop = (usize, u64, (u8, usize, usize));
+
+        const DICT_SIZE: usize = 0x10000;
+
+        fn trace(
+            run: Run,
+            first_lap: bool,
+            input: &[u8],
+            tables: &Rar4FastTables<'_>,
+            mut rng: u64,
+        ) -> (Vec<Stop>, [usize; 7], Vec<u8>) {
+            let mut window = Window::new(DICT_SIZE);
+            if !first_lap {
+                let history: Vec<u8> = (0..DICT_SIZE).map(|i| ((i * 31) >> 3) as u8).collect();
+                window.put_bytes(&history);
+            }
+            let mut state = Rar4FastState {
+                dist_cache: [1; 4],
+                last_length: 0,
+                low_dist_rep_count: 0,
+                prev_low_dist: 0,
+            };
+            let mut stops = Vec::new();
+            let mut out = 0u64;
+            let mut start_bit = test_rng(&mut rng) % 8;
+            while window.replay_room() > 0 {
+                let span = LzSpan {
+                    data: input,
+                    start_bit,
+                    border_bit: (input.len() - super::super::lz::bitstream::LZ_SPAN_SLACK_BYTES)
+                        * 8,
+                };
+                let yield_room = 1 + (test_rng(&mut rng) % 6000) as u64;
+                let limit = out + 1 + (test_rng(&mut rng) % 6000) as u64;
+                let (end_bit, stopped) = run(
+                    &span,
+                    tables,
+                    &mut state,
+                    &mut window,
+                    yield_room,
+                    limit,
+                    &mut out,
+                );
+                // A refused item is dropped: every loop has to refuse the same
+                // one, and the next stretch starts after it.
+                let stop = match stopped {
+                    Ok(Rar4FastExit::Border) => (0, 0, 0),
+                    Ok(Rar4FastExit::Complete) => (1, 0, 0),
+                    Ok(Rar4FastExit::Yield) => (2, 0, 0),
+                    Ok(Rar4FastExit::Cold(symbol)) => (3, symbol, 0),
+                    Err(Rar4Refused::Literals { packed, n }) => (4, packed as usize, n),
+                    Err(Rar4Refused::Match { distance, length }) => (5, distance, length),
+                };
+                stops.push((end_bit, out, stop));
+                if stop.0 == 0 {
+                    break;
+                }
+                start_bit = end_bit;
+            }
+            let [a, b, c, d] = state.dist_cache;
+            let state = [
+                a,
+                b,
+                c,
+                d,
+                state.last_length,
+                state.low_dist_rep_count,
+                state.prev_low_dist,
+            ];
+            let total = window.total_written();
+            let kept = total.min(DICT_SIZE as u64);
+            let bytes = window.copy_output(total - kept, kept as usize);
+            (stops, state, bytes)
+        }
+
+        fn check<const FIRST_LAP: bool>(
+            input: &[u8],
+            tables: &Rar4FastTables<'_>,
+            rng: u64,
+            context: &str,
+        ) -> u64 {
+            let baseline = trace(
+                run_span_symbols_body::<FIRST_LAP>,
+                FIRST_LAP,
+                input,
+                tables,
+                rng,
+            );
+            let picked = trace(run_span_symbols::<FIRST_LAP>, FIRST_LAP, input, tables, rng);
+            assert!(picked == baseline, "{context}: the picked loop differs");
+
+            // Past the cached probe, so that its override cannot hide the clone.
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            if is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("lzcnt")
+                && is_x86_feature_detected!("popcnt")
+            {
+                let clone: Run = |span, tables, state, window, yield_room, limit, out| {
+                    // SAFETY: the feature set was detected just above.
+                    unsafe {
+                        x86_v3::run_span_symbols::<FIRST_LAP>(
+                            span, tables, state, window, yield_room, limit, out,
+                        )
+                    }
+                };
+                let v3 = trace(clone, FIRST_LAP, input, tables, rng);
+                assert!(v3 == baseline, "{context}: the v3 clone differs");
+            }
+
+            baseline.0.last().map_or(0, |stop| stop.1)
+        }
+
+        let (ddecode, dbits) = build_ddecode_tables();
+        let mut rng = 0x1319_8a2e_0370_7344u64;
+        let (mut first_lap_bytes, mut later_lap_bytes) = (0, 0);
+        for trial in 0..32 {
+            let mut lengths = random_code_lengths(NC, &mut rng);
+            // Even trials leave the literals the short codes.
+            if trial % 2 == 1 {
+                for i in (1..lengths.len()).rev() {
+                    lengths.swap(i, test_rng(&mut rng) % (i + 1));
+                }
+            }
+            let ld = HuffmanTable::build(&lengths).unwrap();
+            let dd = HuffmanTable::build(&random_code_lengths(DC, &mut rng)).unwrap();
+            let ldd = HuffmanTable::build(&random_code_lengths(LDC, &mut rng)).unwrap();
+            let rd = HuffmanTable::build(&random_code_lengths(RC, &mut rng)).unwrap();
+            let mut ld_wide = Rar4WideLd::new();
+            ld_wide.rebuild(&ld);
+            let mut dd_wide = Rar4WideDd::new();
+            dd_wide.rebuild(&dd);
+            let tables = Rar4FastTables {
+                ld: &ld,
+                ld_wide: &ld_wide,
+                dd: &dd,
+                dd_wide: &dd_wide,
+                ldd: &ldd,
+                rd: &rd,
+                ddecode: &ddecode,
+                dbits: &dbits,
+            };
+            let input: Vec<u8> = (0..6000).map(|_| test_rng(&mut rng) as u8).collect();
+            let context = format!("trial {trial}");
+            first_lap_bytes += check::<true>(&input, &tables, rng, &context);
+            later_lap_bytes += check::<false>(&input, &tables, rng, &context);
+        }
+        assert!(first_lap_bytes > 0 && later_lap_bytes > 0);
     }
 
     /// D5: a filter block spanning nearly the whole dictionary pins the write
