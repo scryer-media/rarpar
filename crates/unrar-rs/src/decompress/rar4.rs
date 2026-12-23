@@ -18,7 +18,7 @@ use tracing::trace;
 
 use super::lz::bitstream::{BitRead, BitReader, LzSpan, StreamingBitReader};
 use super::lz::huffman::{HuffmanTable, WideTable};
-use super::lz::window::{Window, WindowSource};
+use super::lz::window::{ReplaySpan, Window, WindowSource};
 use super::ppm_arena::{ArenaLender, lent_arena_error};
 use crate::error::{LimitKind, RarError, RarResult};
 use ppmd_turbo::{
@@ -459,24 +459,57 @@ fn fast_flush_is_pinned(window: &Window, pending_head: Option<(u64, usize)>) -> 
         && window.unflushed_bytes() <= window.dict_size() as u64
 }
 
+/// How many more bytes of output it takes until [`run_fast_symbols`] has to
+/// yield: the unflushed span has reached the threshold and no longer
+/// [is pinned](fast_flush_is_pinned). `u64::MAX` without a threshold.
+///
+/// Nothing flushes while a span is leased, so both conditions only ever turn
+/// from false to true as output grows, and one distance stands for the pair.
+fn fast_yield_room(
+    window: &Window,
+    yield_threshold: Option<usize>,
+    pending_head: Option<(u64, usize)>,
+) -> u64 {
+    let Some(threshold) = yield_threshold else {
+        return u64::MAX;
+    };
+    let unflushed = window.unflushed_bytes();
+    let to_threshold = (threshold as u64).saturating_sub(unflushed);
+    match pending_head {
+        Some((block_start_total, block_length)) if block_start_total == window.total_flushed() => {
+            let to_block_end = block_start_total
+                .saturating_add(block_length as u64)
+                .saturating_sub(window.total_written());
+            let to_overfull = (window.dict_size() as u64 + 1).saturating_sub(unflushed);
+            to_threshold.max(to_block_end.min(to_overfull))
+        }
+        _ => to_threshold,
+    }
+}
+
 /// Where [`run_fast_symbols`] puts the operations it decodes.
 ///
-/// The symbol loop is one implementation with two consumers: the serial path
-/// writes straight into the window ([`Rar4WindowSink`]), and the threaded path
-/// records the operation for an apply thread ([`Rar4RecordSink`]). Everything
-/// here is `#[inline(always)]`, so each consumer gets its own loop with no
-/// dispatch in it.
+/// The symbol loop is one implementation with three consumers: the serial path
+/// writes into a lent stretch of the window ([`Rar4SpanSink`]) and, where that
+/// cannot take an item, through the window's own calls ([`Rar4WindowSink`]);
+/// the threaded path records the operation for an apply thread
+/// ([`Rar4RecordSink`]). Everything here is `#[inline(always)]`, so each
+/// consumer gets its own loop with no dispatch in it.
 trait Rar4Sink {
+    /// Why an operation was not applied. The loop stops right after the symbol
+    /// that produced it, with the output position still before it.
+    type Stop;
+
     /// Apply a run of `n` literals (1..=4) packed so literal `i` occupies bits
     /// `8 * i`. The loop passes a constant `n` at every call.
-    fn put_literals(&mut self, packed: u32, n: usize);
+    fn put_literals(&mut self, packed: u32, n: usize) -> Result<(), Self::Stop>;
 
     /// Apply a match of `length` bytes at `distance`.
     ///
     /// Nothing here knows about the declared unpacked size: `Unpack29` copies
     /// whole matches into the window and the write layer decides what of it
     /// reaches the caller (unpack30.cpp:200-247, unpack50.cpp:538-548).
-    fn copy_match(&mut self, distance: usize, length: usize) -> RarResult<()>;
+    fn copy_match(&mut self, distance: usize, length: usize) -> Result<(), Self::Stop>;
 
     /// The output position at which the unflushed span reaches the caller's
     /// flush threshold, given that it is `out` now.
@@ -493,7 +526,9 @@ trait Rar4Sink {
     fn yield_now(&mut self) -> bool;
 }
 
-/// The serial sink: operations go straight into the sliding window.
+/// The per-item serial sink: every operation is a call on the sliding window,
+/// which handles every case. It is the reference [`Rar4SpanSink`] has to match
+/// and the fallback for what that one refuses.
 struct Rar4WindowSink<'a> {
     window: &'a mut Window,
     yield_threshold: Option<usize>,
@@ -501,9 +536,12 @@ struct Rar4WindowSink<'a> {
 }
 
 impl Rar4Sink for Rar4WindowSink<'_> {
+    type Stop = RarError;
+
     #[inline(always)]
-    fn put_literals(&mut self, packed: u32, n: usize) {
+    fn put_literals(&mut self, packed: u32, n: usize) -> RarResult<()> {
         self.window.put_short_literals(packed, n);
+        Ok(())
     }
 
     #[inline(always)]
@@ -528,6 +566,59 @@ impl Rar4Sink for Rar4WindowSink<'_> {
     }
 }
 
+/// An operation a [`Rar4SpanSink`] left unapplied, in the arguments of the
+/// [`Rar4Sink`] method that has to apply it instead.
+#[derive(Clone, Copy)]
+enum Rar4Refused {
+    Literals { packed: u32, n: usize },
+    Match { distance: usize, length: usize },
+}
+
+/// The serial sink: operations go into a lent stretch of the window, with the
+/// cursor in the [`ReplaySpan`] instead of in the window.
+///
+/// The span takes an item whole or not at all. One it refuses (close to the end
+/// of the ring, or a match it would have to wrap or zero-fill) stops the loop,
+/// and [`run_serial_symbols`] applies it through a [`Rar4WindowSink`].
+struct Rar4SpanSink<'a, const FIRST_LAP: bool> {
+    span: ReplaySpan<'a, FIRST_LAP>,
+    /// [`fast_yield_room`] where the stretch starts.
+    yield_room: u64,
+}
+
+impl<const FIRST_LAP: bool> Rar4Sink for Rar4SpanSink<'_, FIRST_LAP> {
+    type Stop = Rar4Refused;
+
+    #[inline(always)]
+    fn put_literals(&mut self, packed: u32, n: usize) -> Result<(), Rar4Refused> {
+        if self.span.short_literals(packed, n) {
+            Ok(())
+        } else {
+            Err(Rar4Refused::Literals { packed, n })
+        }
+    }
+
+    #[inline(always)]
+    fn copy_match(&mut self, distance: usize, length: usize) -> Result<(), Rar4Refused> {
+        if self.span.literals_and_match(&[], 0, 0, distance, length) {
+            Ok(())
+        } else {
+            Err(Rar4Refused::Match { distance, length })
+        }
+    }
+
+    #[inline(always)]
+    fn yield_at(&self, out: u64) -> u64 {
+        out.saturating_add(self.yield_room)
+    }
+
+    /// The pin is already part of [`Self::yield_at`].
+    #[inline(always)]
+    fn yield_now(&mut self) -> bool {
+        true
+    }
+}
+
 // ─── Threaded decode/apply split ─────────────────────────────────────────────
 //
 // UnRAR does not multithread rar3/rar4 at all — `Unpack::DoUnpack` routes
@@ -544,9 +635,9 @@ impl Rar4Sink for Rar4WindowSink<'_> {
 ///
 /// UnRAR sizes its per-thread `Decoded` array at `0x4100` because "typical
 /// number of items in RAR blocks does not exceed 0x4000"
-/// (unpack50mt.cpp:46-49), and rarpar's RAR5 controller carries the same number
-/// as `DECODED_ITEMS_CAPACITY` (lz/parallel.rs:45-46). RAR4 reuses it unchanged
-/// so all three agree on what a batch costs.
+/// (unpack50mt.cpp:46-49), and RAR4 takes that number unchanged. It is not
+/// tied to the RAR5 controller's `DECODED_ITEMS_CAPACITY` (lz/parallel.rs),
+/// which is only what a block's item list starts out with.
 const RAR4_MT_BATCH_ITEMS: usize = 0x4100;
 
 /// Batches alive at once: one being applied on this thread, one being filled by
@@ -762,8 +853,10 @@ impl Rar4RecordSink {
 }
 
 impl Rar4Sink for Rar4RecordSink {
+    type Stop = RarError;
+
     #[inline(always)]
-    fn put_literals(&mut self, packed: u32, n: usize) {
+    fn put_literals(&mut self, packed: u32, n: usize) -> RarResult<()> {
         debug_assert!((1..=4).contains(&n), "literal run out of range: {n}");
         // Top up the previous record while it has room: a record carries eight
         // literals, and fewer records is less to hand over.
@@ -773,13 +866,14 @@ impl Rar4Sink for Rar4RecordSink {
         {
             last.payload |= u64::from(packed) << (8 * u32::from(last.literals));
             last.literals += n as u8;
-            return;
+            return Ok(());
         }
         self.push(Rar4Item {
             literals: n as u8,
             length: 0,
             payload: u64::from(packed),
         });
+        Ok(())
     }
 
     #[inline(always)]
@@ -1149,6 +1243,9 @@ fn fast_decode_distance(
 ///
 /// Returns the bit offset in `span.data` it stopped at, which the reader uses
 /// to re-establish its own cursor, plus why it stopped.
+///
+/// Always inlined, so that a sink the caller owns is a local of the loop too.
+#[inline(always)]
 fn run_fast_symbols<S: Rar4Sink>(
     span: &LzSpan<'_>,
     tables: &Rar4FastTables<'_>,
@@ -1156,7 +1253,7 @@ fn run_fast_symbols<S: Rar4Sink>(
     sink: &mut S,
     decode_limit: u64,
     output_size: &mut u64,
-) -> (usize, RarResult<Rar4FastExit>) {
+) -> (usize, Result<Rar4FastExit, S::Stop>) {
     /// Bits the first three codes of a batch can take, at 12 each.
     const BATCH_LEAD_BITS: usize = 36;
 
@@ -1175,7 +1272,9 @@ fn run_fast_symbols<S: Rar4Sink>(
 
     macro_rules! put_literals {
         ($packed:expr, $n:literal) => {{
-            sink.put_literals($packed, $n);
+            if let Err(stop) = sink.put_literals($packed, $n) {
+                break Err(stop);
+            }
             out += $n;
         }};
     }
@@ -1191,8 +1290,8 @@ fn run_fast_symbols<S: Rar4Sink>(
     macro_rules! copy_match {
         ($distance:expr, $length:expr) => {{
             let length = $length;
-            if let Err(err) = sink.copy_match($distance, length) {
-                break Err(err);
+            if let Err(stop) = sink.copy_match($distance, length) {
+                break Err(stop);
             }
             out += length as u64;
             next_symbol!();
@@ -1328,6 +1427,126 @@ fn run_fast_symbols<S: Rar4Sink>(
     *state = st;
     *output_size = out;
     (bits.position(), outcome)
+}
+
+/// [`run_fast_symbols`] into a stretch of the window lent for as long as it
+/// takes every item. Whatever stops it, the window's cursor has moved over
+/// exactly the bytes `output_size` has.
+#[inline(never)]
+fn run_span_symbols<const FIRST_LAP: bool>(
+    span: &LzSpan<'_>,
+    tables: &Rar4FastTables<'_>,
+    state: &mut Rar4FastState,
+    window: &mut Window,
+    yield_room: u64,
+    decode_limit: u64,
+    output_size: &mut u64,
+) -> (usize, Result<Rar4FastExit, Rar4Refused>) {
+    let start = *output_size;
+    let mut sink = Rar4SpanSink::<FIRST_LAP> {
+        // The loop itself stops at the declared size and the yield position, so
+        // the end of the ring is all the stretch has to be bounded by.
+        span: window.replay_span(u64::MAX),
+        yield_room,
+    };
+    let stopped = run_fast_symbols(span, tables, state, &mut sink, decode_limit, output_size);
+    let written = sink.span.written();
+    debug_assert_eq!(written as u64, *output_size - start);
+    window.commit_replay(written);
+    stopped
+}
+
+/// Decode one leased input span straight into the window.
+///
+/// Behaves as one [`run_fast_symbols`] over a [`Rar4WindowSink`] would: the
+/// same bytes, and the same stop at the same symbol with the same state. It
+/// covers the span in stretches of [`run_span_symbols`]; an item such a stretch
+/// refuses, and everything from the span's margin to the end of the ring, goes
+/// through the per-item sink. Both kinds of stretch stop only between symbols
+/// and derive their stop positions from the window as it stands, so where one
+/// ends and the next begins changes nothing.
+#[expect(clippy::too_many_arguments)]
+fn run_serial_symbols(
+    span: &LzSpan<'_>,
+    tables: &Rar4FastTables<'_>,
+    state: &mut Rar4FastState,
+    window: &mut Window,
+    yield_threshold: Option<usize>,
+    pending_head: Option<(u64, usize)>,
+    decode_limit: u64,
+    output_size: &mut u64,
+) -> (usize, RarResult<Rar4FastExit>) {
+    let mut rest = LzSpan {
+        data: span.data,
+        start_bit: span.start_bit,
+        border_bit: span.border_bit,
+    };
+    loop {
+        if window.replay_room() == 0 {
+            // Item by item up to the wrap, which ends the stretch the way the
+            // declared size would.
+            let to_wrap = (window.dict_size() - window.position()) as u64;
+            let wrap_at = output_size.saturating_add(to_wrap);
+            let mut sink = Rar4WindowSink {
+                window,
+                yield_threshold,
+                pending_head,
+            };
+            let (end_bit, outcome) = run_fast_symbols(
+                &rest,
+                tables,
+                state,
+                &mut sink,
+                decode_limit.min(wrap_at),
+                output_size,
+            );
+            if matches!(outcome, Ok(Rar4FastExit::Complete)) && *output_size < decode_limit {
+                rest.start_bit = end_bit;
+                continue;
+            }
+            return (end_bit, outcome);
+        }
+
+        let yield_room = fast_yield_room(window, yield_threshold, pending_head);
+        let run = if window.has_wrapped() {
+            run_span_symbols::<false>
+        } else {
+            run_span_symbols::<true>
+        };
+        let (end_bit, stopped) = run(
+            &rest,
+            tables,
+            state,
+            window,
+            yield_room,
+            decode_limit,
+            output_size,
+        );
+        let refused = match stopped {
+            Ok(exit) => return (end_bit, Ok(exit)),
+            Err(refused) => refused,
+        };
+
+        // The refused item, with the checks the loop makes around one.
+        let mut sink = Rar4WindowSink {
+            window,
+            yield_threshold,
+            pending_head,
+        };
+        let yield_at = sink.yield_at(*output_size);
+        let (applied, length) = match refused {
+            Rar4Refused::Literals { packed, n } => (sink.put_literals(packed, n), n),
+            Rar4Refused::Match { distance, length } => (sink.copy_match(distance, length), length),
+        };
+        if let Err(err) = applied {
+            return (end_bit, Err(err));
+        }
+        *output_size += length as u64;
+        if *output_size >= yield_at && sink.yield_now() {
+            return (end_bit, Ok(Rar4FastExit::Yield));
+        }
+        rest.start_bit = end_bit;
+    }
 }
 
 /// State for the RAR4 LZ decompressor.
@@ -2092,8 +2311,14 @@ impl Rar4LzDecoder {
                     return Ok(());
                 }
 
-                let channels = channels as usize;
                 let dest = Self::media_scratch(scratch, data_size);
+                if (1..=4).contains(&channels) {
+                    // Few enough channels to be decoded side by side.
+                    super::lz::filter::apply_delta_into(&data[..data_size], dest, channels as u8);
+                    Self::commit_media_scratch(data, scratch, data_size);
+                    return Ok(());
+                }
+                let channels = channels as usize;
 
                 // Each channel consumes a contiguous run of the source and
                 // writes one strided lane of the destination. Splitting the
@@ -3218,16 +3443,13 @@ impl Rar4LzDecoder {
                     ddecode: &self.ddecode,
                     dbits: &self.dbits,
                 };
-                let mut sink = Rar4WindowSink {
-                    window: &mut self.window,
-                    yield_threshold,
-                    pending_head,
-                };
-                run_fast_symbols(
+                run_serial_symbols(
                     span,
                     &tables,
                     &mut state,
-                    &mut sink,
+                    &mut self.window,
+                    yield_threshold,
+                    pending_head,
                     decode_limit,
                     output_size,
                 )
@@ -5460,6 +5682,273 @@ mod tests {
         Rar4LzDecoder::execute_standard_filter(&filter, data_size, 0, &mut data, &mut Vec::new())
             .unwrap();
         assert_eq!(data, vec![255, 253, 250, 246]);
+    }
+
+    /// Every channel count decodes as `VMSF_DELTA` does: one strided pass per
+    /// channel over a source read front to back.
+    #[test]
+    fn delta_filter_matches_one_strided_pass_per_channel() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        // Carried across blocks, so that stale bytes in it would show.
+        let mut scratch = Vec::new();
+        for channels in (1..=8usize).chain([300]) {
+            for data_size in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 31, 299, 301, 4099] {
+                let source: Vec<u8> = (0..data_size)
+                    .map(|_| (test_random(&mut state) >> 56) as u8)
+                    .collect();
+                let mut expected = vec![0u8; data_size];
+                let mut next = source.iter();
+                for channel in 0..channels {
+                    let mut previous = 0u8;
+                    let mut at = channel;
+                    while at < data_size {
+                        previous = previous.wrapping_sub(*next.next().unwrap());
+                        expected[at] = previous;
+                        at += channels;
+                    }
+                }
+
+                let filter = Rar4PendingVmFilter {
+                    filter_type: Rar4StandardFilter::Delta,
+                    block_start_total: 0,
+                    block_length: data_size,
+                    init_regs: [channels as u32, 0, 0, 0, data_size as u32, 0, 0],
+                };
+                let mut data = source;
+                Rar4LzDecoder::execute_standard_filter(
+                    &filter,
+                    data_size,
+                    0,
+                    &mut data,
+                    &mut scratch,
+                )
+                .unwrap();
+                assert_eq!(data, expected, "{channels} channels, {data_size} bytes");
+            }
+        }
+    }
+
+    fn test_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// Code lengths of a complete prefix code over `symbols`, in a table of
+    /// `size`: symbols listed first tend to get the shorter codes.
+    fn random_code(state: &mut u64, size: usize, symbols: &[usize]) -> Vec<u8> {
+        let mut depths = vec![0u8];
+        while depths.len() < symbols.len() {
+            let leaf = test_random(state) as usize % depths.len();
+            if depths[leaf] < 15 {
+                depths[leaf] += 1;
+                depths.push(depths[leaf]);
+            }
+        }
+        depths.sort_unstable();
+        let mut lengths = vec![0u8; size];
+        for (&symbol, depth) in symbols.iter().zip(depths) {
+            lengths[symbol] = depth;
+        }
+        lengths
+    }
+
+    /// The span stretches against the per-item sink they stand in for, over
+    /// random input: every complete prefix code turns random bits into a random
+    /// symbol stream.
+    #[test]
+    fn serial_span_stretches_match_the_per_item_sink() {
+        #[derive(Default, Debug)]
+        struct Seen {
+            lent: usize,
+            wrapped: usize,
+            border: usize,
+            complete: usize,
+            yields: usize,
+            pinned: usize,
+            cold: usize,
+        }
+
+        let (ddecode, dbits) = build_ddecode_tables();
+        let mut rng = 0xa409_3822_299f_31d0u64;
+        let mut seen = Seen::default();
+        for trial in 0..60usize {
+            // One ring too small to lend a stretch, and three it wraps often.
+            let dict_size = [4096usize, 6000, 16 * 1024, 80 * 1024][trial % 4];
+
+            // Matches of every kind first, or a stream that is mostly literals.
+            let matches = [
+                298usize, 263, 271, 258, 259, 275, 260, 267, 290, 262, 261, 280,
+            ];
+            let literals = 65..65 + 60usize;
+            let symbols: Vec<usize> = if trial % 3 == 0 {
+                literals.chain(matches).chain([257]).collect()
+            } else {
+                matches.into_iter().chain(literals).chain([257]).collect()
+            };
+            let ld = HuffmanTable::build(&random_code(&mut rng, NC, &symbols)).unwrap();
+            // Slot 24 starts at 4 KiB, and those from 34 on reach past every
+            // ring.
+            let slots: Vec<usize> = (0..40).collect();
+            let dd = HuffmanTable::build(&random_code(&mut rng, DC, &slots)).unwrap();
+            let low: Vec<usize> = (0..LDC).collect();
+            let ldd = HuffmanTable::build(&random_code(&mut rng, LDC, &low)).unwrap();
+            let lengths: Vec<usize> = (0..RC).collect();
+            let rd = HuffmanTable::build(&random_code(&mut rng, RC, &lengths)).unwrap();
+            let mut ld_wide = Rar4WideLd::new();
+            ld_wide.rebuild(&ld);
+            let mut dd_wide = Rar4WideDd::new();
+            dd_wide.rebuild(&dd);
+            let tables = Rar4FastTables {
+                ld: &ld,
+                ld_wide: &ld_wide,
+                dd: &dd,
+                dd_wide: &dd_wide,
+                ldd: &ldd,
+                rd: &rd,
+                ddecode: &ddecode,
+                dbits: &dbits,
+            };
+
+            // Leftovers of an earlier member, which no match may read.
+            let mut windows = [Window::new(dict_size), Window::new(dict_size)];
+            for window in &mut windows {
+                window.put_bytes(&vec![0xEE; dict_size]);
+                window.reset_for_reuse(dict_size).unwrap();
+            }
+            let [mut spans, mut items] = windows;
+            let mut span_state = Rar4FastState {
+                dist_cache: [usize::MAX; 4],
+                last_length: 0,
+                low_dist_rep_count: 0,
+                prev_low_dist: 0,
+            };
+            let mut item_state = span_state;
+            let (mut span_out, mut item_out) = (0u64, 0u64);
+
+            let data: Vec<u8> = (0..6000)
+                .map(|_| (test_random(&mut rng) >> 56) as u8)
+                .collect();
+            let border_bit = (data.len() - super::super::lz::bitstream::LZ_SPAN_SLACK_BYTES) * 8;
+            let mut start_bit = test_random(&mut rng) as usize % 8;
+            loop {
+                let random = test_random(&mut rng);
+                let decode_limit = match random % 3 {
+                    0 => u64::MAX,
+                    _ => span_out + (random >> 8) % 9000,
+                };
+                let yield_threshold = match (random >> 32) % 3 {
+                    0 => None,
+                    _ => Some((random >> 40) as usize % 5000),
+                };
+                let pending_head = match (random >> 56) % 3 {
+                    0 => None,
+                    1 => Some((
+                        spans.total_flushed(),
+                        (random >> 20) as usize % (2 * dict_size),
+                    )),
+                    _ => Some((spans.total_written() + 7, 100)),
+                };
+                let span = LzSpan {
+                    data: &data,
+                    start_bit,
+                    border_bit,
+                };
+                let context = format!("trial {trial}, bit {start_bit}, output {span_out}");
+                seen.lent += usize::from(spans.replay_room() > 0);
+
+                let (span_bit, span_exit) = run_serial_symbols(
+                    &span,
+                    &tables,
+                    &mut span_state,
+                    &mut spans,
+                    yield_threshold,
+                    pending_head,
+                    decode_limit,
+                    &mut span_out,
+                );
+                let mut sink = Rar4WindowSink {
+                    window: &mut items,
+                    yield_threshold,
+                    pending_head,
+                };
+                let (item_bit, item_exit) = run_fast_symbols(
+                    &span,
+                    &tables,
+                    &mut item_state,
+                    &mut sink,
+                    decode_limit,
+                    &mut item_out,
+                );
+
+                let (span_exit, item_exit) = (span_exit.unwrap(), item_exit.unwrap());
+                assert_eq!(
+                    std::mem::discriminant(&span_exit),
+                    std::mem::discriminant(&item_exit),
+                    "{context}"
+                );
+                assert_eq!((span_bit, span_out), (item_bit, item_out), "{context}");
+                assert_eq!(span_state.dist_cache, item_state.dist_cache, "{context}");
+                assert_eq!(span_state.last_length, item_state.last_length, "{context}");
+                assert_eq!(
+                    (span_state.low_dist_rep_count, span_state.prev_low_dist),
+                    (item_state.low_dist_rep_count, item_state.prev_low_dist),
+                    "{context}"
+                );
+                assert_eq!(spans.position(), items.position(), "{context}");
+                assert_eq!(spans.total_written(), items.total_written(), "{context}");
+                assert_eq!(spans.total_written(), span_out, "{context}");
+                assert_eq!(spans.has_wrapped(), items.has_wrapped(), "{context}");
+                // All the history a later match or filter could still read.
+                let history = span_out.min(dict_size as u64);
+                assert!(
+                    spans.copy_output(span_out - history, history as usize)
+                        == items.copy_output(span_out - history, history as usize),
+                    "{context}: history differs"
+                );
+
+                start_bit = span_bit;
+                match (span_exit, item_exit) {
+                    (Rar4FastExit::Cold(symbol), Rar4FastExit::Cold(other)) => {
+                        assert_eq!((symbol, other), (257, 257), "{context}");
+                        seen.cold += 1;
+                    }
+                    (Rar4FastExit::Yield, _) => {
+                        seen.yields += 1;
+                        if let (Some((head, length)), Some(threshold)) =
+                            (pending_head, yield_threshold)
+                        {
+                            seen.pinned += usize::from(
+                                head == spans.total_flushed() && length > threshold + 260,
+                            );
+                        }
+                    }
+                    (Rar4FastExit::Complete, _) => seen.complete += 1,
+                    (Rar4FastExit::Border, _) => {
+                        seen.border += 1;
+                        break;
+                    }
+                    (Rar4FastExit::Cold(_), _) => unreachable!("discriminants compared"),
+                }
+                if random >> 63 == 0 {
+                    for window in [&mut spans, &mut items] {
+                        window.mark_flushed(span_out);
+                    }
+                }
+            }
+            seen.wrapped += usize::from(spans.has_wrapped());
+        }
+        assert!(
+            seen.lent > 0
+                && seen.wrapped > 0
+                && seen.border == 60
+                && seen.complete > 0
+                && seen.yields > 0
+                && seen.pinned > 0
+                && seen.cold > 0,
+            "{seen:?}"
+        );
     }
 
     #[test]

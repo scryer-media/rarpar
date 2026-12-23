@@ -349,6 +349,25 @@ impl<const FIRST_LAP: bool> ReplaySpan<'_, FIRST_LAP> {
         true
     }
 
+    /// Replay 1..=4 literals, literal `i` in bits `8 * i` of `packed`.
+    ///
+    /// False, with nothing changed, unless they end at or below `stop`. For a
+    /// caller that passes a constant `n` the store has a fixed width.
+    #[inline(always)]
+    pub(crate) fn short_literals(&mut self, packed: u32, n: usize) -> bool {
+        debug_assert!((1..=4).contains(&n));
+        let end = self.pos + n;
+        if end > self.stop {
+            return false;
+        }
+        let bytes = packed.to_le_bytes();
+        // The margin past `stop` has room for the rounded store.
+        let width = if FIRST_LAP { bytes.len() } else { n };
+        self.ring[self.pos..self.pos + width].copy_from_slice(&bytes[..width]);
+        self.pos = end;
+        true
+    }
+
     /// Replay `literals` literals at `tape[at..]` and the match after them.
     ///
     /// False, with nothing changed, unless the match also starts below `stop`,
@@ -1084,6 +1103,15 @@ impl Window {
     #[inline]
     pub(crate) fn has_wrapped(&self) -> bool {
         self.first_win_done
+    }
+
+    /// Bytes from the cursor to the last position a [`ReplaySpan`] lets an item
+    /// start at; 0 when a span lent now would refuse every item.
+    #[inline]
+    pub(crate) fn replay_room(&self) -> usize {
+        self.dict_size
+            .saturating_sub(REPLAY_MARGIN)
+            .saturating_sub(self.pos)
     }
 
     /// Lend the ring from the cursor on, for items that start within the next

@@ -38,6 +38,9 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - RAR5 filters reuse one output buffer between blocks. The delta filter
   decodes straight from the window when its block does not wrap, and the ARM
   filter is one branch-free loop.
+- The RAR 2.9 to 4.x serial loop replays literals and matches into the
+  window in spans, as the RAR5 apply stage does, and its delta filter
+  decodes one to four channels in a single pass.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.
