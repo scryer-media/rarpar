@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use super::lz::bitstream::{BitRead, BitReader, StreamingBitReader};
 use super::lz::huffman::HuffmanTable;
 use super::lz::window::{Window, WindowSource};
-use super::rar4::Rar4LzDecoder;
+use super::rar4::{Rar4LzDecoder, rebuild_table};
 use crate::error::{RarError, RarResult};
 
 /// Borrow a recycled `StreamingBitReader` input buffer, allocating on first use.
@@ -532,6 +532,8 @@ pub(crate) struct Rar20Decoder {
     dd_table: Option<HuffmanTable>,
     rd_table: Option<HuffmanTable>,
     md_tables: [Option<HuffmanTable>; 4],
+    /// Storage for the bit-length table, live only inside a table read.
+    bd_table: Option<HuffmanTable>,
     old_table: [u8; TABLE20_SIZE],
     audio_block: bool,
     cur_channel: usize,
@@ -560,6 +562,7 @@ impl Rar20Decoder {
             dd_table: None,
             rd_table: None,
             md_tables: std::array::from_fn(|_| None),
+            bd_table: None,
             old_table: [0; TABLE20_SIZE],
             audio_block: false,
             cur_channel: 0,
@@ -997,10 +1000,11 @@ impl Rar20Decoder {
             }
             *length = reader.read_bits(4)? as u8;
         }
-        let bd_table =
-            HuffmanTable::build(&bit_length).map_err(|err| RarError::CorruptArchive {
+        let bd_table = rebuild_table(&mut self.bd_table, &bit_length).map_err(|err| {
+            RarError::CorruptArchive {
                 detail: format!("RAR20: invalid bit-length table: {err}"),
-            })?;
+            }
+        })?;
 
         let mut table = [0u8; TABLE20_SIZE];
         let mut i = 0usize;
@@ -1047,31 +1051,24 @@ impl Rar20Decoder {
             for channel in 0..self.channels {
                 let start = channel * MC20;
                 let end = start + MC20;
-                self.md_tables[channel] =
-                    Some(HuffmanTable::build(&table[start..end]).map_err(|err| {
-                        RarError::CorruptArchive {
-                            detail: format!("RAR20: invalid audio table: {err}"),
-                        }
-                    })?);
+                rebuild_table(&mut self.md_tables[channel], &table[start..end]).map_err(|err| {
+                    RarError::CorruptArchive {
+                        detail: format!("RAR20: invalid audio table: {err}"),
+                    }
+                })?;
             }
         } else {
-            self.ld_table = Some(HuffmanTable::build(&table[..NC20]).map_err(|err| {
-                RarError::CorruptArchive {
-                    detail: format!("RAR20: invalid LD table: {err}"),
-                }
-            })?);
-            self.dd_table = Some(HuffmanTable::build(&table[NC20..NC20 + DC20]).map_err(
-                |err| RarError::CorruptArchive {
-                    detail: format!("RAR20: invalid DD table: {err}"),
-                },
-            )?);
-            self.rd_table = Some(
-                HuffmanTable::build(&table[NC20 + DC20..NC20 + DC20 + RC20]).map_err(|err| {
-                    RarError::CorruptArchive {
-                        detail: format!("RAR20: invalid RD table: {err}"),
-                    }
-                })?,
-            );
+            let (ld_lengths, rest) = table.split_at(NC20);
+            let (dd_lengths, rest) = rest.split_at(DC20);
+            for (slot, lengths, name) in [
+                (&mut self.ld_table, ld_lengths, "LD"),
+                (&mut self.dd_table, dd_lengths, "DD"),
+                (&mut self.rd_table, &rest[..RC20], "RD"),
+            ] {
+                rebuild_table(slot, lengths).map_err(|err| RarError::CorruptArchive {
+                    detail: format!("RAR20: invalid {name} table: {err}"),
+                })?;
+            }
         }
 
         self.old_table[..table_size].copy_from_slice(&table[..table_size]);
@@ -2243,6 +2240,61 @@ mod tests {
         // returns success without rebuilding, so the live tables stay.
         assert!(decoder.tables_read);
         assert!(decoder.ld_table.is_some());
+    }
+
+    /// A table set read over an earlier one decodes every bit pattern like the
+    /// same set read by a new decoder.
+    #[test]
+    fn rar20_table_set_reuse_leaves_nothing_of_the_earlier_set() {
+        // Two flag bits, a bit-length code that gives each plain length its own
+        // four bits, then every length in turn.
+        fn packed(audio: bool, length_of: impl Fn(usize) -> u8) -> Vec<u8> {
+            let mut bits = String::from(if audio { "1000" } else { "00" });
+            for symbol in 0..BC20 {
+                bits += if symbol < 16 { "0100" } else { "0000" };
+            }
+            let count = if audio { MC20 } else { NC20 + DC20 + RC20 };
+            for symbol in 0..count {
+                bits += &format!("{:04b}", length_of(symbol));
+            }
+            bits.as_bytes()
+                .chunks(8)
+                .map(|byte| {
+                    let value = byte.iter().fold(0, |v, &bit| (v << 1) | (bit - b'0'));
+                    value << (8 - byte.len())
+                })
+                .collect()
+        }
+
+        let sets = [
+            packed(false, |symbol| 9 + (symbol % 3) as u8),
+            packed(true, |symbol| 9 + (symbol % 2) as u8),
+            packed(false, |symbol| if symbol % 40 < 4 { 5 } else { 0 }),
+            packed(true, |symbol| if symbol < 3 { 2 } else { 0 }),
+            packed(false, |symbol| 15 - (symbol % 5) as u8),
+        ];
+        let mut reused = Rar20Decoder::try_new(0x40000).unwrap();
+        for (index, set) in sets.iter().enumerate() {
+            let mut fresh = Rar20Decoder::try_new(0x40000).unwrap();
+            for decoder in [&mut reused, &mut fresh] {
+                decoder.read_tables(&mut BitReader::new(set)).unwrap();
+            }
+            assert_eq!(reused.audio_block, fresh.audio_block);
+            let tables = |decoder: &Rar20Decoder| {
+                if decoder.audio_block {
+                    vec![decoder.md_tables[0].clone().unwrap()]
+                } else {
+                    [&decoder.ld_table, &decoder.dd_table, &decoder.rd_table]
+                        .map(|table| table.clone().unwrap())
+                        .to_vec()
+                }
+            };
+            for (old, new) in tables(&reused).iter().zip(&tables(&fresh)) {
+                for bit_field in (0..0x10000).step_by(2) {
+                    assert_eq!(old.lookup(bit_field), new.lookup(bit_field), "set {index}");
+                }
+            }
+        }
     }
 
     #[test]
