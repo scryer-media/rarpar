@@ -696,6 +696,26 @@ impl Window {
         self.put_bytes(&bytes[..n]);
     }
 
+    /// Write 1..=4 literals, literal `i` in bits `8 * i` of `packed`.
+    ///
+    /// For a caller that passes a constant `n`, a write away from the window
+    /// edge compiles to one or two fixed-width stores of exactly `n` bytes.
+    #[inline(always)]
+    pub(crate) fn put_short_literals(&mut self, packed: u32, n: usize) {
+        debug_assert!((1..=4).contains(&n));
+        let bytes = packed.to_le_bytes();
+        let end = self.pos + n;
+        if end < self.dict_size
+            && let Some(out) = self.buf.as_mut_slice().get_mut(self.pos..end)
+        {
+            out.copy_from_slice(&bytes[..n]);
+            self.pos = end;
+            self.total_written += n as u64;
+            return;
+        }
+        self.put_bytes(&bytes[..n]);
+    }
+
     /// Write a contiguous slice of literal bytes to the window.
     #[inline]
     pub fn put_bytes(&mut self, bytes: &[u8]) {

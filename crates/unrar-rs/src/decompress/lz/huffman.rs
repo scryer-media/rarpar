@@ -150,25 +150,27 @@ impl HuffmanTable {
             }
         }
 
+        // Canonical codes of ascending length occupy ascending prefixes, so the
+        // quick table is filled front to back, one run per symbol. Whatever is
+        // left over belongs to codes longer than `quick_bits`, which the
+        // `decode_len[quick_bits]` test keeps away from these entries.
         let mut quick_len_table = [0u8; MAX_QUICK_ENTRIES];
         let mut quick_num_table = [0u16; MAX_QUICK_ENTRIES];
         let quick_data_size = 1usize << quick_bits;
-        let mut cur_bit_length: usize = 1;
-        for code in 0..quick_data_size {
-            let bit_field = (code as u32) << (16 - quick_bits);
-            while cur_bit_length < decode_len.len() && bit_field >= decode_len[cur_bit_length] {
-                cur_bit_length += 1;
-            }
-            quick_len_table[code] = cur_bit_length as u8;
-
-            let dist = bit_field.wrapping_sub(decode_len[cur_bit_length - 1]);
-            let dist = dist >> (16 - cur_bit_length);
-            if cur_bit_length < decode_pos.len() {
-                let pos = (decode_pos[cur_bit_length] + dist) as usize;
-                if pos < num_symbols {
-                    quick_num_table[code] = decode_num[pos];
-                }
-            }
+        let mut filled = 0usize;
+        for len in 1..=usize::from(quick_bits) {
+            let first = decode_pos[len] as usize;
+            let symbols = &decode_num[first..first + length_count[len] as usize];
+            let run = quick_data_size >> len;
+            let end = filled
+                + fill_code_runs(
+                    &mut quick_num_table[filled..quick_data_size],
+                    symbols,
+                    run,
+                    |sym| sym,
+                );
+            quick_len_table[filled..end].fill(len as u8);
+            filled = end;
         }
 
         Ok(Self {
@@ -236,8 +238,8 @@ impl HuffmanTable {
     /// DecodeNumber-style path: peek 16 left-aligned bits, try quick
     /// table, fall back to linear threshold scan.
     ///
-    /// `build` seeds `cur_bit_length` at 1, so every quick entry reachable
-    /// through the `decode_len[quick_bits]` test has a non-zero length; the
+    /// `build` fills a non-zero length into every quick entry reachable
+    /// through the `decode_len[quick_bits]` test; the
     /// all-zero table leaves `decode_len[quick_bits]` at 0 and can never pass
     /// that test. The quick path therefore needs no length re-check.
     #[inline(always)]
@@ -334,6 +336,27 @@ impl HuffmanTable {
         (self.symbol_for_bits(bit_field, bits), false)
     }
 
+    /// Symbol and code length for a left-aligned bit field, bit 0 clear.
+    ///
+    /// The same quick test, slow scan and damaged-archive clamp as
+    /// [`Self::decode`], for a caller that owns its bit state.
+    #[inline(always)]
+    pub(crate) fn lookup(&self, bit_field: u32) -> (u16, u32) {
+        if bit_field < self.quick_threshold() {
+            let code = self.quick_index(bit_field);
+            return (self.quick_num[code], u32::from(self.quick_len[code]));
+        }
+        let bits = self.slow_path_bits(bit_field);
+        (self.symbol_for_bits(bit_field, bits), bits as u32)
+    }
+
+    /// [`Self::lookup`] for the codes a [`WideTable`] does not hold.
+    #[cold]
+    #[inline(never)]
+    fn lookup_cold(&self, bit_field: u32) -> (u16, u32) {
+        self.lookup(bit_field)
+    }
+
     /// Returns the number of symbols this table can decode.
     pub fn num_symbols(&self) -> usize {
         self.num_symbols
@@ -342,6 +365,157 @@ impl HuffmanTable {
     /// Returns the maximum code length.
     pub fn max_length(&self) -> u8 {
         self.max_length
+    }
+}
+
+/// Write each symbol's entry into the next `run` slots of `dst`, in order, and
+/// return how many slots were written.
+///
+/// `run` divides `dst.len()`. An oversubscribed code asks for more slots than
+/// `dst` has; the surplus is dropped, as the first code to claim a prefix owns
+/// it.
+#[inline(always)]
+fn fill_code_runs(
+    dst: &mut [u16],
+    symbols: &[u16],
+    run: usize,
+    entry: impl Fn(u16) -> u16,
+) -> usize {
+    // Most codes are close to the table's index width, so most runs are a few
+    // slots: a const length turns those into plain stores.
+    #[inline(always)]
+    fn fixed<const RUN: usize>(dst: &mut [u16], symbols: &[u16], entry: impl Fn(u16) -> u16) {
+        for (slots, &symbol) in dst.as_chunks_mut::<RUN>().0.iter_mut().zip(symbols) {
+            slots.fill(entry(symbol));
+        }
+    }
+
+    debug_assert!(dst.len().is_multiple_of(run));
+    match run {
+        1 => fixed::<1>(dst, symbols, entry),
+        2 => fixed::<2>(dst, symbols, entry),
+        4 => fixed::<4>(dst, symbols, entry),
+        8 => fixed::<8>(dst, symbols, entry),
+        16 => fixed::<16>(dst, symbols, entry),
+        _ => {
+            for (slots, &symbol) in dst.chunks_exact_mut(run).zip(symbols) {
+                slots.fill(entry(symbol));
+            }
+        }
+    }
+    (symbols.len() * run).min(dst.len())
+}
+
+/// A single-level lookup over the leading bits of a [`HuffmanTable`]'s codes.
+///
+/// The quick table indexes 6 or 9 bits, and whether a code fits is close to a
+/// coin toss on barely compressible data, where literal codes are 7 to 10 bits
+/// long. This one is sized by its owner so that a longer code is rare, which
+/// makes the test for it predictable. It holds no code the full table does not:
+/// [`Self::lookup`] and [`HuffmanTable::lookup`] agree on every bit pattern.
+///
+/// `ENTRIES` is a power of two no larger than `1 << 14`.
+pub(crate) struct WideTable<const ENTRIES: usize> {
+    entries: Box<[u16; ENTRIES]>,
+}
+
+/// One [`WideTable`] slot.
+///
+/// Bits 0..=5 are the code length, bit 6 is set for anything that is not a
+/// literal (a symbol of 256 or more, or a code too long for the table), and
+/// bits 8..=15 are the low byte of the symbol. A length of zero marks a code
+/// too long for the table.
+#[derive(Clone, Copy)]
+pub(crate) struct WideEntry(u16);
+
+impl WideEntry {
+    const LENGTH_MASK: u16 = 0x3f;
+    const NOT_LITERAL: u16 = 0x40;
+    const TOO_LONG: Self = Self(Self::NOT_LITERAL);
+
+    #[inline(always)]
+    fn new(symbol: u16, length: usize) -> Self {
+        debug_assert!(symbol < 512);
+        // Symbol bit 8 lands on the not-a-literal bit.
+        Self((symbol << 8) | ((symbol >> 2) & Self::NOT_LITERAL) | length as u16)
+    }
+
+    /// Whether this is a whole code for a symbol below 256.
+    #[inline(always)]
+    pub(crate) fn is_literal(self) -> bool {
+        self.0 & Self::NOT_LITERAL == 0
+    }
+
+    /// The literal, when [`Self::is_literal`].
+    #[inline(always)]
+    pub(crate) fn literal(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+
+    /// Code length, or zero for a code too long for the table.
+    #[inline(always)]
+    pub(crate) fn length(self) -> u32 {
+        u32::from(self.0 & Self::LENGTH_MASK)
+    }
+
+    #[inline(always)]
+    fn symbol(self) -> u16 {
+        (self.0 >> 8) | ((self.0 & Self::NOT_LITERAL) << 2)
+    }
+}
+
+impl<const ENTRIES: usize> WideTable<ENTRIES> {
+    const BITS: usize = {
+        assert!(ENTRIES.is_power_of_two() && ENTRIES > 1 && ENTRIES <= 1 << 14);
+        ENTRIES.trailing_zeros() as usize
+    };
+
+    /// A table with no codes; every lookup defers to the full table.
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Box::new([WideEntry::TOO_LONG.0; ENTRIES]),
+        }
+    }
+
+    /// Refill from `table`, reusing the allocation.
+    pub(crate) fn rebuild(&mut self, table: &HuffmanTable) {
+        let mut filled = 0usize;
+        for len in 1..=Self::BITS {
+            // `decode_pos` is the running sum of the per-length code counts, so
+            // both bounds are at most `num_symbols`.
+            let first = table.decode_pos[len] as usize;
+            let end = table.decode_pos[len + 1] as usize;
+            filled += fill_code_runs(
+                &mut self.entries[filled..],
+                &table.decode_num[first..end],
+                ENTRIES >> len,
+                |symbol| WideEntry::new(symbol, len).0,
+            );
+        }
+        self.entries[filled..].fill(WideEntry::TOO_LONG.0);
+    }
+
+    /// The slot for the code at the top of `window`.
+    #[inline(always)]
+    pub(crate) fn entry(&self, window: u64) -> WideEntry {
+        // The mask is a no-op that makes the index bound provable.
+        WideEntry(self.entries[(window >> (64 - Self::BITS)) as usize & (ENTRIES - 1)])
+    }
+
+    /// Symbol and code length for a slot read at `window`, which must hold at
+    /// least 15 valid bits; `full` is the table this one was built from.
+    #[inline(always)]
+    pub(crate) fn resolve(&self, entry: WideEntry, window: u64, full: &HuffmanTable) -> (u16, u32) {
+        if entry.length() != 0 {
+            return (entry.symbol(), entry.length());
+        }
+        full.lookup_cold(((window >> 48) as u32) & 0xfffe)
+    }
+
+    /// Symbol and code length for the code at the top of `window`.
+    #[inline(always)]
+    pub(crate) fn lookup(&self, window: u64, full: &HuffmanTable) -> (u16, u32) {
+        self.resolve(self.entry(window), window, full)
     }
 }
 
@@ -910,6 +1084,48 @@ mod tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         *state
+    }
+
+    #[test]
+    fn wide_table_agrees_with_the_full_table_on_every_bit_pattern() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut wide = WideTable::<4096>::new();
+        let mut narrow = WideTable::<1024>::new();
+        // Reused across trials, so a rebuild that leaves an old slot shows up.
+        for trial in 0..24 {
+            let num_symbols = [299, 60, HUFF_NC][trial % 3];
+            let mut lengths = vec![0u8; num_symbols];
+            // Trial 0 is the empty table. The rest run from undersubscribed
+            // (long codes only) to heavily oversubscribed (short codes too).
+            if trial > 0 {
+                let shortest = [8, 1, 9, 13][trial % 4];
+                let span = 16 - shortest;
+                for slot in lengths.iter_mut() {
+                    let value = xorshift(&mut state);
+                    if value % 8 > 1 {
+                        *slot = (shortest + (value >> 8) % span) as u8;
+                    }
+                }
+            }
+            let table = HuffmanTable::build(&lengths).unwrap();
+            wide.rebuild(&table);
+            narrow.rebuild(&table);
+
+            for bits in 0..=u16::MAX {
+                let data = bits.to_be_bytes();
+                let mut reader = BitReader::new(&data);
+                let symbol = table.decode(&mut reader).unwrap();
+                let expected = (symbol, reader.position() as u32);
+                let window = (u64::from(bits) << 48) | (xorshift(&mut state) >> 16);
+                assert_eq!(table.lookup(u32::from(bits) & 0xfffe), expected);
+                assert_eq!(wide.lookup(window, &table), expected, "{trial} {bits:#x}");
+                assert_eq!(narrow.lookup(window, &table), expected, "{trial} {bits:#x}");
+                let entry = wide.entry(window);
+                if entry.is_literal() {
+                    assert_eq!((u16::from(entry.literal()), entry.length()), expected);
+                }
+            }
+        }
     }
 
     #[test]
