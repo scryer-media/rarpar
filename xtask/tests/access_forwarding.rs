@@ -1,5 +1,6 @@
-//! Every library implementor of the PAR2 and PAR3 read traits states each of
-//! the trait's defaulted methods itself.
+//! Every library implementor of the PAR2 and PAR3 read traits, and of the
+//! PAR2 creation source trait, states each of the trait's defaulted methods
+//! itself.
 //!
 //! The defaults describe the weakest access: no pin, no forward reader, no
 //! positioned reads, no read-ahead advice, no clone source. A wrapper that
@@ -11,12 +12,14 @@
 
 use std::path::{Path, PathBuf};
 
-/// The trait, the file that defines it, and the library implementors the
-/// walk must find, so that a parser slip cannot pass by finding none.
-const TRAITS: [(&str, &str, &[&str]); 2] = [
+/// The trait, the file that defines it, one of its defaulted methods, and the
+/// library implementors the walk must find, so that a parser slip cannot pass
+/// by finding none.
+const TRAITS: [(&str, &str, &str, &[&str]); 3] = [
     (
         "SourceAccess",
         "crates/par3-rs/src/source.rs",
+        "positioned_reads",
         &[
             "DiskSourceAccess",
             "PinnedDiskSource",
@@ -30,6 +33,7 @@ const TRAITS: [(&str, &str, &[&str]); 2] = [
     (
         "FileAccess",
         "crates/par2-rs/src/verify.rs",
+        "positioned_reads",
         &[
             "MemoryFileAccess",
             "DiskFileAccess",
@@ -40,6 +44,12 @@ const TRAITS: [(&str, &str, &[&str]); 2] = [
             "RepairExecutionAccess",
             "RepairVerificationAccess",
         ],
+    ),
+    (
+        "CreationSourceAccess",
+        "crates/par2-rs/src/create/access.rs",
+        "open_sequential",
+        &["DiskCreationAccess", "OpenDiskSource", "InputSources"],
     ),
 ];
 
@@ -53,13 +63,13 @@ fn library_access_implementors_state_every_defaulted_method() {
         collect(&root.join(top), &mut files);
     }
     let mut missing = Vec::new();
-    for (name, definition, expected) in TRAITS {
+    for (name, definition, known_default, expected) in TRAITS {
         let defaulted = defaulted_methods(
             &std::fs::read_to_string(root.join(definition)).unwrap(),
             name,
         );
         assert!(
-            defaulted.contains(&"positioned_reads".to_owned()),
+            defaulted.contains(&known_default.to_owned()),
             "{name}: no defaulted methods parsed from {definition}"
         );
         let mut found = Vec::new();

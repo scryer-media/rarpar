@@ -161,6 +161,14 @@ impl CreationSourceAccess for DiskCreationAccess {
         let file = File::open(self.path(source)?)?;
         Ok(Some(Box::new(OpenDiskSource { source, file })))
     }
+
+    // A file on disk is read by position through its opened view.
+    fn open_sequential(
+        &self,
+        _source: CreationSourceId,
+    ) -> io::Result<Option<Box<dyn Read + Send>>> {
+        Ok(None)
+    }
 }
 
 /// One open source file. Its snapshot is the handle's own metadata, so a file
@@ -183,6 +191,19 @@ impl CreationSourceAccess for OpenDiskSource {
             return Err(unknown_source());
         }
         crate::repairer::read_file_at(&self.file, out, offset)
+    }
+
+    // This is the opened view; reads go to its own handle.
+    fn open(&self, _source: CreationSourceId) -> io::Result<Option<Box<dyn CreationSourceAccess>>> {
+        Ok(None)
+    }
+
+    // The handle is read by position, so several readers can share it.
+    fn open_sequential(
+        &self,
+        _source: CreationSourceId,
+    ) -> io::Result<Option<Box<dyn Read + Send>>> {
+        Ok(None)
     }
 }
 
