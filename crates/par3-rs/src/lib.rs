@@ -16,7 +16,10 @@
 //! - **Cauchy creation and repair on disk:** [`mod@create`] and [`repair`].
 //! - **Incremental or bounded execution:** [`ingest::PacketScanner`],
 //!   [`Par3RepairSession`], and [`source::SourceAccess`].
-//! - **Advanced creation:** [`creation::CreationPlan`].
+//! - **Advanced creation:** [`creation::CreationPlan`], from paths, readers
+//!   or streams that can be read once ([`creation::CreationInput`]) to files,
+//!   an object store ([`creation::CreationOutput`]) or a stream
+//!   ([`creation::CarrierSink`]).
 //! - **Carrier reconstruction or PAR-inside:** [`carrier`] and [`inside`].
 //!
 //! All engine APIs are synchronous. The host supplies source identities and
@@ -269,6 +272,9 @@ pub mod cauchy;
 pub mod checksums;
 pub mod create;
 pub mod creation;
+mod creation_forward;
+mod creation_input;
+mod creation_output;
 pub mod embedded;
 pub mod error;
 pub mod evidence;

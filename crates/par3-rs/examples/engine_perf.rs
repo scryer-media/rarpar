@@ -12,6 +12,11 @@
 //! The engine issues no storage barriers, so there is no durability policy
 //! to select.
 //! PAR3_BENCH_CREATOR replaces the Creator packet text of `create`.
+//! PAR3_BENCH_FORM selects what `create` is given and writes to; unset is a
+//! source provider and `execute`. `path` and `positioned` give `from_inputs`
+//! paths or open files and `execute`, `forward` files it reads once; `output` and `memory` give it paths and
+//! write local files through `execute_to`, spooling in OUTPUT or in memory;
+//! `sink` gives it paths and appends every carrier to one file.
 //! PAR3_BENCH_WHOLE_FILE_FIRST=0 makes disk verification hash extents and the
 //! whole file in one pass instead of the whole file first; `1` or unset keeps
 //! the default. The selected order is recorded in metrics.
@@ -29,11 +34,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use par3_rs::ScanLimits;
-use par3_rs::creation::{CreationCodec, CreationOptions, CreationPlan, CreationSource};
+use par3_rs::creation::{
+    CarrierSink, CreationCodec, CreationInput, CreationOptions, CreationPlan, CreationScratch,
+    CreationSource, LocalFiles,
+};
 use par3_rs::fft::FftDecoder;
 use par3_rs::ingest::{PacketScanner, ScanEvent};
 use par3_rs::placement::{PlacementOptions, search_extent};
-use par3_rs::runtime::{ExecutionOptions, IoSnapshot, MemoryBudget, ReadStrategy, Stage};
+use par3_rs::runtime::{
+    EngineResult, ExecutionOptions, IoSnapshot, MemoryBudget, ReadStrategy, Stage,
+};
 use par3_rs::session::{Par3RepairSession, RepairStatus};
 use par3_rs::source::{DiskSourceAccess, SourceAccess, SourceId, SourceSnapshot};
 
@@ -86,6 +96,48 @@ impl SourceAccess for Counted {
     }
     fn mount_kind(&self, source: SourceId) -> par3_rs::mount::MountKind {
         self.0.mount_kind(source)
+    }
+}
+
+/// What `create` is given and writes to; see PAR3_BENCH_FORM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Provider,
+    Path,
+    Positioned,
+    Forward,
+    Output,
+    Memory,
+    Sink,
+}
+
+impl Form {
+    fn from_env() -> Result<Self> {
+        Ok(match std::env::var("PAR3_BENCH_FORM").as_deref() {
+            Err(std::env::VarError::NotPresent) => Self::Provider,
+            Ok("path") => Self::Path,
+            Ok("positioned") => Self::Positioned,
+            Ok("forward") => Self::Forward,
+            Ok("output") => Self::Output,
+            Ok("memory") => Self::Memory,
+            Ok("sink") => Self::Sink,
+            _ => return Err("invalid PAR3_BENCH_FORM".into()),
+        })
+    }
+}
+
+/// Every carrier appended to one file.
+struct Append(std::fs::File);
+
+impl CarrierSink for Append {
+    fn begin(&mut self, _name: &str, _len: u64) -> EngineResult<()> {
+        Ok(())
+    }
+    fn write(&mut self, bytes: &[u8]) -> EngineResult<()> {
+        Ok(std::io::Write::write_all(&mut self.0, bytes)?)
+    }
+    fn finish(&mut self) -> EngineResult<()> {
+        Ok(())
     }
 }
 
@@ -311,10 +363,33 @@ fn main() -> Result<()> {
             execution: options.clone(),
             ..CreationOptions::default()
         };
+        let form = Form::from_env()?;
+        let inputs = || -> Result<Vec<CreationInput>> {
+            sources
+                .iter()
+                .map(|source| {
+                    let path = data.join(&source.name);
+                    let name = &source.name;
+                    Ok(match form {
+                        Form::Positioned => {
+                            CreationInput::positioned(name, std::fs::File::open(path)?)
+                        }
+                        Form::Forward => {
+                            let file = std::fs::File::open(path)?;
+                            CreationInput::forward(name, file.metadata()?.len(), file)
+                        }
+                        _ => CreationInput::path(name, path),
+                    })
+                })
+                .collect()
+        };
         let access = Arc::new(Counted(access));
         let before = options.diagnostics.source_io();
         let start = Instant::now();
-        let plan = CreationPlan::build(access, &sources, settings)?;
+        let plan = match form {
+            Form::Provider => CreationPlan::build(access, &sources, settings)?,
+            _ => CreationPlan::from_inputs(inputs()?, settings)?,
+        };
         metric("plan", start, before, &options);
         let requirements = plan.requirements();
         println!(
@@ -327,9 +402,27 @@ fn main() -> Result<()> {
         );
         let before = options.diagnostics.source_io();
         let start = Instant::now();
-        let paths = plan.execute(&carriers.join("set"), output)?;
+        let written = match form {
+            Form::Provider | Form::Path | Form::Positioned | Form::Forward => {
+                plan.execute(&carriers.join("set"), output)?.len()
+            }
+            Form::Output | Form::Memory => {
+                let scratch = if form == Form::Memory {
+                    CreationScratch::Memory
+                } else {
+                    CreationScratch::Directory(output)
+                };
+                plan.execute_to("set", &LocalFiles::new(carriers), scratch)?
+                    .len()
+            }
+            Form::Sink => {
+                let mut sink = Append(std::fs::File::create_new(carriers.join("set.stream"))?);
+                plan.write_carriers("set", &mut sink, CreationScratch::Directory(output))?;
+                requirements.output_sizes.len()
+            }
+        };
         metric("create", start, before, &options);
-        println!("{{\"carriers\":{}}}", paths.len());
+        println!("{{\"carriers\":{written}}}");
     } else {
         let paths = files(carriers, "par3")?;
         let mut carrier_ids = Vec::new();
