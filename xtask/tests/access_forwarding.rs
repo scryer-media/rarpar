@@ -237,6 +237,14 @@ fn implementations(text: &str, name: &str) -> Vec<(usize, String, String)> {
         if !line.trim_start().starts_with("impl") {
             continue;
         }
+        // A trait whose name only ends in `name` is another trait.
+        if line
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+        {
+            continue;
+        }
         let implementor: String = code[at + name.len() + 5..]
             .chars()
             .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
@@ -249,4 +257,17 @@ fn implementations(text: &str, name: &str) -> Vec<(usize, String, String)> {
 
 fn states(body: &str, method: &str) -> bool {
     body.contains(&format!("fn {method}(")) || body.contains(&format!("fn {method}<"))
+}
+
+#[test]
+fn a_trait_whose_name_only_ends_alike_is_not_taken_for_it() {
+    let text = "impl CreationSourceAccess for Other {}\n\
+                impl SourceAccess for Plain {}\n\
+                impl crate::source::SourceAccess for Pathed {}\n\
+                impl<T: Read> SourceAccess for Generic<T> {}\n";
+    let found: Vec<String> = implementations(text, "SourceAccess")
+        .into_iter()
+        .map(|(_, implementor, _)| implementor)
+        .collect();
+    assert_eq!(found, ["Plain", "Pathed", "Generic"]);
 }

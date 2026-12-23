@@ -237,15 +237,18 @@ impl InputSources {
     /// The bytes held between planning and creation for the forward inputs,
     /// or `None` when there is no forward input.
     pub(crate) fn forward_prefix_bytes(&self) -> Option<u64> {
-        self.inputs
-            .iter()
-            .filter_map(|input| match &input.source {
-                InputSource::Forward(forward) => Some(forward.prefix_len()),
-                InputSource::Path(_) | InputSource::Positioned { .. } => None,
-            })
-            .fold(None, |total, bytes| {
-                Some(total.unwrap_or(0u64).saturating_add(bytes))
-            })
+        let mut forward_inputs = false;
+        let mut total = 0u64;
+        for input in &self.inputs {
+            match &input.source {
+                InputSource::Forward(forward) => {
+                    forward_inputs = true;
+                    total = total.saturating_add(forward.prefix_len());
+                }
+                InputSource::Path(_) | InputSource::Positioned { .. } => {}
+            }
+        }
+        forward_inputs.then_some(total)
     }
 
     /// The path an input is known by: the canonical path of a local file, so
