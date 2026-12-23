@@ -37,9 +37,9 @@ use tracing::trace;
 use crate::error::{RarError, RarResult};
 use crate::limits::{Limits, RAR_MIN_LZ_WINDOW_SIZE, RAR_UNPACK_MAX_DICT_SIZE};
 use crate::types::CompressionInfo;
-use bitstream::{BitRead, BitReader, StreamingBitReader};
+use bitstream::{BitRead, BitReader, LzSpan, SpanCursor, StreamingBitReader};
 use filter::{FilterType, PendingFilter};
-use huffman::HuffmanTable;
+use huffman::{DcTable, HuffmanTable, NcTable, WideTable};
 use staged_input::StagedInput;
 use window::{Window, WindowSource};
 
@@ -91,6 +91,128 @@ const STREAMING_SYMBOL_MARGIN_BITS: i64 = 512;
 const STREAMING_LARGE_BLOCK_BYTES: i64 = 0x20000;
 const MAX_INCREMENTAL_LZ_MATCH: u64 = 0x1004;
 
+/// Bits the first three codes of a literal group can take, at 12 each.
+///
+/// A group may start only this far ahead of a stop position, so that its fourth
+/// code still starts before it.
+const GROUP_LEAD_BITS: usize = 36;
+
+/// Match length base and extra-bit count for each length slot, per UnRAR's
+/// `SlotToLength`.
+static LENGTH_SLOTS: [(u16, u8); NUM_LENGTH_SLOTS] = {
+    let mut slots = [(0, 0); NUM_LENGTH_SLOTS];
+    let mut slot = 0;
+    while slot < NUM_LENGTH_SLOTS {
+        slots[slot] = if slot < 8 {
+            (2 + slot as u16, 0)
+        } else {
+            let extra = slot / 4 - 1;
+            (2 + ((4 | (slot & 3)) << extra) as u16, extra as u8)
+        };
+        slot += 1;
+    }
+    slots
+};
+
+/// Distance base and extra-bit count for the distance codes whose extra bits
+/// all come from the stream.
+static SHORT_DISTANCES: [(u8, u8); 10] = [
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 1),
+    (7, 1),
+    (9, 2),
+    (13, 2),
+    (17, 3),
+    (25, 3),
+];
+
+/// `slot_to_length` driven off a [`SpanCursor`]. Takes at most 9 bits.
+#[inline(always)]
+fn span_length(bits: &mut SpanCursor<'_>, slot: usize) -> usize {
+    // A length slot comes from a table of `NUM_LENGTH_SLOTS` codes, or is
+    // `symbol - 262` from one of 306, so it is always in range.
+    let (base, extra) = LENGTH_SLOTS[slot];
+    usize::from(base) + bits.take(u32::from(extra)) as usize
+}
+
+/// `decode_distance` driven off a [`SpanCursor`] that was just refilled.
+///
+/// A RAR5 distance takes at most 56 bits (15 distance code + 26 extra + 15
+/// low-distance code), which one refill covers. Only RAR7's codes past 63 are
+/// wider, and they refill again.
+#[inline(always)]
+fn span_distance(bits: &mut SpanCursor<'_>, tables: &SpanTables<'_>) -> usize {
+    let (code, code_bits) = tables.dc_wide.lookup(bits.window(), tables.dc);
+    bits.consume(code_bits);
+    let code = usize::from(code);
+    if let Some(&(base, extra)) = SHORT_DISTANCES.get(code) {
+        return usize::from(base) + bits.take(u32::from(extra)) as usize;
+    }
+
+    // The low four extra bits come from the LDC table.
+    let num_bits = (code >> 1) - 1;
+    if num_bits > 30 {
+        bits.refill();
+    }
+    let high = bits.take(num_bits as u32 - 4) << 4;
+    let (low, code_bits) = tables.ldc.lookup(bits.bit_field());
+    bits.consume(code_bits);
+    LzDecoder::distance_from_slot_parts(code, num_bits, high, u64::from(low))
+}
+
+/// The tables of one block as the [`SpanCursor`] loops read them.
+struct SpanTables<'t> {
+    nc: &'t HuffmanTable,
+    nc_wide: &'t WideTable<4096>,
+    dc: &'t HuffmanTable,
+    dc_wide: &'t WideTable<1024>,
+    ldc: &'t HuffmanTable,
+    rc: &'t HuffmanTable,
+}
+
+impl<'t> SpanTables<'t> {
+    /// The tables for a block with `block_bits` compressed bits left, or `None`
+    /// when it is too small to build the wide lookups for and no earlier block
+    /// built them.
+    fn for_block(
+        nc: &'t NcTable,
+        dc: &'t DcTable,
+        ldc: &'t HuffmanTable,
+        rc: &'t HuffmanTable,
+        block_bits: usize,
+    ) -> Option<Self> {
+        (block_bits >= huffman::WIDE_MIN_BLOCK_BITS || nc.has_wide())
+            .then(|| Self::build(nc, dc, ldc, rc))
+    }
+
+    fn build(
+        nc: &'t NcTable,
+        dc: &'t DcTable,
+        ldc: &'t HuffmanTable,
+        rc: &'t HuffmanTable,
+    ) -> Self {
+        Self {
+            nc,
+            nc_wide: nc.wide(),
+            dc,
+            dc_wide: dc.wide(),
+            ldc,
+            rc,
+        }
+    }
+}
+
+/// Why [`LzDecoder::decode_span`] returned.
+enum SpanExit {
+    /// The caller's own stop conditions decide what happens next.
+    Stopped,
+    /// Symbol 256 was decoded and consumed; its descriptor follows.
+    Filter,
+}
+
 /// State for the LZ decompressor.
 pub struct LzDecoder {
     /// Sliding window / ring buffer.
@@ -100,8 +222,8 @@ pub struct LzDecoder {
     /// Length of the last match (for symbol 257 repeat).
     last_length: usize,
     /// Current Huffman tables (kept across blocks when table_present is false).
-    nc_table: Option<Arc<HuffmanTable>>,
-    dc_table: Option<Arc<HuffmanTable>>,
+    nc_table: Option<Arc<NcTable>>,
+    dc_table: Option<Arc<DcTable>>,
     ldc_table: Option<Arc<HuffmanTable>>,
     rc_table: Option<Arc<HuffmanTable>>,
     /// Persistent code lengths for delta encoding across blocks.
@@ -591,8 +713,8 @@ impl LzDecoder {
                 huffman::read_tables_bitreader(reader, &mut self.code_lengths, self.extra_dist)?;
             let bits_used = (reader.position() - pos_before) as i64;
             self.block_bits_remaining -= bits_used;
-            self.nc_table = Some(Arc::new(nc));
-            self.dc_table = Some(Arc::new(dc));
+            self.nc_table = Some(Arc::new(nc.into()));
+            self.dc_table = Some(Arc::new(dc.into()));
             self.ldc_table = Some(Arc::new(ldc));
             self.rc_table = Some(Arc::new(rc));
         }
@@ -667,8 +789,8 @@ impl LzDecoder {
                 huffman::read_tables(reader, &mut self.code_lengths, self.extra_dist)?;
             let bits_used = (reader.position() - pos_before) as i64;
             self.block_bits_remaining -= bits_used;
-            self.nc_table = Some(Arc::new(nc));
-            self.dc_table = Some(Arc::new(dc));
+            self.nc_table = Some(Arc::new(nc.into()));
+            self.dc_table = Some(Arc::new(dc.into()));
             self.ldc_table = Some(Arc::new(ldc));
             self.rc_table = Some(Arc::new(rc));
         }
@@ -822,6 +944,14 @@ impl LzDecoder {
                 .ok_or_else(|| missing_table_error("repeat-length"))?,
         );
 
+        let span_tables = SpanTables::for_block(
+            &nc_table,
+            &dc_table,
+            &ldc_table,
+            &rc_table,
+            usize::try_from(self.block_bits_remaining).unwrap_or(0),
+        );
+
         while *output_size < decode_limit && (reader.position() as i64) < block_end_pos {
             if !reader.has_bits() {
                 break;
@@ -831,6 +961,23 @@ impl LzDecoder {
             // RAR's Unpack5 loop. The flush routines re-derive the border.
             if self.window.total_written() >= self.flush_at {
                 self.flush_stream_output(writer)?;
+            }
+
+            // Hand the bulk of the block to the span loop. The arms below are
+            // the reference it has to match, and decode what it cannot: small
+            // blocks, and the last bytes of the input.
+            if let Some(tables) = &span_tables {
+                let block_bits = (block_end_pos - reader.position() as i64) as usize;
+                let leased = reader.lease_lz_span(|span| {
+                    self.decode_span(span, tables, block_bits, decode_limit, output_size)
+                })?;
+                if let Some(exit) = leased {
+                    if let SpanExit::Filter = exit? {
+                        self.handle_filter(reader, *output_size, writer)?;
+                        decode_limit = self.decode_limit();
+                    }
+                    continue;
+                }
             }
 
             let sym = nc_table.decode(reader)? as u32;
@@ -885,6 +1032,151 @@ impl LzDecoder {
         self.block_bits_remaining = block_end_pos - reader.position() as i64;
 
         Ok(())
+    }
+
+    /// [`Self::decode_block`]'s symbol loop over one leased input span.
+    ///
+    /// The caller has just checked every condition its loop tests per symbol,
+    /// so the first symbol is decoded unconditionally; that is also what moves
+    /// a decode along whose write border a pending filter is holding. After
+    /// that the loop stops wherever the caller's would have to act: the
+    /// declared size, the end of the block or the span, the write border, or a
+    /// filter.
+    ///
+    /// Literals are decoded up to four to a refill. A group starts only where
+    /// four more symbols can reach none of those positions, so the loop stops
+    /// after exactly the symbol it would stop after one at a time.
+    ///
+    /// Returns the bit offset in `span.data` it stopped at. Decoder state and
+    /// `output_size` are current on every return, an error included.
+    fn decode_span(
+        &mut self,
+        span: &LzSpan<'_>,
+        tables: &SpanTables<'_>,
+        block_bits: usize,
+        decode_limit: u64,
+        output_size: &mut u64,
+    ) -> (usize, RarResult<SpanExit>) {
+        let stop = span
+            .start_bit
+            .saturating_add(block_bits)
+            .min(span.border_bit);
+        let mut bits = SpanCursor::new(span.data, span.start_bit);
+        let mut out = *output_size;
+        let mut dist_cache = self.dist_cache;
+        let mut last_length = self.last_length;
+
+        // Nothing flushes in here, and the window grows by exactly what `out`
+        // does, so the write border is one fixed output position.
+        let flush_out =
+            out.saturating_add(self.flush_at.saturating_sub(self.window.total_written()));
+        // Four literals from below these leave `out` at most at the declared
+        // size and short of the write border, and the fourth code still starts
+        // before the stop bit.
+        let group_out = decode_limit
+            .min(flush_out.saturating_sub(1))
+            .saturating_sub(3);
+        let group_stop = stop.saturating_sub(GROUP_LEAD_BITS);
+        let window = &mut self.window;
+
+        let outcome = loop {
+            bits.refill();
+            let mut entry = tables.nc_wide.entry(bits.window());
+
+            if out < group_out && bits.position() < group_stop {
+                if entry.is_literal() {
+                    bits.consume(entry.length());
+                    let mut packed = u32::from(entry.literal());
+                    entry = tables.nc_wide.entry(bits.window());
+                    if entry.is_literal() {
+                        bits.consume(entry.length());
+                        packed |= u32::from(entry.literal()) << 8;
+                        entry = tables.nc_wide.entry(bits.window());
+                        if entry.is_literal() {
+                            bits.consume(entry.length());
+                            packed |= u32::from(entry.literal()) << 16;
+                            entry = tables.nc_wide.entry(bits.window());
+                            if entry.is_literal() {
+                                bits.consume(entry.length());
+                                packed |= u32::from(entry.literal()) << 24;
+                                window.put_short_literals(packed, 4);
+                                out += 4;
+                                continue;
+                            }
+                            window.put_short_literals(packed, 3);
+                            out += 3;
+                        } else {
+                            window.put_short_literals(packed, 2);
+                            out += 2;
+                        }
+                    } else {
+                        window.put_short_literals(packed, 1);
+                        out += 1;
+                    }
+                    // `entry` is the code after the run, not consumed yet.
+                    bits.refill();
+                }
+            } else if out >= decode_limit || bits.position() >= stop {
+                break Ok(SpanExit::Stopped);
+            }
+
+            // One symbol from at least 56 bits: 15 for its code and at most 24
+            // for a length, before a distance refills.
+            let (symbol, code_bits) = tables.nc_wide.resolve(entry, bits.window(), tables.nc);
+            bits.consume(code_bits);
+            let symbol = usize::from(symbol);
+
+            if symbol < 256 {
+                // Close to a stop position, or a code past the lookup's width.
+                window.put_byte(symbol as u8);
+                out += 1;
+            } else if symbol >= 262 {
+                let length = span_length(&mut bits, symbol - 262);
+                bits.refill();
+                let distance = span_distance(&mut bits, tables);
+                let length = Self::adjust_length_for_distance(length, distance);
+                dist_cache = [distance, dist_cache[0], dist_cache[1], dist_cache[2]];
+                last_length = length;
+                if let Err(error) = window.copy(distance, length) {
+                    break Err(error);
+                }
+                out += length as u64;
+            } else if symbol == 256 {
+                break Ok(SpanExit::Filter);
+            } else if symbol == 257 {
+                if last_length != 0 {
+                    if let Err(error) = window.copy(dist_cache[0], last_length) {
+                        break Err(error);
+                    }
+                    out += last_length as u64;
+                }
+            } else {
+                let [a, b, c, d] = dist_cache;
+                dist_cache = match symbol - 258 {
+                    0 => [a, b, c, d],
+                    1 => [b, a, c, d],
+                    2 => [c, a, b, d],
+                    _ => [d, a, b, c],
+                };
+                let (slot, code_bits) = tables.rc.lookup(bits.bit_field());
+                bits.consume(code_bits);
+                let length = span_length(&mut bits, usize::from(slot));
+                last_length = length;
+                if let Err(error) = window.copy(dist_cache[0], length) {
+                    break Err(error);
+                }
+                out += length as u64;
+            }
+
+            if out >= flush_out {
+                break Ok(SpanExit::Stopped);
+            }
+        };
+
+        self.dist_cache = dist_cache;
+        self.last_length = last_length;
+        *output_size = out;
+        (bits.position(), outcome)
     }
 
     /// Convert a length slot (0-43) to a match length.
@@ -2653,7 +2945,7 @@ mod tests {
         decoder.parallel_mode_exhausted = true;
         decoder.current_file_written_size = 77;
         decoder.code_lengths[0] = 7;
-        decoder.nc_table = Some(Arc::new(HuffmanTable::build(&[9u8; 306]).unwrap()));
+        decoder.nc_table = Some(Arc::new(HuffmanTable::build(&[9u8; 306]).unwrap().into()));
         decoder.window.put_bytes(b"previous member output");
 
         decoder.prepare_reuse(128 * 1024, 0).unwrap();
@@ -3391,6 +3683,201 @@ mod tests {
             };
             let result = decompress_lz(&[], 0, &info);
             assert!(result.is_ok(), "method {} failed", method_code);
+        }
+    }
+
+    fn test_rng(state: &mut u64) -> usize {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 11) as usize
+    }
+
+    /// Code lengths (1..=15) for `symbols` symbols: a complete prefix code,
+    /// then up to `damage` lengths changed, which leaves the code
+    /// oversubscribed or incomplete.
+    pub(super) fn random_code_lengths(
+        symbols: usize,
+        shuffle: bool,
+        damage: usize,
+        state: &mut u64,
+    ) -> Vec<u8> {
+        let mut lengths = vec![0u8];
+        while lengths.len() < symbols {
+            let leaf = test_rng(state) % lengths.len();
+            if lengths[leaf] < 15 {
+                lengths[leaf] += 1;
+                lengths.push(lengths[leaf]);
+            }
+        }
+        lengths.sort_unstable();
+        if shuffle {
+            for i in (1..symbols).rev() {
+                lengths.swap(i, test_rng(state) % (i + 1));
+            }
+        }
+        for _ in 0..damage {
+            lengths[test_rng(state) % symbols] = (test_rng(state) % 16) as u8;
+        }
+        lengths
+    }
+
+    /// The span loop and the per-symbol arms of `decode_block` have to stop
+    /// after the same symbol, leave the reader at the same bit, hold the same
+    /// state and write the same bytes, for any code the tables can carry.
+    ///
+    /// Random bits under random codes reach codes past the lookup widths,
+    /// distances outside the history, window wraps, filters queued ahead of the
+    /// output, limits that move, and stops at every offset within a literal
+    /// group. A small streaming fill puts the span border everywhere too.
+    #[test]
+    fn rar5_span_and_per_symbol_loops_agree_on_random_streams() {
+        use super::bitstream::test_hooks::{with_fill_cap, without_lz_span};
+
+        #[derive(Debug, PartialEq)]
+        struct Outcome {
+            result: Result<(), String>,
+            position: usize,
+            block_bits: i64,
+            dist_cache: [usize; 4],
+            last_length: usize,
+            out: u64,
+            written: Vec<u8>,
+            filters: Vec<(u64, usize)>,
+        }
+
+        fn decode<R: BitRead>(
+            lengths: &[Vec<u8>; 4],
+            reader: &mut R,
+            version: u8,
+            block_bits: &[i64],
+            limit: u64,
+        ) -> Vec<Outcome> {
+            let mut decoder = LzDecoder::new(128 * 1024, version);
+            decoder.begin_file_decode(limit);
+            let [nc, dc, ldc, rc] = lengths.each_ref().map(|l| HuffmanTable::build(l).unwrap());
+            decoder.nc_table = Some(Arc::new(nc.into()));
+            decoder.dc_table = Some(Arc::new(dc.into()));
+            decoder.ldc_table = Some(Arc::new(ldc));
+            decoder.rc_table = Some(Arc::new(rc));
+
+            let mut outcomes = Vec::new();
+            let mut out = 0u64;
+            let mut written = Vec::new();
+            for &bits in block_bits {
+                decoder.block_bits_remaining = bits;
+                let bound = decoder.decode_limit();
+                let result = decoder.decode_block(reader, bound, &mut out, &mut written);
+                let failed = result.is_err();
+                outcomes.push(Outcome {
+                    result: result.map_err(|error| error.to_string()),
+                    position: reader.position(),
+                    block_bits: decoder.block_bits_remaining,
+                    dist_cache: decoder.dist_cache,
+                    last_length: decoder.last_length,
+                    out,
+                    written: Vec::new(),
+                    filters: decoder
+                        .pending_filters
+                        .iter()
+                        .map(|filter| (filter.block_start, filter.block_length))
+                        .collect(),
+                });
+                if failed {
+                    break;
+                }
+            }
+            let last = outcomes.last_mut().unwrap();
+            if last.result.is_ok() {
+                last.result = decoder
+                    .flush_filters_and_write(&mut written)
+                    .map_err(|error| error.to_string());
+            }
+            last.written = written;
+            outcomes
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let (mut produced, mut filters) = (0u64, 0usize);
+        for trial in 0..48usize {
+            let version = u8::from(trial % 2 == 1);
+            let distances = if version == 1 { 80 } else { 64 };
+            let damage = if trial % 6 == 5 { 3 } else { 0 };
+            let mut lengths = [306, distances, 16, NUM_LENGTH_SLOTS].map(|symbols| {
+                // Some literal tables stay ascending, which gives the literals
+                // the short codes and so long runs of them.
+                let shuffle = symbols != 306 || trial % 3 == 0;
+                random_code_lengths(symbols, shuffle, damage, &mut state)
+            });
+            if trial % 4 == 0 {
+                lengths[0][256] = 0;
+            }
+
+            let input: Vec<u8> = (0..12 * 1024).map(|_| test_rng(&mut state) as u8).collect();
+            let blocks = [
+                8192 + (test_rng(&mut state) % 40_000) as i64,
+                // Small, but it inherits lookups the block before it built.
+                1 + (test_rng(&mut state) % 200) as i64,
+                1 << 20,
+            ];
+            let limit = match trial % 5 {
+                0 | 1 => 1 << 40,
+                _ => 1 + (test_rng(&mut state) % 60_000) as u64,
+            };
+
+            let slow = without_lz_span(|| {
+                decode(
+                    &lengths,
+                    &mut BitReader::new(&input),
+                    version,
+                    &blocks,
+                    limit,
+                )
+            });
+            let fast = decode(
+                &lengths,
+                &mut BitReader::new(&input),
+                version,
+                &blocks,
+                limit,
+            );
+            assert!(fast == slow, "trial {trial}: slice reader differs");
+
+            let cap = 64 + test_rng(&mut state) % 500;
+            let stream = || {
+                let mut reader = StreamingBitReader::new(input.as_slice());
+                decode(&lengths, &mut reader, version, &blocks, limit)
+            };
+            let fast = with_fill_cap(cap, stream);
+            let slow = with_fill_cap(cap, || without_lz_span(stream));
+            assert!(fast == slow, "trial {trial}: streaming reader differs");
+
+            produced += slow.last().unwrap().out;
+            filters += slow.iter().map(|o| o.filters.len()).sum::<usize>();
+        }
+        assert!(produced > 100_000, "the streams decoded almost nothing");
+        assert!(filters > 0, "no stream queued a filter");
+    }
+
+    #[test]
+    fn span_lengths_and_distances_match_the_per_symbol_helpers() {
+        let data = [0xa5u8; 64];
+        for (slot, _) in LENGTH_SLOTS.iter().enumerate() {
+            let mut reader = BitReader::new(&data);
+            let mut bits = SpanCursor::new(&data, 0);
+            assert_eq!(
+                span_length(&mut bits, slot),
+                LzDecoder::slot_to_length(&mut reader, slot).unwrap()
+            );
+            assert_eq!(bits.position(), reader.position());
+        }
+        for (code, &(base, extra)) in SHORT_DISTANCES.iter().enumerate().skip(4) {
+            let num_bits = (code >> 1) - 1;
+            assert_eq!(usize::from(extra), num_bits);
+            assert_eq!(
+                usize::from(base),
+                LzDecoder::distance_from_slot_parts(code, num_bits, 0, 0)
+            );
         }
     }
 }

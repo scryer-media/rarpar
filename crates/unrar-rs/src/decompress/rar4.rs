@@ -989,19 +989,14 @@ fn rar4_mt_threads() -> usize {
 /// somewhere to put it, and so the shape stays comparable to RAR5's.
 fn rar4_mt_admitted(unpacked_size: u64) -> bool {
     let _ = unpacked_size;
-    if rar4_mt_threads() < 2 {
-        return false;
-    }
     // An explicit width is a deliberate request — a test, or a perf sweep —
     // and turns the split on regardless of the default.
+    let requested = std::env::var_os("UNRAR_RS_RAR4_MT_THREADS").is_some();
     #[cfg(test)]
-    if mt_test_hooks::forced_threads().is_some() {
-        return true;
-    }
-    if std::env::var_os("UNRAR_RS_RAR4_MT_THREADS").is_some() {
-        return true;
-    }
-    RAR4_MT_ADMITTED_BY_DEFAULT
+    let requested = requested || mt_test_hooks::forced_threads().is_some();
+    // The thread count comes last: finding it asks the operating system, which
+    // on Linux reads the affinity mask and the cgroup files, for every member.
+    (requested || RAR4_MT_ADMITTED_BY_DEFAULT) && rar4_mt_threads() >= 2
 }
 
 /// The bit state of a leased-span decode, held in registers.

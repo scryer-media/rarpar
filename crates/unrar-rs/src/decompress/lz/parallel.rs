@@ -22,12 +22,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::batch_plan::{self, Batch};
-use super::bitstream::{BitRead, BitReader};
+use super::bitstream::{BitRead, BitReader, LzSpan, SpanCursor};
 use super::block_reader::{self, BitCursor, BlockReader, LOOKAHEAD_BYTES};
 use super::filter::{FilterType, PendingFilter};
-use super::huffman::{self, HuffmanTable};
+use super::huffman::{self, DcTable, HuffmanTable, NcTable, WideEntry, WideTable};
 use super::phase_diagnostics::{self, Phase, SymbolKind, WorkerCounters};
-use super::{LzDecoder, NUM_LENGTH_SLOTS};
+use super::{GROUP_LEAD_BITS, LzDecoder, NUM_LENGTH_SLOTS, SpanTables, span_distance, span_length};
 use crate::error::{RarError, RarResult};
 
 struct ScannedBlocks {
@@ -252,8 +252,8 @@ struct BlockInfo {
 /// moves the handles instead of rebuilding four tables.
 #[derive(Clone)]
 struct TableSet {
-    nc: Arc<HuffmanTable>,
-    dc: Arc<HuffmanTable>,
+    nc: Arc<NcTable>,
+    dc: Arc<DcTable>,
     ldc: Arc<HuffmanTable>,
     rc: Arc<HuffmanTable>,
 }
@@ -561,6 +561,32 @@ impl BitRead for BlockReader<'_> {
     #[inline(always)]
     fn has_bits(&mut self) -> bool {
         BlockReader::position(self) < self.end()
+    }
+
+    /// The whole rest of the block: the constructor's [`LOOKAHEAD_BYTES`] past
+    /// its end are the slack a span has to carry.
+    fn lease_lz_span<T>(
+        &mut self,
+        f: impl FnOnce(&LzSpan<'_>) -> (usize, T),
+    ) -> RarResult<Option<T>> {
+        const {
+            assert!(LOOKAHEAD_BYTES >= super::bitstream::LZ_SPAN_SLACK_BYTES);
+        }
+        #[cfg(test)]
+        if super::bitstream::span_leases_disabled() {
+            return Ok(None);
+        }
+        let start_bit = BlockReader::position(self);
+        if start_bit >= self.end() {
+            return Ok(None);
+        }
+        let (end_bit, value) = f(&LzSpan {
+            data: self.data(),
+            start_bit,
+            border_bit: self.end(),
+        });
+        self.advance(end_bit - start_bit);
+        Ok(Some(value))
     }
 
     #[inline(always)]
@@ -903,6 +929,23 @@ fn decode_block_symbols_fast<'a, const DIAGNOSTICS: bool>(
     items: &mut DecodedItems,
     counters: &mut WorkerCounters,
 ) -> RarResult<()> {
+    // The diagnostics count hits in the quick tables, so they keep the loop
+    // that uses them.
+    if !DIAGNOSTICS {
+        let block_bits = block_end_bits.saturating_sub(reader.position());
+        let span_tables =
+            SpanTables::for_block(&tables.nc, &tables.dc, &tables.ldc, &tables.rc, block_bits);
+        if let Some(tables) = &span_tables {
+            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            if x86_v3::available() {
+                // SAFETY: `available` proved every feature the clone is
+                // compiled with.
+                return unsafe { x86_v3::decode_block_symbols_wide(reader, tables, items) };
+            }
+            return decode_block_symbols_wide_body(reader, tables, items);
+        }
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     if x86_v3::available() {
         // SAFETY: `available` proved every feature the clone is compiled with.
@@ -944,7 +987,7 @@ fn decode_block_symbols_fast<'a, const DIAGNOSTICS: bool>(
 /// so it deliberately is not.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86_v3 {
-    use super::{BlockReader, DecodedItems, RarResult, TableSet, WorkerCounters};
+    use super::{BlockReader, DecodedItems, RarResult, SpanTables, TableSet, WorkerCounters};
     use std::sync::OnceLock;
 
     /// Set to `0` to pin the baseline loop on a capable CPU, so the two can be
@@ -989,6 +1032,179 @@ mod x86_v3 {
             counters,
         )
     }
+
+    /// # Safety
+    ///
+    /// As [`decode_block_symbols_fast`].
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn decode_block_symbols_wide(
+        reader: &mut BlockReader<'_>,
+        tables: &SpanTables<'_>,
+        items: &mut DecodedItems,
+    ) -> RarResult<()> {
+        super::decode_block_symbols_wide_body(reader, tables, items)
+    }
+}
+
+/// [`decode_block_symbols_fast_body`] for a block large enough to have the wide
+/// lookups built: the same symbols, items, final position and end check.
+///
+/// Literals come out in groups of up to four per refill. The block end is
+/// tested once per group, far enough ahead that its fourth code still starts
+/// inside the block; nearer the end, and for a literal code past the lookup's
+/// width, symbols are taken one at a time.
+///
+/// Every symbol starts before the block end, so [`SpanCursor`]'s bound keeps
+/// each load inside the reader's [`LOOKAHEAD_BYTES`]. `inline(always)` for the
+/// reason given on [`decode_block_symbols_fast_body`].
+#[inline(always)]
+fn decode_block_symbols_wide_body(
+    reader: &mut BlockReader<'_>,
+    tables: &SpanTables<'_>,
+    items: &mut DecodedItems,
+) -> RarResult<()> {
+    let start = reader.position();
+    let end = reader.end();
+    let group_end = end.saturating_sub(GROUP_LEAD_BITS);
+    let mut bits = SpanCursor::new(reader.data(), start);
+    let mut literal_start = items.literals.len();
+
+    loop {
+        let (written, entry) =
+            decode_literal_groups(tables.nc_wide, &mut bits, group_end, items.literals.space());
+        items.literals.commit(written);
+        if bits.position() >= end {
+            break;
+        }
+
+        // One symbol from at least 56 bits: 15 for its code and at most 24 for
+        // a length, before a distance refills.
+        let (symbol, code_bits) = tables.nc_wide.resolve(entry, bits.window(), tables.nc);
+        bits.consume(code_bits);
+        let symbol = usize::from(symbol);
+        if symbol < 256 {
+            items.literals.push(symbol as u8);
+            continue;
+        }
+
+        items.finish_literals(&mut literal_start);
+        let item = if symbol >= 262 {
+            let length = span_length(&mut bits, symbol - 262);
+            bits.refill();
+            let distance = span_distance(&mut bits, tables);
+            DecodedItem::Match {
+                length: adjust_length_for_distance(length, distance) as u32,
+                distance: distance as u64,
+            }
+        } else if symbol == 256 {
+            span_filter_descriptor(&mut bits)
+        } else if symbol == 257 {
+            DecodedItem::RepeatPrev
+        } else {
+            let (slot, code_bits) = tables.rc.lookup(bits.bit_field());
+            bits.consume(code_bits);
+            DecodedItem::CacheRef {
+                cache_idx: (symbol - 258) as u8,
+                length: span_length(&mut bits, usize::from(slot)) as u32,
+            }
+        };
+        items.push(item);
+    }
+
+    items.finish_literals(&mut literal_start);
+
+    reader.advance(bits.position() - start);
+    DecodeBits::validate_end(reader, end)
+}
+
+/// Write the literals at the cursor into `out`, up to four per refill.
+///
+/// Returns how many bytes were written and the lookup slot of the code the
+/// cursor stopped at, with the cursor refilled. It stops at the first code that
+/// is not a literal of the lookup's width, at `group_end`, or with fewer than
+/// four bytes of `out` left; the caller still has to test the block end.
+///
+/// The arguments are separate references for the reason given on
+/// [`decode_literal_run`].
+#[inline(always)]
+fn decode_literal_groups(
+    nc: &WideTable<4096>,
+    bits: &mut SpanCursor<'_>,
+    group_end: usize,
+    out: &mut [u8],
+) -> (usize, WideEntry) {
+    let mut written = 0usize;
+    bits.refill();
+    let mut entry = nc.entry(bits.window());
+    for group in out.as_chunks_mut::<4>().0 {
+        if !entry.is_literal() || bits.position() >= group_end {
+            break;
+        }
+        bits.consume(entry.length());
+        let mut packed = u32::from(entry.literal());
+        let mut count = 1;
+        entry = nc.entry(bits.window());
+        if entry.is_literal() {
+            bits.consume(entry.length());
+            packed |= u32::from(entry.literal()) << 8;
+            count = 2;
+            entry = nc.entry(bits.window());
+            if entry.is_literal() {
+                bits.consume(entry.length());
+                packed |= u32::from(entry.literal()) << 16;
+                count = 3;
+                entry = nc.entry(bits.window());
+                if entry.is_literal() {
+                    bits.consume(entry.length());
+                    packed |= u32::from(entry.literal()) << 24;
+                    *group = packed.to_le_bytes();
+                    written += 4;
+                    bits.refill();
+                    entry = nc.entry(bits.window());
+                    continue;
+                }
+            }
+        }
+        // The bytes past `count` are overwritten by whatever comes next.
+        *group = packed.to_le_bytes();
+        written += count;
+        bits.refill();
+        break;
+    }
+    (written, entry)
+}
+
+/// [`read_filter_descriptor`] driven off a [`SpanCursor`].
+fn span_filter_descriptor(bits: &mut SpanCursor<'_>) -> DecodedItem {
+    // At most 34 bits each, and 8 after them.
+    bits.refill();
+    let block_start_delta = u64::from(span_filter_data(bits));
+    bits.refill();
+    let block_length = span_filter_data(bits);
+    bits.refill();
+    let filter_type = bits.take(3) as u8;
+    DecodedItem::Filter {
+        filter_type,
+        block_start_delta,
+        block_length: if block_length > MAX_FILTER_BLOCK_SIZE {
+            0
+        } else {
+            block_length
+        },
+        channels: if filter_type == 0 {
+            bits.take(5) as u8 + 1
+        } else {
+            0
+        },
+    }
+}
+
+/// [`read_filter_data`] driven off a [`SpanCursor`]. Takes at most 34 bits.
+fn span_filter_data(bits: &mut SpanCursor<'_>) -> u32 {
+    let byte_count = bits.take(2) as u32 + 1;
+    let value = bits.take(byte_count * 8) as u32;
+    // Read as one big-endian field, but the first byte is the lowest.
+    value.swap_bytes() >> (32 - byte_count * 8)
 }
 
 /// The fast symbol loop itself; see [`decode_block_symbols_fast`].
@@ -1443,8 +1659,8 @@ fn prepare_block(
 
     if let Some((nc, dc, ldc, rc)) = parsed {
         *tables = Some(TableSet {
-            nc: Arc::new(nc),
-            dc: Arc::new(dc),
+            nc: Arc::new(nc.into()),
+            dc: Arc::new(dc.into()),
             ldc: Arc::new(ldc),
             rc: Arc::new(rc),
         });
@@ -1928,6 +2144,11 @@ fn parallel_decode_static(
     // `in_place_scope` drives the batch from the calling thread instead of
     // injecting the scope itself into the pool and parking here, which removes
     // one wake/park round-trip per batch.
+    //
+    // Counted as a user of the pool for as long as the batch runs, so that a
+    // ring decoding another member hands its threads back between runs
+    // instead of holding them until its own input ends.
+    let _pool_user = PoolUser::enter();
     pool.in_place_scope(|scope| {
         let dispatch_nanos = spawn_batch_assignments(
             scope,
@@ -1956,9 +2177,26 @@ fn parallel_decode_static(
 
 // ─── Pipelined block ring ────────────────────────────────────────────────────
 
-/// Rings being decoded in this process. Above one, workers take turns on the
-/// shared pool instead of staying with one member until its input runs out.
+/// Rings and per-batch scopes decoding on the shared pool in this process.
+/// Above one, a ring's workers take turns on the pool instead of staying with
+/// one member until its input runs out.
 static LIVE_RINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// A per-batch scope's place in [`LIVE_RINGS`], given up when it ends.
+struct PoolUser;
+
+impl PoolUser {
+    fn enter() -> Self {
+        LIVE_RINGS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PoolUser {
+    fn drop(&mut self) {
+        LIVE_RINGS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Consecutive blocks one thread claimed, with the buffers they decode into.
 struct BlockRun {
@@ -2491,6 +2729,8 @@ fn rar_decode_pool() -> Option<&'static ThreadPool> {
 }
 
 fn rar_decode_worker_count() -> usize {
+    #[cfg(test)]
+    WORKER_COUNT_REQUESTS.set(WORKER_COUNT_REQUESTS.get() + 1);
     rar_decode_pool()
         .map(ThreadPool::current_num_threads)
         .unwrap_or(0)
@@ -2499,6 +2739,7 @@ fn rar_decode_worker_count() -> usize {
 
 #[cfg(test)]
 thread_local! {
+    static WORKER_COUNT_REQUESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static CONTROLLER_DISPATCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FAST_READER_SELECTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PADDED_READER_SELECTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2689,7 +2930,18 @@ impl LzDecoder {
             });
         }
         // The environment override was checked at the member boundary.
-        let worker_count = rar_decode_worker_count();
+        //
+        // The first request for the count starts the pool's threads. A round
+        // that decodes inline whatever the count is does not ask, so a member
+        // of one block pays for no thread.
+        let worker_count = if self.parallel_mode_exhausted
+            || blocks.len() < MIN_PARALLEL_BLOCKS
+            || blocks[0].is_large
+        {
+            0
+        } else {
+            rar_decode_worker_count()
+        };
         let mut block_index = 0usize;
 
         while block_index < blocks.len() {
@@ -3419,8 +3671,8 @@ mod tests {
 
     fn rar7_tables() -> TableSet {
         TableSet {
-            nc: Arc::new(HuffmanTable::build(&[9u8; 306]).unwrap()),
-            dc: Arc::new(HuffmanTable::build(&[7u8; 80]).unwrap()),
+            nc: Arc::new(HuffmanTable::build(&[9u8; 306]).unwrap().into()),
+            dc: Arc::new(HuffmanTable::build(&[7u8; 80]).unwrap().into()),
             ldc: Arc::new(HuffmanTable::build(&[4u8; 16]).unwrap()),
             rc: Arc::new(HuffmanTable::build(&[6u8; 44]).unwrap()),
         }
@@ -3785,6 +4037,137 @@ mod tests {
                 channels,
             } => ItemShape::Filter(filter_type, block_start_delta, block_length, channels),
         }
+    }
+
+    /// The wide loop has to produce the items, the final position and the end
+    /// check of the per-symbol loops for any code the tables can carry, wherever
+    /// the block ends within a symbol.
+    #[test]
+    fn rar5_wide_and_per_symbol_loops_agree_on_random_streams() {
+        const BLOCK_BYTES: usize = 4096;
+
+        type Outcome = (Result<(), String>, usize, Vec<ItemShape>);
+        fn outcome(
+            result: RarResult<()>,
+            reader: &BlockReader<'_>,
+            items: &DecodedItems,
+        ) -> Outcome {
+            (
+                result.map_err(|error| error.to_string()),
+                reader.position(),
+                items.iter().map(|item| item_shape(item, items)).collect(),
+            )
+        }
+
+        let mut state = 0x1319_8a2e_0370_7344u64;
+        let mut seen = [0usize; 5];
+        let (mut clean, mut overshot) = (0usize, 0usize);
+        // Recycled, as a worker's buffer is, so stale bytes would show.
+        let mut wide_items = DecodedItems::new();
+        for trial in 0..64usize {
+            let extra_dist = trial % 2 == 1;
+            let damage = if trial % 6 == 5 { 3 } else { 0 };
+            let distances = if extra_dist { 80 } else { 64 };
+            let [nc, dc, ldc, rc] = [306, distances, 16, NUM_LENGTH_SLOTS].map(|symbols| {
+                let shuffle = symbols != 306 || trial % 3 == 0;
+                let lengths =
+                    super::super::tests::random_code_lengths(symbols, shuffle, damage, &mut state);
+                HuffmanTable::build(&lengths).unwrap()
+            });
+            let tables = TableSet {
+                nc: Arc::new(nc.into()),
+                dc: Arc::new(dc.into()),
+                ldc: Arc::new(ldc),
+                rc: Arc::new(rc),
+            };
+            let span_tables = SpanTables::build(&tables.nc, &tables.dc, &tables.ldc, &tables.rc);
+            // Random up to the end of the guard, as when another block follows.
+            let data: Vec<u8> = (0..BLOCK_BYTES + LOOKAHEAD_BYTES)
+                .map(|_| (differential_xorshift(&mut state) >> 29) as u8)
+                .collect();
+
+            for cut in 0..24usize {
+                let start = (differential_xorshift(&mut state) % 8) as usize;
+                // Whole blocks, and tiny ones that are all "near the end".
+                let end = match cut {
+                    0..8 => BLOCK_BYTES * 8 - cut,
+                    8..16 => start + cut * 7,
+                    _ => start + (differential_xorshift(&mut state) % 30_000) as usize,
+                };
+                let mut counters = WorkerCounters::new();
+
+                let mut reader = BlockReader::new(&data, start, end).unwrap();
+                let mut items = DecodedItems::new();
+                let result = decode_block_symbols_inner::<_, false>(
+                    &mut reader,
+                    end,
+                    &tables,
+                    extra_dist,
+                    &mut items,
+                    &mut counters,
+                );
+                let reference = outcome(result, &reader, &items);
+
+                let mut reader = BlockReader::new(&data, start, end).unwrap();
+                let mut items = DecodedItems::new();
+                let result = decode_block_symbols_fast_body::<false>(
+                    &mut reader,
+                    end,
+                    &tables,
+                    extra_dist,
+                    &mut items,
+                    &mut counters,
+                );
+                assert!(
+                    outcome(result, &reader, &items) == reference,
+                    "trial {trial} cut {cut}: per-symbol loops differ"
+                );
+
+                let mut reader = BlockReader::new(&data, start, end).unwrap();
+                wide_items.clear();
+                let result =
+                    decode_block_symbols_wide_body(&mut reader, &span_tables, &mut wide_items);
+                assert!(
+                    outcome(result, &reader, &wide_items) == reference,
+                    "trial {trial} cut {cut}: wide loop differs"
+                );
+
+                #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+                if x86_v3::available() {
+                    let mut reader = BlockReader::new(&data, start, end).unwrap();
+                    wide_items.clear();
+                    // SAFETY: `available` proved the clone's feature set.
+                    let result = unsafe {
+                        x86_v3::decode_block_symbols_wide(
+                            &mut reader,
+                            &span_tables,
+                            &mut wide_items,
+                        )
+                    };
+                    assert!(
+                        outcome(result, &reader, &wide_items) == reference,
+                        "trial {trial} cut {cut}: v3 wide loop differs"
+                    );
+                }
+
+                if reference.0.is_ok() {
+                    clean += 1;
+                } else {
+                    overshot += 1;
+                }
+                for item in &reference.2 {
+                    seen[match item {
+                        ItemShape::Literals(_) => 0,
+                        ItemShape::Match(..) => 1,
+                        ItemShape::RepeatPrev => 2,
+                        ItemShape::CacheRef(..) => 3,
+                        ItemShape::Filter(..) => 4,
+                    }] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 0), "items seen: {seen:?}");
+        assert!(clean > 0 && overshot > 0, "{clean} clean, {overshot} past");
     }
 
     /// The register-cursor fast loop and the checked `BitReader` fallback must
@@ -4666,6 +5049,36 @@ mod tests {
                 assert_eq!(size, failing_index as u64 * 8);
                 assert_eq!(output, expected[..failing_index * 8]);
             }
+        }
+    }
+
+    /// Asking for the worker count starts the pool, so only a round that can
+    /// dispatch may ask.
+    #[test]
+    fn rounds_that_cannot_dispatch_do_not_start_the_pool() {
+        for pipelined in [false, true] {
+            let (input, blocks, expected) = literal_block_stream(1);
+            WORKER_COUNT_REQUESTS.set(0);
+            let (result, _, output, _) =
+                run_controller(&input, &blocks, expected.len() as u64, pipelined);
+            result.unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(WORKER_COUNT_REQUESTS.get(), 0, "one block");
+
+            let (input, mut blocks, expected) = literal_block_stream(6);
+            blocks[0].is_large = true;
+            let (result, _, output, _) =
+                run_controller(&input, &blocks, expected.len() as u64, pipelined);
+            result.unwrap();
+            assert_eq!(output, expected);
+            assert_eq!(WORKER_COUNT_REQUESTS.get(), 0, "leading large block");
+
+            blocks[0].is_large = false;
+            let (result, _, output, _) =
+                run_controller(&input, &blocks, expected.len() as u64, pipelined);
+            result.unwrap();
+            assert_eq!(output, expected);
+            assert!(WORKER_COUNT_REQUESTS.get() > 0, "several blocks");
         }
     }
 

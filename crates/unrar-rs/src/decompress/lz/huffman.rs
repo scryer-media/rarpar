@@ -14,6 +14,8 @@
 //! - Full 15-bit direct lookup for longer codes
 //! - No tree pointers — just flat arrays (cache-friendly)
 
+use std::sync::OnceLock;
+
 use crate::error::{RarError, RarResult};
 
 use super::bitstream::{BitRead, BitReader};
@@ -516,6 +518,66 @@ impl<const ENTRIES: usize> WideTable<ENTRIES> {
     #[inline(always)]
     pub(crate) fn lookup(&self, window: u64, full: &HuffmanTable) -> (u16, u32) {
         self.resolve(self.entry(window), window, full)
+    }
+}
+
+/// A [`HuffmanTable`] with a [`WideTable`] over it that is built on first use.
+///
+/// A RAR5 block can be a few bytes long and still carry tables, so the lookup
+/// is filled only once a block turns up that is large enough to repay it. It is
+/// then shared, like the table itself, by every block and worker that inherits
+/// the table.
+pub(crate) struct LeadTable<const ENTRIES: usize> {
+    full: HuffmanTable,
+    wide: OnceLock<WideTable<ENTRIES>>,
+}
+
+/// RAR5 literal/length table. 12 bits, 8 KiB: a longer code has a probability
+/// below 1 in 4096, and four codes of this length fit in one
+/// [`SpanCursor::refill`](super::bitstream::SpanCursor::refill).
+pub(crate) type NcTable = LeadTable<4096>;
+
+/// RAR5 distance table. 10 bits, 2 KiB; the quick table's 6 bits are fewer than
+/// many distance codes take.
+pub(crate) type DcTable = LeadTable<1024>;
+
+/// Compressed bits a block needs before it is worth filling the wide lookups.
+///
+/// Filling both writes 10 KiB in up to 386 runs, which only a block of around a
+/// thousand symbols or more can earn back.
+pub(crate) const WIDE_MIN_BLOCK_BITS: usize = 8 * 1024;
+
+impl<const ENTRIES: usize> LeadTable<ENTRIES> {
+    /// Whether the wide lookup has been built.
+    pub(crate) fn has_wide(&self) -> bool {
+        self.wide.get().is_some()
+    }
+
+    /// The wide lookup, built now if this is its first use.
+    pub(crate) fn wide(&self) -> &WideTable<ENTRIES> {
+        self.wide.get_or_init(|| {
+            let mut wide = WideTable::new();
+            wide.rebuild(&self.full);
+            wide
+        })
+    }
+}
+
+impl<const ENTRIES: usize> From<HuffmanTable> for LeadTable<ENTRIES> {
+    fn from(full: HuffmanTable) -> Self {
+        Self {
+            full,
+            wide: OnceLock::new(),
+        }
+    }
+}
+
+impl<const ENTRIES: usize> std::ops::Deref for LeadTable<ENTRIES> {
+    type Target = HuffmanTable;
+
+    #[inline(always)]
+    fn deref(&self) -> &HuffmanTable {
+        &self.full
     }
 }
 
