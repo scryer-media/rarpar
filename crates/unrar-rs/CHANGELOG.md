@@ -48,6 +48,10 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   ring instead of one batch at a time, and blocks that reuse the previous
   block's tables join the ring. A one-block member no longer asks for the
   decode pool.
+- BLAKE2sp for a compressed member of 1 MiB or more is computed on a hash
+  thread on every route, including extraction to memory and solid members,
+  on hosts with more than two processors. RAR4 members keep their CRC-32 on
+  the writing thread.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

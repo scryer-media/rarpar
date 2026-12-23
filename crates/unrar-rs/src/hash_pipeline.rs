@@ -25,7 +25,8 @@
 //! Serial chases and hosts with at most two logical CPUs compute requested
 //! hashes together on the coordinator, without additional lane threads.
 //! Pipelines spawn threads per instance, so callers should only use them for
-//! members large enough to amortize spawn cost (see [`PIPELINE_MIN_BYTES`]).
+//! members large enough to amortize spawn cost (see [`PIPELINE_MIN_BYTES`] and
+//! [`BLAKE_PIPELINE_MIN_BYTES`]).
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -61,6 +62,19 @@ const LANE_STRIDE: u64 = (LANES * BLAKE_BLOCK) as u64;
 /// Below this size the thread spawn + channel overhead outweighs the win;
 /// callers should stay on the inline hashing path.
 pub(crate) const PIPELINE_MIN_BYTES: u64 = 8 * 1024 * 1024;
+/// [`PIPELINE_MIN_BYTES`] for a decoded member with a BLAKE2sp digest, which
+/// costs far more per byte than a CRC32 and so pays for a thread sooner. This
+/// is a starting point, to be tuned by measurement.
+///
+/// A member between the two thresholds gets one thread, the coordinator, which
+/// computes every requested hash itself: the lanes would add one to eight more
+/// thread starts to a member that may be one of thousands.
+pub(crate) const BLAKE_PIPELINE_MIN_BYTES: u64 = 1024 * 1024;
+/// How much of a member between the two thresholds is written and handed to
+/// the hash at a time. The decoder passes on up to 4 MiB in one write, which
+/// can be all of such a member, so without the split the hash would only start
+/// once the whole member was written.
+const SMALL_PIPELINE_SPAN: usize = 128 * 1024;
 /// Whether the coordinator computes the CRC32 itself instead of fanning chunks
 /// out to [`CrcLanes`]. One Apple silicon core folds CRC32 many times faster
 /// than the kernel copies the same bytes in and out, so there a lane only adds
@@ -91,6 +105,56 @@ enum LaneMsg {
     },
 }
 
+/// Logical CPUs the hashing policy counts on, or 1 when that is unknown.
+fn hash_cpus() -> usize {
+    #[cfg(test)]
+    if let Some(cpus) = test_policy::cpus() {
+        return cpus;
+    }
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Whether hashing may use more threads than the coordinator.
+fn parallel_hashing() -> bool {
+    !crate::decompress::policy::serial() && hash_cpus() > 2
+}
+
+/// Per-thread CPU count override and pipeline count, for tests.
+#[cfg(test)]
+pub(crate) mod test_policy {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CPUS: Cell<Option<usize>> = const { Cell::new(None) };
+        static PIPELINES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn cpus() -> Option<usize> {
+        CPUS.get()
+    }
+
+    /// Run `body` as if the host had `cpus` logical CPUs.
+    pub(crate) fn with_cpus<T>(cpus: usize, body: impl FnOnce() -> T) -> T {
+        struct Restore(Option<usize>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CPUS.set(self.0);
+            }
+        }
+        let _restore = Restore(CPUS.replace(Some(cpus)));
+        body()
+    }
+
+    pub(super) fn count_pipeline() {
+        PIPELINES.set(PIPELINES.get() + 1);
+    }
+
+    /// Pipelines this thread started since the last call.
+    pub(crate) fn take_pipelines() -> usize {
+        PIPELINES.replace(0)
+    }
+}
+
 /// Off-thread hasher accepting in-order stream chunks.
 pub(crate) struct HashPipeline {
     chunk_tx: Option<mpsc::SyncSender<ChunkMsg>>,
@@ -98,6 +162,8 @@ pub(crate) struct HashPipeline {
     /// Buffers taken off `free_rx`, most recently hashed last. Reusing that
     /// one first keeps the copy on the buffers most likely still in cache.
     free: RefCell<Vec<Vec<u8>>>,
+    /// Capacity of each chunk buffer.
+    chunk_capacity: usize,
     coordinator: Option<JoinHandle<io::Result<CoordinatorResult>>>,
     compute_crc: bool,
     compute_blake: bool,
@@ -110,6 +176,25 @@ struct CoordinatorResult {
 
 impl HashPipeline {
     pub(crate) fn new(compute_crc: bool, compute_blake: bool) -> Self {
+        Self::with_lanes(
+            compute_crc,
+            compute_blake,
+            parallel_hashing(),
+            CHUNK_CAPACITY,
+        )
+    }
+
+    /// A pipeline of one thread, for a member below [`PIPELINE_MIN_BYTES`].
+    fn small(compute_crc: bool, compute_blake: bool) -> Self {
+        Self::with_lanes(compute_crc, compute_blake, false, SMALL_PIPELINE_SPAN)
+    }
+
+    fn with_lanes(
+        compute_crc: bool,
+        compute_blake: bool,
+        parallel_lanes: bool,
+        chunk_capacity: usize,
+    ) -> Self {
         assert!(
             compute_crc || compute_blake,
             "hash pipeline needs at least one hash kind"
@@ -117,8 +202,8 @@ impl HashPipeline {
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<ChunkMsg>(MAX_IN_FLIGHT);
         let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
 
-        let parallel_lanes = !crate::decompress::policy::serial()
-            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 2);
+        #[cfg(test)]
+        test_policy::count_pipeline();
         let coordinator = std::thread::Builder::new()
             .name("weaver-rar-hash".into())
             .spawn(move || {
@@ -139,6 +224,7 @@ impl HashPipeline {
             chunk_tx: Some(chunk_tx),
             free_rx,
             free: RefCell::new(Vec::new()),
+            chunk_capacity,
             coordinator: Some(coordinator),
             compute_crc,
             compute_blake,
@@ -146,7 +232,7 @@ impl HashPipeline {
     }
 
     /// Fetch a recycled chunk buffer (or allocate one). The returned buffer is
-    /// empty with at least [`CHUNK_CAPACITY`] capacity.
+    /// empty with at least `chunk_capacity` capacity.
     pub(crate) fn take_buffer(&self) -> Vec<u8> {
         let mut buf = self.take_buffer_raw();
         buf.clear();
@@ -159,7 +245,7 @@ impl HashPipeline {
     fn take_buffer_raw(&self) -> Vec<u8> {
         let mut free = self.free.borrow_mut();
         free.extend(self.free_rx.try_iter());
-        free.pop().unwrap_or_else(|| vec![0u8; CHUNK_CAPACITY])
+        free.pop().unwrap_or_else(|| vec![0u8; self.chunk_capacity])
     }
 
     /// A sender for one [`send_chunk`] outside the stream's lock.
@@ -865,9 +951,15 @@ enum StreamState {
 /// still serves recycled buffers so call sites need no branching.
 pub(crate) struct SharedHashStream {
     state: std::sync::Mutex<StreamState>,
+    /// See [`Self::write_span`].
+    write_span: usize,
+    /// Bytes [`Self::update`] gathers before it hands them to the pipeline.
+    flush_bytes: usize,
 }
 
 impl SharedHashStream {
+    /// The hash stream of a stored member, or of any member whose threshold is
+    /// [`PIPELINE_MIN_BYTES`] whatever its hashes are.
     pub(crate) fn new(
         compute_crc: bool,
         compute_rar14: bool,
@@ -882,22 +974,81 @@ impl SharedHashStream {
             && !compute_rar14
             && (compute_crc || compute_blake)
             && expected_len >= PIPELINE_MIN_BYTES;
-        let state = if pipelined {
-            StreamState::Pipelined {
-                pipeline: HashPipeline::new(compute_crc, compute_blake),
-                pending: Vec::new(),
-            }
+        if pipelined {
+            std::sync::Arc::new(Self {
+                state: std::sync::Mutex::new(StreamState::Pipelined {
+                    pipeline: HashPipeline::new(compute_crc, compute_blake),
+                    pending: Vec::new(),
+                }),
+                write_span: usize::MAX,
+                flush_bytes: PENDING_FLUSH_BYTES,
+            })
         } else {
-            StreamState::Inline {
+            Self::inline(compute_crc, compute_rar14, compute_blake)
+        }
+    }
+
+    /// The hash stream of a compressed member. As [`Self::new`], but a member
+    /// with a BLAKE2sp digest leaves the decoding thread from
+    /// [`BLAKE_PIPELINE_MIN_BYTES`] on hosts with more than two logical CPUs.
+    ///
+    /// Stored members do not take this threshold: their copy moves 1 MiB spans
+    /// and starts its own reader threads for a pipelined stream.
+    pub(crate) fn for_decoded(
+        compute_crc: bool,
+        compute_blake: bool,
+        expected_len: u64,
+    ) -> std::sync::Arc<Self> {
+        let small = !cfg!(target_family = "wasm")
+            && compute_blake
+            && (BLAKE_PIPELINE_MIN_BYTES..PIPELINE_MIN_BYTES).contains(&expected_len)
+            && parallel_hashing();
+        if !small {
+            return Self::new(compute_crc, false, compute_blake, expected_len);
+        }
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StreamState::Pipelined {
+                pipeline: HashPipeline::small(compute_crc, compute_blake),
+                pending: Vec::new(),
+            }),
+            write_span: SMALL_PIPELINE_SPAN,
+            flush_bytes: SMALL_PIPELINE_SPAN,
+        })
+    }
+
+    /// A BLAKE2sp-only [`Self::for_decoded`] that stays on the decoding thread
+    /// at every size when the host has at most two logical CPUs.
+    pub(crate) fn blake_for_decoded(expected_len: u64) -> std::sync::Arc<Self> {
+        if expected_len >= BLAKE_PIPELINE_MIN_BYTES && hash_cpus() > 2 {
+            Self::for_decoded(false, true, expected_len)
+        } else {
+            Self::inline(false, false, true)
+        }
+    }
+
+    /// A stream hashed on the submitting thread, whatever its length.
+    pub(crate) fn inline(
+        compute_crc: bool,
+        compute_rar14: bool,
+        compute_blake: bool,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StreamState::Inline {
                 crc: compute_crc.then(|| Box::new(crate::crc::Crc32::new())),
                 rar14: compute_rar14.then_some(0u16),
                 blake: compute_blake.then(|| Box::new(crate::crypto::Blake2spHasher::new())),
                 pool: Vec::new(),
-            }
-        };
-        std::sync::Arc::new(Self {
-            state: std::sync::Mutex::new(state),
+            }),
+            write_span: usize::MAX,
+            flush_bytes: PENDING_FLUSH_BYTES,
         })
+    }
+
+    /// The most a writer wrapper should write before it calls
+    /// [`Self::update`], so that the hash of a small member overlaps the
+    /// writes that follow.
+    pub(crate) fn write_span(&self) -> usize {
+        self.write_span
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, StreamState> {
@@ -932,10 +1083,10 @@ impl SharedHashStream {
                 }
                 let mut remaining = data;
                 while !remaining.is_empty() {
-                    let take = remaining.len().min(PENDING_FLUSH_BYTES - pending.len());
+                    let take = remaining.len().min(self.flush_bytes - pending.len());
                     pending.extend_from_slice(&remaining[..take]);
                     remaining = &remaining[take..];
-                    if pending.len() == PENDING_FLUSH_BYTES {
+                    if pending.len() == self.flush_bytes {
                         let chunk = std::mem::replace(pending, pipeline.take_buffer());
                         pipeline.submit(chunk)?;
                     }
@@ -1471,6 +1622,7 @@ mod scheduling_tests {
             chunk_tx: None,
             free_rx,
             free: RefCell::new(Vec::new()),
+            chunk_capacity: CHUNK_CAPACITY,
             coordinator: None,
             compute_crc: true,
             compute_blake: false,
@@ -1492,6 +1644,108 @@ mod scheduling_tests {
                 assert_eq!(buf.len(), len);
                 stream.submit(buf).unwrap();
             }
+        }
+    }
+
+    /// The BLAKE2sp threshold applies to decoded members with that digest, on
+    /// hosts with more than two CPUs, and to nothing else.
+    #[test]
+    fn blake_threshold_applies_to_decoded_blake_members_on_wide_hosts() {
+        const BELOW: u64 = BLAKE_PIPELINE_MIN_BYTES - 1;
+        const AT: u64 = BLAKE_PIPELINE_MIN_BYTES;
+        for cpus in [1, 2, 3, 16] {
+            test_policy::with_cpus(cpus, || {
+                let wide = cpus > 2;
+                let decoded =
+                    |crc, blake, len| SharedHashStream::for_decoded(crc, blake, len).is_pipelined();
+                for crc in [false, true] {
+                    assert!(!decoded(crc, true, BELOW), "{cpus} CPUs");
+                    assert_eq!(decoded(crc, true, AT), wide, "{cpus} CPUs");
+                    assert_eq!(decoded(crc, true, PIPELINE_MIN_BYTES - 1), wide);
+                    assert!(decoded(crc, true, PIPELINE_MIN_BYTES));
+                }
+                assert!(!decoded(true, false, PIPELINE_MIN_BYTES - 1));
+                assert!(decoded(true, false, PIPELINE_MIN_BYTES));
+
+                let blake_only = |len| SharedHashStream::blake_for_decoded(len).is_pipelined();
+                assert!(!blake_only(BELOW));
+                assert_eq!(blake_only(AT), wide);
+                assert_eq!(blake_only(PIPELINE_MIN_BYTES), wide);
+
+                // Stored members keep the one threshold.
+                assert!(
+                    !SharedHashStream::new(true, false, true, PIPELINE_MIN_BYTES - 1)
+                        .is_pipelined()
+                );
+            });
+        }
+        // An input-limited chase does not gain from the lower threshold.
+        let _serial = crate::DecodeMode::Serial.enter();
+        test_policy::with_cpus(16, || {
+            assert!(!SharedHashStream::for_decoded(false, true, AT).is_pipelined());
+        });
+    }
+
+    #[test]
+    fn small_pipeline_matches_reference_and_keeps_its_buffers_small() {
+        let data: Vec<u8> = (0..BLAKE_PIPELINE_MIN_BYTES as usize + 777)
+            .map(|at| (at * 31 % 251) as u8)
+            .collect();
+        test_policy::with_cpus(8, || {
+            let stream = SharedHashStream::for_decoded(true, true, data.len() as u64);
+            assert_eq!(stream.write_span(), SMALL_PIPELINE_SPAN);
+            for piece in data.chunks(200_003) {
+                stream.update(piece).unwrap();
+            }
+            {
+                let state = stream.lock();
+                let StreamState::Pipelined { pending, .. } = &*state else {
+                    panic!("expected worker path")
+                };
+                assert_eq!(pending.capacity(), SMALL_PIPELINE_SPAN);
+            }
+            let result = stream.finalize().unwrap();
+            assert_eq!(result.crc32, Some(crc32fast::hash(&data)));
+            assert_eq!(
+                result.blake2sp,
+                Some(*blake2s_simd::blake2sp::blake2sp(&data).as_array())
+            );
+        });
+    }
+
+    /// A stream whose hashing thread died fails, on the update that finds out
+    /// or at the end. It never yields a digest.
+    #[test]
+    fn a_dead_hashing_thread_fails_the_stream() {
+        for panics in [false, true] {
+            let (chunk_tx, chunk_rx) = mpsc::sync_channel::<ChunkMsg>(MAX_IN_FLIGHT);
+            let (_free_tx, free_rx) = mpsc::channel();
+            let coordinator = std::thread::spawn(move || {
+                let _ = chunk_rx.recv();
+                if panics {
+                    // Unwinds as a panic does, without the hook's message.
+                    std::panic::resume_unwind(Box::new("scripted panic"));
+                }
+                Err(RarError::internal("scripted hash failure").into_io())
+            });
+            let stream = SharedHashStream {
+                state: std::sync::Mutex::new(StreamState::Pipelined {
+                    pipeline: HashPipeline {
+                        chunk_tx: Some(chunk_tx),
+                        free_rx,
+                        free: RefCell::new(Vec::new()),
+                        chunk_capacity: SMALL_PIPELINE_SPAN,
+                        coordinator: Some(coordinator),
+                        compute_crc: false,
+                        compute_blake: true,
+                    },
+                    pending: Vec::new(),
+                }),
+                write_span: SMALL_PIPELINE_SPAN,
+                flush_bytes: SMALL_PIPELINE_SPAN,
+            };
+            let _ = stream.update(&vec![7; 2 * SMALL_PIPELINE_SPAN + 1]);
+            assert!(stream.finalize().is_err(), "panics: {panics}");
         }
     }
 

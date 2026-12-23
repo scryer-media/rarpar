@@ -5655,11 +5655,16 @@ impl RarArchive {
                 let base_reader =
                     ArchiveSegmentReader::new(&mut self.volumes, &self.limits, &segments, &fh.name)
                         .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key));
-                let mut hash_writer = HashingWriter::new(
-                    &mut output,
-                    expected_crc.is_some(),
-                    expected_blake.is_some(),
-                );
+                // BLAKE2sp runs off-thread for large members (see hash_pipeline).
+                let blake_stream = expected_blake
+                    .is_some()
+                    .then(|| SharedHashStream::blake_for_decoded(unpacked_size));
+                let mut blake_writer = HashTrackingWriter {
+                    inner: &mut output,
+                    hash: blake_stream.clone(),
+                };
+                let mut hash_writer =
+                    HashingWriter::new(&mut blake_writer, expected_crc.is_some(), false);
 
                 let written = if let Some(crypto) = rar5_crypto.as_ref() {
                     let reader = crate::crypto::DecryptingReader::new_rar5(
@@ -5678,10 +5683,9 @@ impl RarArchive {
                 self.enforce_unknown_lz_output_limit(&fh, written)?;
 
                 hash_writer.flush().map_err(RarError::from)?;
-                (
-                    expected_crc.map(|_| hash_writer.finalize_crc()),
-                    expected_blake.map(|_| hash_writer.finalize_blake2()),
-                )
+                let actual_crc = expected_crc.map(|_| hash_writer.finalize_crc());
+                let (_, actual_blake) = finalize_shared_hash(blake_stream)?;
+                (actual_crc, actual_blake)
             };
 
             let use_hash_mac = file_enc.as_ref().is_some_and(|enc| enc.use_hash_mac);
@@ -5732,12 +5736,12 @@ impl RarArchive {
 
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            // Hashing runs off-thread for large members (see hash_pipeline).
-            let stream_hash = SharedHashStream::new(
+            // The checksum stays on the decoding thread at every size, as the
+            // CRC32 of a RAR5 member does. RAR4 has no BLAKE2sp.
+            let stream_hash = SharedHashStream::inline(
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
                 expected_blake.is_some(),
-                self.target_unpacked_size(&fh),
             );
             let (actual_crc, actual_data_hash, actual_blake) = {
                 let segments = self.members[index].segments.clone();
@@ -5871,12 +5875,17 @@ impl RarArchive {
             let mut output = crate::extract::ExtractedMemberSink::with_capacity_hint(capacity)?;
 
             let (actual_crc, actual_blake) = {
-                let mut hash_writer = HashingWriter::new(
-                    &mut output,
-                    expected_crc.is_some(),
-                    expected_blake.is_some(),
-                );
                 self.advance_solid_cursor_to(index, &fh, options.password.as_deref())?;
+                // BLAKE2sp runs off-thread for large members (see hash_pipeline).
+                let blake_stream = expected_blake
+                    .is_some()
+                    .then(|| SharedHashStream::blake_for_decoded(unpacked_size));
+                let mut blake_writer = HashTrackingWriter {
+                    inner: &mut output,
+                    hash: blake_stream.clone(),
+                };
+                let mut hash_writer =
+                    HashingWriter::new(&mut blake_writer, expected_crc.is_some(), false);
                 let segments = self.members[index].segments.clone();
                 let base_reader =
                     ArchiveSegmentReader::new(&mut self.volumes, &self.limits, &segments, &fh.name)
@@ -5939,10 +5948,9 @@ impl RarArchive {
                     self.enforce_unknown_lz_output_limit(&fh, written)?;
                 }
                 hash_writer.flush().map_err(RarError::from)?;
-                (
-                    expected_crc.map(|_| hash_writer.finalize_crc()),
-                    expected_blake.map(|_| hash_writer.finalize_blake2()),
-                )
+                let actual_crc = expected_crc.map(|_| hash_writer.finalize_crc());
+                let (_, actual_blake) = finalize_shared_hash(blake_stream)?;
+                (actual_crc, actual_blake)
             };
 
             let use_hash_mac = file_enc.as_ref().is_some_and(|enc| enc.use_hash_mac);
@@ -6326,7 +6334,7 @@ impl RarArchive {
             // decoder without paying for the channel hop.
             let blake_stream = expected_blake
                 .is_some()
-                .then(|| SharedHashStream::new(false, false, true, unpacked_size));
+                .then(|| SharedHashStream::for_decoded(false, true, unpacked_size));
 
             let (actual_crc, written) = {
                 let mut blake_writer = HashTrackingWriter {
@@ -6395,12 +6403,12 @@ impl RarArchive {
 
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            // Hashing runs off-thread for large members (see hash_pipeline).
-            let stream_hash = SharedHashStream::new(
+            // The checksum stays on the decoding thread at every size, as the
+            // CRC32 of a RAR5 member does. RAR4 has no BLAKE2sp.
+            let stream_hash = SharedHashStream::inline(
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
                 expected_blake.is_some(),
-                unpacked_size,
             );
             let (written, actual_crc, actual_data_hash, actual_blake) = {
                 let mut hash_writer = HashTrackingWriter {
@@ -6551,9 +6559,8 @@ impl RarArchive {
                 None
             };
             let shared_hash = (expected_crc.is_some() || expected_blake.is_some()).then(|| {
-                SharedHashStream::new(
+                SharedHashStream::for_decoded(
                     expected_crc.is_some(),
-                    false,
                     expected_blake.is_some(),
                     unpacked_size,
                 )
@@ -6933,8 +6940,16 @@ impl RarArchive {
             None
         };
         let (written, actual_crc, actual_blake) = {
+            // BLAKE2sp runs off-thread for large members (see hash_pipeline).
+            let blake_stream = expected_blake
+                .is_some()
+                .then(|| SharedHashStream::blake_for_decoded(unpacked_size));
+            let mut blake_writer = HashTrackingWriter {
+                inner: writer,
+                hash: blake_stream.clone(),
+            };
             let mut hash_writer =
-                HashingWriter::new(writer, expected_crc.is_some(), expected_blake.is_some());
+                HashingWriter::new(&mut blake_writer, expected_crc.is_some(), false);
             let written = Self::solid_decode_reader_to_writer(
                 &mut self.solid_decoder_rar4,
                 &mut self.solid_decoder,
@@ -6946,11 +6961,9 @@ impl RarArchive {
             )?;
             self.enforce_unknown_lz_output_limit(&fh, written)?;
             hash_writer.flush().map_err(RarError::from)?;
-            (
-                written,
-                expected_crc.map(|_| hash_writer.finalize_crc()),
-                expected_blake.map(|_| hash_writer.finalize_blake2()),
-            )
+            let actual_crc = expected_crc.map(|_| hash_writer.finalize_crc());
+            let (_, actual_blake) = finalize_shared_hash(blake_stream)?;
+            (written, actual_crc, actual_blake)
         };
 
         Self::verify_member_crc32(
@@ -7427,7 +7440,7 @@ impl RarArchive {
 
         // Hashing runs off-thread for large members (see hash_pipeline).
         let stream_hash = hash_plan.any().then(|| {
-            SharedHashStream::new(hash_plan.crc32, false, hash_plan.blake2sp, unpacked_size)
+            SharedHashStream::for_decoded(hash_plan.crc32, hash_plan.blake2sp, unpacked_size)
         });
         let (written, actual_crc, actual_blake) = {
             let mut hash_writer = HashTrackingWriter {
@@ -7742,7 +7755,7 @@ impl RarArchive {
             streaming_hash_plan(expected_crc, expected_blake, options.verify, split_after);
         // Hashing runs off-thread for large members (see hash_pipeline).
         let stream_hash = hash_plan.any().then(|| {
-            SharedHashStream::new(hash_plan.crc32, false, hash_plan.blake2sp, unpacked_size)
+            SharedHashStream::for_decoded(hash_plan.crc32, hash_plan.blake2sp, unpacked_size)
         });
         let mut hash_writer = HashTrackingWriter {
             inner: writer,
@@ -8198,7 +8211,7 @@ impl RarArchive {
         let hash_plan =
             streaming_hash_plan(expected_crc, expected_blake, options.verify, split_after);
         let shared_hash = hash_plan.any().then(|| {
-            SharedHashStream::new(hash_plan.crc32, false, hash_plan.blake2sp, unpacked_size)
+            SharedHashStream::for_decoded(hash_plan.crc32, hash_plan.blake2sp, unpacked_size)
         });
 
         let chunks = if let Some(pwd) = password {
@@ -8381,7 +8394,7 @@ impl RarArchive {
         let hash_plan =
             streaming_hash_plan(expected_crc, expected_blake, options.verify, split_after);
         let shared_hash = hash_plan.any().then(|| {
-            SharedHashStream::new(hash_plan.crc32, false, hash_plan.blake2sp, unpacked_size)
+            SharedHashStream::for_decoded(hash_plan.crc32, hash_plan.blake2sp, unpacked_size)
         });
 
         let chunks = if self.format == ArchiveFormat::Rar5 {
@@ -8527,6 +8540,9 @@ impl<W: Write + ?Sized> Write for HashingWriter<'_, W> {
 }
 
 /// Writer wrapper that feeds a shared hash stream while forwarding writes.
+///
+/// A write may be shorter than it was asked for: the hash of a small member
+/// takes its bytes a span at a time, to work on one while the next is written.
 struct HashTrackingWriter<W: Write> {
     inner: W,
     hash: Option<Arc<SharedHashStream>>,
@@ -8534,10 +8550,11 @@ struct HashTrackingWriter<W: Write> {
 
 impl<W: Write> Write for HashTrackingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        if let Some(ref hash) = self.hash {
-            hash.update(&buf[..n])?;
-        }
+        let Some(ref hash) = self.hash else {
+            return self.inner.write(buf);
+        };
+        let n = self.inner.write(&buf[..buf.len().min(hash.write_span())])?;
+        hash.update(&buf[..n])?;
         Ok(n)
     }
 
@@ -13238,6 +13255,277 @@ mod tests {
                 .unwrap();
                 assert_eq!(chunks, vec![(0, len as u64)]);
                 assert_eq!(reader.asked, asked);
+            }
+        }
+    }
+
+    /// The bits of a hand-made compressed member, first bit highest.
+    #[derive(Default)]
+    struct TestBits {
+        bytes: Vec<u8>,
+        /// Bits used of the last byte, or 0 when it is full.
+        partial: usize,
+    }
+
+    impl TestBits {
+        fn push(&mut self, value: u32, count: usize) {
+            for shift in (0..count).rev() {
+                if self.partial == 0 {
+                    self.bytes.push(0);
+                }
+                let bit = ((value >> shift) & 1) as u8;
+                *self.bytes.last_mut().unwrap() |= bit << (7 - self.partial);
+                self.partial = (self.partial + 1) % 8;
+            }
+        }
+
+        /// Code lengths that give each of the 256 literals the eight-bit code
+        /// equal to its value and no other of the `symbols` symbols a code.
+        /// RAR 2.9 and RAR 5 write them alike.
+        fn literal_only_tables(&mut self, symbols: u32) {
+            for symbol in 0..20 {
+                // Length 8 is coded `0`, repeat `10` and a run of zeros `11`.
+                self.push(
+                    match symbol {
+                        8 => 1,
+                        17 | 19 => 2,
+                        _ => 0,
+                    },
+                    4,
+                );
+            }
+            self.push(0, 1);
+            for (run, code) in [(255, 0b10), (symbols - 256, 0b11)] {
+                let first = (run - 22).min(127);
+                self.push(code, 2);
+                self.push(first, 7);
+                self.push(code, 2);
+                self.push(run - 22 - first, 7);
+            }
+        }
+
+        fn literals(&mut self, data: &[u8]) {
+            if self.partial == 0 {
+                self.bytes.extend_from_slice(data);
+                return;
+            }
+            for &byte in data {
+                *self.bytes.last_mut().unwrap() |= byte >> self.partial;
+                self.bytes.push(byte << (8 - self.partial));
+            }
+        }
+    }
+
+    /// `data` as RAR5 blocks of literals.
+    fn rar5_literal_stream(data: &[u8]) -> Vec<u8> {
+        const BLOCK: usize = 100_000;
+        let mut packed = Vec::new();
+        let blocks = data.len().div_ceil(BLOCK);
+        for (index, part) in data.chunks(BLOCK).enumerate() {
+            let mut bits = TestBits::default();
+            bits.literal_only_tables(430);
+            bits.literals(part);
+            let last = if index + 1 == blocks { 0x40 } else { 0 };
+            let flags = 0x80 | last | (2 << 3) | ((bits.partial + 7) % 8) as u8;
+            let size = (bits.bytes.len() as u32).to_le_bytes();
+            packed.push(flags);
+            packed.push(0x5a ^ flags ^ size[0] ^ size[1] ^ size[2]);
+            packed.extend_from_slice(&size[..3]);
+            packed.extend_from_slice(&bits.bytes);
+        }
+        packed
+    }
+
+    /// The bytes of an archive of RAR5 members compressed by [`rar5_literal_stream`], each
+    /// `(content, content its BLAKE2sp digest is of)`. Its members carry no
+    /// CRC32, so a wrong byte is the digest's to find.
+    fn rar5_blake_archive(solid: bool, members: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let vint = crate::vint::encode_vint;
+        let mut bytes = crate::signature::RAR5_SIGNATURE.to_vec();
+        bytes.extend_from_slice(&rar5_block(1, 0, &[], &vint(if solid { 0x4 } else { 0 })));
+        for (index, (content, digest_of)) in members.iter().enumerate() {
+            let mut hasher = Blake2spHasher::new();
+            hasher.update(digest_of);
+            let mut extra = vec![34, 2, 0];
+            extra.extend_from_slice(&hasher.finalize());
+
+            let packed = rar5_literal_stream(content);
+            // Method 3 with a 4 MiB dictionary, so that the decoder passes on
+            // up to 4 MiB in one write.
+            let info = (u64::from(solid && index > 0) << 6) | (3 << 7) | (5 << 10);
+            let mut body = Vec::new();
+            for field in [0, content.len() as u64, 0o644, info, 1, 1] {
+                body.extend_from_slice(&vint(field));
+            }
+            body.push(b'a' + index as u8);
+            body.extend_from_slice(&extra);
+            bytes.extend_from_slice(&rar5_block(
+                2,
+                crate::header::common::flags::EXTRA_AREA | crate::header::common::flags::DATA_AREA,
+                &[extra.len() as u64, packed.len() as u64],
+                &body,
+            ));
+            bytes.extend_from_slice(&packed);
+        }
+        bytes.extend_from_slice(&rar5_block(5, 0, &[], &vint(0)));
+        bytes
+    }
+
+    fn open_test_archive(bytes: &[u8]) -> RarArchive {
+        RarArchive::open(Cursor::new(bytes.to_vec())).expect("test archive opens")
+    }
+
+    /// Extract member `index` to memory or to a writer.
+    fn extract_decoded(
+        archive: &mut RarArchive,
+        index: usize,
+        to_memory: bool,
+    ) -> RarResult<Vec<u8>> {
+        let options = ExtractOptions::default().with_verify(true);
+        if to_memory {
+            archive
+                .extract_member_with_link_policy(index, &options, None, false, None)?
+                .into_bytes()
+        } else {
+            let mut output = Vec::new();
+            archive.extract_member_attached_to_writer(index, &options, &mut output)?;
+            Ok(output)
+        }
+    }
+
+    /// Every compressed RAR5 route that hashes BLAKE2sp beside the decoder
+    /// passes the right bytes, refuses one wrong byte, and takes a thread only
+    /// from the threshold up and on a host with more than two CPUs.
+    #[test]
+    fn decoded_blake2sp_routes_verify_on_both_sides_of_the_threshold() {
+        use crate::hash_pipeline::{BLAKE_PIPELINE_MIN_BYTES, test_policy};
+
+        let threshold = BLAKE_PIPELINE_MIN_BYTES as usize;
+        for len in [threshold - 1, threshold + 1] {
+            let content = stored_payload(len);
+            let mut wrong = content.clone();
+            wrong[len - 2] ^= 0x10;
+            for solid in [false, true] {
+                // The member under test is the solid archive's second, so that
+                // the solid routes run with a history behind them.
+                let index = usize::from(solid);
+                let build = |content: &[u8], digest_of: &[u8]| {
+                    let first: (&[u8], &[u8]) = (b"first member", b"first member");
+                    if solid {
+                        rar5_blake_archive(true, &[first, (content, digest_of)])
+                    } else {
+                        rar5_blake_archive(false, &[(content, digest_of)])
+                    }
+                };
+                let right_bytes = build(&content, &content);
+                let wrong_bytes = build(&wrong, &content);
+                for to_memory in [false, true] {
+                    for cpus in [1, 2, 8] {
+                        let case =
+                            format!("len {len}, solid {solid}, memory {to_memory}, {cpus} CPUs");
+                        let threaded = usize::from(cpus > 2 && len >= threshold);
+                        test_policy::with_cpus(cpus, || {
+                            let mut archive = open_test_archive(&right_bytes);
+                            test_policy::take_pipelines();
+                            let output = extract_decoded(&mut archive, index, to_memory)
+                                .unwrap_or_else(|err| panic!("{case}: {err}"));
+                            assert!(output == content, "{case}: output differs");
+                            assert_eq!(test_policy::take_pipelines(), threaded, "{case}");
+
+                            let mut archive = open_test_archive(&wrong_bytes);
+                            let err = extract_decoded(&mut archive, index, to_memory)
+                                .expect_err("one wrong byte must fail");
+                            assert!(
+                                matches!(err, RarError::Blake2Mismatch { .. }),
+                                "{case}: {err:?}"
+                            );
+                            assert_eq!(test_policy::take_pipelines(), threaded, "{case}");
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// A writer that fails mid-member is what the caller hears about, also
+    /// when the digest would not have matched.
+    #[test]
+    fn decoded_blake2sp_routes_return_the_write_error() {
+        use crate::hash_pipeline::{BLAKE_PIPELINE_MIN_BYTES, test_policy};
+
+        let content = stored_payload(BLAKE_PIPELINE_MIN_BYTES as usize + 1);
+        for solid in [false, true] {
+            let bytes = rar5_blake_archive(solid, &[(&content, b"something else")]);
+            for cpus in [2, 8] {
+                let mut archive = open_test_archive(&bytes);
+                let mut writer = FailingStoreWriter {
+                    accepted: Vec::new(),
+                    capacity: 300_001,
+                };
+                let err = test_policy::with_cpus(cpus, || {
+                    archive.extract_member_attached_to_writer(
+                        0,
+                        &ExtractOptions::default().with_verify(true),
+                        &mut writer,
+                    )
+                })
+                .expect_err("write error must fail the member");
+                assert!(matches!(err, RarError::Io(_)), "{err:?}");
+                assert!(err.to_string().contains("scripted write failure"), "{err}");
+                assert!(writer.accepted == content[..writer.capacity]);
+            }
+        }
+    }
+
+    /// A RAR4 member's CRC32 is taken on the decoding thread at every size.
+    #[test]
+    fn rar4_decoded_crc32_stays_on_the_decoding_thread() {
+        use crate::hash_pipeline::{PIPELINE_MIN_BYTES, test_policy};
+
+        fn block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
+            let mut rest = vec![kind];
+            rest.extend_from_slice(&flags.to_le_bytes());
+            rest.extend_from_slice(&(7 + fields.len() as u16).to_le_bytes());
+            rest.extend_from_slice(fields);
+            let mut out = (crate::crc::hash(&rest) as u16).to_le_bytes().to_vec();
+            out.extend_from_slice(&rest);
+            out
+        }
+
+        let content = stored_payload(PIPELINE_MIN_BYTES as usize + 1);
+        let mut bits = TestBits::default();
+        bits.push(0, 2); // An LZ block that keeps no earlier table.
+        bits.literal_only_tables(404);
+        bits.literals(&content);
+        bits.push(0, 32);
+        let crc = crate::crc::hash(&content);
+        for stated in [crc, crc ^ 1] {
+            let mut fields = (bits.bytes.len() as u32).to_le_bytes().to_vec();
+            fields.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            fields.push(3); // Unix.
+            fields.extend_from_slice(&stated.to_le_bytes());
+            fields.extend_from_slice(&0x5a21_0000u32.to_le_bytes());
+            fields.extend_from_slice(&[29, 0x33]);
+            fields.extend_from_slice(&1u16.to_le_bytes());
+            fields.extend_from_slice(&0o100644u32.to_le_bytes());
+            fields.push(b'a');
+            let mut bytes = crate::signature::RAR4_SIGNATURE.to_vec();
+            bytes.extend_from_slice(&block(0x73, 0, &[0; 6]));
+            bytes.extend_from_slice(&block(0x74, 0x8000, &fields));
+            bytes.extend_from_slice(&bits.bytes);
+            bytes.extend_from_slice(&block(0x7b, 0x4000, &[]));
+
+            for to_memory in [false, true] {
+                let mut archive = open_test_archive(&bytes);
+                test_policy::take_pipelines();
+                let result = extract_decoded(&mut archive, 0, to_memory);
+                assert_eq!(test_policy::take_pipelines(), 0);
+                if stated == crc {
+                    assert!(result.expect("the right CRC32 passes") == content);
+                } else {
+                    let err = result.expect_err("a wrong CRC32 must fail");
+                    assert!(matches!(err, RarError::DataCrcMismatch { .. }), "{err:?}");
+                }
             }
         }
     }
