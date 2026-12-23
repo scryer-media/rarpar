@@ -52,6 +52,9 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   thread on every route, including extraction to memory and solid members,
   on hosts with more than two processors. RAR4 members keep their CRC-32 on
   the writing thread.
+- RAR 3.x recovery-volume restore sizes its buffers to the volumes, reads
+  the next chunk while the current one is decoded and verifies restored
+  volumes in parallel.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

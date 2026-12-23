@@ -3272,19 +3272,10 @@ fn restore_rar3(set: Rar3Set, options: &RecoveryOptions) -> RarResult<RecoveryRe
             &missing_volume_numbers,
             &mut outputs,
             new_style,
+            RAR3_TOTAL_BUFFER_SIZE,
         )?;
         if options.verify_restored {
-            for (output, &index) in outputs.iter_mut().zip(&missing_volume_numbers) {
-                let status = rar3_volume_status(&rar3_volume_scan(output)?, index);
-                if status != DataVolumeStatus::Valid {
-                    return Err(RarError::CorruptArchive {
-                        detail: format!(
-                            "restored RAR3 volume {} failed verification ({status:?})",
-                            data_volumes[index].output_path.display()
-                        ),
-                    });
-                }
-            }
+            verify_rar3_restored(&outputs, &missing_volume_numbers, &data_volumes)?;
         }
         drop(outputs);
 
@@ -3331,6 +3322,35 @@ fn restore_rar3(set: Rar3Set, options: &RecoveryOptions) -> RarResult<RecoveryRe
     })
 }
 
+/// Judge the rebuilt volumes `missing_volume_numbers`, one open file each in
+/// `outputs`, as data volumes in their slots are judged, side by side. The
+/// error is that of the first volume, in volume order, that does not pass.
+fn verify_rar3_restored(
+    outputs: &[File],
+    missing_volume_numbers: &[usize],
+    data_volumes: &[Rar3DataSlot],
+) -> RarResult<()> {
+    let restored = outputs
+        .iter()
+        .zip(missing_volume_numbers.iter().copied())
+        .collect::<Vec<_>>();
+    let statuses = par_map_in_order(&restored, |&(mut output, index)| {
+        rar3_volume_scan(&mut output).map(|scan| rar3_volume_status(&scan, index))
+    });
+    for (&(_, index), status) in restored.iter().zip(statuses) {
+        let status = status?;
+        if status != DataVolumeStatus::Valid {
+            return Err(RarError::CorruptArchive {
+                detail: format!(
+                    "restored RAR3 volume {} failed verification ({status:?})",
+                    data_volumes[index].output_path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// [`plan_volume_restore`] for a RAR3 set.
 fn plan_rar3(set: Rar3Set) -> RarResult<RestorePlan> {
     let data_volumes = set
@@ -3351,7 +3371,14 @@ fn plan_rar3(set: Rar3Set) -> RarResult<RestorePlan> {
 
 /// Rebuild the data volumes `missing_volume_numbers` into `outputs`, one
 /// open file each, in that order, from the volumes `slots` holds: every data
-/// volume, `None` for each one to rebuild, then every recovery volume.
+/// volume, `None` for each one to rebuild, then every recovery volume. The
+/// buffers take at most `budget` bytes, and the next chunk is read while the
+/// current one is decoded and written.
+///
+/// Every recovery volume given is an input, whatever the number to rebuild:
+/// the decoder's rows weigh all of them, so where the volumes do not agree
+/// (a damaged RAR 3.0 `.rev`, which has no checksum) the bytes rebuilt
+/// depend on which were read.
 fn reconstruct_rar3(
     slots: &[Option<PathBuf>],
     data_count: usize,
@@ -3359,6 +3386,7 @@ fn reconstruct_rar3(
     missing_volume_numbers: &[usize],
     outputs: &mut [File],
     new_style: bool,
+    budget: usize,
 ) -> RarResult<()> {
     let total_count = data_count + rec_count;
     if total_count > MAX_RAR3_SET {
@@ -3366,7 +3394,6 @@ fn reconstruct_rar3(
             detail: "RAR3 recovery set exceeds 255 total volumes".into(),
         });
     }
-    let chunk_size = (RAR3_TOTAL_BUFFER_SIZE / total_count.max(1)).max(1);
 
     let mut inputs = slots
         .iter()
@@ -3406,47 +3433,84 @@ fn reconstruct_rar3(
         )
     });
 
-    let mut buffers = vec![vec![0u8; chunk_size]; present.len()];
-    let missing_count = missing_volume_numbers.len();
-    let mut restored = vec![vec![0u8; chunk_size]; missing_count];
-
     // The open file of each present volume, in `present` order, so a
     // chunk's volumes can be read side by side.
     let mut present_files = inputs.iter_mut().flatten().collect::<Vec<_>>();
+    let mut longest = 0u64;
+    for file in &mut present_files {
+        longest = longest.max(file.seek(SeekFrom::End(0)).map_err(RarError::from)?);
+        file.seek(SeekFrom::Start(0)).map_err(RarError::from)?;
+    }
 
-    loop {
-        let reads = par_zip_mut(&mut buffers, &mut present_files, |buffer, file| {
-            read_padded(file, buffer)
-        });
-        let mut max_read = 0usize;
-        for read in reads {
-            max_read = max_read.max(read?);
-        }
-        if max_read == 0 {
-            break;
-        }
+    let missing_count = missing_volume_numbers.len();
+    let chunk_size = rar3_chunk_size(longest, total_count, present.len(), missing_count, budget);
+    let chunk_at = |offset: u64| (longest - offset).min(chunk_size as u64) as usize;
+
+    // Fill every buffer with its volume's next chunk, zero-padded, and
+    // return the longest read: 0 past the end of the longest volume.
+    let read_chunk =
+        |buffers: &mut [Vec<u8>], files: &mut [&mut File], offset: u64| -> RarResult<usize> {
+            let bytes = chunk_at(offset);
+            if bytes == 0 {
+                return Ok(0);
+            }
+            let reads = par_zip_mut(buffers, files, |buffer, file| {
+                read_padded(file, &mut buffer[..bytes])
+            });
+            let mut max_read = 0usize;
+            for read in reads {
+                max_read = max_read.max(read?);
+            }
+            Ok(max_read)
+        };
+
+    // The second input set is allocated only when there is a next chunk to
+    // read ahead.
+    let mut buffers = vec![vec![0u8; chunk_size]; present.len()];
+    let mut next_buffers = Vec::new();
+    let mut restored = vec![vec![0u8; chunk_size]; missing_count];
+
+    let mut offset = 0u64;
+    let mut max_read = read_chunk(&mut buffers, &mut present_files, offset)?;
+    while max_read > 0 {
         // Reported here rather than up front so a set with nothing to read
         // fails or succeeds exactly as the column decoder did.
         let matrix = matrix.as_ref().ok_or_else(|| RarError::CorruptArchive {
             detail: "RAR3 recovery decoder failed".into(),
         })?;
 
-        let input_refs = buffers
-            .iter()
-            .map(|buffer| &buffer[..max_read])
-            .collect::<Vec<_>>();
-        let mut output_refs = restored
-            .iter_mut()
-            .map(|buffer| &mut buffer[..max_read])
-            .collect::<Vec<_>>();
-        apply_decode_matrix_gf8(matrix, &input_refs, &mut output_refs);
+        let next = offset + chunk_at(offset) as u64;
+        if next < longest && next_buffers.is_empty() {
+            next_buffers = vec![vec![0u8; chunk_size]; present.len()];
+        }
+        let (read_ahead, written) = rayon::join(
+            || read_chunk(&mut next_buffers, &mut present_files, next),
+            || -> RarResult<()> {
+                let input_refs = buffers
+                    .iter()
+                    .map(|buffer| &buffer[..max_read])
+                    .collect::<Vec<_>>();
+                let mut output_refs = restored
+                    .iter_mut()
+                    .map(|buffer| &mut buffer[..max_read])
+                    .collect::<Vec<_>>();
+                apply_decode_matrix_gf8(matrix, &input_refs, &mut output_refs);
 
-        let writes = par_zip_mut(outputs, &mut restored, |output, buffer| {
-            output
-                .write_all(&buffer[..max_read])
-                .map_err(RarError::from)
-        });
-        writes.into_iter().collect::<RarResult<()>>()?;
+                par_zip_mut(outputs, &mut restored, |output, buffer| {
+                    output
+                        .write_all(&buffer[..max_read])
+                        .map_err(RarError::from)
+                })
+                .into_iter()
+                .collect()
+            },
+        );
+        // This chunk's write comes before the next one's read, so its error
+        // does too.
+        written?;
+        max_read = read_ahead?;
+        std::mem::swap(&mut buffers, &mut next_buffers);
+        offset = next;
     }
 
     for (out_idx, output) in outputs.iter_mut().enumerate() {
@@ -3454,6 +3518,25 @@ fn reconstruct_rar3(
         finalize_rar3_restored_output(output, new_style, is_last_data_volume)?;
     }
     Ok(())
+}
+
+/// The RAR3 decode's chunk length. A set whose `longest` volume fits a
+/// `total`th of `budget` is decoded in one chunk of that length. A longer one
+/// is read ahead, so its chunk is what two buffers for each of the `present`
+/// volumes and one for each of the `missing` ones hold in the bytes one
+/// buffer of a `total`th for each of them would take.
+fn rar3_chunk_size(
+    longest: u64,
+    total: usize,
+    present: usize,
+    missing: usize,
+    budget: usize,
+) -> usize {
+    let share = (budget / total.max(1)).max(1);
+    if longest <= share as u64 {
+        return longest as usize;
+    }
+    (share * (present + missing) / (2 * present + missing).max(1)).max(1)
 }
 
 /// The rows of a full RAR3 decode matrix (one per erasure, one column per
@@ -5191,19 +5274,345 @@ mod tests {
     /// byte, as long as the longest volume, with its last `footer` bytes left
     /// zero for a footer.
     fn rar3_parity(volumes: &[Vec<u8>], footer: usize) -> Vec<u8> {
+        rar3_parities(volumes, 1, footer).remove(0)
+    }
+
+    /// [`rar3_parity`] for `rec_count` recovery volumes.
+    fn rar3_parities(volumes: &[Vec<u8>], rec_count: usize, footer: usize) -> Vec<Vec<u8>> {
         let len = volumes.iter().map(Vec::len).max().unwrap();
-        let coder = Rar3RsCoder::new(1).unwrap();
-        let mut rev = vec![0u8; len];
-        for (position, parity) in rev.iter_mut().enumerate().take(len - footer) {
+        let coder = Rar3RsCoder::new(rec_count).unwrap();
+        let mut revs = vec![vec![0u8; len]; rec_count];
+        let mut out = vec![0u8; rec_count];
+        for position in 0..len - footer {
             let column = volumes
                 .iter()
                 .map(|volume| volume.get(position).copied().unwrap_or(0))
                 .collect::<Vec<_>>();
-            let mut out = [0u8; 1];
             coder.encode(&column, &mut out);
-            *parity = out[0];
+            for (rev, &parity) in revs.iter_mut().zip(&out) {
+                rev[position] = parity;
+            }
         }
-        rev
+        revs
+    }
+
+    /// `len` bytes that differ from one `seed` to the next.
+    fn mixed_bytes(len: usize, seed: usize) -> Vec<u8> {
+        (0..len)
+            .map(|at| (at * (2 * seed + 3) + at / 7 + 31 * seed + 1) as u8)
+            .collect()
+    }
+
+    /// What a rebuild of `missing` must write: the scalar decoder run on
+    /// each byte column of the whole set, short volumes read as zeros past
+    /// their ends, with the footer's bytes zeroed in a new-style set.
+    fn rar3_scalar_rebuild(
+        set: &[Option<Vec<u8>>],
+        rec_count: usize,
+        missing: &[usize],
+        new_style: bool,
+    ) -> Vec<Vec<u8>> {
+        let len = set.iter().flatten().map(Vec::len).max().unwrap();
+        let erasures = (0..set.len())
+            .filter(|&index| set[index].is_none())
+            .collect::<Vec<_>>();
+        let mut coder = Rar3RsCoder::new(rec_count).unwrap();
+        let mut rebuilt = vec![vec![0u8; len]; missing.len()];
+        for position in 0..len {
+            let mut column = set
+                .iter()
+                .map(|volume| {
+                    let volume = volume.as_deref().unwrap_or_default();
+                    volume.get(position).copied().unwrap_or(0)
+                })
+                .collect::<Vec<_>>();
+            assert!(coder.decode(&mut column, &erasures));
+            for (out, &index) in rebuilt.iter_mut().zip(missing) {
+                out[position] = column[index];
+            }
+        }
+        if new_style && len >= 7 {
+            for out in &mut rebuilt {
+                out[len - 7..].fill(0);
+            }
+        }
+        rebuilt
+    }
+
+    /// Volumes far shorter than a buffer's share, at a chunk boundary and a
+    /// byte either side of it, and over several chunks rebuild to the scalar
+    /// decoder's bytes: with one and several volumes missing, a recovery
+    /// volume absent, and a recovery volume whose bytes are damaged, which
+    /// is weighed with the others.
+    #[test]
+    fn rar3_reconstruction_matches_the_scalar_decoder_at_every_chunk_boundary() {
+        const DATA: usize = 4;
+        const REC: usize = 3;
+        const SHARE: usize = 64;
+        let budget = SHARE * (DATA + REC);
+        let dir = tempfile::tempdir().unwrap();
+        // (missing data volumes, absent recovery volume, damaged one)
+        let cases: [(&[usize], Option<usize>, Option<usize>); 6] = [
+            (&[1], None, None),
+            (&[3], Some(0), None),
+            (&[0, 2], None, None),
+            (&[1, 3], Some(2), None),
+            (&[0, 1, 3], None, None),
+            (&[2], None, Some(1)),
+        ];
+        for (missing, absent, damaged) in cases {
+            let present = DATA - missing.len() + REC - usize::from(absent.is_some());
+            let read_ahead = rar3_chunk_size(u64::MAX, DATA + REC, present, missing.len(), budget);
+            assert!(read_ahead < SHARE);
+            for longest in [
+                1,
+                6,
+                7,
+                8,
+                read_ahead,
+                SHARE - 1,
+                SHARE,
+                SHARE + 1,
+                2 * read_ahead - 1,
+                2 * read_ahead,
+                2 * read_ahead + 1,
+                5 * read_ahead,
+                5 * read_ahead + 1,
+            ] {
+                // The last volume is short, as a set's last one is.
+                let volumes = (0..DATA)
+                    .map(|index| {
+                        let len = if index + 1 == DATA {
+                            longest.div_ceil(3)
+                        } else {
+                            longest
+                        };
+                        mixed_bytes(len, index)
+                    })
+                    .collect::<Vec<_>>();
+                let mut revs = rar3_parities(&volumes, REC, 0);
+                if let Some(damaged) = damaged {
+                    revs[damaged][longest / 2] ^= 0x5A;
+                }
+                let mut set = volumes
+                    .iter()
+                    .cloned()
+                    .chain(revs)
+                    .map(Some)
+                    .collect::<Vec<_>>();
+                for &index in missing {
+                    set[index] = None;
+                }
+                if let Some(absent) = absent {
+                    set[DATA + absent] = None;
+                }
+                let slots = set
+                    .iter()
+                    .enumerate()
+                    .map(|(index, volume)| {
+                        volume.as_ref().map(|bytes| {
+                            let path = dir.path().join(index.to_string());
+                            std::fs::write(&path, bytes).unwrap();
+                            path
+                        })
+                    })
+                    .collect::<Vec<_>>();
+
+                for new_style in [false, true] {
+                    let case = format!(
+                        "missing {missing:?}, absent {absent:?}, damaged {damaged:?}, \
+                         longest {longest}, new style {new_style}"
+                    );
+                    let mut outputs = missing
+                        .iter()
+                        .map(|_| tempfile::tempfile().unwrap())
+                        .collect::<Vec<_>>();
+                    reconstruct_rar3(&slots, DATA, REC, missing, &mut outputs, new_style, budget)
+                        .unwrap();
+                    let expected = rar3_scalar_rebuild(&set, REC, missing, new_style);
+                    for ((output, expected), &index) in
+                        outputs.iter_mut().zip(&expected).zip(missing)
+                    {
+                        let mut actual = Vec::new();
+                        output.seek(SeekFrom::Start(0)).unwrap();
+                        output.read_to_end(&mut actual).unwrap();
+                        assert_eq!(&actual, expected, "volume {index}: {case}");
+                        if damaged.is_none() && !new_style {
+                            let original = &volumes[index];
+                            assert_eq!(&actual[..original.len()], original, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The chunk never runs past the longest volume, and the buffers never
+    /// take more than one for each volume at the budget's share.
+    #[test]
+    fn rar3_chunk_is_capped_to_the_volumes_and_the_budget() {
+        let budget = RAR3_TOTAL_BUFFER_SIZE;
+        for (total, present, missing) in [
+            (2, 1, 1),
+            (4, 3, 1),
+            (7, 4, 3),
+            (7, 4, 2),
+            (255, 254, 1),
+            (255, 128, 127),
+        ] {
+            let share = budget / total;
+            for longest in [0, 1, 1000, share as u64] {
+                assert_eq!(
+                    rar3_chunk_size(longest, total, present, missing, budget) as u64,
+                    longest
+                );
+            }
+            for longest in [share as u64 + 1, u64::MAX] {
+                let chunk = rar3_chunk_size(longest, total, present, missing, budget);
+                assert!(chunk > 0 && (chunk as u64) < longest);
+                assert!(chunk * (2 * present + missing) <= share * (present + missing));
+            }
+        }
+    }
+
+    /// The data volumes of [`old_rar3_volumes`] in the new numbering and
+    /// three `.rev`s with footers, written to `dir`.
+    fn old_rar3_set_with_three_revs(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<Vec<u8>>) {
+        let volumes = old_rar3_volumes(true);
+        let mut data_paths = Vec::new();
+        for (index, volume) in volumes.iter().enumerate() {
+            let path = dir.join(format!("multi.part{}.rar", index + 1));
+            std::fs::write(&path, volume).unwrap();
+            data_paths.push(path);
+        }
+        let mut rev_paths = Vec::new();
+        for (index, mut rev) in rar3_parities(&volumes, 3, 7).into_iter().enumerate() {
+            let len = rev.len();
+            rev[len - 7..len - 4].copy_from_slice(&[2, 2, index as u8]);
+            let crc = crc32fast::hash(&rev[..len - 4]);
+            rev[len - 4..].copy_from_slice(&crc.to_le_bytes());
+            let path = dir.join(format!("multi.part{}.rev", index + 1));
+            std::fs::write(&path, &rev).unwrap();
+            rev_paths.push(path);
+        }
+        (data_paths, rev_paths, volumes)
+    }
+
+    fn flip_byte(path: &Path, at: usize) {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[at] ^= 0x5A;
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// Two lost volumes are rebuilt from the two good `.rev`s of three, and
+    /// the damaged one is not used; with two damaged the set is refused, and
+    /// nothing is written.
+    #[test]
+    fn rar3_restore_leaves_out_a_damaged_rev_among_good_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, revs, volumes) = old_rar3_set_with_three_revs(dir.path());
+        for lost in &data[1..] {
+            std::fs::remove_file(lost).unwrap();
+        }
+        flip_byte(&revs[1], 65);
+
+        let report = restore_volumes_from_paths(&data[..1], &RecoveryOptions::default()).unwrap();
+        assert_eq!(report.missing_volume_numbers, vec![1, 2]);
+        assert_eq!(report.restored_paths, data[1..].to_vec());
+        assert_eq!(
+            report.used_recovery_paths,
+            vec![revs[0].clone(), revs[2].clone()]
+        );
+        for (path, volume) in data.iter().zip(&volumes) {
+            assert_eq!(&std::fs::read(path).unwrap(), volume);
+        }
+        assert_eq!(stray_partials(dir.path(), &[]), Vec::<PathBuf>::new());
+
+        for lost in &data[1..] {
+            std::fs::remove_file(lost).unwrap();
+        }
+        flip_byte(&revs[2], 65);
+        let error =
+            restore_volumes_from_paths(&data[..1], &RecoveryOptions::default()).unwrap_err();
+        let RarError::CorruptArchive { detail } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(detail, "insufficient RAR3 recovery volumes: need 2, have 1");
+        assert!(data[1..].iter().all(|path| !path.exists()));
+        assert_eq!(stray_partials(dir.path(), &[]), Vec::<PathBuf>::new());
+    }
+
+    /// A damaged RAR 3.0 `.rev`, which has no checksum, spoils every volume
+    /// rebuilt from it: the first in volume order is the one reported, and
+    /// no output or partial file is left.
+    #[test]
+    fn rar3_restore_reports_the_first_rebuilt_volume_that_fails_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = old_rar3_volumes(false);
+        let first = dir.path().join("n7.rar");
+        std::fs::write(&first, &volumes[0]).unwrap();
+        for (index, mut rev) in rar3_parities(&volumes, 2, 0).into_iter().enumerate() {
+            if index == 1 {
+                rev[65] ^= 0x5A;
+            }
+            let path = dir.path().join(format!("n73_2_{}.rev", index + 1));
+            std::fs::write(path, rev).unwrap();
+        }
+
+        let error =
+            restore_volumes_from_paths(std::slice::from_ref(&first), &RecoveryOptions::default())
+                .unwrap_err();
+        let RarError::CorruptArchive { detail } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            detail,
+            format!(
+                "restored RAR3 volume {} failed verification (CrcMismatch)",
+                dir.path().join("n7.r00").display()
+            )
+        );
+        assert!(!dir.path().join("n7.r00").exists());
+        assert!(!dir.path().join("n7.r01").exists());
+        assert_eq!(stray_partials(dir.path(), &[]), Vec::<PathBuf>::new());
+    }
+
+    /// Rebuilt volumes are judged side by side and reported in volume order:
+    /// the good ones before the first bad one are passed over, and the bad
+    /// ones after it are not the error.
+    #[test]
+    fn rar3_verification_names_the_first_bad_volume_in_order() {
+        let mut volumes = old_rar3_volumes(true);
+        let slots = (0..volumes.len())
+            .map(|index| Rar3DataSlot {
+                path: None,
+                status: DataVolumeStatus::Missing,
+                output_path: PathBuf::from(format!("v{index}")),
+            })
+            .collect::<Vec<_>>();
+        let verify = |volumes: &[Vec<u8>]| {
+            let outputs = volumes
+                .iter()
+                .map(|volume| {
+                    let mut file = tempfile::tempfile().unwrap();
+                    file.write_all(volume).unwrap();
+                    file
+                })
+                .collect::<Vec<_>>();
+            verify_rar3_restored(&outputs, &[0, 1, 2], &slots)
+        };
+        verify(&volumes).unwrap();
+
+        volumes[1][65] ^= 0x5A;
+        volumes[2][0] ^= 0x5A;
+        let error = verify(&volumes).unwrap_err();
+        let RarError::CorruptArchive { detail } = error else {
+            panic!("unexpected error: {error:?}");
+        };
+        assert_eq!(
+            detail,
+            "restored RAR3 volume v1 failed verification (CrcMismatch)"
+        );
     }
 
     /// Three RAR 3.1.0 to 3.3.0 data volumes of one stored file, in the new
