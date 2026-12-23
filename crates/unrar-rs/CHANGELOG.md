@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.16.15
+
+- RAR5 multi-threaded decoding keeps its workers running across consecutive
+  batches instead of starting and joining them once per batch. Workers claim
+  blocks in stream order and the calling thread applies them in order, and
+  decodes a block itself when the next one is not ready. The number of
+  threads and the bound on decoded blocks held are unchanged. On an Apple
+  M-series machine busy with other work, an 82 MB solid member of video
+  extracts in 0.06 to 0.11 s instead of 0.28 to 0.68 s, with 15 to 25% less
+  processor time.
+- RAR 2.9 to 4.x LZ decoding looks codes up in a one-level table (12 bits
+  for literals and lengths, 10 for distances), refills its bit buffer
+  without a branch, and decodes up to four literals per refill. An 82 MB
+  solid RAR4 member of video takes 13% less processor time on the same
+  machine.
+- `HuffmanTable::build` fills its quick table one run per symbol.
+
 ## 0.16.14
 
 - On 32-bit ARM with `crypto-aws-lc`, the AWS-LC SHA-256 block function is linked under the symbol prefix of the `aws-lc-sys` that `aws-lc-rs` links, read at build time, instead of a fixed `aws_lc_0_47_0` prefix. Builds against aws-lc-sys 0.48 and later link again.

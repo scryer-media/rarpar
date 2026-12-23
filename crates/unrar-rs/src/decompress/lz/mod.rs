@@ -143,14 +143,12 @@ pub struct LzDecoder {
     current_file_emitted: u64,
     /// The member's declared unpacked size, i.e. the oracle's `DestUnpSize`.
     current_file_unpacked_size: u64,
-    /// Recycled decoded-item buffers for one bounded RAR5 controller batch.
-    /// Workers fill these slots before the caller applies them in archive order.
-    parallel_item_buffer_sets: Vec<Vec<parallel::DecodedItems>>,
-    /// Recycled per-batch controller bookkeeping (assignments, worker results).
-    ///
-    /// More than one is cached: the pipelined controller keeps one batch in
-    /// flight on the pool while the previous batch is applied on its thread.
-    parallel_batch_scratch: Vec<parallel::BatchScratch>,
+    /// Recycled decoded-item buffers for the bounded RAR5 controllers. Workers
+    /// fill these slots before the caller applies them in archive order.
+    parallel_item_buffers: Vec<parallel::DecodedItems>,
+    /// Recycled bookkeeping (assignments, worker results) of the controller
+    /// that decodes and applies one batch at a time.
+    parallel_batch_scratch: parallel::BatchScratch,
     /// A large compressed block switches the remainder of the current file
     /// to inline decoding so decoded-item memory remains bounded.
     parallel_mode_exhausted: bool,
@@ -160,7 +158,7 @@ pub struct LzDecoder {
     /// multi-member archive pays for the staging area once rather than once
     /// per file.
     staged_input: Option<StagedInput>,
-    /// Batches this decoder dispatched while the previous batch's apply ran.
+    /// Batches this decoder streamed behind an earlier one in the same ring.
     ///
     /// Per instance, so a test that owns its decoder observes only the
     /// overlaps it caused; the process-wide counter in `parallel` stays for
@@ -224,8 +222,8 @@ impl LzDecoder {
             // must not have its writes clamped to zero. `begin_file_decode`
             // installs the member's real `DestUnpSize`.
             current_file_unpacked_size: u64::MAX,
-            parallel_item_buffer_sets: Vec::new(),
-            parallel_batch_scratch: Vec::new(),
+            parallel_item_buffers: Vec::new(),
+            parallel_batch_scratch: parallel::BatchScratch::default(),
             parallel_mode_exhausted: false,
             staged_input: None,
             #[cfg(test)]

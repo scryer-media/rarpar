@@ -8,16 +8,18 @@
 //! distance cache updates, and filter application remain sequential because
 //! they depend on running output state.
 //!
-//! Those two phases are, however, *software pipelined* across batches: batch
-//! K+1's workers are dispatched while batch K's items are being applied on the
-//! controller thread, so the serial apply hides under the next batch's decode
-//! instead of adding to it. The only cross-batch dependency in the decode
-//! direction is Huffman-table state, and that is resolved before the next
-//! dispatch — see [`LzDecoder::run_block_controller`] for the full argument.
+//! Those two phases are, however, *software pipelined*: workers claim blocks
+//! in stream order from a bounded [`BlockRing`] while the controller thread
+//! applies the blocks already decoded, so the serial apply hides under decode
+//! instead of adding to it and no worker stops at a batch border. The only
+//! cross-block dependency in the decode direction is Huffman-table state, and
+//! a worker resolves that from the staged input alone — see
+//! [`LzDecoder::run_block_controller`] for the full argument.
 
 use rayon::ThreadPool;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::batch_plan::{self, Batch};
 use super::bitstream::{BitRead, BitReader};
@@ -37,10 +39,26 @@ struct ScannedBlocks {
 /// A single block stays inline; two or more normal blocks use the worker pool.
 const MIN_PARALLEL_BLOCKS: usize = 2;
 
-/// Batches the controller can hold at once: one being applied on this thread,
-/// one being decoded by the pool. Each needs its own item-buffer set and batch
-/// scratch, so both recycling caches keep two entries.
+/// Rounds of decoded blocks the pipelined controller can hold at once.
+///
+/// The ring owns `PIPELINE_DEPTH * batch_plan::capacity(workers)` item buffers
+/// and a block cannot be claimed without one, so this bounds decoded-item
+/// memory whatever the member's size.
 const PIPELINE_DEPTH: usize = 2;
+
+/// Blocks a worker claims at once. A contiguous pair keeps its table scratch
+/// warm and its input reads sequential.
+const MAX_RUN_BLOCKS: usize = 2;
+
+/// How long a worker waits for ring space before it gives its pool thread back.
+///
+/// Waiting here costs one park; returning to rayon costs a burst of
+/// `yield_now` and steal scans before it parks anyway. The bound keeps a
+/// member whose writer is stalled from holding the shared pool.
+const RING_PARK: Duration = Duration::from_millis(2);
+
+/// Runs a worker decodes before it requeues when another ring wants the pool.
+const SHARED_POOL_RUNS: usize = 4;
 
 /// Per-block decoded item buffer size.
 const DECODED_ITEMS_CAPACITY: usize = 256;
@@ -97,7 +115,67 @@ pub enum DecodedItem {
 #[derive(Default)]
 pub(super) struct DecodedItems {
     ops: Vec<DecodedItem>,
-    literals: Vec<u8>,
+    literals: LiteralTape,
+}
+
+/// Literal bytes in storage that stays initialised across blocks.
+///
+/// `bytes` is as long as the widest block this tape has held and `len` marks
+/// what the current block wrote, so the decode loop fills a plain `&mut [u8]`
+/// and publishes one count per run instead of going through `Vec::push` per
+/// byte.
+#[derive(Default)]
+struct LiteralTape {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl LiteralTape {
+    const MIN_GROWTH: usize = 4096;
+
+    /// Writable storage after the current contents; never empty.
+    #[inline(always)]
+    fn space(&mut self) -> &mut [u8] {
+        if self.len == self.bytes.len() {
+            self.grow();
+        }
+        &mut self.bytes[self.len..]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let grown = self.bytes.len().saturating_mul(2).max(Self::MIN_GROWTH);
+        self.bytes.resize(grown, 0);
+    }
+
+    /// Append the first `count` bytes written to [`Self::space`].
+    #[inline(always)]
+    fn commit(&mut self, count: usize) {
+        debug_assert!(count <= self.bytes.len() - self.len);
+        self.len += count;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, byte: u8) {
+        self.space()[0] = byte;
+        self.commit(1);
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl std::ops::Deref for LiteralTape {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 impl DecodedItems {
@@ -107,7 +185,7 @@ impl DecodedItems {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             ops: Vec::with_capacity(capacity),
-            literals: Vec::new(),
+            literals: LiteralTape::default(),
         }
     }
     fn clear(&mut self) {
@@ -149,7 +227,7 @@ impl From<Vec<DecodedItem>> for DecodedItems {
     fn from(ops: Vec<DecodedItem>) -> Self {
         Self {
             ops,
-            literals: Vec::new(),
+            literals: LiteralTape::default(),
         }
     }
 }
@@ -939,7 +1017,7 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
 
     while cur.pos < end {
         let (sym, quick) = tables.nc.decode_cursor(&mut cur, data, end);
-        let sym = u32::from(sym);
+        let mut sym = u32::from(sym);
         if DIAGNOSTICS {
             if quick {
                 counters.record_quick_huffman_hit();
@@ -949,14 +1027,24 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
         }
 
         if sym < 256 {
-            if DIAGNOSTICS {
-                counters.record_symbol(SymbolKind::Literal);
+            while sym < 256 {
+                let (written, next) = decode_literal_run::<DIAGNOSTICS>(
+                    &tables.nc,
+                    &mut cur,
+                    data,
+                    end,
+                    sym as u8,
+                    items.literals.space(),
+                    counters,
+                );
+                items.literals.commit(written);
+                sym = next;
             }
-            items.literals.push(sym as u8);
-            continue;
+            items.finish_literals(&mut literal_start);
+            if sym == RUN_ENDS_BLOCK {
+                break;
+            }
         }
-
-        items.finish_literals(&mut literal_start);
 
         if sym >= 262 {
             if DIAGNOSTICS {
@@ -1024,6 +1112,56 @@ fn decode_block_symbols_fast_body<'a, const DIAGNOSTICS: bool>(
 
     reader.import_cursor(cur);
     DecodeBits::validate_end(reader, block_end_bits)
+}
+
+/// [`decode_literal_run`]'s "no symbol follows": the run reached the block end.
+const RUN_ENDS_BLOCK: u32 = u32::MAX;
+
+/// Write `literal` and the literals that follow it into `out`.
+///
+/// Returns how many bytes were written and the symbol that stopped the run:
+/// a non-literal, [`RUN_ENDS_BLOCK`], or — when `out` filled first — the next
+/// literal, decoded but not yet written.
+///
+/// The arguments are separate references on purpose. As parameters they carry
+/// no-alias facts into the caller this is inlined into, so a byte stored to
+/// `out` cannot be taken to change the table, and its lookup parameters need
+/// not be reloaded per literal. The checks per symbol are those of the loop
+/// this serves: the block end before every decode, and the slice bound.
+#[inline(always)]
+fn decode_literal_run<const DIAGNOSTICS: bool>(
+    nc: &HuffmanTable,
+    cur: &mut BitCursor,
+    data: &[u8],
+    end: usize,
+    mut literal: u8,
+    out: &mut [u8],
+    counters: &mut WorkerCounters,
+) -> (usize, u32) {
+    let mut written = 0usize;
+    for slot in out.iter_mut() {
+        *slot = literal;
+        written += 1;
+        if DIAGNOSTICS {
+            counters.record_symbol(SymbolKind::Literal);
+        }
+        if cur.pos >= end {
+            return (written, RUN_ENDS_BLOCK);
+        }
+        let (sym, quick) = nc.decode_cursor(cur, data, end);
+        if DIAGNOSTICS {
+            if quick {
+                counters.record_quick_huffman_hit();
+            } else {
+                counters.record_slow_huffman_hit();
+            }
+        }
+        if sym >= 256 {
+            return (written, u32::from(sym));
+        }
+        literal = sym as u8;
+    }
+    (written, u32::from(literal))
 }
 
 // ─── Cursor forms of the decode helpers ──────────────────────────────────────
@@ -1474,6 +1612,56 @@ fn build_assignments(
     Ok(())
 }
 
+/// Decode one block into `items`, publishing the tables it carries.
+///
+/// On failure `items` is empty and `tables` is what it was on entry.
+#[allow(clippy::too_many_arguments)]
+fn decode_worker_block(
+    input: &[u8],
+    source: &BlockInfo,
+    tables: &mut Option<TableSet>,
+    code_lengths: &mut [u8],
+    padded: &mut Vec<u8>,
+    options: WorkerOptions,
+    diagnostics: &mut WorkerCounters,
+    items: &mut DecodedItems,
+) -> RarResult<()> {
+    items.clear();
+    let table_started = options.diagnostics_enabled.then(Instant::now);
+    let prepared = prepare_block(input, source, tables, code_lengths, options.extra_dist)?;
+    if let Some(started) = table_started {
+        diagnostics
+            .add_table_prepare_nanos(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        diagnostics.record_block(source.table_present);
+    }
+    let previous_capacity = items.capacity();
+    if items.capacity() < DECODED_ITEMS_CAPACITY {
+        items.reserve(DECODED_ITEMS_CAPACITY);
+    }
+    if options.diagnostics_enabled {
+        diagnostics.record_decoded_buffer_growth(previous_capacity, items.capacity());
+    }
+    let decode_started = options.diagnostics_enabled.then(Instant::now);
+    if let Err(error) = decode_block_symbols_counted(
+        input,
+        &prepared,
+        tables.as_ref().expect("prepared block has tables"),
+        options.extra_dist,
+        options.diagnostics_enabled,
+        items,
+        diagnostics,
+        padded,
+    ) {
+        items.clear();
+        return Err(error);
+    }
+    if let Some(started) = decode_started {
+        diagnostics
+            .add_symbol_decode_nanos(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+    }
+    Ok(())
+}
+
 fn decode_worker_assignment(
     input: &[u8],
     blocks: &[BlockInfo],
@@ -1501,52 +1689,21 @@ fn decode_worker_assignment(
         .zip(items.iter_mut())
         .enumerate()
     {
-        let block_index = assignment.start + offset;
-        items.clear();
-        let table_started = options.diagnostics_enabled.then(Instant::now);
-        let prepared = match prepare_block(
+        if let Err(error) = decode_worker_block(
             input,
             source,
             &mut tables,
             &mut code_lengths,
-            options.extra_dist,
-        ) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                failure = Some(DecodeFailure { block_index, error });
-                break;
-            }
-        };
-        if let Some(started) = table_started {
-            diagnostics
-                .add_table_prepare_nanos(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-            diagnostics.record_block(source.table_present);
-        }
-        let previous_capacity = items.capacity();
-        if items.capacity() < DECODED_ITEMS_CAPACITY {
-            items.reserve(DECODED_ITEMS_CAPACITY);
-        }
-        if options.diagnostics_enabled {
-            diagnostics.record_decoded_buffer_growth(previous_capacity, items.capacity());
-        }
-        let decode_started = options.diagnostics_enabled.then(Instant::now);
-        if let Err(error) = decode_block_symbols_counted(
-            input,
-            &prepared,
-            tables.as_ref().expect("prepared block has tables"),
-            options.extra_dist,
-            options.diagnostics_enabled,
-            items,
-            &mut diagnostics,
             &mut padded,
+            options,
+            &mut diagnostics,
+            items,
         ) {
-            items.clear();
-            failure = Some(DecodeFailure { block_index, error });
+            failure = Some(DecodeFailure {
+                block_index: assignment.start + offset,
+                error,
+            });
             break;
-        }
-        if let Some(started) = decode_started {
-            diagnostics
-                .add_symbol_decode_nanos(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         }
     }
 
@@ -1562,9 +1719,9 @@ fn decode_worker_assignment(
 
 /// Aggregate-diagnostics bookkeeping for one dispatched batch.
 ///
-/// Factored out of [`parallel_decode_static`] so the pipelined controller —
-/// whose scope also runs a serial apply on the calling thread — records the
-/// same worker counters as the single-batch path.
+/// Shared by [`parallel_decode_static`] and the pipelined controller, whose
+/// "batch" is one ring and whose scope also runs the serial apply on the
+/// calling thread.
 struct BatchDiagnostics {
     aggregate: phase_diagnostics::AggregateDiagnostics,
     started: Option<Instant>,
@@ -1603,8 +1760,8 @@ impl BatchDiagnostics {
     ///
     /// In the pipelined controller the "wait" span also covers this thread's
     /// serial apply, because the two deliberately overlap; see
-    /// [`LzDecoder::decode_next_batch_while_applying`].
-    fn finish(mut self, results: &[Option<AssignmentResult>]) {
+    /// [`LzDecoder::stream_batches`].
+    fn finish(mut self, workers: impl IntoIterator<Item = WorkerCounters>) {
         let Some(started) = self.started else {
             return;
         };
@@ -1612,19 +1769,14 @@ impl BatchDiagnostics {
         self.aggregate.add_pool_dispatch_nanos(self.dispatch_nanos);
         self.aggregate
             .add_pool_wait_nanos(total_nanos.saturating_sub(self.dispatch_nanos));
-        for result in results.iter().flatten() {
-            self.aggregate.absorb_worker(result.final_state.diagnostics);
+        for worker in workers {
+            self.aggregate.absorb_worker(worker);
         }
         self.aggregate.emit();
     }
 }
 
 /// Validate one batch and fill `scratch` with its assignments and result slots.
-///
-/// Split out of [`parallel_decode_static`] so the pipelined controller can run
-/// every fallible planning step *before* it opens the rayon scope in which the
-/// previous batch's apply runs — a planning error there must still let that
-/// apply happen first, in batch order.
 fn plan_batch_dispatch(
     blocks: &[BlockInfo],
     range: std::ops::Range<usize>,
@@ -1658,11 +1810,6 @@ fn plan_batch_dispatch(
 /// input reads sequential; the finer one-job-per-block plan was measured to
 /// inflate per-block decode time ~35-42% for identical work with no idle-slot
 /// benefit.
-///
-/// Deliberately borrows no decoder state: the pipelined controller calls this
-/// from inside a scope whose calling thread immediately goes on to run
-/// [`LzDecoder::apply_decoded_items_parallel`] against `&mut self`, so every
-/// worker input has to come from somewhere the apply phase cannot reach.
 ///
 /// Returns the nanoseconds spent issuing the spawns (zero unless diagnostics
 /// are enabled).
@@ -1797,8 +1944,508 @@ fn parallel_decode_static(
     });
 
     let outcome = collect_batch_outcome(scratch);
-    diagnostics.finish(&scratch.results);
+    diagnostics.finish(
+        scratch
+            .results
+            .iter()
+            .flatten()
+            .map(|result| result.final_state.diagnostics),
+    );
     outcome
+}
+
+// ─── Pipelined block ring ────────────────────────────────────────────────────
+
+/// Rings being decoded in this process. Above one, workers take turns on the
+/// shared pool instead of staying with one member until its input runs out.
+static LIVE_RINGS: AtomicUsize = AtomicUsize::new(0);
+
+/// Consecutive blocks one thread claimed, with the buffers they decode into.
+struct BlockRun {
+    start: usize,
+    len: usize,
+    /// Nearest table-present block before `start` in this ring; `None` when
+    /// the run inherits the tables installed before the ring opened.
+    root: Option<usize>,
+    items: [DecodedItems; MAX_RUN_BLOCKS],
+    /// Offset in the run of the block that failed. Later blocks are undecoded.
+    failure: Option<(usize, RarError)>,
+}
+
+struct DecodedBlock {
+    items: DecodedItems,
+    failure: Option<RarError>,
+}
+
+struct RingState {
+    /// First unclaimed block. Claims are handed out in stream order.
+    next: usize,
+    /// One past the last claimable block; pulled back to a failing block.
+    end: usize,
+    /// Latest table-present block below `next`.
+    root: Option<usize>,
+    /// Cleared buffers. Every claimed block holds one until the controller has
+    /// applied it, so at most `done.len()` blocks are outstanding.
+    free: Vec<DecodedItems>,
+    /// Decoded blocks, indexed by block number modulo the length.
+    done: Vec<Option<DecodedBlock>>,
+    /// Worker jobs queued or running.
+    active: usize,
+    /// Worker jobs waiting for a buffer.
+    parked: usize,
+    /// Block the controller sleeps on.
+    awaited: Option<usize>,
+    stopped: bool,
+    /// A worker unwound, so its claimed blocks will never arrive.
+    abandoned: bool,
+    counters: Vec<WorkerCounters>,
+}
+
+impl RingState {
+    /// Claim up to `max_run` blocks, or `None` when no block or no buffer is
+    /// available. The last blocks go out one at a time to spread the tail.
+    fn claim(&mut self, max_run: usize, tail: usize) -> Option<BlockRun> {
+        let remaining = self.end.saturating_sub(self.next);
+        if self.stopped || remaining == 0 {
+            return None;
+        }
+        let len = if remaining > tail {
+            max_run.min(remaining)
+        } else {
+            1
+        };
+        // Short of a pair, one buffer is still worth a block: a worker woken
+        // for it would otherwise go straight back to sleep.
+        let len = len.min(self.free.len());
+        if len == 0 {
+            return None;
+        }
+        let mut items = std::array::from_fn(|_| DecodedItems::new());
+        for (slot, buffer) in items
+            .iter_mut()
+            .zip(self.free.drain(self.free.len() - len..))
+        {
+            *slot = buffer;
+        }
+        let start = self.next;
+        self.next += len;
+        Some(BlockRun {
+            start,
+            len,
+            root: self.root,
+            items,
+            failure: None,
+        })
+    }
+
+    /// Jobs to wake and jobs to add now that the controller waits for `index`.
+    ///
+    /// While at least half the ring is claimed ahead of the controller, one
+    /// running worker keeps it fed, and waking more would only park them again.
+    fn workers_wanted(&self, index: usize, max_active: usize) -> (usize, usize) {
+        let claimable = self.free.len().min(self.end.saturating_sub(self.next));
+        if claimable == 0 {
+            return (0, 0);
+        }
+        let ahead = self.next - index;
+        let wanted = if ahead * 2 >= self.done.len() {
+            usize::from(self.active == self.parked)
+        } else {
+            claimable.div_ceil(MAX_RUN_BLOCKS)
+        };
+        let wake = wanted.min(self.parked);
+        (wake, (wanted - wake).min(max_active - self.active))
+    }
+}
+
+/// Bounded hand-off between the decode workers and the applying controller.
+///
+/// Workers claim runs of blocks in stream order, decode them into the ring's
+/// own buffers and keep going until the blocks run out or every buffer is in
+/// use. The controller takes blocks back strictly in order. Both meet at one
+/// mutex, held for a few moves per run and never while decoding or applying.
+///
+/// The controller never depends on a worker being scheduled: a block nobody
+/// has claimed it decodes itself, and one that is claimed is being decoded by
+/// a running thread. A pool kept busy by other members therefore slows a
+/// member down but cannot stall it.
+struct BlockRing {
+    state: Mutex<RingState>,
+    /// Workers wait here for a buffer.
+    work: Condvar,
+    /// The controller waits here for its next block.
+    ready: Condvar,
+    max_active: usize,
+    worker_count: usize,
+}
+
+impl BlockRing {
+    /// A ring over `range` holding `buffers`, with `max_active` jobs already
+    /// accounted for; the caller spawns them.
+    fn new(
+        range: std::ops::Range<usize>,
+        mut buffers: Vec<DecodedItems>,
+        worker_count: usize,
+    ) -> Self {
+        let slots = (range.end - range.start)
+            .min(batch_plan::capacity(worker_count) * PIPELINE_DEPTH)
+            .max(buffers.len());
+        buffers.resize_with(slots, || {
+            DecodedItems::with_capacity(DECODED_ITEMS_CAPACITY)
+        });
+        for buffer in &mut buffers {
+            buffer.clear();
+        }
+        // The controller decodes too, so a ring of n blocks has work for at
+        // most n - 1 jobs.
+        let max_active = worker_count.min(range.end - range.start - 1);
+        LIVE_RINGS.fetch_add(1, Ordering::Relaxed);
+        Self {
+            state: Mutex::new(RingState {
+                next: range.start,
+                end: range.end,
+                root: None,
+                free: buffers,
+                done: std::iter::repeat_with(|| None).take(slots).collect(),
+                active: max_active,
+                parked: 0,
+                awaited: None,
+                stopped: false,
+                abandoned: false,
+                counters: Vec::new(),
+            }),
+            work: Condvar::new(),
+            ready: Condvar::new(),
+            max_active,
+            worker_count,
+        }
+    }
+
+    fn slots(&self) -> usize {
+        self.lock().done.len()
+    }
+
+    /// Nothing that can panic partway through an update runs under the lock,
+    /// so a poisoned state is still a consistent one.
+    fn lock(&self) -> MutexGuard<'_, RingState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn claim(
+        &self,
+        state: &mut RingState,
+        blocks: &[BlockInfo],
+        max_run: usize,
+    ) -> Option<BlockRun> {
+        let run = state.claim(max_run, self.worker_count)?;
+        if let Some(offset) = blocks[run.start..run.start + run.len]
+            .iter()
+            .rposition(|block| block.table_present)
+        {
+            state.root = Some(run.start + offset);
+        }
+        Some(run)
+    }
+
+    /// File a decoded run and wake the controller if it is waiting for it.
+    fn publish(&self, state: &mut RingState, run: BlockRun) {
+        let BlockRun {
+            start,
+            len,
+            items,
+            failure,
+            ..
+        } = run;
+        let (failed_at, mut failure) = match failure {
+            Some((offset, error)) => (offset, Some(error)),
+            None => (len, None),
+        };
+        for (offset, items) in items.into_iter().take(len).enumerate() {
+            if offset > failed_at {
+                state.free.push(items);
+                continue;
+            }
+            let failure = if offset == failed_at {
+                failure.take()
+            } else {
+                None
+            };
+            let slot = (start + offset) % state.done.len();
+            debug_assert!(state.done[slot].is_none());
+            state.done[slot] = Some(DecodedBlock { items, failure });
+        }
+        if failed_at < len {
+            // The controller stops at this block; nothing after it is wanted.
+            state.end = state.end.min(start + failed_at + 1);
+        }
+        if state
+            .awaited
+            .is_some_and(|block| (start..start + len).contains(&block))
+        {
+            state.awaited = None;
+            self.ready.notify_one();
+        }
+    }
+
+    /// File `finished` and claim the next run, waiting briefly for a buffer.
+    ///
+    /// `None` retires the calling job: it is no longer counted as active.
+    fn next_run(
+        &self,
+        blocks: &[BlockInfo],
+        finished: Option<BlockRun>,
+        runs: usize,
+    ) -> Option<BlockRun> {
+        let mut state = self.lock();
+        if let Some(run) = finished {
+            self.publish(&mut state, run);
+        }
+        let mut waited = false;
+        if runs < SHARED_POOL_RUNS || LIVE_RINGS.load(Ordering::Relaxed) <= 1 {
+            loop {
+                if let Some(run) = self.claim(&mut state, blocks, MAX_RUN_BLOCKS) {
+                    return Some(run);
+                }
+                if waited || state.stopped || state.next >= state.end {
+                    break;
+                }
+                state.parked += 1;
+                let (woken, timeout) = self
+                    .work
+                    .wait_timeout(state, RING_PARK)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state = woken;
+                state.parked -= 1;
+                waited = timeout.timed_out();
+            }
+        }
+        state.active -= 1;
+        None
+    }
+
+    /// Hand back the buffers in `taken` and refill it with the decoded blocks
+    /// from `index` on, at most up to `limit` and at least one.
+    ///
+    /// Until block `index` is there, this thread decodes the next unclaimed
+    /// block itself and sleeps only when there is none to claim. A returned
+    /// error belongs to the last block taken, whose buffer is empty; the ones
+    /// before it are to be applied first.
+    fn take_ready(
+        &self,
+        index: usize,
+        limit: usize,
+        taken: &mut Vec<DecodedItems>,
+        helper: &mut BlockWorker<'_>,
+        spawn: impl Fn(usize),
+    ) -> RarResult<Option<RarError>> {
+        for items in taken.iter_mut() {
+            items.clear();
+        }
+        let mut state = self.lock();
+        state.free.append(taken);
+        let (mut wake, mut add) = state.workers_wanted(index, self.max_active);
+        state.active += add;
+        loop {
+            if state.abandoned {
+                return Err(RarError::CorruptArchive {
+                    detail: "RAR5 parallel worker did not complete".into(),
+                });
+            }
+            let mut failure = None;
+            while failure.is_none() && index + taken.len() < limit {
+                let slot = (index + taken.len()) % state.done.len();
+                let Some(block) = state.done[slot].take() else {
+                    break;
+                };
+                taken.push(block.items);
+                failure = block.failure;
+            }
+            let own_run = if taken.is_empty() {
+                self.claim(&mut state, helper.job.blocks, 1)
+            } else {
+                None
+            };
+            if taken.is_empty() && own_run.is_none() && wake + add == 0 {
+                state.awaited = Some(index);
+                state = self
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                state.awaited = None;
+                continue;
+            }
+            drop(state);
+            for _ in 0..std::mem::take(&mut wake) {
+                self.work.notify_one();
+            }
+            spawn(std::mem::take(&mut add));
+            if !taken.is_empty() {
+                return Ok(failure);
+            }
+            let decoded = own_run.map(|mut run| {
+                helper.decode(&mut run);
+                run
+            });
+            state = self.lock();
+            if let Some(run) = decoded {
+                self.publish(&mut state, run);
+            }
+        }
+    }
+
+    /// Take the buffers and worker counters back once every job has joined.
+    fn into_parts(self) -> (Vec<DecodedItems>, Vec<WorkerCounters>) {
+        let mut state = self.lock();
+        let mut buffers = std::mem::take(&mut state.free);
+        buffers.extend(state.done.drain(..).flatten().map(|block| block.items));
+        let counters = std::mem::take(&mut state.counters);
+        drop(state);
+        (buffers, counters)
+    }
+}
+
+impl Drop for BlockRing {
+    fn drop(&mut self) {
+        LIVE_RINGS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Releases the workers when the controller leaves the ring, on every path.
+struct StopRing<'a>(&'a BlockRing);
+
+impl Drop for StopRing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().stopped = true;
+        self.0.work.notify_all();
+    }
+}
+
+/// Tells the controller when a worker unwinds with blocks still claimed.
+struct AbandonOnUnwind<'a>(&'a BlockRing);
+
+impl Drop for AbandonOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().abandoned = true;
+            self.0.ready.notify_one();
+        }
+    }
+}
+
+/// What every thread decoding for one ring reads. Borrows nothing from the
+/// decoder, which the controller mutates while the workers run.
+#[derive(Clone, Copy)]
+struct BlockJob<'a> {
+    ring: &'a BlockRing,
+    input: &'a [u8],
+    blocks: &'a [BlockInfo],
+    inherited_tables: Option<&'a TableSet>,
+    code_length_count: usize,
+    options: WorkerOptions,
+}
+
+/// One thread's table state and scratch, kept across the runs it decodes.
+struct BlockWorker<'a> {
+    job: BlockJob<'a>,
+    tables: Option<TableSet>,
+    /// Block `tables` was read from; `None` for the inherited set.
+    root: Option<usize>,
+    code_lengths: Vec<u8>,
+    padded: Vec<u8>,
+    diagnostics: WorkerCounters,
+}
+
+impl<'a> BlockWorker<'a> {
+    fn new(job: BlockJob<'a>) -> Self {
+        Self {
+            job,
+            tables: job.inherited_tables.cloned(),
+            root: None,
+            // A table read writes every length before it can refer back to it,
+            // so the starting values are never seen.
+            code_lengths: vec![0; job.code_length_count],
+            padded: Vec::new(),
+            diagnostics: WorkerCounters::new(),
+        }
+    }
+
+    fn decode(&mut self, run: &mut BlockRun) {
+        if self.job.options.diagnostics_enabled {
+            self.diagnostics.record_assignment();
+        }
+        let mut root = run.root;
+        for (offset, items) in run.items[..run.len].iter_mut().enumerate() {
+            let index = run.start + offset;
+            if self.job.blocks[index].table_present {
+                root = Some(index);
+            }
+            if let Err(error) = self.decode_block(index, root, items) {
+                run.failure = Some((offset, error));
+                break;
+            }
+        }
+    }
+
+    /// Decode block `index`, whose tables are the ones block `root` carries.
+    fn decode_block(
+        &mut self,
+        index: usize,
+        root: Option<usize>,
+        items: &mut DecodedItems,
+    ) -> RarResult<()> {
+        let BlockJob {
+            input,
+            blocks,
+            options,
+            ..
+        } = self.job;
+        if let Some(root) = root.filter(|&root| root != index && self.root != Some(root)) {
+            // Another thread decoded the block these tables came with. Reading
+            // them again costs less than a hand-off and cannot wait on anyone.
+            // If they are bad, the root itself fails, and it comes first.
+            prepare_block(
+                input,
+                &blocks[root],
+                &mut self.tables,
+                &mut self.code_lengths,
+                options.extra_dist,
+            )?;
+            self.root = Some(root);
+        }
+        decode_worker_block(
+            input,
+            &blocks[index],
+            &mut self.tables,
+            &mut self.code_lengths,
+            &mut self.padded,
+            options,
+            &mut self.diagnostics,
+            items,
+        )?;
+        self.root = root;
+        Ok(())
+    }
+}
+
+/// Pool job: decode runs until the ring has none left for this worker.
+fn run_ring_worker(job: BlockJob<'_>) {
+    let _abandon = AbandonOnUnwind(job.ring);
+    let Some(mut run) = job.ring.next_run(job.blocks, None, 0) else {
+        return;
+    };
+    let mut worker = BlockWorker::new(job);
+    let mut runs = 0usize;
+    loop {
+        worker.decode(&mut run);
+        runs += 1;
+        match job.ring.next_run(job.blocks, Some(run), runs) {
+            Some(next) => run = next,
+            None => break,
+        }
+    }
+    if job.options.diagnostics_enabled {
+        job.ring.lock().counters.push(worker.diagnostics);
+    }
 }
 
 // ─── Phase 3: Sequential item application ────────────────────────────────────
@@ -1894,8 +2541,8 @@ fn note_fast_reader_selection() {
     GLOBAL_FAST_READER_SELECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Batches dispatched while the previous batch's apply ran on this thread —
-/// the round-pipelining overlap actually happening, not merely being possible.
+/// Batches streamed behind an earlier one in the same ring, so that workers
+/// could decode them before the earlier batch was applied.
 ///
 /// Process-wide for the same reason as [`GLOBAL_FAST_READER_SELECTIONS`]: the
 /// controller can be driven from any thread, and a `thread_local!` would read
@@ -1905,8 +2552,8 @@ static GLOBAL_PIPELINED_DISPATCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(test)]
-fn note_pipelined_dispatch() {
-    GLOBAL_PIPELINED_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn note_pipelined_dispatches(count: usize) {
+    GLOBAL_PIPELINED_DISPATCHES.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1916,42 +2563,7 @@ fn note_padded_reader_selection() {
 
 // ─── Public entry point ──────────────────────────────────────────────────────
 
-/// A batch whose workers have joined but whose items have not been applied.
-///
-/// The pipelined controller carries at most one of these across a step: batch
-/// K's items stay in the front buffer set while batch K+1's workers fill the
-/// back set, and K's apply runs on the scope's calling thread.
-struct PendingBatch {
-    /// Leading item buffers that are safe to apply — the prefix ahead of the
-    /// batch's first failing block, or the whole batch when it succeeded.
-    apply_len: usize,
-    /// First decode failure, propagated once its prefix has been applied.
-    failure: Option<DecodeFailure>,
-}
-
 impl LzDecoder {
-    fn take_item_buffer_set(&mut self) -> Vec<DecodedItems> {
-        self.parallel_item_buffer_sets.pop().unwrap_or_default()
-    }
-
-    /// The pipelined controller holds [`PIPELINE_DEPTH`] sets at once — one
-    /// being applied, one being filled — so the cache keeps both.
-    fn recycle_item_buffer_set(&mut self, set: Vec<DecodedItems>) {
-        if self.parallel_item_buffer_sets.len() < PIPELINE_DEPTH {
-            self.parallel_item_buffer_sets.push(set);
-        }
-    }
-
-    fn take_batch_scratch(&mut self) -> BatchScratch {
-        self.parallel_batch_scratch.pop().unwrap_or_default()
-    }
-
-    fn recycle_batch_scratch(&mut self, scratch: BatchScratch) {
-        if self.parallel_batch_scratch.len() < PIPELINE_DEPTH {
-            self.parallel_batch_scratch.push(scratch);
-        }
-    }
-
     /// Staged (single-writer) entry point: batches are round-pipelined.
     pub(super) fn process_buffered_blocks<W: std::io::Write + ?Sized>(
         &mut self,
@@ -2043,24 +2655,22 @@ impl LzDecoder {
     ///
     /// # Round pipelining
     ///
-    /// With `pipelined` set, batch K+1's workers are dispatched *while* batch
-    /// K's decoded items are applied on this thread, inside a single rayon
-    /// scope. That is sound because the only cross-batch dependency in the
-    /// decode direction is Huffman-table state: a worker either reads the
-    /// tables its own block carries or inherits the set the previous batch's
-    /// final assignment produced, and the controller installs that state
-    /// before it opens the next scope. Nothing the apply phase touches —
-    /// window bytes, `dist_cache`, `last_length`, pending filters, writer
-    /// flushes — is ever read back by a worker: [`decode_worker_assignment`]
-    /// sees only the immutable staged input, the scanned block table, its
-    /// inherited tables, and its own output slots. The staged input is neither
+    /// With `pipelined` set, consecutive batches are decoded and applied by
+    /// [`Self::stream_batches`] inside a single rayon scope: workers decode
+    /// ahead while this thread applies. That is sound because the only
+    /// cross-block dependency in the decode direction is Huffman-table state,
+    /// which is a function of the staged input: a block uses the tables it
+    /// carries, those of the nearest earlier block that carries some, or the
+    /// set installed before the scope opened. Nothing the apply phase touches
+    /// — window bytes, `dist_cache`, `last_length`, pending filters, writer
+    /// flushes — is ever read back by a worker. The staged input is neither
     /// refilled nor compacted until this call returns, so the slice the
     /// in-flight workers hold stays valid for the whole round.
     ///
-    /// Apply still happens strictly in batch order, tables are still installed
-    /// in decode order, and the two in-flight batches never share an item
-    /// buffer set — `front_set` holds the pending batch, `back_set` receives
-    /// the batch being decoded, and the two swap once the scope joins.
+    /// Batches still delimit what the member observes. The declared size is
+    /// tested between batches and not inside one, and a decode failure
+    /// surfaces after the blocks before it have been applied, so both
+    /// controllers stop at the same block with the same output.
     #[allow(clippy::too_many_arguments)]
     fn run_block_controller<W: std::io::Write + ?Sized>(
         &mut self,
@@ -2080,362 +2690,203 @@ impl LzDecoder {
         }
         // The environment override was checked at the member boundary.
         let worker_count = rar_decode_worker_count();
-        // The sequential path lets `decode_and_apply_static_batch` own its
-        // buffers, so it keeps hitting the same recycled set.
-        let mut front_set = if pipelined {
-            self.take_item_buffer_set()
-        } else {
-            Vec::new()
-        };
-        let mut back_set = if pipelined {
-            self.take_item_buffer_set()
-        } else {
-            Vec::new()
-        };
-        let mut front_scratch = if pipelined {
-            self.take_batch_scratch()
-        } else {
-            BatchScratch::default()
-        };
-        let mut back_scratch = if pipelined {
-            self.take_batch_scratch()
-        } else {
-            BatchScratch::default()
-        };
-        let mut pending: Option<PendingBatch> = None;
         let mut block_index = 0usize;
 
-        let result = (|| -> RarResult<()> {
-            while block_index < blocks.len() {
-                // A pending batch is only ever carried forward while the member
-                // is unfinished (`decode_next_batch_while_applying` drops its
-                // successor the moment its apply completes the output), so this
-                // is the same guard the strictly sequential loop used. The tail
-                // drain below still covers a pending batch on any exit path.
-                if *output_size >= unpacked_size {
-                    break;
-                }
-                let span_end = next_span_end(blocks, block_index, blocks.len());
-                if blocks[block_index].is_large {
-                    self.parallel_mode_exhausted = true;
-                }
-                if self.parallel_mode_exhausted {
-                    // Inline decode writes straight into the window, so the
-                    // pending batch has to land first.
-                    self.drain_pending_batch(&mut pending, &front_set, output_size, writer)?;
-                    if *output_size >= unpacked_size {
-                        break;
-                    }
-                    phase_diagnostics::measure(Phase::SerialApply, || {
-                        self.decode_span_inline(
-                            input,
-                            &blocks[block_index..span_end],
-                            unpacked_size,
-                            output_size,
-                            writer,
-                        )
-                    })?;
-                    block_index = span_end;
-                    continue;
-                }
-                let batch_end =
-                    next_controller_batch_end(blocks, block_index, blocks.len(), worker_count);
-                if worker_count > 1 && batch_end - block_index >= MIN_PARALLEL_BLOCKS {
-                    if !pipelined {
-                        self.decode_and_apply_static_batch(
-                            input,
-                            blocks,
-                            block_index..batch_end,
-                            output_size,
-                            writer,
-                        )?;
-                        block_index = batch_end;
-                        continue;
-                    }
-                    // A failed batch never gets a successor: its error surfaces
-                    // as soon as its successful prefix has been applied.
-                    if pending
-                        .as_ref()
-                        .is_some_and(|batch| batch.failure.is_some())
-                    {
-                        self.drain_pending_batch(&mut pending, &front_set, output_size, writer)?;
-                    }
-                    match pending.take() {
-                        Some(batch) => {
-                            pending = self.decode_next_batch_while_applying(
-                                input,
-                                blocks,
-                                block_index..batch_end,
-                                batch,
-                                &front_set,
-                                &mut back_set,
-                                &mut back_scratch,
-                                unpacked_size,
-                                output_size,
-                                writer,
-                            )?;
-                            // The freshly decoded batch now owns the back set;
-                            // make it the pending (front) one for the next step.
-                            std::mem::swap(&mut front_set, &mut back_set);
-                            std::mem::swap(&mut front_scratch, &mut back_scratch);
-                        }
-                        None => {
-                            pending = Some(self.decode_static_batch_into(
-                                input,
-                                blocks,
-                                block_index..batch_end,
-                                &mut front_set,
-                                &mut front_scratch,
-                            )?);
-                        }
-                    }
-                    block_index = batch_end;
-                } else {
-                    self.drain_pending_batch(&mut pending, &front_set, output_size, writer)?;
-                    if *output_size >= unpacked_size {
-                        break;
-                    }
-                    let inline_end = if worker_count > 1 && span_end - block_index > 2 {
-                        block_index + 1
-                    } else {
-                        span_end
-                    };
-                    phase_diagnostics::measure(Phase::SerialApply, || {
-                        self.decode_span_inline(
-                            input,
-                            &blocks[block_index..inline_end],
-                            unpacked_size,
-                            output_size,
-                            writer,
-                        )
-                    })?;
-                    block_index = inline_end;
-                }
+        while block_index < blocks.len() {
+            if *output_size >= unpacked_size {
+                break;
             }
-            // The last batch of the round has no successor to hide behind.
-            self.drain_pending_batch(&mut pending, &front_set, output_size, writer)
-        })();
-
-        if pipelined {
-            // Back first so the front slot — the one the next round's priming
-            // batch takes — is the one most recently grown to size.
-            self.recycle_item_buffer_set(back_set);
-            self.recycle_item_buffer_set(front_set);
-            self.recycle_batch_scratch(back_scratch);
-            self.recycle_batch_scratch(front_scratch);
+            let span_end = next_span_end(blocks, block_index, blocks.len());
+            if blocks[block_index].is_large {
+                self.parallel_mode_exhausted = true;
+            }
+            let batch_end = if self.parallel_mode_exhausted {
+                block_index
+            } else {
+                next_controller_batch_end(blocks, block_index, blocks.len(), worker_count)
+            };
+            if worker_count > 1 && batch_end - block_index >= MIN_PARALLEL_BLOCKS {
+                block_index = if pipelined {
+                    self.stream_batches(
+                        input,
+                        blocks,
+                        block_index..batch_end,
+                        worker_count,
+                        unpacked_size,
+                        output_size,
+                        writer,
+                    )?
+                } else {
+                    self.decode_and_apply_static_batch(
+                        input,
+                        blocks,
+                        block_index..batch_end,
+                        output_size,
+                        writer,
+                    )?;
+                    batch_end
+                };
+                continue;
+            }
+            let inline_end = if !self.parallel_mode_exhausted
+                && worker_count > 1
+                && span_end - block_index > 2
+            {
+                block_index + 1
+            } else {
+                span_end
+            };
+            phase_diagnostics::measure(Phase::SerialApply, || {
+                self.decode_span_inline(
+                    input,
+                    &blocks[block_index..inline_end],
+                    unpacked_size,
+                    output_size,
+                    writer,
+                )
+            })?;
+            block_index = inline_end;
         }
-        result
+        Ok(())
     }
 
-    /// Apply a decoded-but-unapplied batch, then surface its decode failure.
+    /// Decode `first_batch` and every parallel batch directly behind it on the
+    /// pool, applying them in order on this thread as they arrive.
     ///
-    /// A no-op when nothing is pending, which is every call on the sequential
-    /// path and the drains that bracket inline spans.
-    fn drain_pending_batch<W: std::io::Write + ?Sized>(
-        &mut self,
-        pending: &mut Option<PendingBatch>,
-        items: &[DecodedItems],
-        output_size: &mut u64,
-        writer: &mut W,
-    ) -> RarResult<()> {
-        let Some(batch) = pending.take() else {
-            return Ok(());
-        };
-        phase_diagnostics::measure(Phase::SerialApply, || {
-            self.apply_decoded_items_parallel(&items[..batch.apply_len], output_size, writer)
-        })?;
-        match batch.failure {
-            Some(failure) => Err(failure.error),
-            None => Ok(()),
-        }
-    }
-
-    /// Decode one batch into `items` and install its final table state.
-    ///
-    /// This is the pipeline's prime step: it barriers on worker decode exactly
-    /// as the sequential path does, but leaves the apply to a later drain (or
-    /// to the calling thread of the next batch's scope).
-    fn decode_static_batch_into(
-        &mut self,
-        input: &[u8],
-        blocks: &[BlockInfo],
-        range: std::ops::Range<usize>,
-        items: &mut Vec<DecodedItems>,
-        scratch: &mut BatchScratch,
-    ) -> RarResult<PendingBatch> {
-        let worker_count = rar_decode_worker_count();
-        if worker_count <= 1 || range.end - range.start > batch_plan::capacity(worker_count) {
-            return Err(RarError::CorruptArchive {
-                detail: "RAR5 parallel controller received an invalid dispatch".into(),
-            });
-        }
-        let inherited_tables = self.current_tables();
-        let initial_code_lengths = self.code_lengths.clone();
-        let extra_dist = self.extra_dist;
-        #[cfg(test)]
-        note_controller_dispatch();
-        let active = decoded_item_buffers(items, range.end - range.start);
-        let outcome = phase_diagnostics::measure(Phase::WorkerDecode, || {
-            parallel_decode_static(
-                input,
-                blocks,
-                range.clone(),
-                inherited_tables.as_ref(),
-                &initial_code_lengths,
-                extra_dist,
-                active,
-                scratch,
-            )
-        })?;
-        Ok(self.finish_decoded_batch(range, outcome, scratch))
-    }
-
-    /// Install a joined batch's table state and describe what is left to apply.
-    ///
-    /// Installing before the apply — the sequential path installs after — is
-    /// safe because the two touch disjoint decoder state, and it is required
-    /// by the pipeline: the successor batch snapshots its inherited tables
-    /// from here before its scope opens.
-    fn finish_decoded_batch(
-        &mut self,
-        range: std::ops::Range<usize>,
-        outcome: ParallelDecodeOutcome,
-        scratch: &mut BatchScratch,
-    ) -> PendingBatch {
-        let apply_end = outcome
-            .first_failure
-            .as_ref()
-            .map_or(range.end, |failure| failure.block_index);
-        // Only state from an assignment that finished ahead of the failing
-        // block is safe to install.
-        if let Some(state) = scratch.take_final_state(outcome.final_state_index) {
-            self.set_table_state(state);
-        }
-        PendingBatch {
-            apply_len: apply_end - range.start,
-            failure: outcome.first_failure,
-        }
-    }
-
-    /// Dispatch `range`'s workers and apply the pending batch on this thread.
-    ///
-    /// One `in_place_scope`: the assignments go to the pool, then the calling
-    /// thread — this one — runs the serial apply of the batch decoded last
-    /// step. The scope only returns once every spawned assignment has joined,
-    /// so the collected outcome is complete.
-    ///
-    /// Returns the freshly decoded batch as the new pending batch, or `None`
-    /// when the pending apply completed the member: the sequential controller
-    /// would have stopped before dispatching this batch at all, so its items,
-    /// its table state and any decode failure it produced are discarded.
+    /// Returns the end of the last batch applied: the end of the stretch, or
+    /// earlier when the member's output completed. Blocks decoded beyond that
+    /// point are discarded along with any failure in them, exactly as if they
+    /// had never been dispatched.
     ///
     /// Diagnostics: the scope wall is attributed to [`Phase::WorkerDecode`] and
-    /// the inline apply to [`Phase::SerialApply`]. Those two spans now overlap
-    /// by construction, so for a pipelined round their sum exceeds the wall
-    /// clock; neither is inflated, but they can no longer be added up.
+    /// the inline apply to [`Phase::SerialApply`]. Those two spans overlap by
+    /// construction, so their sum exceeds the wall clock; neither is inflated,
+    /// but they can not be added up.
     #[allow(clippy::too_many_arguments)]
-    fn decode_next_batch_while_applying<W: std::io::Write + ?Sized>(
+    fn stream_batches<W: std::io::Write + ?Sized>(
         &mut self,
         input: &[u8],
         blocks: &[BlockInfo],
-        range: std::ops::Range<usize>,
-        pending: PendingBatch,
-        pending_items: &[DecodedItems],
-        next_items: &mut Vec<DecodedItems>,
-        next_scratch: &mut BatchScratch,
+        first_batch: std::ops::Range<usize>,
+        worker_count: usize,
         unpacked_size: u64,
         output_size: &mut u64,
         writer: &mut W,
-    ) -> RarResult<Option<PendingBatch>> {
-        let batch_len = range.end - range.start;
-        // Everything fallible that has to happen before the scope opens. A
-        // rejected successor must not cost the pending batch its place in apply
-        // order, so the pending apply still runs before the error escapes.
-        let planned = (|| -> RarResult<&'static ThreadPool> {
-            let pool = rar_decode_pool().ok_or_else(|| RarError::CorruptArchive {
-                detail: "RAR5 parallel controller has no worker pool".into(),
-            })?;
-            let worker_count = pool.current_num_threads().min(MAX_PARALLEL_THREADS);
-            if worker_count <= 1 || batch_len > batch_plan::capacity(worker_count) {
-                return Err(RarError::CorruptArchive {
-                    detail: "RAR5 parallel controller received an invalid dispatch".into(),
-                });
+    ) -> RarResult<usize> {
+        let pool = rar_decode_pool().ok_or_else(|| RarError::CorruptArchive {
+            detail: "RAR5 parallel controller has no worker pool".into(),
+        })?;
+        let start = first_batch.start;
+        let mut end = first_batch.end;
+        let mut batch_ends = vec![end];
+        while end < blocks.len() && !blocks[end].is_large {
+            let next = next_controller_batch_end(blocks, end, blocks.len(), worker_count);
+            if next - end < MIN_PARALLEL_BLOCKS {
+                break;
             }
-            plan_batch_dispatch(blocks, range.clone(), batch_len, worker_count, next_scratch)?;
-            Ok(pool)
-        })();
-        let pool = match planned {
-            Ok(pool) => pool,
-            Err(error) => {
-                let mut pending = Some(pending);
-                self.drain_pending_batch(&mut pending, pending_items, output_size, writer)?;
-                return Err(error);
-            }
-        };
-        let worker_count = pool.current_num_threads().min(MAX_PARALLEL_THREADS);
-        let active_next = decoded_item_buffers(next_items, batch_len);
-
-        // Snapshot after the previous batch's tables are installed: this is the
-        // whole cross-batch dependency, and it is already resolved here.
-        let inherited_tables = self.current_tables();
-        let initial_code_lengths = self.code_lengths.clone();
-        let mut diagnostics = BatchDiagnostics::start(next_scratch.assignments.len(), worker_count);
-        let worker_options = WorkerOptions {
-            extra_dist: self.extra_dist,
-            diagnostics_enabled: diagnostics.is_enabled(),
-        };
-        let apply_items = &pending_items[..pending.apply_len];
-        let mut apply_result: RarResult<()> = Ok(());
+            batch_ends.push(next);
+            end = next;
+        }
         #[cfg(test)]
         {
             note_controller_dispatch();
-            note_pipelined_dispatch();
-            self.pipelined_dispatches += 1;
+            note_pipelined_dispatches(batch_ends.len() - 1);
+            self.pipelined_dispatches += batch_ends.len() - 1;
         }
 
-        let BatchScratch {
-            assignments,
-            results,
-        } = &mut *next_scratch;
+        let ring = BlockRing::new(
+            start..end,
+            std::mem::take(&mut self.parallel_item_buffers),
+            worker_count,
+        );
+        // Returning buffers in quarters keeps the workers fed during a long
+        // apply without a hand-off per block.
+        let group = (ring.slots() / 4).max(1);
+        let inherited_tables = self.current_tables();
+        let mut diagnostics = BatchDiagnostics::start(ring.max_active, worker_count);
+        let job = BlockJob {
+            ring: &ring,
+            input,
+            blocks,
+            inherited_tables: inherited_tables.as_ref(),
+            code_length_count: self.code_lengths.len(),
+            options: WorkerOptions {
+                extra_dist: self.extra_dist,
+                diagnostics_enabled: diagnostics.is_enabled(),
+            },
+        };
+        let mut helper = BlockWorker::new(job);
+        let mut taken: Vec<DecodedItems> = Vec::with_capacity(group);
+
         let scope_timer = phase_diagnostics::Timer::new(Phase::WorkerDecode);
-        pool.in_place_scope(|scope| {
-            let dispatch_nanos = spawn_batch_assignments(
-                scope,
-                input,
-                blocks,
-                assignments.as_slice(),
-                inherited_tables.as_ref(),
-                &initial_code_lengths,
-                worker_options,
-                active_next,
-                results.as_mut_slice(),
-            );
-            diagnostics.record_dispatch(dispatch_nanos);
-            // The overlap: workers are already running on the pool while this
-            // thread walks the previous batch's items into the window.
-            apply_result = phase_diagnostics::measure(Phase::SerialApply, || {
-                self.apply_decoded_items_parallel(apply_items, output_size, writer)
-            });
+        let applied = pool.in_place_scope(|scope| -> RarResult<usize> {
+            let _stop = StopRing(job.ring);
+            let spawn = |count: usize| {
+                for _ in 0..count {
+                    scope.spawn(move |_| run_ring_worker(job));
+                }
+            };
+            let dispatch_started = job.options.diagnostics_enabled.then(Instant::now);
+            spawn(job.ring.max_active);
+            if let Some(started) = dispatch_started {
+                diagnostics
+                    .record_dispatch(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            }
+
+            let mut index = start;
+            for &batch_end in &batch_ends {
+                if *output_size >= unpacked_size {
+                    break;
+                }
+                let mut decode_limit = self.decode_limit();
+                while index < batch_end {
+                    let failure = job.ring.take_ready(
+                        index,
+                        batch_end.min(index + group),
+                        &mut taken,
+                        &mut helper,
+                        spawn,
+                    )?;
+                    phase_diagnostics::measure(Phase::SerialApply, || {
+                        self.apply_block_items(&taken, &mut decode_limit, output_size, writer)
+                    })?;
+                    if let Some(error) = failure {
+                        return Err(error);
+                    }
+                    index += taken.len();
+                }
+            }
+            Ok(index)
         });
         scope_timer.finish();
 
-        let outcome = collect_batch_outcome(next_scratch);
-        diagnostics.finish(&next_scratch.results);
-        // The pending batch's apply error wins, exactly as it does when the two
-        // phases run one after the other.
-        apply_result?;
-        let outcome = outcome?;
-        if *output_size >= unpacked_size {
-            // The member finished inside the apply above. The sequential
-            // controller would never have dispatched this batch, so nothing it
-            // produced may be installed or reported.
-            return Ok(None);
+        let helper_counters = helper.diagnostics;
+        let (mut buffers, counters) = ring.into_parts();
+        buffers.append(&mut taken);
+        self.parallel_item_buffers = buffers;
+        diagnostics.finish(counters.into_iter().chain([helper_counters]));
+
+        let applied = applied?;
+        self.install_tables_through(input, &blocks[start..applied])?;
+        Ok(applied)
+    }
+
+    /// Install the table state in force after `applied`, a stretch of blocks
+    /// the workers decoded: the tables of the last block that carries any.
+    ///
+    /// Read again from the input, once per stretch, rather than passed back
+    /// with every decoded block.
+    fn install_tables_through(&mut self, input: &[u8], applied: &[BlockInfo]) -> RarResult<()> {
+        let Some(root) = applied.iter().rev().find(|block| block.table_present) else {
+            return Ok(());
+        };
+        let mut tables = None;
+        let extra_dist = self.extra_dist;
+        prepare_block(input, root, &mut tables, &mut self.code_lengths, extra_dist)?;
+        if let Some(tables) = &tables {
+            self.install_inline_tables(tables);
         }
-        Ok(Some(self.finish_decoded_batch(
-            range,
-            outcome,
-            next_scratch,
-        )))
+        Ok(())
     }
 
     fn has_current_tables(&self) -> bool {
@@ -2522,8 +2973,7 @@ impl LzDecoder {
     ///
     /// The non-pipelined controller path — the chunked volume drivers, and the
     /// failure-semantics tests that pin its exact ordering. The pipelined path
-    /// splits the same work across [`Self::decode_static_batch_into`] and
-    /// [`Self::decode_next_batch_while_applying`] instead.
+    /// is [`Self::stream_batches`].
     fn decode_and_apply_static_batch<W: std::io::Write + ?Sized>(
         &mut self,
         input: &[u8],
@@ -2540,8 +2990,8 @@ impl LzDecoder {
         }
         let inherited_tables = self.current_tables();
         let initial_code_lengths = self.code_lengths.clone();
-        let mut set = self.take_item_buffer_set();
-        let mut scratch = self.take_batch_scratch();
+        let mut set = std::mem::take(&mut self.parallel_item_buffers);
+        let mut scratch = std::mem::take(&mut self.parallel_batch_scratch);
         #[cfg(test)]
         note_controller_dispatch();
         let result = (|| {
@@ -2581,8 +3031,8 @@ impl LzDecoder {
             }
             Ok(())
         })();
-        self.recycle_item_buffer_set(set);
-        self.recycle_batch_scratch(scratch);
+        self.parallel_item_buffers = set;
+        self.parallel_batch_scratch = scratch;
         result
     }
 
@@ -2637,9 +3087,22 @@ impl LzDecoder {
         writer: &mut W,
     ) -> RarResult<()> {
         let mut decode_limit = self.decode_limit();
+        self.apply_block_items(all_items, &mut decode_limit, output_size, writer)
+    }
+
+    /// [`Self::apply_decoded_items_parallel`] for part of a batch. The caller
+    /// carries `decode_limit` across the parts, so splitting a batch does not
+    /// change where the bound is re-derived.
+    fn apply_block_items<W: std::io::Write + ?Sized>(
+        &mut self,
+        all_items: &[DecodedItems],
+        decode_limit: &mut u64,
+        output_size: &mut u64,
+        writer: &mut W,
+    ) -> RarResult<()> {
         for block_items in all_items {
             for item in block_items {
-                if *output_size >= decode_limit {
+                if *output_size >= *decode_limit {
                     return Ok(());
                 }
                 // One comparison per item against the precomputed border, the
@@ -2652,7 +3115,7 @@ impl LzDecoder {
                 match *item {
                     DecodedItem::LiteralRun { start, len } => {
                         let mut bytes = &block_items.literals[start as usize..][..len as usize];
-                        while !bytes.is_empty() && *output_size < decode_limit {
+                        while !bytes.is_empty() && *output_size < *decode_limit {
                             if self.window.total_written() >= self.flush_at {
                                 self.flush_stream_output(writer)?;
                             }
@@ -2667,10 +3130,12 @@ impl LzDecoder {
                                     detail: "RAR5 literal replay cannot advance within dictionary window".into(),
                                 });
                             }
-                            let take = bytes
-                                .len()
-                                .min(room)
-                                .min((decode_limit - *output_size).min(usize::MAX as u64) as usize);
+                            let take =
+                                bytes
+                                    .len()
+                                    .min(room)
+                                    .min((*decode_limit - *output_size).min(usize::MAX as u64)
+                                        as usize);
                             self.window.put_bytes(&bytes[..take]);
                             *output_size += take as u64;
                             bytes = &bytes[take..];
@@ -2726,7 +3191,7 @@ impl LzDecoder {
                         )?;
                         // Same refresh as the serial loop's filter arm: only a
                         // newly queued block can move the bound.
-                        decode_limit = self.decode_limit();
+                        *decode_limit = self.decode_limit();
                     }
                 }
             }
@@ -3103,8 +3568,8 @@ mod tests {
         let mut items = DecodedItems::new();
         decode_block_symbols(&input, &block, &rar7_tables(), true, &mut items).unwrap();
         assert_eq!(items.len(), 1, "one operation per literal run");
-        assert_eq!(items.literals, vec![0; symbols]);
-        assert!(items.literals.capacity() <= symbols.next_power_of_two());
+        assert_eq!(items.literals[..], vec![0; symbols]);
+        assert!(items.literals.bytes.capacity() <= symbols.next_power_of_two());
         items.clear();
         assert!(items.literals.is_empty());
         assert!(items.is_empty());
@@ -3114,7 +3579,9 @@ mod tests {
     fn packed_literal_run_crosses_flush_borders_without_expansion() {
         let expected: Vec<_> = (0..300_000).map(|i| (i * 31) as u8).collect();
         let mut items = DecodedItems::new();
-        items.literals.extend_from_slice(&expected);
+        for &byte in &expected {
+            items.literals.push(byte);
+        }
         items.finish_literals(&mut 0);
         assert_eq!(items.len(), 1);
         let mut decoder = LzDecoder::new(128 * 1024, 0);
@@ -3132,7 +3599,9 @@ mod tests {
     #[test]
     fn packed_literal_run_honors_declared_output_limit() {
         let mut items = DecodedItems::new();
-        items.literals.extend_from_slice(b"abcdef");
+        for &byte in b"abcdef" {
+            items.literals.push(byte);
+        }
         items.finish_literals(&mut 0);
         let mut decoder = LzDecoder::new(128 * 1024, 0);
         decoder.begin_file_decode(3);
@@ -4050,8 +4519,7 @@ mod tests {
         assert_eq!(pipelined_size, sequential_size);
         assert_eq!(pipelined_output, sequential_output);
         assert_eq!(pipelined_output, expected);
-        // ...and the overlap really happened: at least one batch was dispatched
-        // while the previous batch's apply was running on this thread.
+        // ...and the batches shared a ring instead of joining one by one.
         assert!(overlaps > 0, "no batch overlapped a serial apply");
     }
 
@@ -4092,39 +4560,133 @@ mod tests {
     }
 
     #[test]
-    fn pipelined_controller_recycles_both_buffer_sets() {
-        if rar_decode_worker_count() <= 1 {
+    fn pipelined_controller_recycles_a_bounded_buffer_set() {
+        let worker_count = rar_decode_worker_count();
+        if worker_count <= 1 {
             return;
         }
 
-        let (input, blocks, expected) =
-            literal_block_stream(batch_plan::capacity(MAX_PARALLEL_THREADS) * 2);
+        let bound = batch_plan::capacity(worker_count) * PIPELINE_DEPTH;
+        let (input, blocks, expected) = literal_block_stream(bound * 3);
         let mut decoder = LzDecoder::new(128 * 1024, 1);
         decoder.install_inline_tables(&rar7_tables());
-        let mut output_size = 0u64;
-        let mut output = Vec::new();
 
-        decoder
-            .run_block_controller(
-                &input,
-                &blocks,
-                expected.len() as u64,
-                &mut output_size,
-                &mut output,
-                true,
-            )
-            .unwrap();
-
-        // Both in-flight slots come back, so the next round reuses allocations
-        // instead of building a second pair.
-        assert_eq!(decoder.parallel_item_buffer_sets.len(), PIPELINE_DEPTH);
-        assert_eq!(decoder.parallel_batch_scratch.len(), PIPELINE_DEPTH);
-        assert!(
+        // Far more blocks than buffers, twice: every buffer comes back, and
+        // neither round holds more than the ring's bound.
+        for _ in 0..2 {
+            let mut output_size = 0u64;
+            let mut output = Vec::new();
             decoder
-                .parallel_item_buffer_sets
-                .iter()
-                .all(|set| !set.is_empty())
-        );
+                .run_block_controller(
+                    &input,
+                    &blocks,
+                    expected.len() as u64,
+                    &mut output_size,
+                    &mut output,
+                    true,
+                )
+                .unwrap();
+            decoder.flush_filters_and_write(&mut output).unwrap();
+            assert_eq!(output_size, expected.len() as u64);
+            assert_eq!(output, expected);
+            assert_eq!(decoder.parallel_item_buffers.len(), bound);
+        }
+    }
+
+    /// A literal prefix over inherited tables, then pairs of a block that only
+    /// carries tables and one that uses them, so that a pair split between two
+    /// workers has to find its tables from the input.
+    ///
+    /// The tables are the all-zero ones zeroed input parses to: they read
+    /// literal 0 out of every fifteen zero bits.
+    fn mixed_table_stream(prefix: usize, pairs: usize) -> (Vec<u8>, Vec<BlockInfo>, Vec<u8>) {
+        const TABLE_BITS: usize = 20 * 4 + (306 + 80 + 16 + 44) * 15;
+        let (mut input, mut blocks, mut expected) = literal_block_stream(prefix);
+        let mut offset = input.len() * 8;
+        for pair in 0..pairs {
+            let literals = pair % 7 + 1;
+            blocks.push(test_block(offset, TABLE_BITS, true));
+            offset += TABLE_BITS;
+            blocks.push(test_block(offset, literals * 15, false));
+            offset += literals * 15;
+            expected.resize(expected.len() + literals, 0);
+        }
+        input.resize(offset.div_ceil(8) + LOOKAHEAD_BYTES, 0);
+        (input, blocks, expected)
+    }
+
+    #[test]
+    fn ring_resolves_tables_across_workers_and_installs_the_last_set() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        for prefix in [0, 1, 16, 17] {
+            let (input, blocks, expected) = mixed_table_stream(prefix, 60);
+            let mut states = Vec::new();
+            for pipelined in [true, false] {
+                let mut decoder = LzDecoder::new(128 * 1024, 1);
+                decoder.install_inline_tables(&rar7_tables());
+                decoder.code_lengths.fill(3);
+                let mut output_size = 0;
+                let mut output = Vec::new();
+                decoder
+                    .run_block_controller(
+                        &input,
+                        &blocks,
+                        expected.len() as u64,
+                        &mut output_size,
+                        &mut output,
+                        pipelined,
+                    )
+                    .unwrap();
+                decoder.flush_filters_and_write(&mut output).unwrap();
+                assert_eq!(output, expected, "prefix {prefix} pipelined {pipelined}");
+                assert_eq!(decoder.nc_table.as_ref().unwrap().max_length(), 0);
+                states.push(decoder.code_lengths.clone());
+            }
+            assert_eq!(states[0], states[1]);
+        }
+    }
+
+    /// A failure behind the block that completes the member is not reported
+    /// when it lies in a later batch, and is when it lies in the same one.
+    #[test]
+    fn output_completion_is_tested_between_batches() {
+        let worker_count = rar_decode_worker_count();
+        if worker_count <= 1 {
+            return;
+        }
+        let batch = batch_plan::capacity(worker_count);
+        for (failing_index, fails) in [(batch - 1, true), (batch, false)] {
+            let (input, mut blocks, expected) = literal_block_stream(batch * 3);
+            blocks[failing_index].payload_bit_offset = (input.len() + 1) * 8;
+            for pipelined in [true, false] {
+                let (result, size, output, _) = run_controller(&input, &blocks, 8, pipelined);
+                assert_eq!(result.is_err(), fails, "pipelined {pipelined}");
+                assert_eq!(size, failing_index as u64 * 8);
+                assert_eq!(output, expected[..failing_index * 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_rings_share_the_pool() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                scope.spawn(move || {
+                    let (input, blocks, expected) = literal_block_stream(400 + thread * 37);
+                    for _ in 0..8 {
+                        let (result, _, output, _) =
+                            run_controller(&input, &blocks, expected.len() as u64, true);
+                        result.unwrap();
+                        assert_eq!(output, expected);
+                    }
+                });
+            }
+        });
     }
 
     /// Existence is the wrong guard under partial Git LFS hydration (see
