@@ -5400,17 +5400,6 @@ impl RarArchive {
         let mut chunks = Vec::new();
 
         loop {
-            let observed_volume = volume_tracker.load(Ordering::Acquire);
-            if observed_volume != current_volume {
-                if let Some(mut writer) = current_writer.take() {
-                    writer.flush().map_err(RarError::from)?;
-                }
-                chunks.push((current_volume, current_written));
-                current_volume = observed_volume;
-                current_writer = Some(writer_factory(current_volume)?);
-                current_written = 0;
-            }
-
             let to_read = limit.next_read_len(total_written, buffer.len());
             if to_read == 0 {
                 Self::enforce_store_ceiling_not_exceeded(&mut reader, limit, member_name)?;
@@ -5428,6 +5417,19 @@ impl RarArchive {
                     )));
                 }
                 break;
+            }
+
+            // The reader moves to the next volume inside `read`, so the volume
+            // is looked up after it: these bytes belong to the volume it names.
+            let observed_volume = volume_tracker.load(Ordering::Acquire);
+            if observed_volume != current_volume {
+                if let Some(mut writer) = current_writer.take() {
+                    writer.flush().map_err(RarError::from)?;
+                }
+                chunks.push((current_volume, current_written));
+                current_volume = observed_volume;
+                current_writer = Some(writer_factory(current_volume)?);
+                current_written = 0;
             }
 
             if let Some(writer) = current_writer.as_mut() {
@@ -13094,6 +13096,85 @@ mod tests {
             matches!(err, RarError::ResourceLimit { .. }),
             "unexpected error: {err}"
         );
+    }
+
+    /// A reader that moves to the next volume inside `read` has its bytes
+    /// credited to the volume it moved to, and every volume gets a chunk.
+    #[test]
+    fn chunked_store_copy_credits_each_read_to_the_volume_it_came_from() {
+        struct VolumeReader {
+            parts: Vec<Vec<u8>>,
+            part: usize,
+            offset: usize,
+            tracker: Arc<AtomicUsize>,
+        }
+
+        impl Read for VolumeReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                while self.part < self.parts.len() && self.offset == self.parts[self.part].len() {
+                    self.part += 1;
+                    self.offset = 0;
+                    if self.part < self.parts.len() {
+                        self.tracker.store(self.part, Ordering::Release);
+                    }
+                }
+                let Some(part) = self.parts.get(self.part) else {
+                    return Ok(0);
+                };
+                let take = buf.len().min(part.len() - self.offset);
+                buf[..take].copy_from_slice(&part[self.offset..self.offset + take]);
+                self.offset += take;
+                Ok(take)
+            }
+        }
+
+        struct VolumeWriter {
+            volume: usize,
+            outputs: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+        }
+
+        impl Write for VolumeWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.outputs.borrow_mut()[self.volume].extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let parts = vec![vec![1u8; 700], vec![2u8; 900], vec![3u8; 300]];
+        let total: usize = parts.iter().map(Vec::len).sum();
+        for limit in [
+            StoreCopyLimit::Exact(total as u64),
+            StoreCopyLimit::AtMost(total as u64),
+        ] {
+            let tracker = Arc::new(AtomicUsize::new(0));
+            let outputs = std::rc::Rc::new(std::cell::RefCell::new(vec![Vec::new(); 3]));
+            let reader = VolumeReader {
+                parts: parts.clone(),
+                part: 0,
+                offset: 0,
+                tracker: Arc::clone(&tracker),
+            };
+            let chunks = RarArchive::copy_reader_to_writer_chunked(
+                reader,
+                tracker,
+                0,
+                |volume| {
+                    Ok(VolumeWriter {
+                        volume,
+                        outputs: std::rc::Rc::clone(&outputs),
+                    })
+                },
+                limit,
+                "stored",
+            )
+            .unwrap();
+            assert_eq!(chunks, vec![(0, 700), (1, 900), (2, 300)]);
+            assert!(*outputs.borrow() == parts);
+        }
     }
 
     /// The copy buffer follows the member's size up to one chunk, and the
