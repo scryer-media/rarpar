@@ -60,6 +60,10 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - Huffman decode tables are rebuilt with fewer branches and wider fills,
   and the lazily built wide table is no longer pre-filled before it is
   written.
+- The single-threaded RAR5 loop writes through the same span stores as the
+  multi-threaded apply stage, rebuilds a block's tables in the storage of
+  the previous set, and has an x86-64-v3 clone on x86-64: 10 to 12% less
+  processor time on one processor of the i5-1240P.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

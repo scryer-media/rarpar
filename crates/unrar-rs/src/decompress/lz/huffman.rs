@@ -85,7 +85,7 @@ pub struct HuffmanTable {
 
 impl HuffmanTable {
     /// A table with no symbols, as storage for [`Self::rebuild`].
-    const fn empty() -> Self {
+    pub(crate) const fn empty() -> Self {
         Self {
             decode_len: [0; 16],
             decode_pos: [0; 16],
@@ -590,6 +590,9 @@ impl<const ENTRIES: usize> WideTable<ENTRIES> {
 pub(crate) struct LeadTable<const ENTRIES: usize> {
     full: HuffmanTable,
     wide: OnceLock<WideTable<ENTRIES>>,
+    /// Storage of a lookup over codes [`Self::rebuild`] has replaced, kept for
+    /// [`Self::refill_wide`]. Its contents are stale.
+    spare: Option<WideTable<ENTRIES>>,
 }
 
 /// RAR5 literal/length table. 12 bits, 8 KiB: a longer code has a probability
@@ -617,6 +620,27 @@ impl<const ENTRIES: usize> LeadTable<ENTRIES> {
     pub(crate) fn wide(&self) -> &WideTable<ENTRIES> {
         self.wide.get_or_init(|| WideTable::over(&self.full))
     }
+
+    /// [`HuffmanTable::rebuild`], dropping the wide lookup over the old codes.
+    /// An error leaves both as they were.
+    pub(crate) fn rebuild(&mut self, bit_lengths: &[u8]) -> RarResult<()> {
+        self.full.rebuild(bit_lengths)?;
+        if let Some(stale) = self.wide.take() {
+            self.spare = Some(stale);
+        }
+        Ok(())
+    }
+
+    /// Build the wide lookup in storage an earlier one left behind, if there is
+    /// any; otherwise [`Self::wide`] allocates it on first use.
+    pub(crate) fn refill_wide(&mut self) {
+        if !self.has_wide()
+            && let Some(mut wide) = self.spare.take()
+        {
+            wide.rebuild(&self.full);
+            self.wide = OnceLock::from(wide);
+        }
+    }
 }
 
 impl<const ENTRIES: usize> From<HuffmanTable> for LeadTable<ENTRIES> {
@@ -624,6 +648,7 @@ impl<const ENTRIES: usize> From<HuffmanTable> for LeadTable<ENTRIES> {
         Self {
             full,
             wide: OnceLock::new(),
+            spare: None,
         }
     }
 }
@@ -650,14 +675,21 @@ pub(crate) fn total_symbols(extra_dist: bool) -> usize {
     HUFF_NC + if extra_dist { HUFF_DCX } else { HUFF_DCB } + HUFF_LDC + HUFF_RC
 }
 
-fn build_tables_from_combined_lengths(
-    all_lengths: &[u8],
-    extra_dist: bool,
-) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
+/// The NC, DC, LDC and RC parts of a block's [`total_symbols`] code lengths.
+pub(crate) fn split_code_lengths(all_lengths: &[u8], extra_dist: bool) -> [&[u8]; 4] {
     let dc_symbols = if extra_dist { HUFF_DCX } else { HUFF_DCB };
     let (nc_lengths, rest) = all_lengths.split_at(HUFF_NC);
     let (dc_lengths, rest) = rest.split_at(dc_symbols);
     let (ldc_lengths, rest) = rest.split_at(HUFF_LDC);
+    [nc_lengths, dc_lengths, ldc_lengths, &rest[..HUFF_RC]]
+}
+
+fn build_tables_from_combined_lengths(
+    all_lengths: &[u8],
+    extra_dist: bool,
+) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
+    let [nc_lengths, dc_lengths, ldc_lengths, rc_lengths] =
+        split_code_lengths(all_lengths, extra_dist);
 
     // Built where they are returned from: a table is over 2 KiB, and one passed
     // through a `Result` of its own is copied on the way.
@@ -670,7 +702,7 @@ fn build_tables_from_combined_lengths(
     tables.0.rebuild(nc_lengths)?;
     tables.1.rebuild(dc_lengths)?;
     tables.2.rebuild(ldc_lengths)?;
-    tables.3.rebuild(&rest[..HUFF_RC])?;
+    tables.3.rebuild(rc_lengths)?;
     Ok(tables)
 }
 
@@ -695,6 +727,20 @@ pub fn read_tables<R: BitRead>(
     prev_lengths: &mut [u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
+    read_code_lengths(reader, prev_lengths, extra_dist)?;
+    build_tables_from_combined_lengths(prev_lengths, extra_dist)
+}
+
+/// The reading half of [`read_tables`]: the code lengths alone, for a caller
+/// that builds the tables in storage of its own.
+///
+/// Everything that can fail on damaged input fails here, before any table is
+/// touched. `prev_lengths` may then be partly overwritten.
+pub(crate) fn read_code_lengths<R: BitRead>(
+    reader: &mut R,
+    prev_lengths: &mut [u8],
+    extra_dist: bool,
+) -> RarResult<()> {
     let mut bc_lengths = [0u8; HUFF_BC];
     let mut i = 0;
     while i < HUFF_BC {
@@ -761,7 +807,7 @@ pub fn read_tables<R: BitRead>(
         }
     }
 
-    build_tables_from_combined_lengths(all_lengths, extra_dist)
+    Ok(())
 }
 
 pub fn read_tables_bitreader(
@@ -769,6 +815,16 @@ pub fn read_tables_bitreader(
     prev_lengths: &mut [u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
+    read_code_lengths_bitreader(reader, prev_lengths, extra_dist)?;
+    build_tables_from_combined_lengths(prev_lengths, extra_dist)
+}
+
+/// Slice-reader form of [`read_code_lengths`].
+pub(crate) fn read_code_lengths_bitreader(
+    reader: &mut BitReader<'_>,
+    prev_lengths: &mut [u8],
+    extra_dist: bool,
+) -> RarResult<()> {
     let mut bc_lengths = [0u8; HUFF_BC];
     let mut i = 0usize;
     while i < HUFF_BC {
@@ -841,7 +897,7 @@ pub fn read_tables_bitreader(
         }
     }
 
-    build_tables_from_combined_lengths(all_lengths, extra_dist)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ use bitstream::{BitRead, BitReader, LzSpan, SpanCursor, StreamingBitReader};
 use filter::{FilterType, PendingFilter};
 use huffman::{DcTable, HuffmanTable, NcTable, WideTable};
 use staged_input::StagedInput;
-use window::{Window, WindowSource};
+use window::{ReplaySpan, Window, WindowSource};
 
 /// Hand the decode loop a type-erased view of the caller's writer.
 ///
@@ -211,6 +211,274 @@ enum SpanExit {
     Stopped,
     /// Symbol 256 was decoded and consumed; its descriptor follows.
     Filter,
+}
+
+/// Why [`decode_span_symbols`] returned.
+enum SpanStep {
+    /// At one of the [`SpanLimits`].
+    Stopped,
+    /// As [`SpanExit::Filter`].
+    Filter,
+    /// The output refused these literals, packed as
+    /// [`Window::put_short_literals`] takes them. They are decoded and consumed
+    /// but neither written nor counted.
+    Literals { packed: u32, count: usize },
+    /// The output refused this match. As for `Literals`, but the distance cache
+    /// and the last length already have it.
+    Match { distance: usize, length: usize },
+}
+
+/// Where [`decode_span_symbols`] stops.
+struct SpanLimits {
+    /// Input bit at or past which no symbol starts.
+    stop: usize,
+    /// Output size at which the member owes nothing more.
+    decode_limit: u64,
+    /// Output size at which the caller has to act between two symbols.
+    pause: u64,
+    /// Below both of these a group of four literals reaches none of the above:
+    /// it leaves the output at most at `decode_limit` and short of `pause`, and
+    /// its fourth code still starts before `stop`.
+    group_out: u64,
+    group_stop: usize,
+}
+
+impl SpanLimits {
+    #[inline(always)]
+    fn new(stop: usize, decode_limit: u64, pause: u64) -> Self {
+        Self {
+            stop,
+            decode_limit,
+            pause,
+            group_out: decode_limit.min(pause.saturating_sub(1)).saturating_sub(3),
+            group_stop: stop.saturating_sub(GROUP_LEAD_BITS),
+        }
+    }
+}
+
+/// What [`decode_span_symbols`] carries from one call to the next.
+struct SpanState<'a> {
+    bits: SpanCursor<'a>,
+    out: u64,
+    dist_cache: [usize; DIST_CACHE_SIZE],
+    last_length: usize,
+}
+
+/// Where [`decode_span_symbols`] writes. `Ok(false)` refuses an item and
+/// changes nothing.
+trait SpanOutput {
+    /// Write 1..=4 literals, literal `i` in bits `8 * i` of `packed`.
+    fn put_literals(&mut self, packed: u32, count: usize) -> bool;
+    fn put_match(&mut self, distance: usize, length: usize) -> RarResult<bool>;
+}
+
+/// The exact path: takes every item, wherever in the ring it falls.
+impl SpanOutput for Window {
+    #[inline(always)]
+    fn put_literals(&mut self, packed: u32, count: usize) -> bool {
+        if count == 1 {
+            self.put_byte(packed as u8);
+        } else {
+            self.put_short_literals(packed, count);
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn put_match(&mut self, distance: usize, length: usize) -> RarResult<bool> {
+        self.copy(distance, length)?;
+        Ok(true)
+    }
+}
+
+impl<const FIRST_LAP: bool> SpanOutput for ReplaySpan<'_, FIRST_LAP> {
+    #[inline(always)]
+    fn put_literals(&mut self, packed: u32, count: usize) -> bool {
+        self.short_literals(packed, count)
+    }
+
+    #[inline(always)]
+    fn put_match(&mut self, distance: usize, length: usize) -> RarResult<bool> {
+        Ok(self.literals_and_match(&[], 0, 0, distance, length))
+    }
+}
+
+/// Decode symbols into `output` until one of `limits`, a filter, or an item it
+/// refuses.
+///
+/// The first symbol is decoded without a test of `limits.pause`.
+///
+/// Literals are decoded up to four to a refill. A group starts only where four
+/// more symbols can reach no limit, so the loop stops after exactly the symbol
+/// it would stop after one at a time.
+///
+/// `inline(always)` is load-bearing: the x86-64-v3 clone of
+/// [`LzDecoder::decode_span`] has to absorb this loop to compile it under its
+/// own feature set.
+#[inline(always)]
+fn decode_span_symbols<O: SpanOutput>(
+    output: &mut O,
+    tables: &SpanTables<'_>,
+    limits: &SpanLimits,
+    state: &mut SpanState<'_>,
+) -> RarResult<SpanStep> {
+    let SpanState {
+        mut bits,
+        mut out,
+        mut dist_cache,
+        mut last_length,
+    } = *state;
+
+    let outcome = loop {
+        bits.refill();
+        let mut entry = tables.nc_wide.entry(bits.window());
+
+        if out < limits.group_out && bits.position() < limits.group_stop {
+            if entry.is_literal() {
+                bits.consume(entry.length());
+                let mut packed = u32::from(entry.literal());
+                entry = tables.nc_wide.entry(bits.window());
+                if entry.is_literal() {
+                    bits.consume(entry.length());
+                    packed |= u32::from(entry.literal()) << 8;
+                    entry = tables.nc_wide.entry(bits.window());
+                    if entry.is_literal() {
+                        bits.consume(entry.length());
+                        packed |= u32::from(entry.literal()) << 16;
+                        entry = tables.nc_wide.entry(bits.window());
+                        if entry.is_literal() {
+                            bits.consume(entry.length());
+                            packed |= u32::from(entry.literal()) << 24;
+                            if !output.put_literals(packed, 4) {
+                                break Ok(SpanStep::Literals { packed, count: 4 });
+                            }
+                            out += 4;
+                            continue;
+                        }
+                        if !output.put_literals(packed, 3) {
+                            break Ok(SpanStep::Literals { packed, count: 3 });
+                        }
+                        out += 3;
+                    } else {
+                        if !output.put_literals(packed, 2) {
+                            break Ok(SpanStep::Literals { packed, count: 2 });
+                        }
+                        out += 2;
+                    }
+                } else {
+                    if !output.put_literals(packed, 1) {
+                        break Ok(SpanStep::Literals { packed, count: 1 });
+                    }
+                    out += 1;
+                }
+                // `entry` is the code after the run, not consumed yet.
+                bits.refill();
+            }
+        } else if out >= limits.decode_limit || bits.position() >= limits.stop {
+            break Ok(SpanStep::Stopped);
+        }
+
+        // One symbol from at least 56 bits: 15 for its code and at most 24
+        // for a length, before a distance refills.
+        let (symbol, code_bits) = tables.nc_wide.resolve(entry, bits.window(), tables.nc);
+        bits.consume(code_bits);
+        let symbol = usize::from(symbol);
+
+        if symbol < 256 {
+            // Close to a limit, or a code past the lookup's width.
+            let packed = symbol as u32;
+            if !output.put_literals(packed, 1) {
+                break Ok(SpanStep::Literals { packed, count: 1 });
+            }
+            out += 1;
+        } else if symbol == 256 {
+            break Ok(SpanStep::Filter);
+        } else {
+            if symbol >= 262 {
+                let length = span_length(&mut bits, symbol - 262);
+                bits.refill();
+                let distance = span_distance(&mut bits, tables);
+                dist_cache = [distance, dist_cache[0], dist_cache[1], dist_cache[2]];
+                last_length = LzDecoder::adjust_length_for_distance(length, distance);
+            } else if symbol != 257 {
+                let [a, b, c, d] = dist_cache;
+                dist_cache = match symbol - 258 {
+                    0 => [a, b, c, d],
+                    1 => [b, a, c, d],
+                    2 => [c, a, b, d],
+                    _ => [d, a, b, c],
+                };
+                let (slot, code_bits) = tables.rc.lookup(bits.bit_field());
+                bits.consume(code_bits);
+                last_length = span_length(&mut bits, usize::from(slot));
+            }
+            // Symbol 257 repeats the last match as it stands. Before the first
+            // one its length is 0 and it writes nothing; no other match has
+            // that length.
+            if last_length != 0 {
+                let (distance, length) = (dist_cache[0], last_length);
+                match output.put_match(distance, length) {
+                    Ok(true) => out += length as u64,
+                    Ok(false) => break Ok(SpanStep::Match { distance, length }),
+                    Err(error) => break Err(error),
+                }
+            }
+        }
+
+        if out >= limits.pause {
+            break Ok(SpanStep::Stopped);
+        }
+    };
+
+    *state = SpanState {
+        bits,
+        out,
+        dist_cache,
+        last_length,
+    };
+    outcome
+}
+
+/// x86-64-v3 clone of [`LzDecoder::decode_span`]: the same source compiled
+/// under the feature set, and behind the switch, of the multi-threaded loop's
+/// clone in [`parallel`].
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+mod x86_v3 {
+    use super::{LzDecoder, LzSpan, RarResult, SpanExit, SpanTables};
+    use std::sync::OnceLock;
+
+    /// Set to `0` to pin the baseline loop on a capable CPU.
+    const FORCE_ENV: &str = "RARPAR_LZ_DECODE_V3";
+
+    pub(super) fn available() -> bool {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(|| {
+            if std::env::var_os(FORCE_ENV).is_some_and(|value| value == "0") {
+                return false;
+            }
+            is_x86_feature_detected!("avx2")
+                && is_x86_feature_detected!("bmi1")
+                && is_x86_feature_detected!("bmi2")
+                && is_x86_feature_detected!("lzcnt")
+                && is_x86_feature_detected!("popcnt")
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support every feature named in the attribute, which is the
+    /// set [`available`] tests for.
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
+    pub(super) unsafe fn decode_span(
+        decoder: &mut LzDecoder,
+        span: &LzSpan<'_>,
+        tables: &SpanTables<'_>,
+        block_bits: usize,
+        decode_limit: u64,
+        output_size: &mut u64,
+    ) -> (usize, RarResult<SpanExit>) {
+        decoder.decode_span_body(span, tables, block_bits, decode_limit, output_size)
+    }
 }
 
 /// State for the LZ decompressor.
@@ -641,12 +909,11 @@ impl LzDecoder {
     }
 
     fn try_read_block_header_buffered(&mut self, reader: &mut BitReader<'_>) -> RarResult<bool> {
+        // The tables need no checkpoint: a read that runs out of input fails
+        // before it touches them, and a second reference to them here would
+        // keep their storage from being reused.
         let reader_checkpoint = reader.clone();
         let code_lengths_checkpoint = self.code_lengths.clone();
-        let nc_table_checkpoint = self.nc_table.clone();
-        let dc_table_checkpoint = self.dc_table.clone();
-        let ldc_table_checkpoint = self.ldc_table.clone();
-        let rc_table_checkpoint = self.rc_table.clone();
         let block_bits_remaining_checkpoint = self.block_bits_remaining;
         let is_last_block_checkpoint = self.is_last_block;
         let parallel_mode_exhausted_checkpoint = self.parallel_mode_exhausted;
@@ -656,10 +923,6 @@ impl LzDecoder {
             Err(error) if parallel::is_truncated_input_error(&error) => {
                 *reader = reader_checkpoint;
                 self.code_lengths = code_lengths_checkpoint;
-                self.nc_table = nc_table_checkpoint;
-                self.dc_table = dc_table_checkpoint;
-                self.ldc_table = ldc_table_checkpoint;
-                self.rc_table = rc_table_checkpoint;
                 self.block_bits_remaining = block_bits_remaining_checkpoint;
                 self.is_last_block = is_last_block_checkpoint;
                 self.parallel_mode_exhausted = parallel_mode_exhausted_checkpoint;
@@ -718,17 +981,61 @@ impl LzDecoder {
 
         if table_present {
             let pos_before = reader.position();
-            let (nc, dc, ldc, rc) =
-                huffman::read_tables_bitreader(reader, &mut self.code_lengths, self.extra_dist)?;
+            huffman::read_code_lengths_bitreader(reader, &mut self.code_lengths, self.extra_dist)?;
             let bits_used = (reader.position() - pos_before) as i64;
             self.block_bits_remaining -= bits_used;
-            self.nc_table = Some(Arc::new(nc.into()));
-            self.dc_table = Some(Arc::new(dc.into()));
-            self.ldc_table = Some(Arc::new(ldc));
-            self.rc_table = Some(Arc::new(rc));
+            self.install_tables()?;
         }
 
         Ok(())
+    }
+
+    /// Build the tables of the block whose code lengths were just read, in the
+    /// storage of the set they replace where nothing else holds it.
+    ///
+    /// A read that fails never gets here, so it leaves the installed set as it
+    /// was. Building fails only for an alphabet larger than any RAR5 has; the
+    /// set would then be part old and part new, so none of it is kept.
+    fn install_tables(&mut self) -> RarResult<()> {
+        let [nc, dc, ldc, rc] = huffman::split_code_lengths(&self.code_lengths, self.extra_dist);
+        // The size `SpanTables::for_block` builds the wide lookups at.
+        let wide = self.block_bits_remaining >= huffman::WIDE_MIN_BLOCK_BITS as i64;
+        let empty = HuffmanTable::empty;
+
+        let built = rebuild_table(
+            &mut self.nc_table,
+            || empty().into(),
+            |table| {
+                table.rebuild(nc)?;
+                if wide {
+                    table.refill_wide();
+                }
+                Ok(())
+            },
+        )
+        .and_then(|()| {
+            rebuild_table(
+                &mut self.dc_table,
+                || empty().into(),
+                |table| {
+                    table.rebuild(dc)?;
+                    if wide {
+                        table.refill_wide();
+                    }
+                    Ok(())
+                },
+            )
+        })
+        .and_then(|()| rebuild_table(&mut self.ldc_table, empty, |table| table.rebuild(ldc)))
+        .and_then(|()| rebuild_table(&mut self.rc_table, empty, |table| table.rebuild(rc)));
+
+        if built.is_err() {
+            self.nc_table = None;
+            self.dc_table = None;
+            self.ldc_table = None;
+            self.rc_table = None;
+        }
+        built
     }
 
     /// Read a RAR5 block header.
@@ -794,14 +1101,10 @@ impl LzDecoder {
 
         if table_present {
             let pos_before = reader.position();
-            let (nc, dc, ldc, rc) =
-                huffman::read_tables(reader, &mut self.code_lengths, self.extra_dist)?;
+            huffman::read_code_lengths(reader, &mut self.code_lengths, self.extra_dist)?;
             let bits_used = (reader.position() - pos_before) as i64;
             self.block_bits_remaining -= bits_used;
-            self.nc_table = Some(Arc::new(nc.into()));
-            self.dc_table = Some(Arc::new(dc.into()));
-            self.ldc_table = Some(Arc::new(ldc));
-            self.rc_table = Some(Arc::new(rc));
+            self.install_tables()?;
         }
 
         Ok(())
@@ -1052,13 +1355,40 @@ impl LzDecoder {
     /// declared size, the end of the block or the span, the write border, or a
     /// filter.
     ///
-    /// Literals are decoded up to four to a refill. A group starts only where
-    /// four more symbols can reach none of those positions, so the loop stops
-    /// after exactly the symbol it would stop after one at a time.
-    ///
     /// Returns the bit offset in `span.data` it stopped at. Decoder state and
     /// `output_size` are current on every return, an error included.
+    ///
+    /// On x86 the loop is compiled twice from the same source, as the
+    /// multi-threaded one is: at the crate's baseline and as the [`x86_v3`]
+    /// clone, selected here on a cached CPU probe.
     fn decode_span(
+        &mut self,
+        span: &LzSpan<'_>,
+        tables: &SpanTables<'_>,
+        block_bits: usize,
+        decode_limit: u64,
+        output_size: &mut u64,
+    ) -> (usize, RarResult<SpanExit>) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        if x86_v3::available() {
+            // SAFETY: `available` proved every feature the clone is compiled
+            // with.
+            return unsafe {
+                x86_v3::decode_span(self, span, tables, block_bits, decode_limit, output_size)
+            };
+        }
+        self.decode_span_body(span, tables, block_bits, decode_limit, output_size)
+    }
+
+    /// [`Self::decode_span`] itself; `inline(always)` for the reason given on
+    /// [`decode_span_symbols`].
+    ///
+    /// The symbols are written through a [`ReplaySpan`], as the multi-threaded
+    /// path writes its items. An item that refuses, and the stretch before the
+    /// end of the ring that it does not lend, go through the window's own
+    /// methods, which take every case.
+    #[inline(always)]
+    fn decode_span_body(
         &mut self,
         span: &LzSpan<'_>,
         tables: &SpanTables<'_>,
@@ -1070,122 +1400,65 @@ impl LzDecoder {
             .start_bit
             .saturating_add(block_bits)
             .min(span.border_bit);
-        let mut bits = SpanCursor::new(span.data, span.start_bit);
-        let mut out = *output_size;
-        let mut dist_cache = self.dist_cache;
-        let mut last_length = self.last_length;
-
-        // Nothing flushes in here, and the window grows by exactly what `out`
-        // does, so the write border is one fixed output position.
+        // Nothing flushes in here, and the window grows by exactly what the
+        // output does, so the write border is one fixed output position.
         let flush_out =
-            out.saturating_add(self.flush_at.saturating_sub(self.window.total_written()));
-        // Four literals from below these leave `out` at most at the declared
-        // size and short of the write border, and the fourth code still starts
-        // before the stop bit.
-        let group_out = decode_limit
-            .min(flush_out.saturating_sub(1))
-            .saturating_sub(3);
-        let group_stop = stop.saturating_sub(GROUP_LEAD_BITS);
+            output_size.saturating_add(self.flush_at.saturating_sub(self.window.total_written()));
+        let limits = SpanLimits::new(stop, decode_limit, flush_out);
+        let mut state = SpanState {
+            bits: SpanCursor::new(span.data, span.start_bit),
+            out: *output_size,
+            dist_cache: self.dist_cache,
+            last_length: self.last_length,
+        };
         let window = &mut self.window;
 
         let outcome = loop {
-            bits.refill();
-            let mut entry = tables.nc_wide.entry(bits.window());
+            let step = if window.replay_room() == 0 {
+                // Up to the wrap and no further: the next lap has room again.
+                let to_wrap = (window.dict_size() - window.position()) as u64;
+                let pause = flush_out.min(state.out.saturating_add(to_wrap));
+                let limits = SpanLimits::new(stop, decode_limit, pause);
+                decode_span_symbols(window, tables, &limits, &mut state)
+            } else if window.has_wrapped() {
+                let mut ring = window.replay_span::<false>(u64::MAX);
+                let step = decode_span_symbols(&mut ring, tables, &limits, &mut state);
+                let written = ring.written();
+                window.commit_replay(written);
+                step
+            } else {
+                let mut ring = window.replay_span::<true>(u64::MAX);
+                let step = decode_span_symbols(&mut ring, tables, &limits, &mut state);
+                let written = ring.written();
+                window.commit_replay(written);
+                step
+            };
 
-            if out < group_out && bits.position() < group_stop {
-                if entry.is_literal() {
-                    bits.consume(entry.length());
-                    let mut packed = u32::from(entry.literal());
-                    entry = tables.nc_wide.entry(bits.window());
-                    if entry.is_literal() {
-                        bits.consume(entry.length());
-                        packed |= u32::from(entry.literal()) << 8;
-                        entry = tables.nc_wide.entry(bits.window());
-                        if entry.is_literal() {
-                            bits.consume(entry.length());
-                            packed |= u32::from(entry.literal()) << 16;
-                            entry = tables.nc_wide.entry(bits.window());
-                            if entry.is_literal() {
-                                bits.consume(entry.length());
-                                packed |= u32::from(entry.literal()) << 24;
-                                window.put_short_literals(packed, 4);
-                                out += 4;
-                                continue;
-                            }
-                            window.put_short_literals(packed, 3);
-                            out += 3;
-                        } else {
-                            window.put_short_literals(packed, 2);
-                            out += 2;
-                        }
-                    } else {
-                        window.put_short_literals(packed, 1);
-                        out += 1;
-                    }
-                    // `entry` is the code after the run, not consumed yet.
-                    bits.refill();
+            match step {
+                Ok(SpanStep::Stopped) => {}
+                Ok(SpanStep::Filter) => break Ok(SpanExit::Filter),
+                Ok(SpanStep::Literals { packed, count }) => {
+                    window.put_short_literals(packed, count);
+                    state.out += count as u64;
                 }
-            } else if out >= decode_limit || bits.position() >= stop {
-                break Ok(SpanExit::Stopped);
-            }
-
-            // One symbol from at least 56 bits: 15 for its code and at most 24
-            // for a length, before a distance refills.
-            let (symbol, code_bits) = tables.nc_wide.resolve(entry, bits.window(), tables.nc);
-            bits.consume(code_bits);
-            let symbol = usize::from(symbol);
-
-            if symbol < 256 {
-                // Close to a stop position, or a code past the lookup's width.
-                window.put_byte(symbol as u8);
-                out += 1;
-            } else if symbol >= 262 {
-                let length = span_length(&mut bits, symbol - 262);
-                bits.refill();
-                let distance = span_distance(&mut bits, tables);
-                let length = Self::adjust_length_for_distance(length, distance);
-                dist_cache = [distance, dist_cache[0], dist_cache[1], dist_cache[2]];
-                last_length = length;
-                if let Err(error) = window.copy(distance, length) {
-                    break Err(error);
-                }
-                out += length as u64;
-            } else if symbol == 256 {
-                break Ok(SpanExit::Filter);
-            } else if symbol == 257 {
-                if last_length != 0 {
-                    if let Err(error) = window.copy(dist_cache[0], last_length) {
+                Ok(SpanStep::Match { distance, length }) => {
+                    if let Err(error) = window.copy(distance, length) {
                         break Err(error);
                     }
-                    out += last_length as u64;
+                    state.out += length as u64;
                 }
-            } else {
-                let [a, b, c, d] = dist_cache;
-                dist_cache = match symbol - 258 {
-                    0 => [a, b, c, d],
-                    1 => [b, a, c, d],
-                    2 => [c, a, b, d],
-                    _ => [d, a, b, c],
-                };
-                let (slot, code_bits) = tables.rc.lookup(bits.bit_field());
-                bits.consume(code_bits);
-                let length = span_length(&mut bits, usize::from(slot));
-                last_length = length;
-                if let Err(error) = window.copy(dist_cache[0], length) {
-                    break Err(error);
-                }
-                out += length as u64;
+                Err(error) => break Err(error),
             }
-
-            if out >= flush_out {
+            if state.out >= flush_out || state.out >= decode_limit || state.bits.position() >= stop
+            {
                 break Ok(SpanExit::Stopped);
             }
         };
 
-        self.dist_cache = dist_cache;
-        self.last_length = last_length;
-        *output_size = out;
-        (bits.position(), outcome)
+        self.dist_cache = state.dist_cache;
+        self.last_length = state.last_length;
+        *output_size = state.out;
+        (state.bits.position(), outcome)
     }
 
     /// Convert a length slot (0-43) to a match length.
@@ -2330,6 +2603,22 @@ impl LzDecoder {
     fn recycle_staged_input(&mut self, staged: StagedInput) {
         self.staged_input = Some(staged);
     }
+}
+
+/// Run `rebuild` on the table in `slot`, or on a new one that then replaces it
+/// when there is none or something else still holds it.
+fn rebuild_table<T>(
+    slot: &mut Option<Arc<T>>,
+    empty: impl FnOnce() -> T,
+    rebuild: impl FnOnce(&mut T) -> RarResult<()>,
+) -> RarResult<()> {
+    if let Some(table) = slot.as_mut().and_then(Arc::get_mut) {
+        return rebuild(table);
+    }
+    let mut table = empty();
+    rebuild(&mut table)?;
+    *slot = Some(Arc::new(table));
+    Ok(())
 }
 
 /// Error construction kept out of the per-block table hoist.
@@ -3900,5 +4189,341 @@ mod tests {
                 LzDecoder::distance_from_slot_parts(code, num_bits, 0, 0)
             );
         }
+    }
+
+    /// One symbol of a [`generated_member`] block.
+    #[derive(Clone, Copy)]
+    enum TestSymbol {
+        Literal(u8),
+        /// Length slot, value of its extra bits, distance.
+        Match(usize, u32, usize),
+        RepeatLast,
+        /// Cache slot, length slot, value of its extra bits.
+        Cached(usize, usize, u32),
+    }
+
+    /// The code lengths of one table set, each with its codes.
+    struct TestTables {
+        lengths: [Vec<u8>; 4],
+        codes: [Vec<u32>; 4],
+    }
+
+    impl TestTables {
+        fn random(state: &mut u64) -> Self {
+            // An ascending literal table gives the literals the short codes.
+            let shuffle = test_rng(state).is_multiple_of(2);
+            let lengths = [306, 64, 16, NUM_LENGTH_SLOTS]
+                .map(|symbols| random_code_lengths(symbols, shuffle || symbols != 306, 0, state));
+            let codes = lengths.each_ref().map(|lengths| {
+                let mut codes = vec![0u32; lengths.len()];
+                let mut next = 0u32;
+                for length in 1..=15u8 {
+                    for (code, _) in codes.iter_mut().zip(lengths).filter(|(_, l)| **l == length) {
+                        *code = next;
+                        next += 1;
+                    }
+                    next <<= 1;
+                }
+                codes
+            });
+            Self { lengths, codes }
+        }
+
+        /// Sixteen four-bit codes, one for each length, then every length.
+        fn write(&self, bits: &mut Vec<u8>) {
+            for symbol in 0..huffman::HUFF_BC {
+                write_test_bits(bits, if symbol < 16 { 4 } else { 0 }, 4);
+            }
+            for &length in self.lengths.iter().flatten() {
+                write_test_bits(bits, u32::from(length), 4);
+            }
+        }
+
+        fn code(&self, bits: &mut Vec<u8>, table: usize, symbol: usize) {
+            write_test_bits(bits, self.codes[table][symbol], self.lengths[table][symbol]);
+        }
+
+        fn symbol(&self, bits: &mut Vec<u8>, symbol: TestSymbol) {
+            match symbol {
+                TestSymbol::Literal(byte) => self.code(bits, 0, usize::from(byte)),
+                TestSymbol::RepeatLast => self.code(bits, 0, 257),
+                TestSymbol::Cached(cache, slot, extra) => {
+                    self.code(bits, 0, 258 + cache);
+                    self.code(bits, 3, slot);
+                    write_test_bits(bits, extra, LENGTH_SLOTS[slot].1);
+                }
+                TestSymbol::Match(slot, extra, distance) => {
+                    self.code(bits, 0, 262 + slot);
+                    write_test_bits(bits, extra, LENGTH_SLOTS[slot].1);
+                    let value = distance as u32 - 1;
+                    if value < 4 {
+                        self.code(bits, 1, value as usize);
+                        return;
+                    }
+                    let extra_bits = value.ilog2() - 1;
+                    let code = 2 * (extra_bits + 1) + ((value >> extra_bits) & 1);
+                    self.code(bits, 1, code as usize);
+                    let extra = value & ((1 << extra_bits) - 1);
+                    if extra_bits < 4 {
+                        write_test_bits(bits, extra, extra_bits as u8);
+                    } else {
+                        write_test_bits(bits, extra >> 4, extra_bits as u8 - 4);
+                        self.code(bits, 2, (extra & 15) as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Append a block of `payload` bits, its header in front.
+    fn write_test_block(stream: &mut Vec<u8>, payload: &[u8], tables: bool, last: bool) {
+        let bytes = pack_test_bits(payload);
+        let size = (bytes.len() as u32).to_le_bytes();
+        let flags =
+            ((payload.len() - 1) % 8) as u8 | 2 << 3 | u8::from(last) << 6 | u8::from(tables) << 7;
+        stream.push(flags);
+        stream.push(0x5a ^ flags ^ size[0] ^ size[1] ^ size[2]);
+        stream.extend_from_slice(&size[..3]);
+        stream.extend_from_slice(&bytes);
+    }
+
+    /// The decoder state a stream is generated against, one byte at a time.
+    struct TestModel {
+        dict: usize,
+        output: Vec<u8>,
+        cache: [usize; 4],
+        last_length: usize,
+    }
+
+    impl TestModel {
+        fn new(dict: usize) -> Self {
+            Self {
+                dict,
+                output: Vec::new(),
+                cache: [usize::MAX; 4],
+                last_length: 0,
+            }
+        }
+
+        fn apply(&mut self, symbol: TestSymbol) {
+            match symbol {
+                TestSymbol::Literal(byte) => return self.output.push(byte),
+                TestSymbol::Match(slot, extra, distance) => {
+                    self.cache.rotate_right(1);
+                    self.cache[0] = distance;
+                    self.last_length = usize::from(LENGTH_SLOTS[slot].0)
+                        + extra as usize
+                        + [0x100, 0x2000, 0x40000]
+                            .iter()
+                            .filter(|&&step| distance > step)
+                            .count();
+                }
+                TestSymbol::RepeatLast => {}
+                TestSymbol::Cached(cache, slot, extra) => {
+                    self.cache[..=cache].rotate_right(1);
+                    self.last_length = usize::from(LENGTH_SLOTS[slot].0) + extra as usize;
+                }
+            }
+            // Decided once per match, as the window does.
+            let distance = self.cache[0];
+            let known = distance <= self.dict.min(self.output.len());
+            for _ in 0..self.last_length {
+                self.output.push(if known {
+                    self.output[self.output.len() - distance]
+                } else {
+                    0
+                });
+            }
+        }
+    }
+
+    fn random_test_symbol(model: &TestModel, state: &mut u64) -> TestSymbol {
+        let slot = match test_rng(state) % 16 {
+            0 => test_rng(state) % NUM_LENGTH_SLOTS,
+            _ => test_rng(state) % 14,
+        };
+        let extra = (test_rng(state) % (1 << LENGTH_SLOTS[slot].1)) as u32;
+        match test_rng(state) % 16 {
+            0..=6 => TestSymbol::Literal(test_rng(state) as u8),
+            7 => TestSymbol::RepeatLast,
+            8 | 9 => TestSymbol::Cached(test_rng(state) % 4, slot, extra),
+            // Shorter than a block of the span's copies, so most overlap.
+            10..=12 => TestSymbol::Match(slot, extra, 1 + test_rng(state) % 20),
+            // About as far back as the dictionary goes, a little past included.
+            13 => TestSymbol::Match(slot, extra, model.dict + 4 - test_rng(state) % 6000),
+            _ => {
+                let reach = model.output.len().clamp(1, model.dict);
+                TestSymbol::Match(slot, extra, 1 + test_rng(state) % reach)
+            }
+        }
+    }
+
+    /// A member of small and large blocks, most with tables of their own, that
+    /// wraps the dictionary twice, and the bytes it decodes to.
+    fn generated_member(state: &mut u64) -> (Vec<u8>, Vec<u8>) {
+        let mut model = TestModel::new(128 * 1024);
+        let mut stream = Vec::new();
+        let mut tables = TestTables::random(state);
+        let mut block = 0usize;
+        loop {
+            let last = model.output.len() > 2 * model.dict + 5000;
+            let fresh = block == 0 || !test_rng(state).is_multiple_of(4);
+            let mut payload = Vec::new();
+            if fresh {
+                tables = TestTables::random(state);
+                tables.write(&mut payload);
+            }
+            // Many small blocks, then ones that repay the wide lookups with
+            // small ones between them.
+            let symbols = if block < 40 || block.is_multiple_of(3) {
+                1 + test_rng(state) % 30
+            } else {
+                2000 + test_rng(state) % 2000
+            };
+            let mut left = symbols;
+            while left > 0 {
+                // Runs of literals between stretches of everything.
+                let run = left.min(1 + test_rng(state) % 600);
+                let literals = test_rng(state).is_multiple_of(2);
+                for _ in 0..run {
+                    let symbol = if literals {
+                        TestSymbol::Literal(test_rng(state) as u8)
+                    } else {
+                        random_test_symbol(&model, state)
+                    };
+                    tables.symbol(&mut payload, symbol);
+                    model.apply(symbol);
+                }
+                left -= run;
+            }
+            write_test_block(&mut stream, &payload, fresh, last);
+            block += 1;
+            if last {
+                return (stream, model.output);
+            }
+        }
+    }
+
+    /// The serial loop, over a slice and over a reader, its per-symbol arms,
+    /// and the block-parallel path all have to give the bytes the streams were
+    /// generated from.
+    #[test]
+    fn serial_loop_decodes_generated_members_like_the_other_paths() {
+        use super::bitstream::test_hooks::without_lz_span;
+
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for trial in 0..6 {
+            let (stream, expected) = generated_member(&mut state);
+            let size = expected.len() as u64;
+            let decode = || {
+                let mut output = Vec::new();
+                LzDecoder::new(128 * 1024, 0)
+                    .decompress_to_writer(&stream, size, &mut output)
+                    .unwrap();
+                output
+            };
+
+            assert!(decode() == expected, "trial {trial}: default mode");
+            let _serial = crate::DecodeMode::Serial.enter();
+            assert!(decode() == expected, "trial {trial}: serial");
+            assert!(
+                without_lz_span(decode) == expected,
+                "trial {trial}: per symbol"
+            );
+            let mut output = Vec::new();
+            LzDecoder::new(128 * 1024, 0)
+                .decompress_reader_to_writer(stream.as_slice(), size, &mut output)
+                .unwrap();
+            assert!(output == expected, "trial {trial}: reader");
+        }
+    }
+
+    /// Table storage is reused in place, but never while something else holds
+    /// the set, and a read that fails leaves the installed set usable.
+    #[test]
+    fn failed_table_reads_leave_the_installed_tables_alone() {
+        let _serial = crate::DecodeMode::Serial.enter();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut model = TestModel::new(128 * 1024);
+        let (first, second) = (
+            TestTables::random(&mut state),
+            TestTables::random(&mut state),
+        );
+        // Enough bits for the wide lookups.
+        let mut block = |tables: &TestTables, carried: bool| {
+            let start = model.output.len();
+            let (mut payload, mut stream) = (Vec::new(), Vec::new());
+            if carried {
+                tables.write(&mut payload);
+            }
+            for _ in 0..3000 {
+                let symbol = random_test_symbol(&model, &mut state);
+                tables.symbol(&mut payload, symbol);
+                model.apply(symbol);
+            }
+            write_test_block(&mut stream, &payload, carried, true);
+            (stream, model.output[start..].to_vec())
+        };
+        fn decode(decoder: &mut LzDecoder, (stream, expected): &(Vec<u8>, Vec<u8>)) {
+            let mut output = Vec::new();
+            decoder.prepare_solid_continuation();
+            decoder
+                .decompress_to_writer(stream, expected.len() as u64, &mut output)
+                .unwrap();
+            assert!(output == *expected);
+        }
+
+        let mut decoder = LzDecoder::new(128 * 1024, 0);
+        decode(&mut decoder, &block(&first, true));
+        let storage = Arc::as_ptr(decoder.nc_table.as_ref().unwrap());
+
+        let mut truncated = Vec::new();
+        let mut payload = Vec::new();
+        second.write(&mut payload);
+        write_test_block(&mut truncated, &payload, true, false);
+        truncated.truncate(truncated.len() / 2);
+        // Lengths of 1 for symbols 0 and 16, then symbol 16: a repeat with
+        // nothing in front of it. The block after it is never reached.
+        let mut bad_repeat = Vec::new();
+        let mut payload = Vec::new();
+        for symbol in 0..huffman::HUFF_BC {
+            write_test_bits(&mut payload, u32::from(symbol == 0 || symbol == 16), 4);
+        }
+        write_test_bits(&mut payload, 0xffff, 16);
+        write_test_block(&mut bad_repeat, &payload, true, false);
+        let mut payload = Vec::new();
+        second.write(&mut payload);
+        second.symbol(&mut payload, TestSymbol::Literal(7));
+        write_test_block(&mut bad_repeat, &payload, true, true);
+
+        for (stream, expected) in [(&truncated, ""), (&bad_repeat, "repeat used at index zero")] {
+            let mut output = Vec::new();
+            decoder.prepare_solid_continuation();
+            let error = decoder
+                .decompress_to_writer(stream, 1, &mut output)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(output.is_empty());
+            // The next member inherits the set from before the failure.
+            decode(&mut decoder, &block(&first, false));
+        }
+
+        let mut reader = BitReader::new(&truncated);
+        decoder.prepare_solid_continuation();
+        assert!(!decoder.try_read_block_header_buffered(&mut reader).unwrap());
+        assert_eq!(reader.position(), 0);
+        decode(&mut decoder, &block(&first, false));
+
+        assert_eq!(Arc::as_ptr(decoder.nc_table.as_ref().unwrap()), storage);
+        decode(&mut decoder, &block(&second, true));
+        assert_eq!(Arc::as_ptr(decoder.nc_table.as_ref().unwrap()), storage);
+        assert!(decoder.nc_table.as_ref().unwrap().has_wide());
+
+        let held = Arc::clone(decoder.nc_table.as_ref().unwrap());
+        let before: Vec<_> = (0..1 << 15).map(|bits| held.lookup(bits << 1)).collect();
+        decode(&mut decoder, &block(&first, true));
+        assert_ne!(Arc::as_ptr(decoder.nc_table.as_ref().unwrap()), storage);
+        assert!((0..1 << 15).all(|bits| held.lookup(bits << 1) == before[bits as usize]));
     }
 }
