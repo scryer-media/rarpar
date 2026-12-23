@@ -127,8 +127,20 @@ impl CreatorSources {
     pub(crate) fn forward_prefix_bytes(&self) -> Option<u64> {
         match self {
             Self::Paths { .. } => None,
-            Self::Access(sources) => sources.inputs.as_ref()?.forward_prefix_bytes(),
+            Self::Access(sources) => sources.forward_prefix_bytes(),
         }
+    }
+}
+
+impl AccessSources {
+    // Kept out of line so that `inputs` is read only once the sources are
+    // known to be this variant. Inlined, the optimiser folds the variant test
+    // and the `inputs` test into one conditional compare, reading bytes the
+    // path variant leaves unwritten; the outcome never depends on them, but
+    // Memcheck on ARM64 reports the jump.
+    #[inline(never)]
+    fn forward_prefix_bytes(&self) -> Option<u64> {
+        self.inputs.as_ref()?.forward_prefix_bytes()
     }
 }
 
