@@ -41,10 +41,11 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.
-- A stored member's spans are filled across short reads and volume
-  boundaries, so a multi-volume member is written in full spans instead of
-  one short span per volume tail. Output near a volume boundary can wait for
-  the next volume's first bytes, up to one span.
+- An encrypted stored member's spans are filled across short reads and
+  volume boundaries, so each span holds whole cipher blocks and is decrypted
+  on its own. Output near a volume boundary can wait for the next volume's
+  first bytes, up to one span. An unencrypted stored member's reads are
+  passed on as they arrive, as before.
 - On Apple silicon the hash coordinator computes a stored member's CRC-32
   itself instead of handing it to two lane threads. BLAKE2sp keeps its lanes.
 - Stored-copy buffers are sized to the member when it is smaller than the
