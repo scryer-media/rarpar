@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.4
+
+- Add `creation::CreationInput` and `CreationPlan::from_inputs`: protect files
+  by path (`path`), or anything readable at an offset (`positioned`,
+  `positioned_with_len`) through the new `ReadAt` trait, which `File`, `[u8]`
+  and `Vec<u8>` implement. No source provider has to be written, and the set
+  is the same bytes. `from_inputs_with_directories` also takes directories and
+  a recovery percentage. `CreationInput::forward` takes a stream of a known
+  length that can only be read once: `from_inputs` then hashes and encodes
+  the whole set in one pass and the plan holds the recovery data, within the
+  memory budget. A budget too small for it, deduplication and stored data are
+  refused before any stream is read.
+- Add `CreationPlan::execute_to`: write the set to a `CreationOutput`, one
+  file at a time and front to back. The output is committed when every file is
+  finished and no source has changed, and aborted otherwise. `LocalFiles` is
+  the output for a folder.
+- Add `CreationPlan::write_carriers`: write every carrier, one after another,
+  to a `CarrierSink`, such as an archive or a socket.
+- Add `CreationScratch`: recovery rows wait in a folder, as before, or only in
+  memory. Memory that does not fit the budget is refused before the encode.
+  `CreationPlan::memory_requirements_to` states what each needs.
+- Add `CreationPlan::output_names`: the output names for a stem that is not a
+  path.
+- `EngineError` gains `ForwardSourceEnded`, `ForwardSourceRanLong`,
+  `ForwardSourceUnsupported` and `OutputsCommitted`.
+
 ## 0.9.3
 
 - Add `evidence::ExtentHashing` and `StreamingVerifier::accept`: a file's

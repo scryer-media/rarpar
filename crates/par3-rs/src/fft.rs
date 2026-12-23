@@ -8,6 +8,7 @@ use crate::runtime::{EngineError, EngineResult, ExecutionOptions, MemoryCategory
 #[cfg(test)]
 mod differential_tests;
 mod matrix;
+pub(crate) mod stream;
 
 /// Validated codec geometry for one cohort. Dummy input slots are supplied as
 /// zero by the layout adapter; they are not unavailable source bytes.
@@ -190,7 +191,7 @@ impl StripeRead<'_> {
 /// through one byte buffer elsewhere. The `u16` lane also accepts 8-bit
 /// symbols, zero-extended, which is how GF(2^8) used to run; the tests keep
 /// it as the reference the byte lane must match.
-trait Lane: reedsolomon_rs::fft::Symbol + std::ops::BitXorAssign {
+pub(crate) trait Lane: reedsolomon_rs::fft::Symbol + std::ops::BitXorAssign {
     /// Rows of `unit`-byte symbols are the stripe's byte image; no
     /// conversion buffer is needed.
     fn is_direct(unit: usize) -> bool;
@@ -199,6 +200,9 @@ trait Lane: reedsolomon_rs::fft::Symbol + std::ops::BitXorAssign {
     fn direct_ref(unit: usize, row: &[Self]) -> Option<&[u8]>;
     fn unpack(unit: usize, bytes: &[u8], row: &mut [Self]);
     fn pack(unit: usize, row: &[Self], bytes: &mut [u8]);
+    /// Write `bytes` at byte `offset` of a row that is not its own byte
+    /// image; it may start or end inside a symbol.
+    fn put(row: &mut [Self], offset: usize, bytes: &[u8]);
     /// [`TransformField::transform_rows`], or with `sum`
     /// [`TransformField::transform_rows_adding`]. `zero` flags rows the
     /// layout leaves all zero; see
@@ -248,6 +252,13 @@ impl Lane for u16 {
     fn pack(unit: usize, row: &[Self], bytes: &mut [u8]) {
         pack(unit, row, bytes);
     }
+    fn put(row: &mut [Self], offset: usize, bytes: &[u8]) {
+        for (at, &byte) in (offset..).zip(bytes) {
+            let mut symbol = row[at / 2].to_le_bytes();
+            symbol[at % 2] = byte;
+            row[at / 2] = u16::from_le_bytes(symbol);
+        }
+    }
     fn transform(
         field: &TransformField,
         rows: &mut [&mut [Self]],
@@ -291,6 +302,9 @@ impl Lane for u8 {
     }
     fn pack(_: usize, _: &[Self], _: &mut [u8]) {
         unreachable!("byte rows are written directly")
+    }
+    fn put(row: &mut [Self], offset: usize, bytes: &[u8]) {
+        row[offset..offset + bytes.len()].copy_from_slice(bytes);
     }
     fn transform(
         field: &TransformField,
@@ -352,7 +366,7 @@ pub struct FftCodec {
     field: Option<TransformField>,
     options: ExecutionOptions,
     _tables: Option<Reservation>,
-    workers: Option<crate::runtime::WorkerPool>,
+    workers: Option<std::sync::Arc<crate::runtime::WorkerPool>>,
 }
 
 impl FftCodec {
@@ -408,7 +422,8 @@ impl FftCodec {
             &options,
             geometry.domain / 2,
             geometry.domain * 96 + 64,
-        )?;
+        )?
+        .map(std::sync::Arc::new);
         Ok(Self {
             geometry,
             field: Some(field),
@@ -521,7 +536,9 @@ impl FftCodec {
             origin,
             inverse,
             self.options.fft_backend,
-            self.workers.as_ref().map(crate::runtime::WorkerPool::pool),
+            self.workers
+                .as_deref()
+                .map(crate::runtime::WorkerPool::pool),
             sum,
             &cancelled,
         )

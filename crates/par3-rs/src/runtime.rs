@@ -102,6 +102,60 @@ pub enum EngineError {
         /// The extent's file-coordinate range.
         range: std::ops::Range<u64>,
     },
+    /// A forward creation input ended before its declared length.
+    #[error("PAR3 forward source {source_id:?} ended at {read} of {declared} bytes")]
+    ForwardSourceEnded {
+        /// The input, by its index in the list given.
+        source_id: crate::source::SourceId,
+        /// Length the caller declared.
+        declared: u64,
+        /// Bytes the reader gave before it ended.
+        read: u64,
+    },
+    /// A forward creation input had bytes past its declared length.
+    #[error("PAR3 forward source {source_id:?} runs past its {declared} bytes")]
+    ForwardSourceRanLong {
+        /// The input, by its index in the list given.
+        source_id: crate::source::SourceId,
+        /// Length the caller declared.
+        declared: u64,
+    },
+    /// The creation options need more of a forward input than one read.
+    #[error("a PAR3 forward source cannot be used with {0}")]
+    ForwardSourceUnsupported(ForwardUnsupported),
+    /// A [`CreationOutput`](crate::creation::CreationOutput) failed part way
+    /// through its commit, after publishing some of the set. An
+    /// implementation returns it from
+    /// [`commit`](crate::creation::CreationOutput::commit); local files report
+    /// [`Self::OutputInterrupted`], which lists the paths.
+    #[error("PAR3 output commit stopped part way: {cause}")]
+    OutputsCommitted {
+        /// What stopped the commit.
+        #[source]
+        cause: Box<EngineError>,
+    },
+}
+
+/// A creation option that needs a second read of its sources, and so refuses
+/// a source which can only be read once.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardUnsupported {
+    /// [`Deduplication`](crate::creation::Deduplication): which blocks a set
+    /// holds would depend on bytes that have not arrived.
+    Deduplication,
+    /// [`CreationOptions::store_data`](crate::creation::CreationOptions::store_data):
+    /// Data packets are written from the sources after they are hashed.
+    StoredData,
+}
+
+impl std::fmt::Display for ForwardUnsupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Deduplication => "deduplication",
+            Self::StoredData => "stored data",
+        })
+    }
 }
 
 /// Why a budgeted request was refused.
