@@ -44,6 +44,10 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - Header walks read through an 8 KiB window (up to 64 KiB for a Quick Open
   cache) instead of issuing several reads and seeks per header. Opens that
   must not read past the last header are unchanged.
+- A compressed RAR5 member read volume by volume decodes on the worker
+  ring instead of one batch at a time, and blocks that reuse the previous
+  block's tables join the ring. A one-block member no longer asks for the
+  decode pool.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

@@ -1716,6 +1716,16 @@ fn prepare_block(
     })
 }
 
+/// Whether `blocks` opens with enough normal blocks to use the worker pool.
+///
+/// A large block switches the rest of the member to inline decoding, so no
+/// later block can change the answer.
+fn can_dispatch(blocks: &[BlockInfo]) -> bool {
+    blocks
+        .get(..MIN_PARALLEL_BLOCKS)
+        .is_some_and(|first| first.iter().all(|block| !block.is_large))
+}
+
 fn next_span_end(blocks: &[BlockInfo], start: usize, limit: usize) -> usize {
     let mut end = start.saturating_add(1).min(limit);
     while end < limit && !blocks[end].table_present {
@@ -1784,6 +1794,28 @@ fn next_controller_batch_end(
         workers += 1;
     }
     cursor
+}
+
+/// Ends of the batches one ring decodes from block `start` on: every block up
+/// to the first large one.
+///
+/// Where [`next_controller_batch_end`] has no batch to offer, the next block is
+/// a batch of its own. That is the block the per-batch controller decodes
+/// inline before it plans again, so both controllers test the declared size
+/// between the same blocks.
+fn ring_batch_ends(blocks: &[BlockInfo], start: usize, worker_count: usize) -> Vec<usize> {
+    let mut batch_ends = Vec::new();
+    let mut end = start;
+    while end < blocks.len() && !blocks[end].is_large {
+        let next = next_controller_batch_end(blocks, end, blocks.len(), worker_count);
+        end = if next - end < MIN_PARALLEL_BLOCKS {
+            end + 1
+        } else {
+            next
+        };
+        batch_ends.push(end);
+    }
+    batch_ends
 }
 
 /// Split `blocks[start..end]` into worker assignments, appending to `assignments`.
@@ -2823,10 +2855,7 @@ fn rar_decode_pool() -> Option<&'static ThreadPool> {
 
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(MAX_PARALLEL_THREADS);
+        let threads = rar_decode_threads();
         if threads <= 1 {
             return None;
         }
@@ -2843,6 +2872,20 @@ fn rar_decode_pool() -> Option<&'static ThreadPool> {
     .as_ref()
 }
 
+/// Threads the decode pool has once it is built; asking does not build it.
+fn rar_decode_threads() -> usize {
+    use std::sync::OnceLock;
+
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(MAX_PARALLEL_THREADS)
+    })
+}
+
+/// Workers a round can use. The first call builds the pool.
 fn rar_decode_worker_count() -> usize {
     #[cfg(test)]
     WORKER_COUNT_REQUESTS.set(WORKER_COUNT_REQUESTS.get() + 1);
@@ -2920,7 +2963,12 @@ fn note_padded_reader_selection() {
 // ─── Public entry point ──────────────────────────────────────────────────────
 
 impl LzDecoder {
-    /// Staged (single-writer) entry point: batches are round-pipelined.
+    /// Decode the complete blocks of `input` whose headers start before
+    /// `header_limit`, and return the input bytes they took.
+    ///
+    /// All output of one call goes to `writer`, whichever block it comes from.
+    /// The chunked volume driver relies on that: it passes only blocks that
+    /// belong to the current volume, and switches writers between calls.
     pub(super) fn process_buffered_blocks<W: std::io::Write + ?Sized>(
         &mut self,
         input: &[u8],
@@ -2930,54 +2978,10 @@ impl LzDecoder {
         output_size: &mut u64,
         writer: &mut W,
     ) -> RarResult<usize> {
-        self.process_buffered_blocks_with(
-            input,
-            logical_len,
-            header_limit,
-            unpacked_size,
-            output_size,
-            writer,
-            true,
-        )
-    }
-
-    /// Chunked volume-driver entry point: batches stay strictly sequential.
-    ///
-    /// The chunked drivers swap `current_writer` and tally per-volume byte
-    /// counts as apply progresses, so a batch decoded ahead of the boundary
-    /// check would be attributed to the wrong volume. Overlap buys nothing
-    /// there either — the drivers stop at every boundary anyway.
-    pub(super) fn process_buffered_blocks_sequential<W: std::io::Write + ?Sized>(
-        &mut self,
-        input: &[u8],
-        logical_len: usize,
-        header_limit: usize,
-        unpacked_size: u64,
-        output_size: &mut u64,
-        writer: &mut W,
-    ) -> RarResult<usize> {
-        self.process_buffered_blocks_with(
-            input,
-            logical_len,
-            header_limit,
-            unpacked_size,
-            output_size,
-            writer,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn process_buffered_blocks_with<W: std::io::Write + ?Sized>(
-        &mut self,
-        input: &[u8],
-        logical_len: usize,
-        header_limit: usize,
-        unpacked_size: u64,
-        output_size: &mut u64,
-        writer: &mut W,
-        pipelined: bool,
-    ) -> RarResult<usize> {
+        #[cfg(test)]
+        let pipelined = !self.per_batch_controller;
+        #[cfg(not(test))]
+        let pipelined = true;
         let logical_input = input
             .get(..logical_len)
             .ok_or_else(|| RarError::CorruptArchive {
@@ -3026,7 +3030,10 @@ impl LzDecoder {
     /// Batches still delimit what the member observes. The declared size is
     /// tested between batches and not inside one, and a decode failure
     /// surfaces after the blocks before it have been applied, so both
-    /// controllers stop at the same block with the same output.
+    /// controllers stop at the same block with the same output. A block that
+    /// forms no batch with its neighbours, such as one whose tables several
+    /// later blocks reuse, is decoded inline by the per-batch controller and
+    /// is a ring batch of its own; see [`ring_batch_ends`].
     #[allow(clippy::too_many_arguments)]
     fn run_block_controller<W: std::io::Write + ?Sized>(
         &mut self,
@@ -3049,10 +3056,7 @@ impl LzDecoder {
         // The first request for the count starts the pool's threads. A round
         // that decodes inline whatever the count is does not ask, so a member
         // of one block pays for no thread.
-        let worker_count = if self.parallel_mode_exhausted
-            || blocks.len() < MIN_PARALLEL_BLOCKS
-            || blocks[0].is_large
-        {
+        let worker_count = if self.parallel_mode_exhausted || !can_dispatch(blocks) {
             0
         } else {
             rar_decode_worker_count()
@@ -3067,23 +3071,23 @@ impl LzDecoder {
             if blocks[block_index].is_large {
                 self.parallel_mode_exhausted = true;
             }
-            let batch_end = if self.parallel_mode_exhausted {
-                block_index
-            } else {
-                next_controller_batch_end(blocks, block_index, blocks.len(), worker_count)
-            };
-            if worker_count > 1 && batch_end - block_index >= MIN_PARALLEL_BLOCKS {
-                block_index = if pipelined {
-                    self.stream_batches(
-                        input,
-                        blocks,
-                        block_index..batch_end,
-                        worker_count,
-                        unpacked_size,
-                        output_size,
-                        writer,
-                    )?
-                } else {
+            let dispatches = worker_count > 1 && !self.parallel_mode_exhausted;
+            if dispatches && pipelined && can_dispatch(&blocks[block_index..]) {
+                block_index = self.stream_batches(
+                    input,
+                    blocks,
+                    block_index,
+                    worker_count,
+                    unpacked_size,
+                    output_size,
+                    writer,
+                )?;
+                continue;
+            }
+            if dispatches && !pipelined {
+                let batch_end =
+                    next_controller_batch_end(blocks, block_index, blocks.len(), worker_count);
+                if batch_end - block_index >= MIN_PARALLEL_BLOCKS {
                     self.decode_and_apply_static_batch(
                         input,
                         blocks,
@@ -3091,9 +3095,9 @@ impl LzDecoder {
                         output_size,
                         writer,
                     )?;
-                    batch_end
-                };
-                continue;
+                    block_index = batch_end;
+                    continue;
+                }
             }
             let inline_end = if !self.parallel_mode_exhausted
                 && worker_count > 1
@@ -3117,13 +3121,18 @@ impl LzDecoder {
         Ok(())
     }
 
-    /// Decode `first_batch` and every parallel batch directly behind it on the
-    /// pool, applying them in order on this thread as they arrive.
+    /// Decode the blocks from `start` up to the first large one on the pool,
+    /// applying them in order on this thread as they arrive.
     ///
     /// Returns the end of the last batch applied: the end of the stretch, or
     /// earlier when the member's output completed. Blocks decoded beyond that
     /// point are discarded along with any failure in them, exactly as if they
     /// had never been dispatched.
+    ///
+    /// A batch of one block has the inline decoder's semantics. It stops at
+    /// the declared size, and if a worker rejects the block the ring ends and
+    /// this thread decodes the block inline: that applies the symbols ahead of
+    /// the damage, and does not look past the declared size for any.
     ///
     /// Diagnostics: the scope wall is attributed to [`Phase::WorkerDecode`] and
     /// the inline apply to [`Phase::SerialApply`]. Those two spans overlap by
@@ -3134,7 +3143,7 @@ impl LzDecoder {
         &mut self,
         input: &[u8],
         blocks: &[BlockInfo],
-        first_batch: std::ops::Range<usize>,
+        start: usize,
         worker_count: usize,
         unpacked_size: u64,
         output_size: &mut u64,
@@ -3143,17 +3152,8 @@ impl LzDecoder {
         let pool = rar_decode_pool().ok_or_else(|| RarError::CorruptArchive {
             detail: "RAR5 parallel controller has no worker pool".into(),
         })?;
-        let start = first_batch.start;
-        let mut end = first_batch.end;
-        let mut batch_ends = vec![end];
-        while end < blocks.len() && !blocks[end].is_large {
-            let next = next_controller_batch_end(blocks, end, blocks.len(), worker_count);
-            if next - end < MIN_PARALLEL_BLOCKS {
-                break;
-            }
-            batch_ends.push(next);
-            end = next;
-        }
+        let batch_ends = ring_batch_ends(blocks, start, worker_count);
+        let end = batch_ends.last().copied().unwrap_or(start);
         #[cfg(test)]
         {
             note_controller_dispatch();
@@ -3184,6 +3184,7 @@ impl LzDecoder {
         };
         let mut helper = BlockWorker::new(job);
         let mut taken: Vec<DecodedItems> = Vec::with_capacity(group);
+        let mut rejected_alone = false;
 
         let scope_timer = phase_diagnostics::Timer::new(Phase::WorkerDecode);
         let applied = pool.in_place_scope(|scope| -> RarResult<usize> {
@@ -3205,7 +3206,12 @@ impl LzDecoder {
                 if *output_size >= unpacked_size {
                     break;
                 }
-                let mut decode_limit = self.decode_limit();
+                let alone = batch_end - index < MIN_PARALLEL_BLOCKS;
+                let mut decode_limit = if alone {
+                    unpacked_size
+                } else {
+                    self.decode_limit()
+                };
                 while index < batch_end {
                     let failure = job.ring.take_ready(
                         index,
@@ -3218,6 +3224,10 @@ impl LzDecoder {
                         self.apply_block_items(&taken, &mut decode_limit, output_size, writer)
                     })?;
                     if let Some(error) = failure {
+                        if alone {
+                            rejected_alone = true;
+                            return Ok(index);
+                        }
                         return Err(error);
                     }
                     index += taken.len();
@@ -3235,7 +3245,19 @@ impl LzDecoder {
 
         let applied = applied?;
         self.install_tables_through(input, &blocks[start..applied])?;
-        Ok(applied)
+        if !rejected_alone {
+            return Ok(applied);
+        }
+        phase_diagnostics::measure(Phase::SerialApply, || {
+            self.decode_span_inline(
+                input,
+                &blocks[applied..applied + 1],
+                unpacked_size,
+                output_size,
+                writer,
+            )
+        })?;
+        Ok(applied + 1)
     }
 
     /// Install the table state in force after `applied`, a stretch of blocks
@@ -3338,9 +3360,8 @@ impl LzDecoder {
 
     /// Decode one batch and apply it, with a barrier in between.
     ///
-    /// The non-pipelined controller path — the chunked volume drivers, and the
-    /// failure-semantics tests that pin its exact ordering. The pipelined path
-    /// is [`Self::stream_batches`].
+    /// The non-pipelined controller path. Only tests select it: they hold
+    /// [`Self::stream_batches`], which every driver uses, to its results.
     fn decode_and_apply_static_batch<W: std::io::Write + ?Sized>(
         &mut self,
         input: &[u8],
@@ -3777,19 +3798,25 @@ impl LzDecoder {
         unpacked_size: u64,
         writer: &mut W,
     ) -> RarResult<Option<u64>> {
-        if !parallel_enabled() {
-            return Ok(None);
-        }
-        let worker_count = rar_decode_worker_count();
-        if worker_count <= 1 {
+        if !parallel_enabled() || rar_decode_threads() <= 1 {
             return Ok(None);
         }
 
+        // Asking for the worker count starts the pool's threads, so that waits
+        // until the blocks are known to need them. Without a pool the serial
+        // loop decodes the member, up to and including a bad header.
         let has_inherited_tables = self.has_current_tables();
-        let scanned = phase_diagnostics::measure(Phase::HeaderScan, || {
+        let scanned = match phase_diagnostics::measure(Phase::HeaderScan, || {
             scan_blocks(input, has_inherited_tables)
-        })?;
+        }) {
+            Ok(scanned) => scanned,
+            Err(_) if rar_decode_worker_count() <= 1 => return Ok(None),
+            Err(error) => return Err(error),
+        };
         if scanned.blocks.len() < MIN_PARALLEL_BLOCKS {
+            return Ok(None);
+        }
+        if can_dispatch(&scanned.blocks) && rar_decode_worker_count() <= 1 {
             return Ok(None);
         }
 
@@ -5603,11 +5630,424 @@ mod tests {
             assert_eq!(WORKER_COUNT_REQUESTS.get(), 0, "leading large block");
 
             blocks[0].is_large = false;
+            blocks[1].is_large = true;
+            for count in [2, 6] {
+                let expected = &expected[..count * 8];
+                let (result, _, output, _) =
+                    run_controller(&input, &blocks[..count], expected.len() as u64, pipelined);
+                result.unwrap();
+                assert_eq!(output, expected);
+                assert_eq!(WORKER_COUNT_REQUESTS.get(), 0, "second block large");
+            }
+
+            blocks[1].is_large = false;
             let (result, _, output, _) =
                 run_controller(&input, &blocks, expected.len() as u64, pipelined);
             result.unwrap();
             assert_eq!(output, expected);
             assert!(WORKER_COUNT_REQUESTS.get() > 0, "several blocks");
+        }
+    }
+
+    /// One block of a [`framed_stream`].
+    #[derive(Clone)]
+    struct FramedBlock {
+        /// Literal code width of the tables the block carries; `None` reuses
+        /// the ones in force.
+        tables: Option<u32>,
+        literals: usize,
+        /// Length of an E8 filter queued ahead of the block's first byte.
+        filter: Option<u32>,
+        /// Bits cut off the end of the payload, inside its last symbol.
+        cut: usize,
+    }
+
+    impl FramedBlock {
+        fn new(tables: Option<u32>, literals: usize) -> Self {
+            Self {
+                tables,
+                literals,
+                filter: None,
+                cut: 0,
+            }
+        }
+    }
+
+    /// Bytes no filter changes, so that a filtered block reads the same.
+    fn framed_byte(position: usize) -> u8 {
+        (position * 7 % 199) as u8
+    }
+
+    /// Blocks with real headers and tables, for a decoder of version 1.
+    ///
+    /// Each block decodes to its literals and one eight-byte match. Returns the
+    /// stream, the offset of every block header, and what the stream decodes to
+    /// with the output offset at the end of every block.
+    fn framed_stream(blocks: &[FramedBlock]) -> (Vec<u8>, Vec<usize>, Vec<u8>, Vec<usize>) {
+        fn put(payload: &mut Vec<u8>, bits: &mut usize, value: u32, count: u32) {
+            for shift in (0..count).rev() {
+                if bits.is_multiple_of(8) {
+                    payload.push(0);
+                }
+                *payload.last_mut().unwrap() |= (((value >> shift) & 1) as u8) << (7 - *bits % 8);
+                *bits += 1;
+            }
+        }
+
+        let mut stream = Vec::new();
+        let mut starts = Vec::new();
+        let mut expected: Vec<u8> = Vec::new();
+        let mut ends = Vec::new();
+        let mut width = 0u32;
+        for (index, block) in blocks.iter().enumerate() {
+            let (mut payload, mut bits) = (Vec::new(), 0usize);
+            if let Some(tables) = block.tables {
+                width = tables;
+                // The table lengths are coded in two bits each: the lengths in
+                // use are 4, 6, 7 and the literal width, in code order.
+                for length in 0..20 {
+                    let used = [4, 6, 7, width].contains(&length);
+                    put(&mut payload, &mut bits, if used { 2 } else { 0 }, 4);
+                }
+                for (symbols, code) in [(306, 3), (80, 2), (16, 0), (44, 1)] {
+                    for _ in 0..symbols {
+                        put(&mut payload, &mut bits, code, 2);
+                    }
+                }
+            }
+            if let Some(length) = block.filter {
+                put(&mut payload, &mut bits, 256, width);
+                put(&mut payload, &mut bits, 0, 2 + 8);
+                put(&mut payload, &mut bits, 1, 2);
+                put(&mut payload, &mut bits, length & 0xff, 8);
+                put(&mut payload, &mut bits, length >> 8, 8);
+                put(&mut payload, &mut bits, 1, 3);
+            }
+            for _ in 0..block.literals {
+                let byte = framed_byte(expected.len());
+                put(&mut payload, &mut bits, u32::from(byte), width);
+                expected.push(byte);
+            }
+            // Length slot 6 is eight bytes, distance slot 3 is distance four.
+            put(&mut payload, &mut bits, 262 + 6, width);
+            put(&mut payload, &mut bits, 3, 7);
+            for _ in 0..8 {
+                expected.push(expected[expected.len() - 4]);
+            }
+            ends.push(expected.len());
+
+            bits -= block.cut;
+            payload.truncate(bits.div_ceil(8));
+            let size = (payload.len() as u32).to_le_bytes();
+            let flags = ((bits - 1) % 8) as u8
+                | 2 << 3
+                | u8::from(index + 1 == blocks.len()) << 6
+                | u8::from(block.tables.is_some()) << 7;
+            starts.push(stream.len());
+            stream.push(flags);
+            stream.push(0x5a ^ flags ^ size[0] ^ size[1] ^ size[2]);
+            stream.extend_from_slice(&size[..3]);
+            stream.extend_from_slice(&payload);
+        }
+        (stream, starts, expected, ends)
+    }
+
+    /// Everything one [`LzDecoder::process_buffered_blocks`] call shows its
+    /// caller. The tables are left out after an error, which ends the member.
+    #[derive(Debug, PartialEq)]
+    struct RoundOutcome {
+        result: Result<usize, String>,
+        output_size: u64,
+        output: Vec<u8>,
+        code_lengths: Option<Vec<u8>>,
+    }
+
+    fn run_round(stream: &[u8], unpacked_size: u64, per_batch: bool) -> (RoundOutcome, usize) {
+        let mut input = stream.to_vec();
+        input.resize(stream.len() + LOOKAHEAD_BYTES, 0);
+        let mut decoder = LzDecoder::new(128 * 1024, 1);
+        decoder.per_batch_controller = per_batch;
+        decoder.begin_file_decode(unpacked_size);
+        let mut output_size = 0;
+        let mut output = Vec::new();
+        reset_dispatch_count();
+        let result = decoder.process_buffered_blocks(
+            &input,
+            stream.len(),
+            stream.len(),
+            unpacked_size,
+            &mut output_size,
+            &mut output,
+        );
+        let code_lengths = result.is_ok().then(|| decoder.code_lengths.clone());
+        let outcome = RoundOutcome {
+            result: result.map_err(|error| error.to_string()),
+            output_size,
+            output,
+            code_lengths,
+        };
+        (outcome, dispatch_count())
+    }
+
+    /// Table blocks followed by any number of blocks that reuse the tables,
+    /// with block lengths that differ and tables that do too.
+    fn reuse_layout(spans: &[usize], literals: usize) -> Vec<FramedBlock> {
+        let mut layout = Vec::new();
+        for (span, &reusing) in spans.iter().enumerate() {
+            let width = if span % 2 == 0 { 9 } else { 10 };
+            layout.push(FramedBlock::new(Some(width), literals + span));
+            for block in 0..reusing {
+                layout.push(FramedBlock::new(None, literals + block % 5));
+            }
+        }
+        layout
+    }
+
+    #[test]
+    fn ring_decodes_table_reuse_like_the_per_batch_controller() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        for spans in [
+            &[5][..],
+            &[40, 40, 1, 2, 3, 0, 0, 7],
+            &[17, 0, 16, 1, 0, 15, 2],
+            &[1, 2, 1, 2, 0, 33],
+        ] {
+            let layout = reuse_layout(spans, 40);
+            let (stream, _, expected, ends) = framed_stream(&layout);
+
+            let (ring, rings) = run_round(&stream, expected.len() as u64, false);
+            let (per_batch, _) = run_round(&stream, expected.len() as u64, true);
+            assert_eq!(ring.result, Ok(stream.len()));
+            assert_eq!(ring.output, expected);
+            assert_eq!(ring, per_batch, "spans {spans:?}");
+            assert_eq!(rings, 1, "the whole stream is one ring");
+
+            // The member's output completes at, just short of and just past the
+            // end of every block.
+            for &end in &ends {
+                for size in [end - 20, end, end + 1] {
+                    let (ring, _) = run_round(&stream, size as u64, false);
+                    let (per_batch, _) = run_round(&stream, size as u64, true);
+                    assert_eq!(ring, per_batch, "spans {spans:?} size {size}");
+                }
+            }
+        }
+    }
+
+    /// A worker rejects a block whose last symbol runs past its end; the inline
+    /// decoder takes it. Which of the two decides depends on the block's place.
+    #[test]
+    fn ring_reports_damage_like_the_per_batch_controller() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        let layout = reuse_layout(&[5, 40, 1, 2, 3, 0], 40);
+        let (mut failed, mut passed) = (0, 0);
+        for index in 0..layout.len() {
+            let mut cut = layout.clone();
+            cut[index].cut = 3;
+            let (cut_stream, starts, expected, ends) = framed_stream(&cut);
+            // Turning a byte of the tables over damages the block carrying them.
+            let mut bad_tables = cut_stream.clone();
+            bad_tables[starts[index] + 5..][..8].fill(0xff);
+
+            for stream in [&cut_stream, &bad_tables] {
+                let middle = ends[index] - 20;
+                for size in [expected.len(), ends[index], middle] {
+                    let (ring, _) = run_round(stream, size as u64, false);
+                    let (per_batch, _) = run_round(stream, size as u64, true);
+                    assert_eq!(ring, per_batch, "block {index} size {size}");
+                    if ring.result.is_ok() {
+                        passed += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+        }
+        assert!(failed > 0 && passed > 0, "failed {failed} passed {passed}");
+    }
+
+    /// A queued filter that reaches past the declared size moves the bound for
+    /// a batch but not for a block decoded inline.
+    #[test]
+    fn ring_bounds_a_filter_past_the_declared_size_like_the_per_batch_controller() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        let spans = [5, 3, 1, 6, 0];
+        let blocks = reuse_layout(&spans, 40);
+        for index in 0..blocks.len() {
+            let mut layout = blocks.clone();
+            layout[index].filter = Some(300);
+            let (stream, _, _, ends) = framed_stream(&layout);
+            for &end in &ends {
+                let size = (end - 20) as u64;
+                let (ring, _) = run_round(&stream, size, false);
+                let (per_batch, _) = run_round(&stream, size, true);
+                assert_eq!(ring, per_batch, "filter in block {index} size {size}");
+            }
+        }
+    }
+
+    /// Records every write with the volume it was made to.
+    struct VolumeWriter<'a> {
+        volume: usize,
+        writes: &'a std::cell::RefCell<Vec<(usize, Vec<u8>)>>,
+    }
+
+    impl std::io::Write for VolumeWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.writes.borrow_mut().push((self.volume, bytes.to_vec()));
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The volumes' byte counts or the error, every write, and the number of
+    /// batches that shared a ring.
+    type ChunkedOutcome = (
+        Result<Vec<(usize, u64)>, String>,
+        Vec<(usize, Vec<u8>)>,
+        usize,
+    );
+
+    fn run_chunked(
+        stream: &[u8],
+        boundaries: &[usize],
+        unpacked_size: u64,
+        per_batch: bool,
+    ) -> ChunkedOutcome {
+        let transitions = boundaries
+            .iter()
+            .enumerate()
+            .map(|(index, &offset)| crate::decompress::VolumeTransition {
+                volume_index: index + 1,
+                compressed_offset: offset as u64,
+            })
+            .collect();
+        let writes = std::cell::RefCell::new(Vec::new());
+        let mut decoder = LzDecoder::new(128 * 1024, 1);
+        decoder.per_batch_controller = per_batch;
+        let result = decoder.decompress_reader_to_writer_chunked(
+            stream,
+            unpacked_size,
+            0,
+            Arc::new(Mutex::new(transitions)),
+            |volume| {
+                Ok(VolumeWriter {
+                    volume,
+                    writes: &writes,
+                })
+            },
+        );
+        let overlaps = decoder.pipelined_dispatches;
+        (
+            result.map_err(|error| error.to_string()),
+            writes.into_inner(),
+            overlaps,
+        )
+    }
+
+    #[test]
+    fn chunked_volumes_decode_alike_on_the_ring_and_per_batch() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        // Several windows of output, so that writes happen inside a volume.
+        let layout = reuse_layout(&[50, 0, 0, 0, 1, 30, 2, 28], 4000);
+        let (stream, starts, expected, ends) = framed_stream(&layout);
+        let boundaries = [
+            // Inside a block, twice inside one block, and right at a header.
+            starts[45] + 700,
+            starts[70] + 1,
+            starts[70] + 2000,
+            starts[100],
+        ];
+
+        let compare = |stream: &[u8], size: usize| -> ChunkedOutcome {
+            let ring = run_chunked(stream, &boundaries, size as u64, false);
+            let per_batch = run_chunked(stream, &boundaries, size as u64, true);
+            assert_eq!(ring.0, per_batch.0, "size {size}");
+            assert!(ring.1 == per_batch.1, "size {size}: writes differ");
+            assert!(ring.2 > 0, "no batch was decoded ahead");
+            assert_eq!(per_batch.2, 0);
+            ring
+        };
+
+        // A block belongs to the volume its header starts in.
+        let (result, writes, _) = compare(&stream, expected.len());
+        let mut output = vec![Vec::new(); boundaries.len() + 1];
+        for (volume, bytes) in writes {
+            output[volume].extend_from_slice(&bytes);
+        }
+        let mut wanted = vec![Vec::new(); boundaries.len() + 1];
+        let mut from = 0;
+        for (&start, &end) in starts.iter().zip(&ends) {
+            let volume = boundaries.iter().filter(|&&at| at <= start).count();
+            wanted[volume].extend_from_slice(&expected[from..end]);
+            from = end;
+        }
+        assert!(output == wanted, "a volume got another one's bytes");
+        assert_eq!(
+            result.unwrap(),
+            wanted
+                .iter()
+                .enumerate()
+                .map(|(volume, bytes)| (volume, bytes.len() as u64))
+                .collect::<Vec<_>>()
+        );
+
+        // The declared size ends the member inside a later batch.
+        for block in [30, 46, 71, 99, 110] {
+            for size in [ends[block] - 100, ends[block]] {
+                let (result, writes, _) = compare(&stream, size);
+                assert!(result.is_ok());
+                let written: usize = writes.iter().map(|(_, bytes)| bytes.len()).sum();
+                assert_eq!(written, size);
+            }
+        }
+
+        // A damaged block in a later batch, in the first volume and in others.
+        for block in [35, 60, 93, 112] {
+            let mut damaged = layout.clone();
+            damaged[block].cut = 3;
+            let (damaged, ..) = framed_stream(&damaged);
+            let (result, ..) = compare(&damaged, expected.len());
+            assert!(result.is_err(), "block {block}");
+        }
+    }
+
+    /// The in-memory entry point scans the headers before it asks.
+    #[test]
+    fn in_memory_members_that_cannot_dispatch_do_not_start_the_pool() {
+        if rar_decode_threads() <= 1 {
+            return;
+        }
+        let small = FramedBlock::new(Some(9), 50);
+        let large = FramedBlock::new(Some(9), 130_000);
+        for (layout, asks) in [
+            (vec![small.clone()], false),
+            (vec![large.clone(), small.clone(), small.clone()], false),
+            (vec![small.clone(), large.clone()], false),
+            (vec![small.clone(), large, small.clone()], false),
+            (vec![small.clone(), small], true),
+        ] {
+            let (stream, _, expected, _) = framed_stream(&layout);
+            let mut decoder = LzDecoder::new(128 * 1024, 1);
+            let mut output = Vec::new();
+            WORKER_COUNT_REQUESTS.set(0);
+            let written = decoder
+                .decompress_to_writer(&stream, expected.len() as u64, &mut output)
+                .unwrap();
+            assert_eq!(written, expected.len() as u64);
+            assert!(output == expected);
+            assert_eq!(WORKER_COUNT_REQUESTS.get() > 0, asks);
         }
     }
 

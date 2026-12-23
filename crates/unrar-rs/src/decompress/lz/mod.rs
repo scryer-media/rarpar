@@ -290,6 +290,10 @@ pub struct LzDecoder {
     /// decoder to ask.
     #[cfg(test)]
     pipelined_dispatches: usize,
+    /// Decode staged input with the controller that joins the workers after
+    /// every batch, as the reference the ring is compared with.
+    #[cfg(test)]
+    per_batch_controller: bool,
 }
 
 impl LzDecoder {
@@ -353,6 +357,8 @@ impl LzDecoder {
             staged_input: None,
             #[cfg(test)]
             pipelined_dispatches: 0,
+            #[cfg(test)]
+            per_batch_controller: false,
         };
         decoder.recompute_flush_border();
         Ok(decoder)
@@ -1969,11 +1975,10 @@ impl LzDecoder {
                 .unwrap_or(header_limit);
             if span > 0 {
                 let prev_output = output_size;
-                // Sequential batches, deliberately: this driver switches
-                // `current_writer` and tallies per-volume bytes as apply
-                // progresses, so decoding a batch ahead of the boundary check
-                // would attribute output to the wrong volume.
-                let consumed = self.process_buffered_blocks_sequential(
+                // Every block this call takes starts before the boundary, so
+                // all of its output belongs to the current volume, however far
+                // ahead of the apply the workers decode.
+                let consumed = self.process_buffered_blocks(
                     staged.padded_input(),
                     staged.logical_len(),
                     span,
