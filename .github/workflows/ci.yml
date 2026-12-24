@@ -247,7 +247,7 @@ jobs:
           toolchain: 1.97.1
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh nasm
+          .github/scripts/apt-install.sh nasm
       - name: Check reedsolomon-rs, par2-rs and par3-rs on Rust 1.94
         run: cargo +1.94 check --locked -p reedsolomon-rs -p par2-rs -p par3-rs --features par2-rs/blake3
       - name: Check unrar-rs on Rust 1.97.1
@@ -280,7 +280,7 @@ jobs:
           components: clippy
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -347,7 +347,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -424,7 +424,7 @@ jobs:
           targets: wasm32-wasip1,wasm32-wasip2,wasm32-unknown-unknown
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -591,7 +591,7 @@ jobs:
           components: clippy
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold
+          .github/scripts/apt-install.sh mold
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -656,7 +656,7 @@ jobs:
           targets: wasm32-wasip1
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -769,7 +769,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -922,7 +922,7 @@ jobs:
           targets: wasm32-wasip1
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install the UnRAR oracle
         run: |
           set -euo pipefail
@@ -933,7 +933,7 @@ jobs:
           # multiverse component at job time and never vendored into this repo.
           # Installing it from apt keeps the oracle off any extra network
           # surface: this job already depends on apt for mold and nasm.
-          .github/scripts/ci/apt-install.sh unrar
+          .github/scripts/apt-install.sh unrar
 
           unrar_bin="$(command -v unrar)"
           # Ubuntu also carries `unrar-free`, an unrelated implementation that
@@ -1082,7 +1082,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold
+          .github/scripts/apt-install.sh mold
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -1390,10 +1390,10 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - name: Install build dependencies
-        # About a minute as a rule. The baseline amd64 toolchain reinstall
-        # downloads outside apt-install.sh's deadline, so a stalled mirror
-        # ends the step here and not at the job's limit.
-        timeout-minutes: 15
+        # About a minute as a rule, and within this limit when apt-install.sh
+        # has to leave a slow mirror: a mirror slow everywhere ends the step
+        # here and not at the job's limit.
+        timeout-minutes: 30
         env:
           TARGET: ${{ matrix.target }}
         run: .github/scripts/ci/target-checks-install-build-dependencies-linux.sh
@@ -1771,7 +1771,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -1951,7 +1951,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm mandoc
+          .github/scripts/apt-install.sh mold nasm mandoc
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -2053,7 +2053,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          .github/scripts/ci/apt-install.sh mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -2135,7 +2135,7 @@ jobs:
           # non-wasm targets only) on unrar-rs with its AWS-LC backend, which
           # brings in aws-lc-sys. The wasm lanes compile none of it -- those
           # dev-dependencies are target-gated off wasm.
-          .github/scripts/ci/apt-install.sh nasm
+          .github/scripts/apt-install.sh nasm
       - name: Hydrate the test corpus (par2)
         run: cargo run --locked -p xtask -- test-corpus hydrate --profile par2
       - name: Set up Emscripten
@@ -2774,7 +2774,7 @@ jobs:
       - name: Install Valgrind and native build dependencies
         if: steps.gate.outputs.run == 'true'
         run: |
-          .github/scripts/ci/apt-install.sh valgrind nasm
+          .github/scripts/apt-install.sh valgrind nasm
       - name: Hydrate the test corpus (unit)
         # The par3-rs lib tests install into PAR-inside containers; see the
         # unit-tests lane.
@@ -2925,7 +2925,7 @@ jobs:
       - name: Install native build dependencies
         if: steps.gate.outputs.run == 'true'
         run: |
-          .github/scripts/ci/apt-install.sh nasm
+          .github/scripts/apt-install.sh nasm
       - name: Hydrate the test corpus (unit)
         # The hydrate tool is built without the sanitizer flags.
         if: steps.gate.outputs.run == 'true'

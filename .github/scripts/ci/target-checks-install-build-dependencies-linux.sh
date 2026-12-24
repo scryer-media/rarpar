@@ -9,4 +9,4 @@ case "$TARGET" in
   *-musl) packages+=(musl-tools) ;;
 esac
 .github/scripts/release/use-baseline-amd64-packages.sh
-.github/scripts/ci/apt-install.sh "${packages[@]}"
+.github/scripts/apt-install.sh "${packages[@]}"

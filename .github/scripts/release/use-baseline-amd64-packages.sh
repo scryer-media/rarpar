@@ -35,7 +35,6 @@ for sources in /etc/apt/sources.list.d/*.sources; do
     echo "restricted $sources to the baseline amd64 index"
   fi
 done
-sudo apt-get update
 # The packages that decide what the C compiler emits by default and what it
 # links statically: gcc, its per-triplet driver and back end, libgcc, and
 # glibc's development files.
@@ -46,6 +45,8 @@ if [ "${#toolchain[@]}" -gt 0 ]; then
   echo "reinstalling the baseline amd64 builds of: ${toolchain[*]}"
   # apt orders the v3 builds above the baseline ones, so swapping them back
   # is a downgrade of the same upstream version.
-  sudo apt-get install -y --no-install-recommends --reinstall --allow-downgrades "${toolchain[@]}"
+  # A few hundred MiB, seconds from a healthy mirror: leave a slow one early.
+  APT_INSTALL_DEADLINE=240 APT_INSTALL_OPTIONS="--reinstall --allow-downgrades" \
+    .github/scripts/apt-install.sh "${toolchain[@]}"
 fi
 gcc -v 2>&1 | grep -o -e '--with-arch[^ ]*' -e '--with-tune[^ ]*' || echo "gcc configures no default --with-arch"
