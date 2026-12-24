@@ -13,7 +13,7 @@ use zeroize::Zeroize;
 use super::store_copy::{FinishSpan, StoreSpans, copy_overlapped};
 use super::*;
 use crate::crypto::Blake2spHasher;
-use crate::hash_pipeline::SharedHashStream;
+use crate::hash_pipeline::{SegmentCrcs, SharedHashStream};
 use crate::volume::VolumeProvider;
 
 const STREAMING_STORE_CHUNK_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -301,7 +301,8 @@ const WINDOWS_FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 /// A member's ciphertext as its decrypting reader takes it.
 type StoreCiphertext<'r> = Box<dyn Read + Send + 'r>;
 
-/// Finishes the spans of a plain stored member: checksums them.
+/// Finishes the spans of a plain stored member: checksums them. The span that
+/// shows a segment of the member to be damaged is not written.
 struct HashStoredSpans<'a>(&'a SharedHashStream);
 
 impl FinishSpan for HashStoredSpans<'_> {
@@ -310,7 +311,10 @@ impl FinishSpan for HashStoredSpans<'_> {
     fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
         match self.0.update(span) {
             Ok(()) => ControlFlow::Continue(()),
-            Err(error) => ControlFlow::Break(Err(error.into())),
+            Err(error) => {
+                span.clear();
+                ControlFlow::Break(Err(error.into()))
+            }
         }
     }
 
@@ -5086,6 +5090,27 @@ impl RarArchive {
         }
     }
 
+    /// Whether one CRC32 pass can serve a stored member and the segments that
+    /// hold it ([`SharedHashStream::for_stored_segments`]): it is plain, spans
+    /// volumes, is checked against a CRC32 and nothing else, and states its
+    /// size. Reading a member of unknown size ends with a probe past its limit,
+    /// whose byte is not the member's.
+    fn segments_share_member_crc(
+        fh: &FileHeader,
+        hash: Option<&FileHash>,
+        verify: bool,
+        encrypted: bool,
+        segments: &[DataSegment],
+    ) -> bool {
+        segments.len() > 1
+            && !encrypted
+            && verify
+            && fh.data_crc32.is_some()
+            && hash.is_none()
+            && Self::expected_rar14_hash(fh, verify).is_none()
+            && fh.unpacked_size.is_some()
+    }
+
     fn verify_member_blake2(
         member_name: &str,
         expected: Option<[u8; 32]>,
@@ -5504,17 +5529,28 @@ impl RarArchive {
 
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            let stream_hash = SharedHashStream::for_stored_copy(
-                matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
-                matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
-                expected_blake.is_some(),
-                self.target_unpacked_size(&fh),
-            );
+            let segments = self.members[index].segments.clone();
+            let stream_hash = if Self::segments_share_member_crc(
+                &fh,
+                hash.as_ref(),
+                options.verify,
+                member_password.is_some(),
+                &segments,
+            ) {
+                SharedHashStream::for_stored_segments(self.target_unpacked_size(&fh), true)
+            } else {
+                SharedHashStream::for_stored_copy(
+                    matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
+                    matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
+                    expected_blake.is_some(),
+                    self.target_unpacked_size(&fh),
+                )
+            };
             let (written, actual_crc, actual_data_hash, actual_blake) = {
-                let segments = self.members[index].segments.clone();
                 let base_reader =
                     ArchiveSegmentReader::new(&mut self.volumes, &self.limits, &segments, &fh.name)
-                        .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key));
+                        .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key))
+                        .with_segment_crcs(stream_hash.segment_crcs());
 
                 let written = if let Some(ref pwd) = member_password {
                     let kdf_cache = &self.kdf_cache;
@@ -6189,17 +6225,28 @@ impl RarArchive {
 
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            let stream_hash = SharedHashStream::for_stored_copy(
-                matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
-                matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
-                expected_blake.is_some(),
-                self.target_unpacked_size(&fh),
-            );
+            let segments = self.members[index].segments.clone();
+            let stream_hash = if Self::segments_share_member_crc(
+                &fh,
+                hash.as_ref(),
+                options.verify,
+                member_password.is_some(),
+                &segments,
+            ) {
+                SharedHashStream::for_stored_segments(self.target_unpacked_size(&fh), true)
+            } else {
+                SharedHashStream::for_stored_copy(
+                    matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
+                    matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
+                    expected_blake.is_some(),
+                    self.target_unpacked_size(&fh),
+                )
+            };
             let (written, actual_crc, actual_data_hash, actual_blake) = {
-                let segments = self.members[index].segments.clone();
                 let base_reader =
                     ArchiveSegmentReader::new(&mut self.volumes, &self.limits, &segments, &fh.name)
-                        .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key));
+                        .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key))
+                        .with_segment_crcs(stream_hash.segment_crcs());
 
                 let written = if let Some(ref pwd) = member_password {
                     let kdf_cache = &self.kdf_cache;
@@ -6653,18 +6700,29 @@ impl RarArchive {
         let volume_tracker = Arc::new(AtomicUsize::new(
             segments.first().map_or(0, |segment| segment.volume_index),
         ));
+        let shared_hash = if Self::segments_share_member_crc(
+            &fh,
+            hash.as_ref(),
+            options.verify,
+            member_password.is_some(),
+            &segments,
+        ) {
+            Some(SharedHashStream::for_stored_segments(unpacked_size, false))
+        } else {
+            (expected_crc.is_some() || expected_blake.is_some()).then(|| {
+                SharedHashStream::for_stored(
+                    expected_crc.is_some(),
+                    expected_blake.is_some(),
+                    unpacked_size,
+                )
+            })
+        };
         let base_reader =
             ArchiveSegmentReader::new(&mut self.volumes, &self.limits, &segments, &fh.name)
                 .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key))
-                .with_volume_tracker(Arc::clone(&volume_tracker));
+                .with_volume_tracker(Arc::clone(&volume_tracker))
+                .with_segment_crcs(shared_hash.as_ref().and_then(|hash| hash.segment_crcs()));
 
-        let shared_hash = (expected_crc.is_some() || expected_blake.is_some()).then(|| {
-            SharedHashStream::for_stored(
-                expected_crc.is_some(),
-                expected_blake.is_some(),
-                unpacked_size,
-            )
-        });
         let mut writer_factory = writer_factory;
 
         let chunks = if let Some(ref pwd) = member_password {
@@ -6813,9 +6871,19 @@ impl RarArchive {
             return Ok(0);
         }
 
+        let segments_hash = (fh.compression.method == CompressionMethod::Store
+            && Self::segments_share_member_crc(
+                &fh,
+                hash.as_ref(),
+                options.verify,
+                member_password.is_some(),
+                &entry.segments,
+            ))
+        .then(|| SharedHashStream::for_stored_segments(unpacked_size, true));
         let base_reader =
             ArchiveSegmentReader::new(&mut self.volumes, &self.limits, &entry.segments, &fh.name)
-                .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key));
+                .with_packed_hash_key(rar5_crypto.as_ref().map(|crypto| crypto.hash_key))
+                .with_segment_crcs(segments_hash.as_ref().and_then(|hash| hash.segment_crcs()));
         let reader: Box<dyn std::io::Read + Send + '_> =
             if let Some(password) = member_password.as_deref() {
                 if archive_format.is_rar4_family() {
@@ -6855,12 +6923,14 @@ impl RarArchive {
             };
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            let stream_hash = SharedHashStream::for_stored_copy(
-                matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
-                matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
-                expected_blake.is_some(),
-                unpacked_size,
-            );
+            let stream_hash = segments_hash.unwrap_or_else(|| {
+                SharedHashStream::for_stored_copy(
+                    matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
+                    matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
+                    expected_blake.is_some(),
+                    unpacked_size,
+                )
+            });
             let (written, actual_crc, actual_data_hash, actual_blake) = {
                 let written =
                     Self::copy_reader_hashed(reader, writer, &stream_hash, store_limit, &fh.name)?;
@@ -7508,6 +7578,24 @@ impl RarArchive {
         Ok(written)
     }
 
+    /// The hash stream of a stored member read from a [`VolumeProvider`]. The
+    /// reader must take its [`SharedHashStream::segment_crcs`].
+    fn streaming_store_hash(
+        fh: &FileHeader,
+        plan: StreamingHashPlan,
+        encrypted: bool,
+        spans_volumes: bool,
+        unpacked_size: u64,
+    ) -> Arc<SharedHashStream> {
+        // As in `segments_share_member_crc`, of the segments known so far.
+        if spans_volumes && !encrypted && plan.crc32 && !plan.blake2sp && fh.unpacked_size.is_some()
+        {
+            SharedHashStream::for_stored_segments(unpacked_size, false)
+        } else {
+            SharedHashStream::for_stored(plan.crc32, plan.blake2sp, unpacked_size)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extract_member_streaming_store<W: Write>(
         &self,
@@ -7516,7 +7604,7 @@ impl RarArchive {
         options: &ExtractOptions,
         provider: &dyn VolumeProvider,
         segments: &[DataSegment],
-        _unpacked_size: u64,
+        unpacked_size: u64,
         writer: &mut W,
         password: Option<&str>,
         file_encryption: Option<&FileEncryptionInfo>,
@@ -7558,9 +7646,15 @@ impl RarArchive {
             streaming_hash_plan(expected_crc, expected_blake, options.verify, split_after);
 
         // Wrap in DecryptingReader if encrypted, otherwise read directly.
-        // Hashing runs off-thread for large members (see hash_pipeline).
-        let stream_hash =
-            SharedHashStream::for_stored(hash_plan.crc32, hash_plan.blake2sp, _unpacked_size);
+        // See hash_pipeline for the thread that hashes.
+        let stream_hash = Self::streaming_store_hash(
+            fh,
+            hash_plan,
+            password.is_some(),
+            split_after || segments.len() > 1,
+            unpacked_size,
+        );
+        let chained = chained.with_segment_crcs(stream_hash.segment_crcs());
         let mut written = 0u64;
 
         // For declared Store members, use the unpacked size to avoid copying
@@ -7953,7 +8047,7 @@ impl RarArchive {
         options: &ExtractOptions,
         provider: &dyn VolumeProvider,
         segments: &[DataSegment],
-        _unpacked_size: u64,
+        unpacked_size: u64,
         first_vol: usize,
         mut writer_factory: F,
         password: Option<&str>,
@@ -8000,9 +8094,15 @@ impl RarArchive {
         };
         let hash_plan =
             streaming_hash_plan(expected_crc, expected_blake, options.verify, split_after);
-        // Hashing runs off-thread for large members (see hash_pipeline).
-        let stream_hash =
-            SharedHashStream::for_stored(hash_plan.crc32, hash_plan.blake2sp, _unpacked_size);
+        // See hash_pipeline for the thread that hashes.
+        let stream_hash = Self::streaming_store_hash(
+            fh,
+            hash_plan,
+            password.is_some(),
+            split_after || segments.len() > 1,
+            unpacked_size,
+        );
+        let chained = chained.with_segment_crcs(stream_hash.segment_crcs());
 
         let store_limit = self.store_copy_limit(fh);
 
@@ -8640,6 +8740,74 @@ enum SegmentPackedHashState {
     Blake2sp(Box<Blake2spHasher>),
 }
 
+/// Check `actual`, the plain CRC32 of a segment's packed bytes, against the one
+/// its header states.
+fn verify_packed_crc32(
+    member_name: String,
+    volume_index: usize,
+    expected: u32,
+    uses_mac: bool,
+    hash_key: Option<&[u8; 32]>,
+    mut actual: u32,
+) -> std::io::Result<()> {
+    if uses_mac {
+        let Some(hash_key) = hash_key else {
+            return Err(RarError::CorruptArchive {
+                detail: format!(
+                    "packed segment for {member_name} in volume {volume_index} is missing a RAR5 hash key"
+                ),
+            }
+            .into_io());
+        };
+        actual = crate::crypto::convert_crc32_to_mac(actual, hash_key);
+    }
+    if actual != expected {
+        return Err(RarError::PackedDataCrcMismatch {
+            member: member_name,
+            volume: volume_index,
+            expected,
+            actual,
+        }
+        .into_io());
+    }
+    Ok(())
+}
+
+/// Begin the packed checksum of `segment`, in `segment_crcs` if the member has
+/// one. Returns the verifier the segment's reader still has to feed.
+fn begin_packed_hash(
+    member_name: &str,
+    segment: &DataSegment,
+    hash_key: Option<[u8; 32]>,
+    segment_crcs: Option<&SegmentCrcs>,
+) -> Option<SegmentPackedHashVerifier> {
+    if let Some(segment_crcs) = segment_crcs
+        && segment.data_size > 0
+    {
+        if let Some(PackedDataHash::Crc32(expected)) = segment.packed_hashes.preferred() {
+            let member_name = member_name.to_string();
+            let volume_index = segment.volume_index;
+            let uses_mac = segment.packed_hash_uses_mac;
+            segment_crcs.begin(
+                segment.data_size,
+                Some(Box::new(move |actual| {
+                    verify_packed_crc32(
+                        member_name,
+                        volume_index,
+                        expected,
+                        uses_mac,
+                        hash_key.as_ref(),
+                        actual,
+                    )
+                })),
+            );
+            return None;
+        }
+        segment_crcs.begin(segment.data_size, None);
+    }
+    SegmentPackedHashVerifier::new(member_name, segment, hash_key)
+}
+
 struct SegmentPackedHashVerifier {
     member_name: String,
     volume_index: usize,
@@ -8679,30 +8847,14 @@ impl SegmentPackedHashVerifier {
     fn finish(self) -> std::io::Result<()> {
         match (self.expected, self.state) {
             (PackedDataHash::Crc32(expected), SegmentPackedHashState::Crc32(hasher)) => {
-                let mut actual = hasher.finalize();
-                if self.uses_mac {
-                    actual = crate::crypto::convert_crc32_to_mac(
-                        actual,
-                        self.hash_key.as_ref().ok_or_else(|| {
-                            RarError::CorruptArchive {
-                                detail: format!(
-                                    "packed segment for {} in volume {} is missing a RAR5 hash key",
-                                    self.member_name, self.volume_index
-                                ),
-                            }
-                            .into_io()
-                        })?,
-                    );
-                }
-                if actual != expected {
-                    return Err(RarError::PackedDataCrcMismatch {
-                        member: self.member_name,
-                        volume: self.volume_index,
-                        expected,
-                        actual,
-                    }
-                    .into_io());
-                }
+                verify_packed_crc32(
+                    self.member_name,
+                    self.volume_index,
+                    expected,
+                    self.uses_mac,
+                    self.hash_key.as_ref(),
+                    hasher.finalize(),
+                )?;
             }
             (PackedDataHash::Blake2sp(expected), SegmentPackedHashState::Blake2sp(hasher)) => {
                 let mut actual = hasher.finalize();
@@ -8825,6 +8977,8 @@ pub struct ChainedSegmentReader<'a> {
     volume_tracker: Option<Arc<AtomicUsize>>,
     packed_hash_key: Option<[u8; 32]>,
     current_packed_hash: Option<SegmentPackedHashVerifier>,
+    /// The CRC32 pass that serves the segments and the member at once.
+    segment_crcs: Option<Arc<SegmentCrcs>>,
 }
 
 struct ArchiveSegmentReader<'a> {
@@ -8837,6 +8991,8 @@ struct ArchiveSegmentReader<'a> {
     volume_tracker: Option<Arc<AtomicUsize>>,
     packed_hash_key: Option<[u8; 32]>,
     current_packed_hash: Option<SegmentPackedHashVerifier>,
+    /// The CRC32 pass that serves the segments and the member at once.
+    segment_crcs: Option<Arc<SegmentCrcs>>,
 }
 
 impl<'a> ArchiveSegmentReader<'a> {
@@ -8858,6 +9014,7 @@ impl<'a> ArchiveSegmentReader<'a> {
             volume_tracker: None,
             packed_hash_key: None,
             current_packed_hash: None,
+            segment_crcs: None,
         }
     }
 
@@ -8868,6 +9025,13 @@ impl<'a> ArchiveSegmentReader<'a> {
 
     fn with_packed_hash_key(mut self, hash_key: Option<[u8; 32]>) -> Self {
         self.packed_hash_key = hash_key;
+        self
+    }
+
+    /// Checksum the segments, which are the member's own bytes, through
+    /// `segment_crcs`.
+    fn with_segment_crcs(mut self, segment_crcs: Option<Arc<SegmentCrcs>>) -> Self {
+        self.segment_crcs = segment_crcs;
         self
     }
 
@@ -8911,8 +9075,12 @@ impl<'a> ArchiveSegmentReader<'a> {
             tracker.store(seg.volume_index, Ordering::Release);
         }
         self.remaining_in_segment = seg.data_size;
-        self.current_packed_hash =
-            SegmentPackedHashVerifier::new(&self.member_name, seg, self.packed_hash_key);
+        self.current_packed_hash = begin_packed_hash(
+            &self.member_name,
+            seg,
+            self.packed_hash_key,
+            self.segment_crcs.as_deref(),
+        );
         if self.remaining_in_segment == 0 {
             self.finish_current_packed_hash()?;
         }
@@ -8949,6 +9117,9 @@ impl Read for ArchiveSegmentReader<'_> {
                 if let Some(verifier) = self.current_packed_hash.as_mut() {
                     verifier.update(&buf[..n]);
                 }
+                if let Some(segment_crcs) = &self.segment_crcs {
+                    segment_crcs.read(&buf[..n])?;
+                }
                 if self.remaining_in_segment == 0 {
                     self.finish_current_packed_hash()?;
                 }
@@ -8982,6 +9153,7 @@ impl<'a> ChainedSegmentReader<'a> {
             volume_tracker: None,
             packed_hash_key: None,
             current_packed_hash: None,
+            segment_crcs: None,
         }
     }
 
@@ -9031,6 +9203,13 @@ impl<'a> ChainedSegmentReader<'a> {
         self
     }
 
+    /// Checksum the segments, which are the member's own bytes, through
+    /// `segment_crcs`.
+    fn with_segment_crcs(mut self, segment_crcs: Option<Arc<SegmentCrcs>>) -> Self {
+        self.segment_crcs = segment_crcs;
+        self
+    }
+
     fn finish_current_packed_hash(&mut self) -> std::io::Result<()> {
         if let Some(verifier) = self.current_packed_hash.take() {
             verifier.finish()?;
@@ -9069,8 +9248,12 @@ impl<'a> ChainedSegmentReader<'a> {
         reader.seek(SeekFrom::Start(seg.data_offset))?;
         self.current_reader = Some(reader);
         self.remaining_in_segment = seg.data_size;
-        self.current_packed_hash =
-            SegmentPackedHashVerifier::new(&self.member_name, seg, self.packed_hash_key);
+        self.current_packed_hash = begin_packed_hash(
+            &self.member_name,
+            seg,
+            self.packed_hash_key,
+            self.segment_crcs.as_deref(),
+        );
         if self.remaining_in_segment == 0 {
             self.finish_current_packed_hash()?;
         }
@@ -9197,6 +9380,9 @@ impl Read for ChainedSegmentReader<'_> {
                 self.remaining_in_segment -= n as u64;
                 if let Some(verifier) = self.current_packed_hash.as_mut() {
                     verifier.update(&buf[..n]);
+                }
+                if let Some(segment_crcs) = &self.segment_crcs {
+                    segment_crcs.read(&buf[..n])?;
                 }
                 if self.remaining_in_segment == 0 {
                     self.finish_current_packed_hash()?;
@@ -13500,6 +13686,17 @@ mod tests {
         /// ascending offsets `cuts`. Every volume but the last carries the
         /// checksum of its own packed bytes.
         fn volumes(self, content: &[u8], digest_of: &[u8], cuts: &[usize]) -> Vec<Vec<u8>> {
+            self.volumes_of(content, digest_of, cuts, false)
+        }
+
+        /// [`Self::volumes`], with the archive marked solid if `solid`.
+        fn volumes_of(
+            self,
+            content: &[u8],
+            digest_of: &[u8],
+            cuts: &[usize],
+            solid: bool,
+        ) -> Vec<Vec<u8>> {
             use crate::header::common::flags;
             let vint = crate::vint::encode_vint;
 
@@ -13575,14 +13772,15 @@ mod tests {
                 }
 
                 // Archive flags: a volume (1), with a number field (2) after
-                // the first.
+                // the first, and solid (4).
                 let mut main = Vec::new();
+                let solid = u64::from(solid) << 2;
                 if cuts.is_empty() {
-                    main.extend_from_slice(&vint(0));
+                    main.extend_from_slice(&vint(solid));
                 } else if number == 0 {
-                    main.extend_from_slice(&vint(1));
+                    main.extend_from_slice(&vint(1 | solid));
                 } else {
-                    main.extend_from_slice(&vint(3));
+                    main.extend_from_slice(&vint(3 | solid));
                     main.extend_from_slice(&vint(number as u64));
                 }
 
@@ -13706,82 +13904,104 @@ mod tests {
         }
     }
 
-    /// How a stored member is taken from its volumes. Without a provider only
-    /// a solid archive can be extracted volume by volume.
+    /// How a stored member is taken from its volumes.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum StoredRoute {
+        ToMemory,
         ToWriter,
+        /// Without a provider only a solid archive can be extracted volume by
+        /// volume.
+        SolidToVolumes,
         ProviderToWriter,
         ProviderToVolumes,
     }
 
-    /// A stored member that spans volumes, large enough to overlap, copies
-    /// alike by default, in serial mode and with inline hashing: the same
-    /// bytes, the same bytes per volume and the same errors. Every route
-    /// starts one thread by default.
-    #[test]
-    fn stored_member_across_volumes_copies_alike_in_every_mode() {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum StoredMode {
+        Default,
+        Serial,
+        Inline,
+    }
+
+    /// What copying a stored member did.
+    struct StoredCopy {
+        /// Bytes per volume, on the routes that report them.
+        result: RarResult<Vec<(usize, u64)>>,
+        /// What was written, also by a copy that failed.
+        output: Vec<u8>,
+        /// Read-ahead threads, hash pipelines and hash lanes started.
+        threads: [usize; 3],
+        /// Bytes the calling thread put through CRC32.
+        crc_bytes: u64,
+    }
+
+    /// Open `volumes` and copy their first member.
+    fn copy_stored_member(volumes: &[Vec<u8>], route: StoredRoute, mode: StoredMode) -> StoredCopy {
         use crate::hash_pipeline::test_policy;
 
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        enum Mode {
-            Default,
-            Serial,
-            Inline,
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
         }
-        type Outcome = (Result<Vec<(usize, u64)>, String>, Vec<u8>);
 
-        fn run(volumes: &[Vec<u8>], route: StoredRoute, mode: Mode) -> (Outcome, [usize; 3]) {
-            struct Shared(Rc<RefCell<Vec<u8>>>);
-            impl Write for Shared {
-                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                    self.0.borrow_mut().extend_from_slice(buf);
-                    Ok(buf.len())
-                }
-                fn flush(&mut self) -> std::io::Result<()> {
-                    Ok(())
-                }
+        let mut archive = open_test_volumes(volumes);
+        archive.set_password(HASHED_MEMBER_PASSWORD);
+        archive.set_inline_hashing(mode == StoredMode::Inline);
+        if mode == StoredMode::Serial {
+            archive.set_decode_mode(crate::DecodeMode::Serial);
+        }
+        let provider = MemoryVolumes(volumes);
+        let output = Rc::new(RefCell::new(Vec::new()));
+        test_policy::take_lanes();
+        test_policy::take_pipelines();
+        test_policy::take_readers();
+        crate::crc::test_bytes::take();
+        let result = test_policy::with_cpus(8, || match route {
+            StoredRoute::ToMemory => {
+                let _decode = archive.execution.enter();
+                *output.borrow_mut() = extract_decoded(&mut archive, 0, true)?;
+                Ok(Vec::new())
             }
-
-            let readers = volumes
-                .iter()
-                .map(|bytes| Box::new(Cursor::new(bytes.clone())) as Box<dyn ReadSeek>)
-                .collect();
-            let mut archive = RarArchive::open_volumes(readers).expect("test volumes open");
-            archive.set_password(HASHED_MEMBER_PASSWORD);
-            archive.set_inline_hashing(mode == Mode::Inline);
-            if mode == Mode::Serial {
-                archive.set_decode_mode(crate::DecodeMode::Serial);
-            }
-            let provider = MemoryVolumes(volumes);
-            let output = Rc::new(RefCell::new(Vec::new()));
-            test_policy::take_lanes();
-            test_policy::take_pipelines();
-            test_policy::take_readers();
-            let result = test_policy::with_cpus(8, || {
-                let entry = if route != StoredRoute::ToWriter {
-                    archive.by_index_via(0, &provider)?
-                } else {
-                    archive.by_index(0)?
-                };
-                match route {
-                    StoredRoute::ToWriter | StoredRoute::ProviderToWriter => entry
-                        .copy_to(&mut Shared(Rc::clone(&output)))
-                        .map(|_| Vec::new()),
-                    StoredRoute::ProviderToVolumes => {
-                        entry.copy_to_volumes(|_| Ok(Shared(Rc::clone(&output))))
-                    }
-                }
-            });
-            let threads = [
+            StoredRoute::ToWriter => archive
+                .by_index(0)?
+                .copy_to(&mut Shared(Rc::clone(&output)))
+                .map(|_| Vec::new()),
+            StoredRoute::SolidToVolumes => archive
+                .by_index(0)?
+                .copy_to_volumes(|_| Ok(Shared(Rc::clone(&output)))),
+            StoredRoute::ProviderToWriter => archive
+                .by_index_via(0, &provider)?
+                .copy_to(&mut Shared(Rc::clone(&output)))
+                .map(|_| Vec::new()),
+            StoredRoute::ProviderToVolumes => archive
+                .by_index_via(0, &provider)?
+                .copy_to_volumes(|_| Ok(Shared(Rc::clone(&output)))),
+        });
+        StoredCopy {
+            result,
+            output: output.take(),
+            threads: [
                 test_policy::take_readers(),
                 test_policy::take_pipelines(),
                 test_policy::take_lanes(),
-            ];
-            let output = output.take();
-            ((result.map_err(|err| err.to_string()), output), threads)
+            ],
+            crc_bytes: crate::crc::test_bytes::take(),
         }
+    }
 
+    /// A stored member that spans volumes, large enough to overlap, copies
+    /// alike by default, in serial mode and with inline hashing: the same
+    /// bytes, the same bytes per volume and the same errors. A copy to a
+    /// writer starts one thread by default. The others start one unless the
+    /// checksum is combined from the volumes'.
+    #[test]
+    fn stored_member_across_volumes_copies_alike_in_every_mode() {
         let threshold = crate::hash_pipeline::PIPELINE_MIN_BYTES as usize;
         let content = stored_payload(threshold + 4_321);
         // Inside a cipher block, inside a span, and a volume of a few bytes.
@@ -13808,28 +14028,255 @@ mod tests {
                 for (volumes, fails) in
                     [(&right, false), (&wrong_member, true), (&wrong_part, true)]
                 {
-                    let (inline, threads) = run(volumes, route, Mode::Inline);
+                    let inline = copy_stored_member(volumes, route, StoredMode::Inline);
+                    let outcome = inline.result.map_err(|err| err.to_string());
                     let case = format!("{member:?}, {route:?}, fails {fails}");
-                    assert_eq!(threads, [0, 0, 0], "{case}");
-                    assert_eq!(inline.0.is_err(), fails, "{case}: {:?}", inline.0);
+                    assert_eq!(inline.threads, [0, 0, 0], "{case}");
+                    assert_eq!(outcome.is_err(), fails, "{case}: {outcome:?}");
                     if !fails {
-                        assert!(inline.1 == content, "{case}: output differs");
+                        assert!(inline.output == content, "{case}: output differs");
                     }
-                    for mode in [Mode::Default, Mode::Serial] {
-                        let (outcome, threads) = run(volumes, route, mode);
-                        let one_thread = if mode == Mode::Default && route == StoredRoute::ToWriter
-                        {
-                            [1, 0, 0]
-                        } else {
-                            [0, 1, 0]
-                        };
-                        assert_eq!(threads, one_thread, "{case}, {mode:?}");
-                        assert_eq!(outcome.0, inline.0, "{case}, {mode:?}");
-                        assert!(outcome.1 == inline.1, "{case}, {mode:?}: outputs differ");
+                    for mode in [StoredMode::Default, StoredMode::Serial] {
+                        let copy = copy_stored_member(volumes, route, mode);
+                        let threads =
+                            if mode == StoredMode::Default && route == StoredRoute::ToWriter {
+                                [1, 0, 0]
+                            } else if member == HashedMember::StoredCrc {
+                                [0, 0, 0]
+                            } else {
+                                [0, 1, 0]
+                            };
+                        assert_eq!(copy.threads, threads, "{case}, {mode:?}");
+                        assert_eq!(
+                            copy.result.map_err(|err| err.to_string()),
+                            outcome,
+                            "{case}, {mode:?}"
+                        );
+                        assert!(
+                            copy.output == inline.output,
+                            "{case}, {mode:?}: outputs differ"
+                        );
                     }
                 }
             }
         }
+    }
+
+    const STORED_ROUTES: [(StoredRoute, bool); 8] = [
+        (StoredRoute::ToMemory, false),
+        (StoredRoute::ToMemory, true),
+        (StoredRoute::ToWriter, false),
+        (StoredRoute::ToWriter, true),
+        (StoredRoute::SolidToVolumes, true),
+        (StoredRoute::ProviderToWriter, false),
+        (StoredRoute::ProviderToVolumes, false),
+        (StoredRoute::ProviderToVolumes, true),
+    ];
+
+    /// On every route, small and large, one wrong byte in a volume is that
+    /// volume's packed checksum error and one in the last is the member's.
+    /// Nothing of the read that completed the damaged volume is written.
+    #[test]
+    fn stored_member_across_volumes_names_the_damaged_volume() {
+        let threshold = crate::hash_pipeline::PIPELINE_MIN_BYTES as usize;
+        for (len, cuts) in [
+            (300_000, vec![100_000, 100_001, 100_001, 250_000]),
+            (
+                threshold + 4_321,
+                vec![3_000_005, 3_000_012, 3_000_012, 7_340_032],
+            ),
+        ] {
+            let content = stored_payload(len);
+            let starts: Vec<usize> = std::iter::once(0).chain(cuts.iter().copied()).collect();
+            let ends: Vec<usize> = cuts.iter().copied().chain([len]).collect();
+            for (route, solid) in STORED_ROUTES {
+                let right = HashedMember::StoredCrc.volumes_of(&content, &content, &cuts, solid);
+                for (volume, (&start, &end)) in starts.iter().zip(&ends).enumerate() {
+                    if start == end {
+                        continue;
+                    }
+                    let mut wrong_content = content.clone();
+                    wrong_content[end - 1] ^= 0x40;
+                    let mut wrong = right.clone();
+                    let last = volume == cuts.len();
+                    let tail = rar5_block(5, 0, &[], &crate::vint::encode_vint(1)).len();
+                    let at = wrong[volume].len() - tail - 1;
+                    wrong[volume][at] ^= 0x40;
+                    for mode in [StoredMode::Default, StoredMode::Serial, StoredMode::Inline] {
+                        let case =
+                            format!("{len}, {route:?}, solid {solid}, {mode:?}, volume {volume}");
+                        let copy = copy_stored_member(&wrong, route, mode);
+                        let err = copy.result.expect_err(&case);
+                        let written = if last {
+                            let crcs =
+                                (crate::crc::hash(&content), crate::crc::hash(&wrong_content));
+                            assert!(
+                                matches!(
+                                    err,
+                                    RarError::DataCrcMismatch { expected, actual, .. }
+                                        if (expected, actual) == crcs
+                                ),
+                                "{case}: {err:?}"
+                            );
+                            len
+                        } else {
+                            let crcs = (
+                                crate::crc::hash(&content[start..end]),
+                                crate::crc::hash(&wrong_content[start..end]),
+                            );
+                            assert!(
+                                matches!(
+                                    &err,
+                                    RarError::PackedDataCrcMismatch {
+                                        member,
+                                        volume: damaged,
+                                        expected,
+                                        actual,
+                                    } if member == "a"
+                                        && *damaged == volume
+                                        && (*expected, *actual) == crcs
+                                ),
+                                "{case}: {err:?}"
+                            );
+                            let read = if route == StoredRoute::SolidToVolumes {
+                                STREAMING_STORE_CHUNK_BUFFER_BYTES
+                            } else {
+                                STORE_HASHED_CHUNK_BYTES
+                            };
+                            start + (end - start - 1) / read * read
+                        };
+                        // A failed extraction to memory hands nothing back.
+                        if route != StoredRoute::ToMemory {
+                            assert_eq!(copy.output.len(), written, "{case}");
+                            assert!(copy.output == wrong_content[..written], "{case}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Copying a plain stored member that spans volumes takes each byte
+    /// through CRC32 once on every route.
+    #[test]
+    fn stored_member_across_volumes_is_checksummed_once() {
+        let content = stored_payload(crate::hash_pipeline::PIPELINE_MIN_BYTES as usize + 4_321);
+        let len = content.len() as u64;
+        // Room for the headers that are parsed on the way.
+        let once = len..len + 4_096;
+        for (route, solid) in STORED_ROUTES {
+            let volumes = HashedMember::StoredCrc.volumes_of(
+                &content,
+                &content,
+                &[3_000_005, 3_000_012, 7_340_032],
+                solid,
+            );
+            for mode in [StoredMode::Inline, StoredMode::Serial] {
+                let copy = copy_stored_member(&volumes, route, mode);
+                let case = format!("{route:?}, solid {solid}, {mode:?}");
+                copy.result.unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert!(copy.output == content, "{case}: output differs");
+                assert_eq!(copy.threads, [0, 0, 0], "{case}");
+                assert!(once.contains(&copy.crc_bytes), "{case}: {}", copy.crc_bytes);
+            }
+        }
+    }
+
+    /// Volumes RAR wrote, of both header families: every route checksums the
+    /// stored member once and finds a damaged volume.
+    #[test]
+    fn stored_member_across_rar_volumes_is_checksummed_once() {
+        for dir in ["rar4", "rar5"] {
+            let volumes: Option<Vec<Vec<u8>>> = (1..=5)
+                .map(|part| hydrated_fixture(dir, &format!("{dir}_mv_store.part{part}.rar")))
+                .collect();
+            let Some(volumes) = volumes else {
+                continue;
+            };
+            let archive = open_test_volumes(&volumes);
+            let entry = &archive.members[0];
+            assert_eq!(
+                entry.file_header.compression.method,
+                CompressionMethod::Store
+            );
+            assert!(entry.segments.len() > 1);
+            let len = entry.file_header.unpacked_size.expect("stated size");
+            let mut damaged = volumes.clone();
+            let segment = &entry.segments[1];
+            damaged[segment.volume_index][segment.data_offset as usize + 10] ^= 1;
+            let damaged_volume = segment.volume_index;
+            for route in [
+                StoredRoute::ToMemory,
+                StoredRoute::ToWriter,
+                StoredRoute::ProviderToWriter,
+                StoredRoute::ProviderToVolumes,
+            ] {
+                let copy = copy_stored_member(&volumes, route, StoredMode::Default);
+                copy.result
+                    .unwrap_or_else(|err| panic!("{dir}, {route:?}: {err}"));
+                assert_eq!(copy.output.len() as u64, len, "{dir}, {route:?}");
+                assert!(
+                    (len..len + 4_096).contains(&copy.crc_bytes),
+                    "{dir}, {route:?}: {} of {len}",
+                    copy.crc_bytes
+                );
+                let err = copy_stored_member(&damaged, route, StoredMode::Default)
+                    .result
+                    .expect_err("a damaged volume must fail");
+                assert!(
+                    matches!(
+                        err,
+                        RarError::PackedDataCrcMismatch { volume, .. } if volume == damaged_volume
+                    ),
+                    "{dir}, {route:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    /// A packed checksum in MAC form is converted for its comparison only: the
+    /// member's checksum is combined from the plain ones.
+    #[test]
+    fn stored_segment_crcs_compare_in_mac_form() {
+        let key = [0x37; 32];
+        let parts = [b"first segment".to_vec(), b"second".to_vec()];
+        let whole = parts.concat();
+        let segments = |flip: u32| -> Vec<DataSegment> {
+            parts
+                .iter()
+                .enumerate()
+                .map(|(volume, part)| {
+                    let mac =
+                        crate::crypto::convert_crc32_to_mac(crate::crc::hash(part), &key) ^ flip;
+                    let hashes = PackedDataHashes {
+                        crc32: Some(mac),
+                        blake2sp: None,
+                    };
+                    DataSegment::with_packed_hashes(volume, 0, part.len() as u64, hashes, true)
+                })
+                .collect()
+        };
+        let read = |segments: &[DataSegment], key: Option<[u8; 32]>| {
+            let provider = MemoryVolumes(&parts);
+            let stream = SharedHashStream::for_stored_segments(whole.len() as u64, false);
+            let mut reader = ChainedSegmentReader::new(segments, &provider)
+                .with_packed_hash_key(key)
+                .with_segment_crcs(stream.segment_crcs());
+            let mut output = Vec::new();
+            reader.read_to_end(&mut output).map_err(RarError::from)?;
+            assert_eq!(output, whole);
+            Ok::<_, RarError>(stream.finalize().expect("finalize").crc32)
+        };
+        assert_eq!(
+            read(&segments(0), Some(key)).expect("right checksums"),
+            Some(crate::crc::hash(&whole))
+        );
+        assert!(matches!(
+            read(&segments(1), Some(key)),
+            Err(RarError::PackedDataCrcMismatch { volume: 0, .. })
+        ));
+        let err = read(&segments(0), None).expect_err("no key");
+        assert!(err.to_string().contains("missing a RAR5 hash key"), "{err}");
     }
 
     /// When a write error, a later read error and a wrong checksum coincide,
@@ -13957,6 +14404,14 @@ mod tests {
             assert!(!policy::inline_hashing());
             assert_eq!(policy::max_decode_threads(), usize::MAX);
         }
+    }
+
+    fn open_test_volumes(volumes: &[Vec<u8>]) -> RarArchive {
+        let readers = volumes
+            .iter()
+            .map(|bytes| Box::new(Cursor::new(bytes.clone())) as Box<dyn ReadSeek>)
+            .collect();
+        RarArchive::open_volumes(readers).expect("test volumes open")
     }
 
     fn open_test_archive(bytes: &[u8]) -> RarArchive {

@@ -96,6 +96,12 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   each with the index `by_index` takes. A position in `metadata().members`
   is not that index when the archive holds a continuation entry whose first
   volume is absent.
+- A plain stored member that spans volumes and is checked by CRC-32 has its
+  bytes checksummed once. The member's CRC-32 is combined from those of its
+  volumes, where every volume with a packed checksum was read through CRC-32
+  a second time. Each volume is still checked before the read that completes
+  it is written, with the same errors. Read from a `VolumeProvider`, volume by
+  volume, or in `DecodeMode::Serial`, such a member starts no hashing thread.
 - Fix: `Entry::copy_to_volumes` without a provider, on a stored member of a
   solid multi-volume archive, gave the first bytes read from each later
   volume to the previous volume's writer and could omit the last volume from

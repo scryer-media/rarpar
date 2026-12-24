@@ -28,6 +28,9 @@
 //! its checksum, and each further thread adds a wakeup per span. A stored copy
 //! that overlaps its reads and writes gets no pipeline at all: its two threads
 //! share the checksum (see `archive::store_copy`).
+//! A plain stored member that spans volumes has no pipeline either when its
+//! only checksum is a CRC32: one pass over its bytes serves the packed CRC32 of
+//! each volume and, combined, the member's (see [`SegmentCrcs`]).
 //! A caller that asked for inline hashing
 //! ([`RarArchive::set_inline_hashing`](crate::RarArchive::set_inline_hashing))
 //! gets no pipeline at any size.
@@ -648,6 +651,129 @@ impl CrcShiftOp {
     }
 }
 
+/// Compares the CRC32 of a segment's bytes with what its header states.
+pub(crate) type SegmentCrcCheck = Box<dyn FnOnce(u32) -> io::Result<()> + Send>;
+
+/// The one CRC32 pass over a stored member that spans volumes.
+///
+/// A stored member's packed bytes are its own bytes, so the CRC32 each segment
+/// is checked against also yields the member's, combined in stream order. The
+/// segment reader [begins](Self::begin) each segment as it reaches it, and
+/// every byte then goes through [`Self::update`] once: in the reader, before
+/// the read returns, or in the copy that takes the reader's spans, before it
+/// writes them. Either way a segment's mismatch surfaces before the bytes that
+/// completed the segment are written.
+pub(crate) struct SegmentCrcs {
+    /// Segments the reader has reached and [`Self::update`] has not. Apart from
+    /// `fold`, so that the reader never waits for a span's checksum.
+    begun: std::sync::Mutex<VecDeque<SegmentCrc>>,
+    fold: std::sync::Mutex<SegmentFold>,
+    /// Whether the copy updates this, and not the reader.
+    in_copy: bool,
+}
+
+struct SegmentCrc {
+    len: u64,
+    remaining: u64,
+    crc: crate::crc::Crc32,
+    check: Option<SegmentCrcCheck>,
+}
+
+#[derive(Default)]
+struct SegmentFold {
+    current: Option<SegmentCrc>,
+    /// CRC32 of every segment before the current one.
+    crc: u32,
+}
+
+impl SegmentFold {
+    /// Append the `len` bytes that went into `crc`, and return their CRC32.
+    fn append(&mut self, len: u64, crc: crate::crc::Crc32) -> u32 {
+        let crc = crc.finalize();
+        self.crc = CrcShiftOp::new(len).shift(self.crc) ^ crc;
+        crc
+    }
+}
+
+impl SegmentCrcs {
+    fn new(in_copy: bool) -> Self {
+        Self {
+            begun: std::sync::Mutex::new(VecDeque::new()),
+            fold: std::sync::Mutex::new(SegmentFold::default()),
+            in_copy,
+        }
+    }
+
+    /// Reader side: the bytes read from here on are the next segment's, `len`
+    /// of them and at least one. `check` runs once the last is in.
+    pub(crate) fn begin(&self, len: u64, check: Option<SegmentCrcCheck>) {
+        debug_assert!(len > 0, "an empty segment has no last byte");
+        self.begun
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(SegmentCrc {
+                len,
+                remaining: len,
+                crc: crate::crc::Crc32::new(),
+                check,
+            });
+    }
+
+    /// Reader side: `data` was read. Checksums it unless the copy does.
+    pub(crate) fn read(&self, data: &[u8]) -> io::Result<()> {
+        if self.in_copy {
+            return Ok(());
+        }
+        self.update(data)
+    }
+
+    /// Checksum the next bytes of the member, which lie in one segment.
+    fn update(&self, data: &[u8]) -> io::Result<()> {
+        let mut fold = self
+            .fold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if fold.current.is_none() {
+            fold.current = self
+                .begun
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+        }
+        let len = data.len() as u64;
+        let Some(segment) = fold
+            .current
+            .as_mut()
+            .filter(|segment| len <= segment.remaining)
+        else {
+            return Err(RarError::internal("stored bytes outside their segment").into_io());
+        };
+        segment.crc.update(data);
+        segment.remaining -= len;
+        if segment.remaining > 0 {
+            return Ok(());
+        }
+        let Some(segment) = fold.current.take() else {
+            return Ok(());
+        };
+        let crc = fold.append(segment.len, segment.crc);
+        segment.check.map_or(Ok(()), |check| check(crc))
+    }
+
+    /// CRC32 of every byte the member's copy took.
+    fn finalize(&self) -> u32 {
+        let mut fold = self
+            .fold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A member can end before its last segment does.
+        if let Some(segment) = fold.current.take() {
+            fold.append(segment.len - segment.remaining, segment.crc);
+        }
+        fold.crc
+    }
+}
+
 /// A worker owns four leaves on NEON, eight on x86, and one on other targets.
 /// x86 dispatches at runtime to AVX-512VL, upstream SSE4.1/AVX2, legacy
 /// SSE2/SSSE3, or scalar code. One worker enables cross-leaf SIMD and avoids
@@ -1012,6 +1138,8 @@ pub(crate) struct SharedHashStream {
     flush_bytes: usize,
     /// See [`Self::overlaps_copy`].
     overlaps_copy: bool,
+    /// See [`Self::segment_crcs`].
+    segments: Option<Arc<SegmentCrcs>>,
 }
 
 /// Whether a member of `expected_len` bytes is large enough to hash beside the
@@ -1085,6 +1213,31 @@ impl SharedHashStream {
         })
     }
 
+    /// The hash stream of a plain stored member that spans volumes and is
+    /// checked against a CRC32 only. Its reader must take
+    /// [`Self::segment_crcs`]. No hashing thread is started at any size; as
+    /// with [`Self::for_stored_copy`], a large member's copy overlaps and
+    /// shares the checksum between its two threads, if it `can_read_ahead`.
+    pub(crate) fn for_stored_segments(
+        expected_len: u64,
+        can_read_ahead: bool,
+    ) -> std::sync::Arc<Self> {
+        let overlaps_copy = can_read_ahead
+            && off_thread(true, false, false, expected_len)
+            && !crate::decompress::policy::serial();
+        std::sync::Arc::new(Self {
+            overlaps_copy,
+            segments: Some(Arc::new(SegmentCrcs::new(overlaps_copy))),
+            ..Self::hashing_inline(false, false, false)
+        })
+    }
+
+    /// Where this stream's CRC32 comes from when it is combined from the
+    /// member's segments. The reader of the member's bytes has to be given it.
+    pub(crate) fn segment_crcs(&self) -> Option<Arc<SegmentCrcs>> {
+        self.segments.clone()
+    }
+
     fn pipelined(pipeline: HashPipeline) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             state: std::sync::Mutex::new(StreamState::Pipelined {
@@ -1094,6 +1247,7 @@ impl SharedHashStream {
             write_span: usize::MAX,
             flush_bytes: PENDING_FLUSH_BYTES,
             overlaps_copy: false,
+            segments: None,
         })
     }
 
@@ -1124,6 +1278,7 @@ impl SharedHashStream {
             write_span: SMALL_PIPELINE_SPAN,
             flush_bytes: SMALL_PIPELINE_SPAN,
             overlaps_copy: false,
+            segments: None,
         })
     }
 
@@ -1161,6 +1316,7 @@ impl SharedHashStream {
             write_span: usize::MAX,
             flush_bytes: PENDING_FLUSH_BYTES,
             overlaps_copy: false,
+            segments: None,
         }
     }
 
@@ -1194,7 +1350,13 @@ impl SharedHashStream {
     /// Borrow-slice update (writer wrappers). May copy into an internal
     /// accumulation buffer in pipelined mode. Do not mix with
     /// [`Self::submit`] on the same stream.
+    ///
+    /// With [`Self::segment_crcs`] this can fail for the segment `data`
+    /// completes, and `data` must then not be written.
     pub(crate) fn update(&self, data: &[u8]) -> io::Result<()> {
+        if let Some(segments) = self.segments.as_ref().filter(|segments| segments.in_copy) {
+            return segments.update(data);
+        }
         let mut state = self.lock();
         match &mut *state {
             StreamState::Inline {
@@ -1285,7 +1447,10 @@ impl SharedHashStream {
             StreamState::Inline {
                 crc, rar14, blake, ..
             } => Ok(StreamHashOutputs {
-                crc32: crc.map(|hasher| hasher.finalize()),
+                crc32: match &self.segments {
+                    Some(segments) => Some(segments.finalize()),
+                    None => crc.map(|hasher| hasher.finalize()),
+                },
                 rar14,
                 blake2sp: blake.map(|hasher| hasher.finalize()),
             }),
@@ -1669,6 +1834,97 @@ mod tests {
 mod scheduling_tests {
     use super::*;
 
+    /// However a member is cut into segments and reads, one pass yields each
+    /// segment's CRC32 and the member's, updated by the reader or by the copy.
+    #[test]
+    fn segment_crcs_combine_to_the_member_crc() {
+        let data: Vec<u8> = (0..700_001usize)
+            .map(|i| ((i * 131) ^ (i >> 9)) as u8)
+            .collect();
+        let many: Vec<usize> = (0..300).map(|i| 1 + i * 13 % 5000).collect();
+        for lens in [
+            vec![data.len()],
+            vec![1],
+            vec![data.len() - 1, 1],
+            vec![1, data.len() - 1],
+            vec![1, 1, 1, 65_536, 1],
+            many,
+        ] {
+            let total = lens.iter().sum::<usize>();
+            for (expected_len, in_copy) in [(0, false), (PIPELINE_MIN_BYTES, true)] {
+                for step in [4_099, usize::MAX] {
+                    let case = format!("{} segments, copy {in_copy}, {step}", lens.len());
+                    let stream = SharedHashStream::for_stored_segments(expected_len, true);
+                    assert_eq!(stream.overlaps_copy(), in_copy);
+                    let segments = stream.segment_crcs().expect("segment checksums");
+                    let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let mut wanted = Vec::new();
+                    let mut rest = &data[..total];
+                    for (index, &len) in lens.iter().enumerate() {
+                        let (segment, after) = rest.split_at(len);
+                        rest = after;
+                        // The last segment states no packed checksum.
+                        let check = (index + 1 < lens.len()).then(|| {
+                            wanted.push(crc32fast::hash(segment));
+                            let checked = Arc::clone(&checked);
+                            Box::new(move |crc| {
+                                checked.lock().unwrap().push(crc);
+                                Ok(())
+                            }) as SegmentCrcCheck
+                        });
+                        segments.begin(len as u64, check);
+                        for span in segment.chunks(step) {
+                            segments.read(span).unwrap();
+                            stream.update(span).unwrap();
+                        }
+                    }
+                    let outputs = stream.finalize().unwrap();
+                    assert_eq!(
+                        outputs.crc32,
+                        Some(crc32fast::hash(&data[..total])),
+                        "{case}"
+                    );
+                    assert_eq!(*checked.lock().unwrap(), wanted, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A member can end inside a segment, whose check then never runs, and
+    /// bytes no segment holds are refused.
+    #[test]
+    fn segment_crcs_stop_where_the_member_does() {
+        let stream = SharedHashStream::for_stored_segments(0, true);
+        let segments = stream.segment_crcs().expect("segment checksums");
+        assert!(segments.read(b"early").is_err());
+        segments.begin(3, None);
+        segments.read(b"abc").unwrap();
+        segments.begin(10, Some(Box::new(|_| panic!("the segment is not whole"))));
+        segments.read(b"defg").unwrap();
+        assert!(segments.read(b"seven more").is_err());
+        assert_eq!(
+            stream.finalize().unwrap().crc32,
+            Some(crc32fast::hash(b"abcdefg"))
+        );
+    }
+
+    /// Only a large member whose copy can read ahead overlaps, and no mode
+    /// starts a hashing thread.
+    #[test]
+    fn segment_crcs_start_no_hashing_thread() {
+        let overlaps = |len, can_read_ahead| {
+            test_policy::take_pipelines();
+            let stream = SharedHashStream::for_stored_segments(len, can_read_ahead);
+            assert_eq!(test_policy::take_pipelines(), 0);
+            stream.overlaps_copy()
+        };
+        assert!(overlaps(PIPELINE_MIN_BYTES, true));
+        assert!(!overlaps(PIPELINE_MIN_BYTES, false));
+        assert!(!overlaps(PIPELINE_MIN_BYTES - 1, true));
+        let _serial = crate::DecodeMode::Serial.enter();
+        assert!(!overlaps(PIPELINE_MIN_BYTES, true));
+    }
+
     #[test]
     fn crc_folds_during_acquisition_with_bounded_results_and_operator_cache() {
         let mut lanes = CrcLanes::spawn();
@@ -1864,6 +2120,7 @@ mod scheduling_tests {
                 write_span: SMALL_PIPELINE_SPAN,
                 flush_bytes: SMALL_PIPELINE_SPAN,
                 overlaps_copy: false,
+                segments: None,
             };
             let _ = stream.update(&vec![7; 2 * SMALL_PIPELINE_SPAN + 1]);
             assert!(stream.finalize().is_err(), "panics: {panics}");
