@@ -67,9 +67,10 @@ pub struct RecoveryOptions {
     /// the `.bad` name an invalid volume is set aside under. Off, the restore
     /// refuses and leaves every file where it was.
     pub overwrite_existing: bool,
-    /// Check each rebuilt RAR5 volume's CRC32 against the `.rev` table and
-    /// fail the restore on a mismatch. A RAR3 set states no such CRC for a
-    /// rebuilt volume, so this has no effect there.
+    /// Check each rebuilt volume and fail the restore if one does not pass.
+    /// A rebuilt RAR5 volume's CRC32 is compared with the `.rev` table. A
+    /// RAR3 set states no such CRC, so each rebuilt volume is read back and
+    /// judged as a data volume in its slot is, by its own headers.
     pub verify_restored: bool,
 }
 
