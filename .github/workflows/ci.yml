@@ -2810,7 +2810,7 @@ jobs:
           # during CPU-bound scans on ARM64; retain every test assertion.
           # ARM64 alone loads one documented suppression; see
           # .github/valgrind/aarch64-memcheck.supp.
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: valgrind --quiet --fair-sched=yes --error-exitcode=1 --leak-check=full --errors-for-leak-kinds=definite,indirect --suppressions=${{ github.workspace }}/.github/valgrind/aarch64-memcheck.supp
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: valgrind --quiet --fair-sched=yes --error-exitcode=1 --track-origins=yes --leak-check=full --errors-for-leak-kinds=definite,indirect --suppressions=${{ github.workspace }}/.github/valgrind/aarch64-memcheck.supp
         run: |
           set -euo pipefail
           output=()
