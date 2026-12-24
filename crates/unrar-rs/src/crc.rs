@@ -83,6 +83,8 @@ impl Crc32 {
         if data.is_empty() {
             return;
         }
+        #[cfg(test)]
+        test_bytes::count(data.len());
         self.running = crc32_update_host(self.running, data);
     }
 
@@ -115,12 +117,33 @@ impl Crc32 {
 
     #[inline]
     pub(crate) fn update(&mut self, data: &[u8]) {
+        #[cfg(test)]
+        test_bytes::count(data.len());
         self.inner.update(data);
     }
 
     #[inline]
     pub(crate) fn finalize(self) -> u32 {
         self.inner.finalize() as u32
+    }
+}
+
+/// Counts the bytes each thread puts through [`Crc32::update`], for tests.
+#[cfg(test)]
+pub(crate) mod test_bytes {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count(bytes: usize) {
+        BYTES.set(BYTES.get() + bytes as u64);
+    }
+
+    /// Bytes this thread checksummed since the last call.
+    pub(crate) fn take() -> u64 {
+        BYTES.replace(0)
     }
 }
 

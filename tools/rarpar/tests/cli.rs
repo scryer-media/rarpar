@@ -3020,6 +3020,86 @@ fn rar_extract_retries_member_wrong_password_candidates() {
     assert!(out_dir.join("small.txt").is_file());
 }
 
+/// `rar extract` tries no password and then each candidate in order, names a
+/// member on every attempt that reaches it, and reports a password none of
+/// them match as a failure. A header-encrypted archive names no member until
+/// its headers decrypt.
+#[test]
+fn rar_extract_password_attempts_keep_their_output() {
+    let fixtures = fixture(&["crates", "unrar-rs", "tests", "fixtures", "rar5"]);
+    for (archive, right, attempts_naming_the_member) in [
+        ("rar5_enc_store.rar", "testpass123", [2, 3]),
+        ("rar5_hp_store.rar", "secretpass", [1, 1]),
+    ] {
+        for (candidates, named) in [
+            (format!("{right}\n"), attempts_naming_the_member[0]),
+            (format!("wrong\n{right}\n"), attempts_naming_the_member[1]),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let pass_file = temp.path().join("passwords.txt");
+            std::fs::write(&pass_file, &candidates).unwrap();
+            let out_dir = temp.path().join("out");
+            let output = run_in_dir_with_password_file(
+                temp.path(),
+                &pass_file,
+                &[
+                    OsStr::new("rar"),
+                    OsStr::new("extract"),
+                    fixtures.join(archive).as_os_str(),
+                    out_dir.as_os_str(),
+                ],
+            );
+            assert_success(&output, archive);
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "Extracting  small.txt\n".repeat(named),
+                "{archive} with {candidates:?}"
+            );
+            assert!(out_dir.join("small.txt").is_file());
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let pass_file = temp.path().join("passwords.txt");
+        std::fs::write(&pass_file, "wrong\n").unwrap();
+        let out_dir = temp.path().join("out");
+        let output = run_in_dir_with_password_file(
+            temp.path(),
+            &pass_file,
+            &[
+                OsStr::new("rar"),
+                OsStr::new("extract"),
+                fixtures.join(archive).as_os_str(),
+                out_dir.as_os_str(),
+            ],
+        );
+        assert!(!output.status.success(), "{archive} took a wrong password");
+        assert!(!out_dir.join("small.txt").exists());
+    }
+}
+
+/// A solid set whose first attempt was refused for want of a password is
+/// decoded from its first member again once one is given.
+#[test]
+fn rar_test_retries_a_solid_encrypted_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = fixture(&[
+        "crates",
+        "unrar-rs",
+        "tests",
+        "fixtures",
+        "rar4",
+        "test_read_format_rar4_solid_encrypted.rar",
+    ]);
+    let pass_file = temp.path().join("passwords.txt");
+    std::fs::write(&pass_file, "password\n").unwrap();
+    let output = run_in_dir_with_password_file(
+        temp.path(),
+        &pass_file,
+        &[OsStr::new("rar"), OsStr::new("test"), archive.as_os_str()],
+    );
+    assert_success(&output, "rar test of a solid encrypted archive");
+}
+
 #[cfg(unix)]
 #[test]
 fn cleanup_rejects_wrong_symlink_output() {

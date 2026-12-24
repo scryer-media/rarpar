@@ -178,6 +178,9 @@ pub struct RarVolume {
     pub volume_number: Option<usize>,
     pub sort_index: usize,
     pub is_first_volume: bool,
+    /// Whether the volume's headers cannot be read without a password.
+    #[serde(skip)]
+    pub is_header_encrypted: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1050,7 +1053,10 @@ fn classify_path(path: &Path) -> DiscoveredFile {
 
 fn classify_with_recovery_policy(path: &Path, defer_recovery: bool) -> DiscoveredFile {
     let mut diagnostics = Vec::new();
-    let prefix = read_prefix(path, 16).unwrap_or_default();
+    let (opened, prefix) = match open_prefix(path, 16) {
+        Ok((file, prefix)) => (Some(file), prefix),
+        Err(_) => (None, Vec::new()),
+    };
 
     if crate::par3::is_carrier(path) || prefix.starts_with(par3_rs::MAGIC) {
         return DiscoveredFile {
@@ -1132,7 +1138,16 @@ fn classify_with_recovery_policy(path: &Path, defer_recovery: bool) -> Discovere
     }
 
     if looks_like_rar(path, &prefix) {
-        match File::open(path)
+        // The probe reads on from the file the prefix came from, as a freshly
+        // opened one would be read: from the start, with read-ahead.
+        let volume = match opened {
+            Some(file) => {
+                set_read_ahead(&file, true);
+                Ok(file)
+            }
+            None => File::open(path),
+        };
+        match volume
             .and_then(|mut file| unrar_rs::probe_volume(&mut file).map_err(std::io::Error::other))
         {
             Ok(probe) => {
@@ -1257,6 +1272,7 @@ fn build_rar_sets(files: &[DiscoveredFile]) -> Vec<RarSet> {
                     volume_number,
                     sort_index: volume_number.unwrap_or_else(|| filename_volume_index(&file.path)),
                     is_first_volume: info.is_first_volume,
+                    is_header_encrypted: info.is_header_encrypted,
                 });
             }
             DiscoveredKind::RarRecoveryVolume => recovery_volumes.push(file),
@@ -1481,8 +1497,13 @@ fn label_related(label: &str, path: Option<&Path>) -> bool {
 /// cached prefix beyond the bytes asked for makes a later sequential read of
 /// the file over NFS split each large request in two.
 pub(crate) fn read_prefix(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
+    open_prefix(path, len).map(|(_, prefix)| prefix)
+}
+
+/// [`read_prefix`], with the file it read, still advised as random access.
+fn open_prefix(path: &Path, len: usize) -> std::io::Result<(File, Vec<u8>)> {
     let mut file = File::open(path)?;
-    no_read_ahead(&file);
+    set_read_ahead(&file, false);
     let mut buf = vec![0u8; len];
     // A short `read` is not EOF; an under-filled prefix would make
     // magic-number checks miss real PAR2 files.
@@ -1495,33 +1516,38 @@ pub(crate) fn read_prefix(path: &Path, len: usize) -> std::io::Result<Vec<u8>> {
         filled += read;
     }
     buf.truncate(filled);
-    Ok(buf)
+    Ok((file, buf))
 }
 
-/// Turn off read-ahead for `file`. Advice only: a refusal changes nothing
-/// but the cache.
+/// Turn read-ahead for `file` on, as it is when a file is opened, or off.
+/// Advice only: a refusal changes nothing but the cache.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn no_read_ahead(file: &File) {
+fn set_read_ahead(file: &File, on: bool) {
     use std::os::fd::AsRawFd;
+    let advice = if on {
+        libc::POSIX_FADV_NORMAL
+    } else {
+        libc::POSIX_FADV_RANDOM
+    };
     // SAFETY: the descriptor is open for the call; the advice reads no memory.
     unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
+        libc::posix_fadvise(file.as_raw_fd(), 0, 0, advice);
     }
 }
 
-/// Turn off read-ahead for `file`. Advice only: a refusal changes nothing
-/// but the cache.
+/// Turn read-ahead for `file` on, as it is when a file is opened, or off.
+/// Advice only: a refusal changes nothing but the cache.
 #[cfg(target_os = "macos")]
-fn no_read_ahead(file: &File) {
+fn set_read_ahead(file: &File, on: bool) {
     use std::os::fd::AsRawFd;
     // SAFETY: the descriptor is open for the call; F_RDAHEAD takes an int.
     unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 0);
+        libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, libc::c_int::from(on));
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-fn no_read_ahead(_file: &File) {}
+fn set_read_ahead(_file: &File, _on: bool) {}
 
 fn looks_like_par2(path: &Path, prefix: &[u8]) -> bool {
     prefix.starts_with(PAR2_MAGIC) || is_ext(path, "par2")
@@ -2129,6 +2155,7 @@ mod tests {
                     volume_number: None,
                     sort_index: *sort_index,
                     is_first_volume: false,
+                    is_header_encrypted: false,
                 })
                 .collect(),
             recovery_volumes: Vec::new(),

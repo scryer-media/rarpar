@@ -138,12 +138,15 @@ pub fn extract_set(
     }
 
     std::fs::create_dir_all(output_dir)?;
-    with_password_retry(set, passwords, |mut archive| {
+    with_password_retry(set, passwords, |archive| {
         // One metadata build per extraction: it walks every member and
         // allocates a name per entry, so the preflight reuses this list.
-        let members = archive.metadata().members;
+        // A member's index is not its position in this list: a continuation
+        // entry whose first volume is absent is not listed but still counts.
+        let members = archive.listed_member_infos();
         preflight_outputs(&members, output_dir, cli.overwrite)?;
-        for (index, member) in members.iter().enumerate() {
+        for listed in &members {
+            let (index, member) = (listed.index, &listed.info);
             let out_path = output_dir.join(&member.name);
             if !cli.json && !cli.quiet {
                 safe_println!(
@@ -248,6 +251,9 @@ pub fn open_set_with_password(
     set: &RarSet,
     password: Option<&str>,
 ) -> Result<unrar_rs::RarArchive, unrar_rs::RarError> {
+    #[cfg(test)]
+    SET_OPENS.with(|opens| opens.borrow_mut().push(password.map(str::to_string)));
+
     let slots = set.volume_slots();
     let Some((_, first)) = slots.first() else {
         return Err(unrar_rs::RarError::CorruptArchive {
@@ -273,13 +279,21 @@ pub fn open_set_with_password(
     Ok(archive)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The password each `open_set_with_password` call on this thread was
+    /// given, so a retry's opens can be asserted.
+    static SET_OPENS: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn needs_scratch_tree(member: &unrar_rs::MemberInfo) -> bool {
     member.is_symlink || member.is_hardlink || member.is_file_copy
 }
 
 pub fn test_set(set: &RarSet, passwords: &mut PasswordResolver) -> Result<RarOutcome, RarparError> {
     let started = std::time::Instant::now();
-    with_password_retry(set, passwords, |mut archive| {
+    with_password_retry(set, passwords, |archive| {
         let members = archive.indexed_member_infos();
         let scratch = members
             .iter()
@@ -310,23 +324,38 @@ pub fn test_set(set: &RarSet, passwords: &mut PasswordResolver) -> Result<RarOut
     })
 }
 
+/// Run `operation` on `set`, without a password first and then with each
+/// candidate until one is not refused.
+///
+/// A set whose headers read without a password is opened and parsed once:
+/// a password only changes how its members decrypt, so each attempt runs on
+/// the same archive. One whose headers are encrypted is opened again for each
+/// candidate, as its headers have to be decrypted with it, and is not opened
+/// without a password when there is a candidate to open it with.
 pub fn with_password_retry<T, F>(
     set: &RarSet,
     passwords: &mut PasswordResolver,
     mut operation: F,
 ) -> Result<T, RarparError>
 where
-    F: FnMut(unrar_rs::RarArchive) -> Result<T, RarparError>,
+    F: FnMut(&mut unrar_rs::RarArchive) -> Result<T, RarparError>,
 {
-    let prompt_reason = match open_set_with_password(set, None) {
-        Ok(archive) => match operation(archive) {
-            Ok(value) => return Ok(value),
-            Err(error) if is_password_error(&error) => Some(error.to_string()),
-            Err(error) => return Err(error),
-        },
-        Err(error) if is_rar_password_error(&error) => Some(error.to_string()),
-        Err(error) => return Err(error.into()),
-    };
+    let mut readable = None;
+    let mut prompt_reason = None;
+    if !(headers_encrypted(set) && passwords.has_candidates()) {
+        match open_set_with_password(set, None) {
+            Ok(mut archive) => match operation(&mut archive) {
+                Ok(value) => return Ok(value),
+                Err(error) if is_password_error(&error) => {
+                    prompt_reason = Some(error.to_string());
+                    readable = Some(archive);
+                }
+                Err(error) => return Err(error),
+            },
+            Err(error) if is_rar_password_error(&error) => prompt_reason = Some(error.to_string()),
+            Err(error) => return Err(error.into()),
+        }
+    }
 
     let candidates = passwords.candidates_with_prompt("RAR password: ")?;
     if candidates.is_empty() {
@@ -340,18 +369,44 @@ where
 
     let mut last_error = None;
     for candidate in candidates {
-        match open_set_with_password(set, Some(&candidate)) {
-            Ok(archive) => match operation(archive) {
-                Ok(value) => return Ok(value),
-                Err(error) if is_password_error(&error) => last_error = Some(error),
-                Err(error) => return Err(error),
+        let mut reopened;
+        let archive = match readable.as_mut() {
+            Some(archive) => {
+                // The refused attempt may have stopped inside a solid run.
+                archive.reset_solid_state();
+                archive.set_password(candidate);
+                archive
+            }
+            None => match open_set_with_password(set, Some(&candidate)) {
+                Ok(archive) => {
+                    reopened = archive;
+                    &mut reopened
+                }
+                Err(error) if is_rar_password_error(&error) => {
+                    last_error = Some(error.into());
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
             },
-            Err(error) if is_rar_password_error(&error) => last_error = Some(error.into()),
-            Err(error) => return Err(error.into()),
+        };
+        match operation(archive) {
+            Ok(value) => return Ok(value),
+            Err(error) if is_password_error(&error) => last_error = Some(error),
+            Err(error) => return Err(error),
         }
     }
 
     Err(last_error.unwrap_or_else(|| RarparError::Data("invalid password".to_string())))
+}
+
+/// Whether discovery found the headers of the volume `set` is opened at
+/// encrypted, so that opening it without a password can only be refused.
+fn headers_encrypted(set: &RarSet) -> bool {
+    set.volume_slots().first().is_some_and(|(_, first)| {
+        set.volumes
+            .iter()
+            .any(|volume| volume.path == *first && volume.is_header_encrypted)
+    })
 }
 
 fn restore_volume_paths_inner(
@@ -709,14 +764,14 @@ pub(crate) fn file_names<'a>(paths: impl Iterator<Item = &'a Path>) -> String {
 }
 
 fn preflight_outputs(
-    members: &[unrar_rs::MemberInfo],
+    members: &[unrar_rs::types::IndexedMemberInfo],
     output_dir: &Path,
     overwrite: bool,
 ) -> Result<(), RarparError> {
     if overwrite {
         return Ok(());
     }
-    for member in members {
+    for member in members.iter().map(|listed| &listed.info) {
         let path = output_dir.join(&member.name);
         if member.is_directory {
             if path.exists() && !path.is_dir() {
@@ -782,6 +837,92 @@ fn is_rar_password_error(error: &unrar_rs::RarError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A RAR4 archive with no members and an end record.
+    const READABLE: &[u8] = &[
+        0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00, 0xcf, 0x90, 0x73, 0x00, 0x00, 0x0d, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xc4, 0x3d, 0x7b, 0x00, 0x40, 0x07, 0x00,
+    ];
+    /// A RAR4 archive that ends after a main header saying the headers after
+    /// it are encrypted.
+    const HEADER_ENCRYPTED: &[u8] = &[
+        0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00, 0xce, 0x99, 0x73, 0x80, 0x00, 0x0d, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// Discover `bytes` as an archive and retry an operation on it that
+    /// refuses every password but `right`, with `given` as the candidates.
+    /// Returns the result, the password of each open, and the runs of the
+    /// operation.
+    fn retry(
+        bytes: &[u8],
+        given: &[&str],
+        right: Option<usize>,
+    ) -> (Result<(), RarparError>, Vec<Option<String>>, usize) {
+        use clap::Parser;
+
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("set.rar");
+        std::fs::write(&archive, bytes).unwrap();
+        let password_file = temp.path().join("passwords.txt");
+        std::fs::write(&password_file, given.join("\n")).unwrap();
+        let cli = Cli::parse_from([
+            std::ffi::OsStr::new("rarpar"),
+            std::ffi::OsStr::new("--password-file"),
+            password_file.as_os_str(),
+        ]);
+        let set = archive_set(&cli, &archive).unwrap();
+        let mut passwords = PasswordResolver::from_cli(&cli).unwrap();
+
+        SET_OPENS.with(|opens| opens.borrow_mut().clear());
+        let mut runs = 0;
+        let result = with_password_retry(&set, &mut passwords, |_| {
+            runs += 1;
+            if right == Some(runs) {
+                Ok(())
+            } else {
+                Err(unrar_rs::RarError::WrongPassword {
+                    member: format!("run {runs}"),
+                }
+                .into())
+            }
+        });
+        (result, SET_OPENS.with(|opens| opens.take()), runs)
+    }
+
+    /// A set whose headers read without a password is opened once however
+    /// many candidates its members refuse, and the last refusal is reported.
+    #[test]
+    fn password_retry_opens_a_readable_set_once() {
+        let (result, opens, runs) = retry(READABLE, &["wrong", "right"], Some(1));
+        assert!(result.is_ok());
+        assert_eq!((opens, runs), (vec![None], 1), "no password needed");
+
+        let (result, opens, runs) = retry(READABLE, &["wrong", "right"], Some(3));
+        assert!(result.is_ok());
+        assert_eq!((opens, runs), (vec![None], 3), "none, wrong, right");
+
+        let (result, opens, runs) = retry(READABLE, &["wrong", "other"], None);
+        assert!(result.unwrap_err().to_string().contains("run 3"));
+        assert_eq!((opens, runs), (vec![None], 3), "every candidate refused");
+    }
+
+    /// A header-encrypted set is opened once per candidate tried, and not
+    /// first without a password when a candidate was given.
+    #[test]
+    fn password_retry_opens_a_header_encrypted_set_with_its_candidates() {
+        let password = |password: &str| Some(password.to_string());
+        let (result, opens, runs) = retry(HEADER_ENCRYPTED, &["right"], Some(1));
+        assert!(result.is_ok());
+        assert_eq!((opens, runs), (vec![password("right")], 1));
+
+        let (result, opens, runs) = retry(HEADER_ENCRYPTED, &["wrong", "right"], Some(2));
+        assert!(result.is_ok());
+        assert_eq!(
+            (opens, runs),
+            (vec![password("wrong"), password("right")], 2)
+        );
+    }
 
     /// A parity set covers a volume it lists at the volume's own path,
     /// however that path is spelled, and not a volume of the same name under

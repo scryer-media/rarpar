@@ -5,6 +5,14 @@ documented in each crate's own changelog so those notes ship with the crate.
 
 ## rarpar 0.11.1
 
+- `rar extract`, `rar test`, `auto` and `cleanup` open a set once per run
+  when a password is supplied, instead of once without it and again for
+  each candidate; a header-encrypted set skips the open without a password.
+  Discovery reads and probes each volume through one file handle.
+- Fix: `rar extract` and the post-extraction check take each member's
+  archive index from the archive. They used the member's position in the
+  listing, which skips a continuation entry whose first volume is absent, so
+  on such a set every later member was read from the entry before it.
 - 32-bit ARM builds link against the AWS-LC version in the lock (unrar-rs 0.16.14).
 - The 7z commands prefix Windows device names with an underscore on extraction.
   Both plain and password-protected archives use a 64 MiB end-header limit and

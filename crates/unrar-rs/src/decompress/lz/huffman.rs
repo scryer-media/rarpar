@@ -14,6 +14,8 @@
 //! - Full 15-bit direct lookup for longer codes
 //! - No tree pointers — just flat arrays (cache-friendly)
 
+use std::sync::OnceLock;
+
 use crate::error::{RarError, RarResult};
 
 use super::bitstream::{BitRead, BitReader};
@@ -82,6 +84,20 @@ pub struct HuffmanTable {
 }
 
 impl HuffmanTable {
+    /// A table with no symbols, as storage for [`Self::rebuild`].
+    pub(crate) const fn empty() -> Self {
+        Self {
+            decode_len: [0; 16],
+            decode_pos: [0; 16],
+            decode_num: [0; MAX_NUM_SYMBOLS],
+            quick_len: [0; MAX_QUICK_ENTRIES],
+            quick_num: [0; MAX_QUICK_ENTRIES],
+            quick_bits: 0,
+            max_length: 0,
+            num_symbols: 0,
+        }
+    }
+
     /// Build a Huffman table from an array of bit-lengths.
     ///
     /// `bit_lengths[i]` is the code length for symbol `i`.
@@ -89,98 +105,127 @@ impl HuffmanTable {
     ///
     /// Builds the RAR decode-length/decode-position tables.
     pub fn build(bit_lengths: &[u8]) -> RarResult<Self> {
+        let mut table = Self::empty();
+        table.rebuild(bit_lengths)?;
+        Ok(table)
+    }
+
+    /// [`Self::build`] into existing storage, whatever it held before. An error
+    /// leaves the table as it was.
+    pub(crate) fn rebuild(&mut self, bit_lengths: &[u8]) -> RarResult<()> {
         let num_symbols = bit_lengths.len();
         if num_symbols > MAX_NUM_SYMBOLS {
             return Err(RarError::InvalidHuffmanTable);
         }
+        // MakeDecodeTables counts and fills with the same 4-bit mask
+        // (unpack.cpp:255 and :301). Every reader in this crate produces
+        // 0..=15, so the mask is an identity here; the assert pins that.
+        debug_assert!(
+            bit_lengths
+                .iter()
+                .all(|&bl| usize::from(bl) <= MAX_CODE_LENGTH)
+        );
 
-        let quick_bits = quick_bits_for_size(num_symbols);
-
-        let mut length_count = [0u32; 16];
-        let mut max_length: u8 = 0;
-        for &bl in bit_lengths {
-            // MakeDecodeTables counts and fills with the same 4-bit mask
-            // (unpack.cpp:255 and :301). Every reader in this crate produces
-            // 0..=15, so the mask is an identity here; the assert pins that.
-            debug_assert!(bl as usize <= MAX_CODE_LENGTH);
-            let bl = bl & 0xF;
-            if bl != 0 {
-                length_count[bl as usize] += 1;
-                if bl > max_length {
-                    max_length = bl;
-                }
-            }
+        // Neighbouring symbols mostly share a length, so counting them in order
+        // makes every increment wait for the one before it. Two halves with
+        // counters of their own run side by side. Absent symbols are counted
+        // like any other length: whether one is absent is not predictable.
+        let (front, back) = bit_lengths.split_at(num_symbols.div_ceil(2));
+        let mut front_count = [0u32; 16];
+        let mut back_count = [0u32; 16];
+        for (&f, &b) in front.iter().zip(back) {
+            front_count[usize::from(f & 0xF)] += 1;
+            back_count[usize::from(b & 0xF)] += 1;
         }
-        length_count[0] = 0;
-
-        if max_length == 0 {
-            return Ok(Self {
-                decode_len: [0; 16],
-                decode_pos: [0; 16],
-                decode_num: [0; MAX_NUM_SYMBOLS],
-                quick_len: [0; MAX_QUICK_ENTRIES],
-                quick_num: [0; MAX_QUICK_ENTRIES],
-                quick_bits,
-                max_length: 0,
-                num_symbols,
-            });
+        // The odd symbol out, if there is one.
+        for &f in &front[back.len()..] {
+            front_count[usize::from(f & 0xF)] += 1;
         }
 
         let mut decode_len = [0u32; 16];
         let mut decode_pos = [0u32; 16];
         let mut upper_limit: u32 = 0;
+        let mut used: u32 = 0;
+        let mut max_length: u8 = 0;
         for i in 1..16 {
-            upper_limit += length_count[i];
-            let left_aligned = upper_limit << (16 - i);
+            let count = front_count[i] + back_count[i];
+            upper_limit += count;
+            decode_len[i] = upper_limit << (16 - i);
             upper_limit *= 2;
-            decode_len[i] = left_aligned;
-            decode_pos[i] = decode_pos[i - 1] + length_count[i - 1];
-        }
-
-        let mut decode_num = [0u16; MAX_NUM_SYMBOLS];
-        let mut copy_pos = decode_pos;
-        for (sym, &bl) in bit_lengths.iter().enumerate() {
-            let bl = bl & 0xF;
-            if bl != 0 {
-                let pos = copy_pos[bl as usize] as usize;
-                if pos < num_symbols {
-                    decode_num[pos] = sym as u16;
-                }
-                copy_pos[bl as usize] += 1;
+            decode_pos[i] = used;
+            used += count;
+            if count != 0 {
+                max_length = i as u8;
             }
         }
 
-        let mut quick_len_table = [0u8; MAX_QUICK_ENTRIES];
-        let mut quick_num_table = [0u16; MAX_QUICK_ENTRIES];
-        let quick_data_size = 1usize << quick_bits;
-        let mut cur_bit_length: usize = 1;
-        for code in 0..quick_data_size {
-            let bit_field = (code as u32) << (16 - quick_bits);
-            while cur_bit_length < decode_len.len() && bit_field >= decode_len[cur_bit_length] {
-                cur_bit_length += 1;
-            }
-            quick_len_table[code] = cur_bit_length as u8;
-
-            let dist = bit_field.wrapping_sub(decode_len[cur_bit_length - 1]);
-            let dist = dist >> (16 - cur_bit_length);
-            if cur_bit_length < decode_pos.len() {
-                let pos = (decode_pos[cur_bit_length] + dist) as usize;
-                if pos < num_symbols {
-                    quick_num_table[code] = decode_num[pos];
-                }
-            }
-        }
-
-        Ok(Self {
-            decode_len,
-            decode_pos,
+        let Self {
             decode_num,
-            quick_len: quick_len_table,
-            quick_num: quick_num_table,
-            quick_bits,
-            max_length,
-            num_symbols,
-        })
+            quick_len,
+            quick_num,
+            ..
+        } = self;
+
+        if used != 0 {
+            // Absent symbols go behind the used ones, so the positions handed
+            // out are exactly `0..num_symbols`, each once, and no symbol needs
+            // a test. The back half continues where the front half ends.
+            let mut front_pos = decode_pos;
+            front_pos[0] = used;
+            let mut back_pos = front_pos;
+            for (pos, &count) in back_pos.iter_mut().zip(&front_count) {
+                *pos += count;
+            }
+            let mut place = |next: &mut [u32; 16], sym: usize, bl: u8| {
+                let next = &mut next[usize::from(bl & 0xF)];
+                decode_num[*next as usize] = sym as u16;
+                *next += 1;
+            };
+            for (sym, (&f, &b)) in front.iter().zip(back).enumerate() {
+                place(&mut front_pos, sym, f);
+                place(&mut back_pos, front.len() + sym, b);
+            }
+            for (sym, &f) in front.iter().enumerate().skip(back.len()) {
+                place(&mut front_pos, sym, f);
+            }
+        }
+        // An incomplete code can reach the positions behind the used symbols,
+        // and an out-of-range one is clamped to position 0. Both read symbol 0
+        // where no symbol was placed. Positions from `num_symbols` on are never
+        // read, so they may keep what they held.
+        decode_num[used as usize..num_symbols.max(1)].fill(0);
+
+        // Canonical codes of ascending length occupy ascending prefixes, so the
+        // quick table is filled front to back, one run per symbol. Entries past
+        // the last run may keep what they held: a decoder reads one only for a
+        // bit field below `decode_len[quick_bits]`. That limit is the sum of
+        // `count << (16 - len)` over the lengths filled here, which is
+        // `filled << (16 - quick_bits)`, so such a field indexes below
+        // `filled`. For an oversubscribed code the limit can be larger, and
+        // then the whole table is filled.
+        let quick_bits = quick_bits_for_size(num_symbols);
+        let quick_data_size = 1usize << quick_bits;
+        let mut filled = 0usize;
+        for len in 1..=usize::from(quick_bits.min(max_length)) {
+            let first = decode_pos[len] as usize;
+            let count = (front_count[len] + back_count[len]) as usize;
+            let end = filled
+                + fill_code_runs(
+                    &mut quick_num[filled..quick_data_size],
+                    &decode_num[first..first + count],
+                    quick_data_size >> len,
+                    |sym| sym,
+                );
+            quick_len[filled..end].fill(len as u8);
+            filled = end;
+        }
+
+        self.decode_len = decode_len;
+        self.decode_pos = decode_pos;
+        self.quick_bits = quick_bits;
+        self.max_length = max_length;
+        self.num_symbols = num_symbols;
+        Ok(())
     }
 
     #[inline(always)]
@@ -236,8 +281,8 @@ impl HuffmanTable {
     /// DecodeNumber-style path: peek 16 left-aligned bits, try quick
     /// table, fall back to linear threshold scan.
     ///
-    /// `build` seeds `cur_bit_length` at 1, so every quick entry reachable
-    /// through the `decode_len[quick_bits]` test has a non-zero length; the
+    /// `build` fills a non-zero length into every quick entry reachable
+    /// through the `decode_len[quick_bits]` test; the
     /// all-zero table leaves `decode_len[quick_bits]` at 0 and can never pass
     /// that test. The quick path therefore needs no length re-check.
     #[inline(always)]
@@ -334,6 +379,27 @@ impl HuffmanTable {
         (self.symbol_for_bits(bit_field, bits), false)
     }
 
+    /// Symbol and code length for a left-aligned bit field, bit 0 clear.
+    ///
+    /// The same quick test, slow scan and damaged-archive clamp as
+    /// [`Self::decode`], for a caller that owns its bit state.
+    #[inline(always)]
+    pub(crate) fn lookup(&self, bit_field: u32) -> (u16, u32) {
+        if bit_field < self.quick_threshold() {
+            let code = self.quick_index(bit_field);
+            return (self.quick_num[code], u32::from(self.quick_len[code]));
+        }
+        let bits = self.slow_path_bits(bit_field);
+        (self.symbol_for_bits(bit_field, bits), bits as u32)
+    }
+
+    /// [`Self::lookup`] for the codes a [`WideTable`] does not hold.
+    #[cold]
+    #[inline(never)]
+    fn lookup_cold(&self, bit_field: u32) -> (u16, u32) {
+        self.lookup(bit_field)
+    }
+
     /// Returns the number of symbols this table can decode.
     pub fn num_symbols(&self) -> usize {
         self.num_symbols
@@ -342,6 +408,257 @@ impl HuffmanTable {
     /// Returns the maximum code length.
     pub fn max_length(&self) -> u8 {
         self.max_length
+    }
+}
+
+/// Write each symbol's entry into the next `run` slots of `dst`, in order, and
+/// return how many slots were written.
+///
+/// `run` divides `dst.len()`. An oversubscribed code asks for more slots than
+/// `dst` has; the surplus is dropped, as the first code to claim a prefix owns
+/// it.
+#[inline(always)]
+fn fill_code_runs(
+    dst: &mut [u16],
+    symbols: &[u16],
+    run: usize,
+    entry: impl Fn(u16) -> u16,
+) -> usize {
+    // Most codes are close to the table's index width, so most runs are a few
+    // slots: a const length turns those into plain stores.
+    #[inline(always)]
+    fn fixed<const RUN: usize>(dst: &mut [u16], symbols: &[u16], entry: impl Fn(u16) -> u16) {
+        for (slots, &symbol) in dst.as_chunks_mut::<RUN>().0.iter_mut().zip(symbols) {
+            slots.fill(entry(symbol));
+        }
+    }
+
+    debug_assert!(dst.len().is_multiple_of(run));
+    if symbols.is_empty() {
+        return 0;
+    }
+    match run {
+        1 => fixed::<1>(dst, symbols, entry),
+        2 => fixed::<2>(dst, symbols, entry),
+        4 => fixed::<4>(dst, symbols, entry),
+        8 => fixed::<8>(dst, symbols, entry),
+        16 => fixed::<16>(dst, symbols, entry),
+        32 => fixed::<32>(dst, symbols, entry),
+        64 => fixed::<64>(dst, symbols, entry),
+        _ => {
+            for (slots, &symbol) in dst.chunks_exact_mut(run).zip(symbols) {
+                slots.fill(entry(symbol));
+            }
+        }
+    }
+    (symbols.len() * run).min(dst.len())
+}
+
+/// A single-level lookup over the leading bits of a [`HuffmanTable`]'s codes.
+///
+/// The quick table indexes 6 or 9 bits, and whether a code fits is close to a
+/// coin toss on barely compressible data, where literal codes are 7 to 10 bits
+/// long. This one is sized by its owner so that a longer code is rare, which
+/// makes the test for it predictable. It holds no code the full table does not:
+/// [`Self::lookup`] and [`HuffmanTable::lookup`] agree on every bit pattern.
+///
+/// `ENTRIES` is a power of two no larger than `1 << 14`.
+pub(crate) struct WideTable<const ENTRIES: usize> {
+    entries: Box<[u16; ENTRIES]>,
+}
+
+/// One [`WideTable`] slot.
+///
+/// Bits 0..=5 are the code length, bit 6 is set for anything that is not a
+/// literal (a symbol of 256 or more, or a code too long for the table), and
+/// bits 8..=15 are the low byte of the symbol. A length of zero marks a code
+/// too long for the table.
+#[derive(Clone, Copy)]
+pub(crate) struct WideEntry(u16);
+
+impl WideEntry {
+    const LENGTH_MASK: u16 = 0x3f;
+    const NOT_LITERAL: u16 = 0x40;
+    const TOO_LONG: Self = Self(Self::NOT_LITERAL);
+
+    #[inline(always)]
+    fn new(symbol: u16, length: usize) -> Self {
+        debug_assert!(symbol < 512);
+        // Symbol bit 8 lands on the not-a-literal bit.
+        Self((symbol << 8) | ((symbol >> 2) & Self::NOT_LITERAL) | length as u16)
+    }
+
+    /// Whether this is a whole code for a symbol below 256.
+    #[inline(always)]
+    pub(crate) fn is_literal(self) -> bool {
+        self.0 & Self::NOT_LITERAL == 0
+    }
+
+    /// The literal, when [`Self::is_literal`].
+    #[inline(always)]
+    pub(crate) fn literal(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+
+    /// Code length, or zero for a code too long for the table.
+    #[inline(always)]
+    pub(crate) fn length(self) -> u32 {
+        u32::from(self.0 & Self::LENGTH_MASK)
+    }
+
+    #[inline(always)]
+    fn symbol(self) -> u16 {
+        (self.0 >> 8) | ((self.0 & Self::NOT_LITERAL) << 2)
+    }
+}
+
+impl<const ENTRIES: usize> WideTable<ENTRIES> {
+    const BITS: usize = {
+        assert!(ENTRIES.is_power_of_two() && ENTRIES > 1 && ENTRIES <= 1 << 14);
+        ENTRIES.trailing_zeros() as usize
+    };
+
+    /// A table with no codes; every lookup defers to the full table.
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Box::new([WideEntry::TOO_LONG.0; ENTRIES]),
+        }
+    }
+
+    /// The lookup over `table`.
+    ///
+    /// [`Self::rebuild`] writes every slot, so the storage starts out as plain
+    /// zeroed memory instead of being filled with a marker first.
+    fn over(table: &HuffmanTable) -> Self {
+        let entries: Result<Box<[u16; ENTRIES]>, _> =
+            vec![0u16; ENTRIES].into_boxed_slice().try_into();
+        let mut wide = Self {
+            entries: entries.expect("the slice has ENTRIES elements"),
+        };
+        wide.rebuild(table);
+        wide
+    }
+
+    /// Refill from `table`, reusing the allocation.
+    pub(crate) fn rebuild(&mut self, table: &HuffmanTable) {
+        let mut filled = 0usize;
+        for len in 1..=Self::BITS {
+            // `decode_pos` is the running sum of the per-length code counts, so
+            // both bounds are at most `num_symbols`.
+            let first = table.decode_pos[len] as usize;
+            let end = table.decode_pos[len + 1] as usize;
+            filled += fill_code_runs(
+                &mut self.entries[filled..],
+                &table.decode_num[first..end],
+                ENTRIES >> len,
+                |symbol| WideEntry::new(symbol, len).0,
+            );
+        }
+        self.entries[filled..].fill(WideEntry::TOO_LONG.0);
+    }
+
+    /// The slot for the code at the top of `window`.
+    #[inline(always)]
+    pub(crate) fn entry(&self, window: u64) -> WideEntry {
+        // The mask is a no-op that makes the index bound provable.
+        WideEntry(self.entries[(window >> (64 - Self::BITS)) as usize & (ENTRIES - 1)])
+    }
+
+    /// Symbol and code length for a slot read at `window`, which must hold at
+    /// least 15 valid bits; `full` is the table this one was built from.
+    #[inline(always)]
+    pub(crate) fn resolve(&self, entry: WideEntry, window: u64, full: &HuffmanTable) -> (u16, u32) {
+        if entry.length() != 0 {
+            return (entry.symbol(), entry.length());
+        }
+        full.lookup_cold(((window >> 48) as u32) & 0xfffe)
+    }
+
+    /// Symbol and code length for the code at the top of `window`.
+    #[inline(always)]
+    pub(crate) fn lookup(&self, window: u64, full: &HuffmanTable) -> (u16, u32) {
+        self.resolve(self.entry(window), window, full)
+    }
+}
+
+/// A [`HuffmanTable`] with a [`WideTable`] over it that is built on first use.
+///
+/// A RAR5 block can be a few bytes long and still carry tables, so the lookup
+/// is filled only once a block turns up that is large enough to repay it. It is
+/// then shared, like the table itself, by every block and worker that inherits
+/// the table.
+pub(crate) struct LeadTable<const ENTRIES: usize> {
+    full: HuffmanTable,
+    wide: OnceLock<WideTable<ENTRIES>>,
+    /// Storage of a lookup over codes [`Self::rebuild`] has replaced, kept for
+    /// [`Self::refill_wide`]. Its contents are stale.
+    spare: Option<WideTable<ENTRIES>>,
+}
+
+/// RAR5 literal/length table. 12 bits, 8 KiB: a longer code has a probability
+/// below 1 in 4096, and four codes of this length fit in one
+/// [`SpanCursor::refill`](super::bitstream::SpanCursor::refill).
+pub(crate) type NcTable = LeadTable<4096>;
+
+/// RAR5 distance table. 10 bits, 2 KiB; the quick table's 6 bits are fewer than
+/// many distance codes take.
+pub(crate) type DcTable = LeadTable<1024>;
+
+/// Compressed bits a block needs before it is worth filling the wide lookups.
+///
+/// Filling both writes 10 KiB in up to 386 runs, which only a block of around a
+/// thousand symbols or more can earn back.
+pub(crate) const WIDE_MIN_BLOCK_BITS: usize = 8 * 1024;
+
+impl<const ENTRIES: usize> LeadTable<ENTRIES> {
+    /// Whether the wide lookup has been built.
+    pub(crate) fn has_wide(&self) -> bool {
+        self.wide.get().is_some()
+    }
+
+    /// The wide lookup, built now if this is its first use.
+    pub(crate) fn wide(&self) -> &WideTable<ENTRIES> {
+        self.wide.get_or_init(|| WideTable::over(&self.full))
+    }
+
+    /// [`HuffmanTable::rebuild`], dropping the wide lookup over the old codes.
+    /// An error leaves both as they were.
+    pub(crate) fn rebuild(&mut self, bit_lengths: &[u8]) -> RarResult<()> {
+        self.full.rebuild(bit_lengths)?;
+        if let Some(stale) = self.wide.take() {
+            self.spare = Some(stale);
+        }
+        Ok(())
+    }
+
+    /// Build the wide lookup in storage an earlier one left behind, if there is
+    /// any; otherwise [`Self::wide`] allocates it on first use.
+    pub(crate) fn refill_wide(&mut self) {
+        if !self.has_wide()
+            && let Some(mut wide) = self.spare.take()
+        {
+            wide.rebuild(&self.full);
+            self.wide = OnceLock::from(wide);
+        }
+    }
+}
+
+impl<const ENTRIES: usize> From<HuffmanTable> for LeadTable<ENTRIES> {
+    fn from(full: HuffmanTable) -> Self {
+        Self {
+            full,
+            wide: OnceLock::new(),
+            spare: None,
+        }
+    }
+}
+
+impl<const ENTRIES: usize> std::ops::Deref for LeadTable<ENTRIES> {
+    type Target = HuffmanTable;
+
+    #[inline(always)]
+    fn deref(&self) -> &HuffmanTable {
+        &self.full
     }
 }
 
@@ -358,21 +675,44 @@ pub(crate) fn total_symbols(extra_dist: bool) -> usize {
     HUFF_NC + if extra_dist { HUFF_DCX } else { HUFF_DCB } + HUFF_LDC + HUFF_RC
 }
 
+/// The NC, DC, LDC and RC parts of a block's [`total_symbols`] code lengths.
+pub(crate) fn split_code_lengths(all_lengths: &[u8], extra_dist: bool) -> [&[u8]; 4] {
+    let dc_symbols = if extra_dist { HUFF_DCX } else { HUFF_DCB };
+    let (nc_lengths, rest) = all_lengths.split_at(HUFF_NC);
+    let (dc_lengths, rest) = rest.split_at(dc_symbols);
+    let (ldc_lengths, rest) = rest.split_at(HUFF_LDC);
+    [nc_lengths, dc_lengths, ldc_lengths, &rest[..HUFF_RC]]
+}
+
 fn build_tables_from_combined_lengths(
     all_lengths: &[u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
-    let mut offset = 0;
-    let nc_table = HuffmanTable::build(&all_lengths[offset..offset + HUFF_NC])?;
-    offset += HUFF_NC;
-    let dc_symbols = if extra_dist { HUFF_DCX } else { HUFF_DCB };
-    let dc_table = HuffmanTable::build(&all_lengths[offset..offset + dc_symbols])?;
-    offset += dc_symbols;
-    let ldc_table = HuffmanTable::build(&all_lengths[offset..offset + HUFF_LDC])?;
-    offset += HUFF_LDC;
-    let rc_table = HuffmanTable::build(&all_lengths[offset..offset + HUFF_RC])?;
+    let [nc_lengths, dc_lengths, ldc_lengths, rc_lengths] =
+        split_code_lengths(all_lengths, extra_dist);
 
-    Ok((nc_table, dc_table, ldc_table, rc_table))
+    // Built where they are returned from: a table is over 2 KiB, and one passed
+    // through a `Result` of its own is copied on the way.
+    let mut tables = (
+        HuffmanTable::empty(),
+        HuffmanTable::empty(),
+        HuffmanTable::empty(),
+        HuffmanTable::empty(),
+    );
+    tables.0.rebuild(nc_lengths)?;
+    tables.1.rebuild(dc_lengths)?;
+    tables.2.rebuild(ldc_lengths)?;
+    tables.3.rebuild(rc_lengths)?;
+    Ok(tables)
+}
+
+/// Set the `count` lengths from `at` on to `value`, stopping at `end`, and
+/// return the index after the last one set. `at` is at most `end`.
+#[inline(always)]
+fn fill_lengths(lengths: &mut [u8], at: usize, count: usize, end: usize, value: u8) -> usize {
+    let stop = (at + count).min(end);
+    lengths[at..stop].fill(value);
+    stop
 }
 
 /// Read the 5 Huffman tables from the bitstream (called at the start of an LZ block
@@ -387,6 +727,20 @@ pub fn read_tables<R: BitRead>(
     prev_lengths: &mut [u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
+    read_code_lengths(reader, prev_lengths, extra_dist)?;
+    build_tables_from_combined_lengths(prev_lengths, extra_dist)
+}
+
+/// The reading half of [`read_tables`]: the code lengths alone, for a caller
+/// that builds the tables in storage of its own.
+///
+/// Everything that can fail on damaged input fails here, before any table is
+/// touched. `prev_lengths` may then be partly overwritten.
+pub(crate) fn read_code_lengths<R: BitRead>(
+    reader: &mut R,
+    prev_lengths: &mut [u8],
+    extra_dist: bool,
+) -> RarResult<()> {
     let mut bc_lengths = [0u8; HUFF_BC];
     let mut i = 0;
     while i < HUFF_BC {
@@ -442,30 +796,18 @@ pub fn read_tables<R: BitRead>(
                 });
             }
             let value = all_lengths[i - 1];
-            for _ in 0..count {
-                if i >= total_symbols {
-                    break;
-                }
-                all_lengths[i] = value;
-                i += 1;
-            }
+            i = fill_lengths(all_lengths, i, count, total_symbols, value);
         } else {
             let count = if sym == 18 {
                 reader.read_bits(3)? as usize + 3
             } else {
                 reader.read_bits(7)? as usize + 11
             };
-            for _ in 0..count {
-                if i >= total_symbols {
-                    break;
-                }
-                all_lengths[i] = 0;
-                i += 1;
-            }
+            i = fill_lengths(all_lengths, i, count, total_symbols, 0);
         }
     }
 
-    build_tables_from_combined_lengths(all_lengths, extra_dist)
+    Ok(())
 }
 
 pub fn read_tables_bitreader(
@@ -473,6 +815,16 @@ pub fn read_tables_bitreader(
     prev_lengths: &mut [u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
+    read_code_lengths_bitreader(reader, prev_lengths, extra_dist)?;
+    build_tables_from_combined_lengths(prev_lengths, extra_dist)
+}
+
+/// Slice-reader form of [`read_code_lengths`].
+pub(crate) fn read_code_lengths_bitreader(
+    reader: &mut BitReader<'_>,
+    prev_lengths: &mut [u8],
+    extra_dist: bool,
+) -> RarResult<()> {
     let mut bc_lengths = [0u8; HUFF_BC];
     let mut i = 0usize;
     while i < HUFF_BC {
@@ -532,13 +884,7 @@ pub fn read_tables_bitreader(
                 });
             }
             let value = all_lengths[i - 1];
-            for _ in 0..count {
-                if i >= total_symbols {
-                    break;
-                }
-                all_lengths[i] = value;
-                i += 1;
-            }
+            i = fill_lengths(all_lengths, i, count, total_symbols, value);
         } else {
             reader.ensure_bits(16);
             let count = if number == 18 {
@@ -547,17 +893,11 @@ pub fn read_tables_bitreader(
                 ((reader.peek_16_raw()? >> 9) as usize) + 11
             };
             reader.addbits(if number == 18 { 3 } else { 7 })?;
-            for _ in 0..count {
-                if i >= total_symbols {
-                    break;
-                }
-                all_lengths[i] = 0;
-                i += 1;
-            }
+            i = fill_lengths(all_lengths, i, count, total_symbols, 0);
         }
     }
 
-    build_tables_from_combined_lengths(all_lengths, extra_dist)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -913,6 +1253,48 @@ mod tests {
     }
 
     #[test]
+    fn wide_table_agrees_with_the_full_table_on_every_bit_pattern() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut wide = WideTable::<4096>::new();
+        let mut narrow = WideTable::<1024>::new();
+        // Reused across trials, so a rebuild that leaves an old slot shows up.
+        for trial in 0..24 {
+            let num_symbols = [299, 60, HUFF_NC][trial % 3];
+            let mut lengths = vec![0u8; num_symbols];
+            // Trial 0 is the empty table. The rest run from undersubscribed
+            // (long codes only) to heavily oversubscribed (short codes too).
+            if trial > 0 {
+                let shortest = [8, 1, 9, 13][trial % 4];
+                let span = 16 - shortest;
+                for slot in lengths.iter_mut() {
+                    let value = xorshift(&mut state);
+                    if value % 8 > 1 {
+                        *slot = (shortest + (value >> 8) % span) as u8;
+                    }
+                }
+            }
+            let table = HuffmanTable::build(&lengths).unwrap();
+            wide.rebuild(&table);
+            narrow.rebuild(&table);
+
+            for bits in 0..=u16::MAX {
+                let data = bits.to_be_bytes();
+                let mut reader = BitReader::new(&data);
+                let symbol = table.decode(&mut reader).unwrap();
+                let expected = (symbol, reader.position() as u32);
+                let window = (u64::from(bits) << 48) | (xorshift(&mut state) >> 16);
+                assert_eq!(table.lookup(u32::from(bits) & 0xfffe), expected);
+                assert_eq!(wide.lookup(window, &table), expected, "{trial} {bits:#x}");
+                assert_eq!(narrow.lookup(window, &table), expected, "{trial} {bits:#x}");
+                let entry = wide.entry(window);
+                if entry.is_literal() {
+                    assert_eq!((u16::from(entry.literal()), entry.length()), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn all_decode_paths_agree_on_randomized_tables_and_streams() {
         use super::super::block_reader::LOOKAHEAD_BYTES;
 
@@ -976,5 +1358,180 @@ mod tests {
             assert_eq!(cursor_block, block);
             cursor_block.validate_end().unwrap();
         }
+    }
+
+    /// Symbol and length for every 15-bit pattern, straight from the canonical
+    /// code definition: the shortest length whose codes reach the pattern, and
+    /// 15 when none does. A position with no symbol reads as symbol 0, and one
+    /// past the alphabet as the first symbol of the code.
+    fn reference_decode(lengths: &[u8]) -> Vec<(u16, u32)> {
+        let mut ordered: Vec<(u8, u16)> = lengths
+            .iter()
+            .enumerate()
+            .filter(|&(_, &len)| len != 0)
+            .map(|(symbol, &len)| (len, symbol as u16))
+            .collect();
+        ordered.sort_unstable();
+        let mut positions: Vec<u16> = ordered.iter().map(|&(_, symbol)| symbol).collect();
+        positions.resize(lengths.len().max(1), 0);
+
+        (0..1u32 << 15)
+            .map(|pattern| {
+                let field = pattern << 1;
+                let mut start = 0u32;
+                let mut position = 0usize;
+                for len in 1..=15u32 {
+                    let count = ordered
+                        .iter()
+                        .filter(|&&(l, _)| u32::from(l) == len)
+                        .count();
+                    let end = start + ((count as u32) << (16 - len));
+                    if field < end || len == 15 {
+                        let at = position + ((field - start) >> (16 - len)) as usize;
+                        let at = if at < lengths.len() { at } else { 0 };
+                        return (positions[at], len);
+                    }
+                    start = end;
+                    position += count;
+                }
+                unreachable!()
+            })
+            .collect()
+    }
+
+    /// Lengths of a complete code of `used` symbols scattered over `num_symbols`.
+    fn complete_code(state: &mut u64, num_symbols: usize, used: usize) -> Vec<u8> {
+        let mut leaves = vec![1u8, 1];
+        while leaves.len() < used {
+            let at = xorshift(state) as usize % leaves.len();
+            if usize::from(leaves[at]) < MAX_CODE_LENGTH {
+                leaves[at] += 1;
+                leaves.push(leaves[at]);
+            }
+        }
+        leaves.resize(num_symbols, 0);
+        for i in (1..num_symbols).rev() {
+            leaves.swap(i, xorshift(state) as usize % (i + 1));
+        }
+        leaves
+    }
+
+    fn code_length_vectors() -> Vec<Vec<u8>> {
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        let mut vectors = vec![vec![]];
+        for num_symbols in [1usize, 2, 3, 16, 20, 44, 60, 64, 80, 298, 299, 306] {
+            vectors.push(vec![0; num_symbols]);
+            // Single symbol, at either end of the alphabet.
+            for len in [1u8, 6, 9, 10, 15] {
+                for at in [0, num_symbols - 1] {
+                    let mut lengths = vec![0; num_symbols];
+                    lengths[at] = len;
+                    vectors.push(lengths);
+                }
+            }
+            // One length throughout: oversubscribed when short, incomplete when
+            // long, and the maximum length.
+            for len in [1u8, 4, 8, 9, 15] {
+                vectors.push(vec![len; num_symbols]);
+            }
+            if num_symbols >= 2 {
+                for used in [2, num_symbols.div_ceil(2).max(2), num_symbols] {
+                    let complete = complete_code(&mut state, num_symbols, used);
+                    let mut incomplete = complete.clone();
+                    let mut oversubscribed = complete.clone();
+                    for (short, long) in incomplete.iter_mut().zip(&mut oversubscribed) {
+                        match xorshift(&mut state) % 4 {
+                            0 => *short = 0,
+                            1 => *long = (xorshift(&mut state) % 15) as u8 + 1,
+                            _ => {}
+                        }
+                    }
+                    vectors.extend([complete, incomplete, oversubscribed]);
+                }
+            }
+        }
+        // Mix large and small alphabets, so storage reused in this order goes
+        // from every kind of table to every other.
+        for i in (1..vectors.len()).rev() {
+            vectors.swap(i, xorshift(&mut state) as usize % (i + 1));
+        }
+        vectors
+    }
+
+    #[test]
+    fn build_decodes_every_pattern_like_the_reference() {
+        let mut reused = HuffmanTable::empty();
+        let mut reused_wide = WideTable::<1024>::new();
+        for lengths in code_length_vectors() {
+            let expected = reference_decode(&lengths);
+            let fresh = NcTable::from(HuffmanTable::build(&lengths).unwrap());
+            reused.rebuild(&lengths).unwrap();
+            reused_wide.rebuild(&reused);
+            for table in [&fresh.full, &reused] {
+                assert_eq!(table.num_symbols(), lengths.len());
+                assert_eq!(
+                    table.max_length(),
+                    lengths.iter().copied().max().unwrap_or(0)
+                );
+            }
+            for (pattern, &expected) in expected.iter().enumerate() {
+                let field = (pattern as u32) << 1;
+                let window = u64::from(field) << 48;
+                assert_eq!(fresh.lookup(field), expected, "{lengths:?} {field:#x}");
+                assert_eq!(reused.lookup(field), expected, "{lengths:?} {field:#x}");
+                assert_eq!(
+                    fresh.wide().lookup(window, &fresh),
+                    expected,
+                    "{lengths:?} {field:#x}"
+                );
+                assert_eq!(
+                    reused_wide.lookup(window, &reused),
+                    expected,
+                    "{lengths:?} {field:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_rebuild_leaves_the_table_alone() {
+        let mut table = HuffmanTable::build(&[1, 2, 2]).unwrap();
+        assert!(matches!(
+            table.rebuild(&[1; MAX_NUM_SYMBOLS + 1]),
+            Err(RarError::InvalidHuffmanTable)
+        ));
+        assert_eq!(table.num_symbols(), 3);
+        assert_eq!(table.lookup(0b1100_0000_0000_0000), (2, 2));
+    }
+
+    #[test]
+    fn repeat_runs_stop_at_the_end_of_the_lengths() {
+        // Bootstrap symbols 5 and 17 have the one-bit codes 0 and 1. One length
+        // of 5, then four repeats of 138, which overrun the 430 lengths.
+        let mut bits = String::new();
+        for symbol in 0..HUFF_BC {
+            bits.push_str(if symbol == 5 || symbol == 17 {
+                "0001"
+            } else {
+                "0000"
+            });
+        }
+        bits.push('0');
+        bits.push_str(&"11111111".repeat(4));
+        let consumed = bits.len();
+        bits.push_str(&"0".repeat(64));
+        let data = pack_bits(&bits);
+
+        let mut generic_lengths = vec![0u8; total_symbols(false)];
+        let mut generic = BitReader::new(&data);
+        assert!(read_tables(&mut generic, &mut generic_lengths, false).is_ok());
+        let mut slice_lengths = vec![0u8; total_symbols(false)];
+        let mut slice = BitReader::new(&data);
+        assert!(read_tables_bitreader(&mut slice, &mut slice_lengths, false).is_ok());
+
+        assert_eq!(generic_lengths, vec![5u8; total_symbols(false)]);
+        assert_eq!(slice_lengths, generic_lengths);
+        assert_eq!(generic.position(), consumed);
+        assert_eq!(slice.position(), consumed);
     }
 }

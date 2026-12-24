@@ -62,6 +62,108 @@ pub struct LzSpan<'a> {
     pub border_bit: usize,
 }
 
+/// The bit state of a RAR5 decode over one [`LzSpan`]-shaped run of input.
+///
+/// `window` is left-aligned and refilled without a branch: the next eight input
+/// bytes are ORed in below the valid bits, and `next` moves past the whole
+/// bytes that fit. A refill that tested for need would mispredict, because the
+/// width of the last symbol is unpredictable.
+///
+/// A RAR5 symbol takes at most 91 bits (15 for its code, then 76 for a filter
+/// descriptor; the widest match takes 88). One that starts before the span's
+/// border therefore ends at most 90 bits past it, `next` is at most 63 bits
+/// past the position, and a load from there ends within 28 bytes of the border
+/// ([`LZ_SPAN_SLACK_BYTES`] is 32).
+#[derive(Clone, Copy)]
+pub(crate) struct SpanCursor<'a> {
+    data: &'a [u8],
+    /// The bits at the current position, bit 63 first. Bits below `valid` are
+    /// either the input bits that belong there or zero, so ORing the same input
+    /// over them again is harmless.
+    window: u64,
+    /// Bits of `window` that count as read from `data`; at most 63.
+    valid: u32,
+    /// Byte offset in `data` of the first bit after the valid ones.
+    next: usize,
+}
+
+impl<'a> SpanCursor<'a> {
+    /// Bits every [`Self::refill`] guarantees.
+    const REFILLED: u32 = 56;
+
+    #[inline(always)]
+    pub(crate) fn new(data: &'a [u8], start_bit: usize) -> Self {
+        let mut bits = Self {
+            data,
+            window: 0,
+            valid: 0,
+            next: start_bit >> 3,
+        };
+        bits.refill();
+        bits.consume((start_bit & 7) as u32);
+        bits
+    }
+
+    /// Bit offset in `data` of the next unconsumed bit.
+    #[inline(always)]
+    pub(crate) fn position(&self) -> usize {
+        self.next * 8 - self.valid as usize
+    }
+
+    /// The bits at the current position, left-aligned.
+    #[inline(always)]
+    pub(crate) fn window(&self) -> u64 {
+        self.window
+    }
+
+    /// Top `window` up to at least [`Self::REFILLED`] valid bits.
+    ///
+    /// The checked access is there for memory safety alone; its empty arm is
+    /// not reachable within the span's slack.
+    #[inline(always)]
+    pub(crate) fn refill(&mut self) {
+        let bytes = self
+            .data
+            .get(self.next..)
+            .and_then(|rest| rest.first_chunk::<8>());
+        debug_assert!(bytes.is_some(), "refill past the span's slack");
+        let word = bytes.map_or(0, |bytes| u64::from_be_bytes(*bytes));
+        self.window |= word >> self.valid;
+        self.next += ((63 - self.valid) >> 3) as usize;
+        self.valid |= Self::REFILLED;
+    }
+
+    #[inline(always)]
+    pub(crate) fn consume(&mut self, count: u32) {
+        debug_assert!(count <= self.valid, "consumed past the refilled window");
+        self.window <<= count;
+        self.valid -= count;
+    }
+
+    /// The next 15 bits, as [`HuffmanTable::lookup`] takes them.
+    ///
+    /// [`HuffmanTable::lookup`]: super::huffman::HuffmanTable::lookup
+    #[inline(always)]
+    pub(crate) fn bit_field(&self) -> u32 {
+        ((self.window >> 48) as u32) & 0xfffe
+    }
+
+    /// Consume `count` bits (0..=56) and return them.
+    #[inline(always)]
+    pub(crate) fn take(&mut self, count: u32) -> u64 {
+        // Two shifts, so that a count of zero yields zero without a test.
+        let value = (self.window >> 1) >> (63 - count);
+        self.consume(count);
+        value
+    }
+}
+
+/// Whether a test has asked every reader to decline [`BitRead::lease_lz_span`].
+#[cfg(test)]
+pub(super) fn span_leases_disabled() -> bool {
+    test_hooks::per_symbol_only()
+}
+
 /// Knobs that let this crate's own tests drive one input through both decode
 /// paths and move the lease boundary to where it can be observed.
 ///
