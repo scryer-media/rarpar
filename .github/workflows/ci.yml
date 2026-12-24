@@ -247,8 +247,7 @@ jobs:
           toolchain: 1.97.1
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm
+          .github/scripts/apt-install.sh nasm
       - name: Check reedsolomon-rs, par2-rs and par3-rs on Rust 1.94
         run: cargo +1.94 check --locked -p reedsolomon-rs -p par2-rs -p par3-rs --features par2-rs/blake3
       - name: Check unrar-rs on Rust 1.97.1
@@ -281,8 +280,7 @@ jobs:
           components: clippy
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -349,8 +347,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -427,8 +424,7 @@ jobs:
           targets: wasm32-wasip1,wasm32-wasip2,wasm32-unknown-unknown
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -595,8 +591,7 @@ jobs:
           components: clippy
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
+          .github/scripts/apt-install.sh mold
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -661,8 +656,7 @@ jobs:
           targets: wasm32-wasip1
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -775,8 +769,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -929,8 +922,7 @@ jobs:
           targets: wasm32-wasip1
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install the UnRAR oracle
         run: |
           set -euo pipefail
@@ -941,7 +933,7 @@ jobs:
           # multiverse component at job time and never vendored into this repo.
           # Installing it from apt keeps the oracle off any extra network
           # surface: this job already depends on apt for mold and nasm.
-          sudo apt-get install -y --no-install-recommends unrar
+          .github/scripts/apt-install.sh unrar
 
           unrar_bin="$(command -v unrar)"
           # Ubuntu also carries `unrar-free`, an unrelated implementation that
@@ -1090,8 +1082,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold
+          .github/scripts/apt-install.sh mold
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -1133,13 +1124,20 @@ jobs:
       - name: Run platform unit tests
         # `--lib --bins` never selected doctests, so nextest loses none.
         run: cargo nextest run --locked --workspace --lib --bins --no-fail-fast
+      - name: Run the BLAKE3 kernel unoptimised
+        # Test builds optimise blake3-scryer-media (root Cargo.toml), so the
+        # step above runs its kernel optimised, with debug assertions. A
+        # consumer's debug build runs it at opt-level 0, where the kernel's
+        # frames are largest; `kernel_runs_on_a_small_stack` checks those.
+        if: needs.changes.outputs.blake3-scryer-media == 'true'
+        run: cargo nextest run --locked -p blake3-scryer-media --lib --no-fail-fast --config "profile.dev.package.blake3-scryer-media.opt-level=0"
       - name: Sweep the BLAKE3 kernel's boundaries as shipped
         # Every input length to eight chunks past the widest batch and each
         # tree, batch and `update_rayon` boundary to 4 MiB, through every
         # entry point and on the NEON and (where the CPU has it) SVE2 builds,
         # against the `blake3` crate. The release profile is the code that
         # ships: without debug assertions the quarter-round is inlined, which
-        # no other lane runs. The unoptimised build ran above.
+        # no other lane runs.
         if: needs.changes.outputs.blake3-scryer-media == 'true'
         run: |
           grep -m1 '^Features' /proc/cpuinfo || true
@@ -1229,6 +1227,13 @@ jobs:
       - name: Run platform unit tests
         # `--lib --bins` never selected doctests, so nextest loses none.
         run: cargo nextest run --locked --workspace --lib --bins --no-fail-fast
+      - name: Run the BLAKE3 kernel unoptimised
+        # Test builds optimise blake3-scryer-media (root Cargo.toml), so the
+        # step above runs its kernel optimised, with debug assertions. A
+        # consumer's debug build runs it at opt-level 0, where the kernel's
+        # frames are largest; `kernel_runs_on_a_small_stack` checks those.
+        if: needs.changes.outputs.blake3-scryer-media == 'true'
+        run: cargo nextest run --locked -p blake3-scryer-media --lib --no-fail-fast --config "profile.dev.package.blake3-scryer-media.opt-level=0"
       - name: Sweep the BLAKE3 kernel's boundaries as shipped
         # As on Linux ARM64, for the four-state batch only Apple targets build.
         if: matrix.target == 'aarch64-apple-darwin' && needs.changes.outputs.blake3-scryer-media == 'true'
@@ -1330,6 +1335,13 @@ jobs:
       - name: Run platform unit tests
         # `--lib --bins` never selected doctests, so nextest loses none.
         run: cargo nextest run --locked --workspace --lib --bins --no-fail-fast
+      - name: Run the BLAKE3 kernel unoptimised
+        # Test builds optimise blake3-scryer-media (root Cargo.toml), so the
+        # step above runs its kernel optimised, with debug assertions. A
+        # consumer's debug build runs it at opt-level 0, where the kernel's
+        # frames are largest; `kernel_runs_on_a_small_stack` checks those.
+        if: needs.changes.outputs.blake3-scryer-media == 'true'
+        run: cargo nextest run --locked -p blake3-scryer-media --lib --no-fail-fast --config "profile.dev.package.blake3-scryer-media.opt-level=0"
       - name: Show sccache stats
         if: always()
         shell: bash
@@ -1378,6 +1390,10 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
       - name: Install build dependencies
+        # About a minute as a rule, and within this limit when apt-install.sh
+        # has to leave a slow mirror: a mirror slow everywhere ends the step
+        # here and not at the job's limit.
+        timeout-minutes: 30
         env:
           TARGET: ${{ matrix.target }}
         run: .github/scripts/ci/target-checks-install-build-dependencies-linux.sh
@@ -1755,8 +1771,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -1936,8 +1951,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm mandoc
+          .github/scripts/apt-install.sh mold nasm mandoc
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -2039,8 +2053,7 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold nasm
+          .github/scripts/apt-install.sh mold nasm
       - name: Install sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
@@ -2122,8 +2135,7 @@ jobs:
           # non-wasm targets only) on unrar-rs with its AWS-LC backend, which
           # brings in aws-lc-sys. The wasm lanes compile none of it -- those
           # dev-dependencies are target-gated off wasm.
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm
+          .github/scripts/apt-install.sh nasm
       - name: Hydrate the test corpus (par2)
         run: cargo run --locked -p xtask -- test-corpus hydrate --profile par2
       - name: Set up Emscripten
@@ -2762,8 +2774,7 @@ jobs:
       - name: Install Valgrind and native build dependencies
         if: steps.gate.outputs.run == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends valgrind nasm
+          .github/scripts/apt-install.sh valgrind nasm
       - name: Hydrate the test corpus (unit)
         # The par3-rs lib tests install into PAR-inside containers; see the
         # unit-tests lane.
@@ -2914,8 +2925,7 @@ jobs:
       - name: Install native build dependencies
         if: steps.gate.outputs.run == 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm
+          .github/scripts/apt-install.sh nasm
       - name: Hydrate the test corpus (unit)
         # The hydrate tool is built without the sanitizer flags.
         if: steps.gate.outputs.run == 'true'
