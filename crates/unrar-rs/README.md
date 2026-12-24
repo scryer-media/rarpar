@@ -125,8 +125,14 @@ How many threads an extraction uses is the caller's choice.
 that decode a member at once; a cap of one decodes on the calling thread.
 `archive.set_inline_hashing(true)` computes checksums on the thread that
 produces the bytes and starts no hashing or read-ahead thread. With a cap of
-one and inline hashing, an extraction starts no threads of its own, which
-costs the least processor time and the most elapsed time.
+one and inline hashing, an extraction starts no threads of its own.
+
+A cap is for leaving cores to other work, not for saving energy. Decoding a
+256 MiB RAR5 member on one thread took three times the energy of the default
+on an Intel Core i5-1240P and about the same energy on an Apple M1 Max,
+because the default finishes three to five times sooner. Inline hashing
+lowers the energy of a stored extraction on the M1 Max by 14 to 22% and
+lengthens it by 12 to 70%.
 
 ### Volumes that are not files yet
 
