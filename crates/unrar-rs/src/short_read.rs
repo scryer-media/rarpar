@@ -34,6 +34,10 @@ pub(crate) enum HeaderScan {
 }
 
 impl HeaderScan {
+    /// Out of line, once per file header: inlined into a walk, the compiled
+    /// test reads the limit before the variant, and ARM64 Memcheck reports the
+    /// bytes the other variants leave unwritten.
+    #[inline(never)]
     pub(crate) fn reached_file_limit(self, files: usize) -> bool {
         matches!(self, Self::ThroughFile(limit) if files >= limit.get())
     }

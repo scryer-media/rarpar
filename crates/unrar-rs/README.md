@@ -120,6 +120,20 @@ For an archive that is still downloading, call
 the calling thread, which suits waiting for input. Finished archives keep
 the default, `DecodeMode::Auto`.
 
+How many threads an extraction uses is the caller's choice.
+`archive.set_max_decode_threads(NonZeroUsize::new(2))` bounds the threads
+that decode a member at once; a cap of one decodes on the calling thread.
+`archive.set_inline_hashing(true)` computes checksums on the thread that
+produces the bytes and starts no hashing or read-ahead thread. With a cap of
+one and inline hashing, an extraction starts no threads of its own.
+
+A cap is for leaving cores to other work, not for saving energy. Decoding a
+256 MiB RAR5 member on one thread took three times the energy of the default
+on an Intel Core i5-1240P and about the same energy on an Apple M1 Max,
+because the default finishes three to five times sooner. Inline hashing
+lowers the energy of a stored extraction to files on the M1 Max by up to 10%
+and lengthens it by 23 to 70%.
+
 ### Volumes that are not files yet
 
 `by_index_via` reads a member's volumes from a `VolumeProvider` you supply,

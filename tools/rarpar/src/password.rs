@@ -49,6 +49,11 @@ impl PasswordResolver {
         self.candidates.clone()
     }
 
+    /// Whether there is a candidate to try without prompting.
+    pub fn has_candidates(&self) -> bool {
+        !self.candidates.is_empty()
+    }
+
     pub fn candidates_with_prompt(&mut self, prompt: &str) -> Result<Vec<String>, RarparError> {
         if !self.candidates.is_empty() {
             return Ok(self.candidates.clone());

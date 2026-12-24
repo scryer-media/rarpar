@@ -1,5 +1,116 @@
 # Changelog
 
+## 0.16.15
+
+Decoding speed. Output is unchanged. Figures are medians of interleaved
+runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
+
+- New: `RarArchive::set_max_decode_threads` bounds the threads that decode a
+  member at once, and `RarArchive::set_inline_hashing` computes checksums on
+  the thread that produces the bytes, with no hashing or read-ahead thread.
+  Both are off by default and scoped to the archive, as `DecodeMode` is. A
+  cap of one takes the `DecodeMode::Serial` path. On the i5-1240P a 256 MiB
+  RAR5 member takes 1,452 ms of processor time and 266 ms elapsed by
+  default, 906 ms and 512 ms at a cap of two, and 769 ms and 786 ms at one.
+- `RarArchive::comment` honours the archive's decode mode.
+
+- RAR5 multi-threaded decoding keeps its workers running across consecutive
+  batches instead of starting and joining them once per batch. Workers claim
+  blocks in stream order; the calling thread applies them in order and
+  decodes a block itself when the next one is not ready. The number of
+  threads and the bound on decoded blocks held are unchanged. A member
+  decoding on the per-batch path at the same time is counted as a user of
+  the pool, so the two share its threads.
+- The RAR5 symbol loops, multi-threaded and single-threaded, look codes up
+  in a one-level table (12 bits for literals and lengths, 10 for distances),
+  refill the bit buffer without a branch and decode up to four literals per
+  refill. The wide tables are built only for blocks with at least 8,192
+  compressed bits left. x86-64 has an x86-64-v3 clone of the multi-threaded
+  loop, picked at runtime.
+- Together: an 82 MB solid RAR5 member of video extracts in half the wall
+  time on both machines, with 39% (M1 Max) and 43% (i5-1240P) less processor
+  time; a repetitive 69 MB solid member is 1.4x as fast in wall time.
+- RAR 2.9 to 4.x LZ decoding uses the same one-level tables, branch-free
+  refill and four literals per refill: 27% (M1 Max) and 40% (i5-1240P) less
+  time on an 82 MB solid RAR4 member of video.
+- The decode thread pool is started only by a round that can dispatch to
+  it; a member that decodes inline no longer starts it. A 200-archive loop
+  over a small RAR5 LZ archive takes 41% less time on the i5-1240P.
+- `HuffmanTable::build` fills its quick table one run per symbol.
+- Idle decode-pool threads park on a condition variable instead of running
+  the pool's yield loop between jobs, so a member no longer spends processor
+  time yielding while its decoded blocks are applied or its input is read.
+- The stage that replays decoded RAR5 items into the window takes a literal
+  run and the match after it as one item, keeps its cursor and distance
+  history in locals, and stores short literals and matches with fixed-width
+  copies until the dictionary first wraps.
+- RAR5 filters reuse one output buffer between blocks. The delta filter
+  decodes straight from the window when its block does not wrap, and the ARM
+  filter is one branch-free loop.
+- The RAR 2.9 to 4.x serial loop replays literals and matches into the
+  window in spans, as the RAR5 apply stage does, and its delta filter
+  decodes one to four channels in a single pass.
+- Header walks read through an 8 KiB window (up to 64 KiB for a Quick Open
+  cache) instead of issuing several reads and seeks per header. Opens that
+  must not read past the last header are unchanged.
+- A compressed RAR5 member read volume by volume decodes on the worker
+  ring instead of one batch at a time, and blocks that reuse the previous
+  block's tables join the ring. A one-block member no longer asks for the
+  decode pool.
+- BLAKE2sp for a compressed member of 8 MiB or more is computed on a hash
+  thread on every route, including extraction to memory and solid members,
+  on hosts with more than two processors. RAR4 members keep their CRC-32 on
+  the writing thread.
+- RAR 3.x recovery-volume restore sizes its buffers to the volumes, reads
+  the next chunk while the current one is decoded and verifies restored
+  volumes in parallel.
+- x86-64 has an x86-64-v3 clone of the RAR 2.9 to 4.x span loop, picked at
+  runtime; `RARPAR_LZ_DECODE_V3=0` turns it off with the RAR5 one.
+- Huffman decode tables are rebuilt with fewer branches and wider fills,
+  and the lazily built wide table is no longer pre-filled before it is
+  written.
+- The single-threaded RAR5 loop writes through the same span stores as the
+  multi-threaded apply stage, rebuilds a block's tables in the storage of
+  the previous set, and has an x86-64-v3 clone on x86-64: 10 to 12% less
+  processor time on one processor of the i5-1240P.
+- RAR 3.x to 4.x key derivation assembles 64 iterations at a time and
+  compresses them in place when the password and salt fit one SHA-1 block.
+  The derived key and IV are unchanged.
+- A RAR5 match costs less on both decode paths: workers write decoded
+  items straight into reserved storage, distances come from one table, the
+  distance history is a ring, and 17 to 32 byte matches are copied inline.
+  On a 256 MiB member of text the multi-threaded path executes 20% fewer
+  instructions on the i5-1240P and the single-threaded path 15% fewer.
+- An encrypted stored member of 8 MiB or more is decrypted in place: one
+  buffer carries each span through decryption, hashing and writing, where
+  every span was copied once before it was decrypted.
+- A stored member of 8 MiB or more is copied by two threads and starts no
+  hashing thread: one reads ahead of the calling thread, which writes, and
+  whichever of the two would wait for the other computes the checksum. An
+  encrypted member takes one thread more, which reads the ciphertext ahead of
+  the thread that decrypts it.
+- A stored member's reads are passed on as they arrive. For an encrypted
+  member each is cut to whole cipher blocks, and at most 15 bytes are
+  carried to the next.
+- On Apple silicon the hash coordinator computes a compressed member's CRC-32
+  itself instead of handing it to two lane threads. BLAKE2sp keeps its lanes.
+- Stored-copy buffers are sized to the member when it is smaller than the
+  buffer, and pooled buffers are reused most-recent-first.
+- `RarArchive::listed_member_infos` returns the members `metadata()` lists,
+  each with the index `by_index` takes. A position in `metadata().members`
+  is not that index when the archive holds a continuation entry whose first
+  volume is absent.
+- A plain stored member that spans volumes and is checked by CRC-32 has its
+  bytes checksummed once. The member's CRC-32 is combined from those of its
+  volumes, where every volume with a packed checksum was read through CRC-32
+  a second time. Each volume is still checked before the read that completes
+  it is written, with the same errors. Read from a `VolumeProvider`, volume by
+  volume, or in `DecodeMode::Serial`, such a member starts no hashing thread.
+- Fix: `Entry::copy_to_volumes` without a provider, on a stored member of a
+  solid multi-volume archive, gave the first bytes read from each later
+  volume to the previous volume's writer and could omit the last volume from
+  its result. Each volume's writer now receives that volume's bytes.
+
 ## 0.16.14
 
 - On 32-bit ARM with `crypto-aws-lc`, the AWS-LC SHA-256 block function is linked under the symbol prefix of the `aws-lc-sys` that `aws-lc-rs` links, read at build time, instead of a fixed `aws_lc_0_47_0` prefix. Builds against aws-lc-sys 0.48 and later link again.

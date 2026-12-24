@@ -27,7 +27,7 @@ impl RarArchive {
         options: &ExtractOptions,
         progress: Option<&dyn ProgressHandler>,
     ) -> RarResult<ExtractedMember> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         self.extract_member_with_link_policy(index, options, progress, false, None)
     }
 
@@ -42,7 +42,7 @@ impl RarArchive {
         options: &ExtractOptions,
         progress: Option<&dyn ProgressHandler>,
     ) -> RarResult<ExtractedMember> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         let index = self
             .find_member(name)
             .ok_or_else(|| RarError::MemberNotFound {
@@ -60,7 +60,7 @@ impl RarArchive {
         progress: Option<&dyn ProgressHandler>,
         out_path: &std::path::Path,
     ) -> RarResult<u64> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         self.extract_member_to_file_core(index, options, progress, out_path)
     }
 
@@ -72,14 +72,14 @@ impl RarArchive {
         options: &ExtractOptions,
         writer: &mut W,
     ) -> RarResult<u64> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         self.extract_member_solid_to_writer_local(index, options, writer)
     }
 
     /// Advance through a solid member while discarding its produced bytes.
     #[deprecated(since = "0.9.0", note = "use by_index(index)?.skip()")]
     pub fn skip_member_solid(&mut self, index: usize, options: &ExtractOptions) -> RarResult<u64> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         let mut sink = std::io::sink();
         self.extract_member_solid_to_writer_local(index, options, &mut sink)
     }
@@ -99,7 +99,7 @@ impl RarArchive {
     where
         F: FnMut(usize) -> RarResult<Box<dyn Write>>,
     {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         self.extract_member_solid_chunked_core(index, options, writer_factory)
     }
 
@@ -118,7 +118,7 @@ impl RarArchive {
         provider: &dyn VolumeProvider,
         writer: &mut W,
     ) -> RarResult<u64> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         self.extract_member_streaming_core(index, options, provider, writer)
     }
 
@@ -140,7 +140,7 @@ impl RarArchive {
     where
         F: FnMut(usize) -> RarResult<Box<dyn Write>>,
     {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         self.extract_member_streaming_chunked_core(index, options, provider, writer_factory)
     }
 }

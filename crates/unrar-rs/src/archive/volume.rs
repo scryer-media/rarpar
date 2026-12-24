@@ -1100,7 +1100,7 @@ mod tests {
             solid_poison: None,
             verify: true,
             restore_owners: false,
-            decode_mode: crate::DecodeMode::Auto,
+            execution: crate::decompress::policy::ExecutionPolicy::DEFAULT,
             limits: Limits::default(),
             password: None,
             kdf_cache: std::sync::Arc::new(crate::crypto::KdfCache::new()),

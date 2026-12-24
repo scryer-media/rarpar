@@ -76,10 +76,11 @@ pub fn validate_extracted_outputs(
     output_dir: &Path,
     passwords: &mut PasswordResolver,
 ) -> Result<(), RarparError> {
-    crate::rar::with_password_retry(rar, passwords, |mut archive| {
+    crate::rar::with_password_retry(rar, passwords, |archive| {
         let tempdir = tempfile::tempdir()?;
-        let members = archive.metadata().members;
-        for (index, member) in members.iter().enumerate() {
+        let members = archive.listed_member_infos();
+        for listed in &members {
+            let (index, member) = (listed.index, &listed.info);
             let output_path = output_dir.join(&member.name);
             let metadata = std::fs::symlink_metadata(&output_path).map_err(|error| {
                 RarparError::Data(format!(

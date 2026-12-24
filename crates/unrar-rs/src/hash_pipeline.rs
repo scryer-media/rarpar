@@ -6,7 +6,8 @@
 //!
 //! - CRC32 uses two chunk workers for completed archives. Results are folded
 //!   in stream order as they arrive, with bounded outstanding work and no
-//!   end-of-member result accumulation or sorting.
+//!   end-of-member result accumulation or sorting. On Apple silicon the
+//!   coordinator computes it itself (see [`COORDINATOR_CRC`]).
 //! - BLAKE2sp is parallelized by construction: the format defines 8
 //!   independent BLAKE2s leaf streams, interleaved in 64-byte blocks. Each
 //!   incoming chunk is shared with the lane workers, and every worker walks
@@ -22,10 +23,23 @@
 //!   Other targets retain one leaf per worker.
 //!
 //! Serial chases and hosts with at most two logical CPUs compute requested
-//! hashes together on the coordinator, without additional lane threads.
+//! hashes together on the coordinator, without additional lane threads. So
+//! does every stored member that gets a pipeline: its copy costs little beside
+//! its checksum, and each further thread adds a wakeup per span. A stored copy
+//! that overlaps its reads and writes gets no pipeline at all: the thread that
+//! writes and the one that reads or decrypts ahead of it share the checksum
+//! (see `archive::store_copy`).
+//! A plain stored member that spans volumes has no pipeline either when its
+//! only checksum is a CRC32: one pass over its bytes serves the packed CRC32 of
+//! each volume and, combined, the member's (see [`SegmentCrcs`]).
+//! A caller that asked for inline hashing
+//! ([`RarArchive::set_inline_hashing`](crate::RarArchive::set_inline_hashing))
+//! gets no pipeline at any size.
 //! Pipelines spawn threads per instance, so callers should only use them for
-//! members large enough to amortize spawn cost (see [`PIPELINE_MIN_BYTES`]).
+//! members large enough to amortize spawn cost (see [`PIPELINE_MIN_BYTES`] and
+//! [`BLAKE_PIPELINE_MIN_BYTES`]).
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, mpsc};
@@ -59,6 +73,33 @@ const LANE_STRIDE: u64 = (LANES * BLAKE_BLOCK) as u64;
 /// Below this size the thread spawn + channel overhead outweighs the win;
 /// callers should stay on the inline hashing path.
 pub(crate) const PIPELINE_MIN_BYTES: u64 = 8 * 1024 * 1024;
+/// [`PIPELINE_MIN_BYTES`] for a decoded member with a BLAKE2sp digest.
+///
+/// Equal to it: 1 MiB was measured on x86-64 over an archive of source text
+/// and cost 10% more processor time than hashing those members inline, the
+/// thread start and the smaller writes outweighing the overlap. A lower value
+/// has to show less processor time, not only less wall time, to be taken.
+///
+/// A member between the two thresholds gets one thread, the coordinator, which
+/// computes every requested hash itself: the lanes would add one to eight more
+/// thread starts to a member that may be one of thousands.
+#[cfg(not(test))]
+pub(crate) const BLAKE_PIPELINE_MIN_BYTES: u64 = PIPELINE_MIN_BYTES;
+/// Unit tests keep a lower value so that the path between the two thresholds
+/// stays exercised while production does not take it.
+#[cfg(test)]
+pub(crate) const BLAKE_PIPELINE_MIN_BYTES: u64 = 1024 * 1024;
+/// How much of a member between the two thresholds is written and handed to
+/// the hash at a time. The decoder passes on up to 4 MiB in one write, which
+/// can be all of such a member, so without the split the hash would only start
+/// once the whole member was written.
+const SMALL_PIPELINE_SPAN: usize = 128 * 1024;
+/// Whether the coordinator computes the CRC32 itself instead of fanning chunks
+/// out to [`CrcLanes`]. One Apple silicon core folds CRC32 many times faster
+/// than the kernel copies the same bytes in and out, so there a lane only adds
+/// a wakeup in each direction per chunk and holds its buffer for longer.
+/// Elsewhere one core may not keep up, and the lanes stay.
+const COORDINATOR_CRC: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
 
 pub(crate) struct HashPipelineOutputs {
     pub crc32: Option<u32>,
@@ -83,10 +124,87 @@ enum LaneMsg {
     },
 }
 
+/// Logical CPUs the hashing policy counts on, or 1 when that is unknown.
+fn hash_cpus() -> usize {
+    #[cfg(test)]
+    if let Some(cpus) = test_policy::cpus() {
+        return cpus;
+    }
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Whether hashing may use more threads than the coordinator.
+fn parallel_hashing() -> bool {
+    !crate::decompress::policy::serial() && hash_cpus() > 2
+}
+
+/// Per-thread CPU count override and pipeline count, for tests.
+#[cfg(test)]
+pub(crate) mod test_policy {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CPUS: Cell<Option<usize>> = const { Cell::new(None) };
+        static PIPELINES: Cell<usize> = const { Cell::new(0) };
+        static LANES: Cell<usize> = const { Cell::new(0) };
+        static READERS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn cpus() -> Option<usize> {
+        CPUS.get()
+    }
+
+    /// Run `body` as if the host had `cpus` logical CPUs.
+    pub(crate) fn with_cpus<T>(cpus: usize, body: impl FnOnce() -> T) -> T {
+        struct Restore(Option<usize>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CPUS.set(self.0);
+            }
+        }
+        let _restore = Restore(CPUS.replace(Some(cpus)));
+        body()
+    }
+
+    pub(crate) fn count_pipeline() {
+        PIPELINES.set(PIPELINES.get() + 1);
+    }
+
+    /// Pipelines this thread started since the last call.
+    pub(crate) fn take_pipelines() -> usize {
+        PIPELINES.replace(0)
+    }
+
+    /// A pipeline is about to start `lanes` threads beside its coordinator.
+    pub(super) fn count_lanes(lanes: usize) {
+        LANES.set(LANES.get() + lanes);
+    }
+
+    /// Lane threads of the pipelines this thread started since the last call.
+    pub(crate) fn take_lanes() -> usize {
+        LANES.replace(0)
+    }
+
+    /// A stored copy is about to start a thread that reads or decrypts ahead.
+    pub(crate) fn count_reader() {
+        READERS.set(READERS.get() + 1);
+    }
+
+    /// Read-ahead threads this thread started since the last call.
+    pub(crate) fn take_readers() -> usize {
+        READERS.replace(0)
+    }
+}
+
 /// Off-thread hasher accepting in-order stream chunks.
 pub(crate) struct HashPipeline {
     chunk_tx: Option<mpsc::SyncSender<ChunkMsg>>,
     free_rx: mpsc::Receiver<Vec<u8>>,
+    /// Buffers taken off `free_rx`, most recently hashed last. Reusing that
+    /// one first keeps the copy on the buffers most likely still in cache.
+    free: RefCell<Vec<Vec<u8>>>,
+    /// Capacity of each chunk buffer.
+    chunk_capacity: usize,
     coordinator: Option<JoinHandle<io::Result<CoordinatorResult>>>,
     compute_crc: bool,
     compute_blake: bool,
@@ -99,6 +217,30 @@ struct CoordinatorResult {
 
 impl HashPipeline {
     pub(crate) fn new(compute_crc: bool, compute_blake: bool) -> Self {
+        Self::with_lanes(
+            compute_crc,
+            compute_blake,
+            parallel_hashing(),
+            CHUNK_CAPACITY,
+        )
+    }
+
+    /// A pipeline of one thread, for a member below [`PIPELINE_MIN_BYTES`].
+    fn small(compute_crc: bool, compute_blake: bool) -> Self {
+        Self::with_lanes(compute_crc, compute_blake, false, SMALL_PIPELINE_SPAN)
+    }
+
+    /// A pipeline of one thread, for a stored member of any size.
+    fn stored(compute_crc: bool, compute_blake: bool) -> Self {
+        Self::with_lanes(compute_crc, compute_blake, false, CHUNK_CAPACITY)
+    }
+
+    fn with_lanes(
+        compute_crc: bool,
+        compute_blake: bool,
+        parallel_lanes: bool,
+        chunk_capacity: usize,
+    ) -> Self {
         assert!(
             compute_crc || compute_blake,
             "hash pipeline needs at least one hash kind"
@@ -106,24 +248,29 @@ impl HashPipeline {
         let (chunk_tx, chunk_rx) = mpsc::sync_channel::<ChunkMsg>(MAX_IN_FLIGHT);
         let (free_tx, free_rx) = mpsc::channel::<Vec<u8>>();
 
-        let parallel_lanes = !crate::decompress::policy::serial()
-            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 2);
+        let on_lanes = LaneChoice {
+            crc: parallel_lanes && !COORDINATOR_CRC,
+            blake: parallel_lanes,
+        };
+        #[cfg(test)]
+        {
+            test_policy::count_pipeline();
+            let crc_lanes = usize::from(compute_crc && on_lanes.crc) * CRC_LANE_COUNT;
+            let blake_lanes = usize::from(compute_blake && on_lanes.blake) * BLAKE_WORKERS;
+            test_policy::count_lanes(crc_lanes + blake_lanes);
+        }
         let coordinator = std::thread::Builder::new()
             .name("weaver-rar-hash".into())
             .spawn(move || {
-                coordinator_loop(
-                    chunk_rx,
-                    free_tx,
-                    compute_crc,
-                    compute_blake,
-                    parallel_lanes,
-                )
+                coordinator_loop(chunk_rx, free_tx, compute_crc, compute_blake, on_lanes)
             })
             .expect("spawn hash pipeline coordinator");
 
         Self {
             chunk_tx: Some(chunk_tx),
             free_rx,
+            free: RefCell::new(Vec::new()),
+            chunk_capacity,
             coordinator: Some(coordinator),
             compute_crc,
             compute_blake,
@@ -131,7 +278,7 @@ impl HashPipeline {
     }
 
     /// Fetch a recycled chunk buffer (or allocate one). The returned buffer is
-    /// empty with at least [`CHUNK_CAPACITY`] capacity.
+    /// empty with at least `chunk_capacity` capacity.
     pub(crate) fn take_buffer(&self) -> Vec<u8> {
         let mut buf = self.take_buffer_raw();
         buf.clear();
@@ -139,24 +286,29 @@ impl HashPipeline {
     }
 
     /// Fetch a recycled chunk buffer without clearing it (recycled contents
-    /// are stale chunk data, useful when the caller overwrites in place).
+    /// are stale chunk data, useful when the caller overwrites in place). A
+    /// new one comes zeroed at full length straight from the allocator.
     fn take_buffer_raw(&self) -> Vec<u8> {
-        match self.free_rx.try_recv() {
-            Ok(buf) => buf,
-            Err(_) => Vec::with_capacity(CHUNK_CAPACITY),
-        }
+        let mut free = self.free.borrow_mut();
+        free.extend(self.free_rx.try_iter());
+        free.pop().unwrap_or_else(|| vec![0u8; self.chunk_capacity])
+    }
+
+    /// A sender for one [`send_chunk`] outside the stream's lock.
+    fn chunk_sender(&self) -> mpsc::SyncSender<ChunkMsg> {
+        self.chunk_tx
+            .clone()
+            .expect("hash pipeline already finalized")
     }
 
     /// Submit the next chunk of the stream, in order.
     pub(crate) fn submit(&self, chunk: Vec<u8>) -> io::Result<()> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        self.chunk_tx
-            .as_ref()
-            .expect("hash pipeline already finalized")
-            .send(ChunkMsg::Data(chunk))
-            .map_err(|_| RarError::internal("hash pipeline worker terminated early").into_io())
+        send_chunk(
+            self.chunk_tx
+                .as_ref()
+                .expect("hash pipeline already finalized"),
+            chunk,
+        )
     }
 
     /// Copy `data` into a pooled buffer and submit it. Convenience for
@@ -201,25 +353,44 @@ impl Drop for HashPipeline {
     }
 }
 
+/// Queue one chunk for the coordinator, waiting while [`MAX_IN_FLIGHT`] are
+/// already queued.
+fn send_chunk(chunk_tx: &mpsc::SyncSender<ChunkMsg>, chunk: Vec<u8>) -> io::Result<()> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    chunk_tx
+        .send(ChunkMsg::Data(chunk))
+        .map_err(|_| RarError::internal("hash pipeline worker terminated early").into_io())
+}
+
+/// Which requested hashes run on lane threads. The coordinator computes the
+/// others itself.
+#[derive(Clone, Copy)]
+struct LaneChoice {
+    crc: bool,
+    blake: bool,
+}
+
 fn coordinator_loop(
     chunk_rx: mpsc::Receiver<ChunkMsg>,
     free_tx: mpsc::Sender<Vec<u8>>,
     compute_crc: bool,
     compute_blake: bool,
-    parallel_lanes: bool,
+    on_lanes: LaneChoice,
 ) -> io::Result<CoordinatorResult> {
     // Input-limited chases keep hashing off the decoder but need no fan-out.
-    let mut inline_crc = (compute_crc && !parallel_lanes).then(crate::crc::Crc32::new);
+    let mut inline_crc = (compute_crc && !on_lanes.crc).then(crate::crc::Crc32::new);
     let mut inline_blake =
-        (compute_blake && !parallel_lanes).then(crate::crypto::Blake2spHasher::new);
-    let mut crc_lanes = (compute_crc && parallel_lanes).then(CrcLanes::spawn);
-    let mut blake = (compute_blake && parallel_lanes).then(BlakeLanes::spawn);
+        (compute_blake && !on_lanes.blake).then(crate::crypto::Blake2spHasher::new);
+    let mut crc_lanes = (compute_crc && on_lanes.crc).then(CrcLanes::spawn);
+    let mut blake = (compute_blake && on_lanes.blake).then(BlakeLanes::spawn);
     // Chunks handed to the lanes, oldest first. Every lane reads the chunk in
     // place, so a buffer only becomes recyclable once they have all let go.
     let mut in_flight: VecDeque<SharedChunk> = VecDeque::new();
 
     while let Ok(ChunkMsg::Data(chunk)) = chunk_rx.recv() {
-        if !parallel_lanes {
+        if crc_lanes.is_none() && blake.is_none() {
             if let Some(crc) = &mut inline_crc {
                 crc.update(&chunk);
             }
@@ -229,12 +400,19 @@ fn coordinator_loop(
             let _ = free_tx.send(chunk);
             continue;
         }
+        // The lanes start on the chunk before the coordinator hashes it.
         let shared: SharedChunk = Arc::new(chunk);
         if let Some(ref mut lanes) = blake {
             lanes.dispatch(&shared)?;
         }
         if let Some(ref mut lanes) = crc_lanes {
             lanes.submit(Arc::clone(&shared))?;
+        }
+        if let Some(crc) = &mut inline_crc {
+            crc.update(&shared);
+        }
+        if let Some(blake) = &mut inline_blake {
+            blake.update(&shared);
         }
         in_flight.push_back(shared);
         recycle_spent_chunks(&mut in_flight, &free_tx);
@@ -471,6 +649,129 @@ impl CrcShiftOp {
             idx += 1;
         }
         sum
+    }
+}
+
+/// Compares the CRC32 of a segment's bytes with what its header states.
+pub(crate) type SegmentCrcCheck = Box<dyn FnOnce(u32) -> io::Result<()> + Send>;
+
+/// The one CRC32 pass over a stored member that spans volumes.
+///
+/// A stored member's packed bytes are its own bytes, so the CRC32 each segment
+/// is checked against also yields the member's, combined in stream order. The
+/// segment reader [begins](Self::begin) each segment as it reaches it, and
+/// every byte then goes through [`Self::update`] once: in the reader, before
+/// the read returns, or in the copy that takes the reader's spans, before it
+/// writes them. Either way a segment's mismatch surfaces before the bytes that
+/// completed the segment are written.
+pub(crate) struct SegmentCrcs {
+    /// Segments the reader has reached and [`Self::update`] has not. Apart from
+    /// `fold`, so that the reader never waits for a span's checksum.
+    begun: std::sync::Mutex<VecDeque<SegmentCrc>>,
+    fold: std::sync::Mutex<SegmentFold>,
+    /// Whether the copy updates this, and not the reader.
+    in_copy: bool,
+}
+
+struct SegmentCrc {
+    len: u64,
+    remaining: u64,
+    crc: crate::crc::Crc32,
+    check: Option<SegmentCrcCheck>,
+}
+
+#[derive(Default)]
+struct SegmentFold {
+    current: Option<SegmentCrc>,
+    /// CRC32 of every segment before the current one.
+    crc: u32,
+}
+
+impl SegmentFold {
+    /// Append the `len` bytes that went into `crc`, and return their CRC32.
+    fn append(&mut self, len: u64, crc: crate::crc::Crc32) -> u32 {
+        let crc = crc.finalize();
+        self.crc = CrcShiftOp::new(len).shift(self.crc) ^ crc;
+        crc
+    }
+}
+
+impl SegmentCrcs {
+    fn new(in_copy: bool) -> Self {
+        Self {
+            begun: std::sync::Mutex::new(VecDeque::new()),
+            fold: std::sync::Mutex::new(SegmentFold::default()),
+            in_copy,
+        }
+    }
+
+    /// Reader side: the bytes read from here on are the next segment's, `len`
+    /// of them and at least one. `check` runs once the last is in.
+    pub(crate) fn begin(&self, len: u64, check: Option<SegmentCrcCheck>) {
+        debug_assert!(len > 0, "an empty segment has no last byte");
+        self.begun
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(SegmentCrc {
+                len,
+                remaining: len,
+                crc: crate::crc::Crc32::new(),
+                check,
+            });
+    }
+
+    /// Reader side: `data` was read. Checksums it unless the copy does.
+    pub(crate) fn read(&self, data: &[u8]) -> io::Result<()> {
+        if self.in_copy {
+            return Ok(());
+        }
+        self.update(data)
+    }
+
+    /// Checksum the next bytes of the member, which lie in one segment.
+    fn update(&self, data: &[u8]) -> io::Result<()> {
+        let mut fold = self
+            .fold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if fold.current.is_none() {
+            fold.current = self
+                .begun
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+        }
+        let len = data.len() as u64;
+        let Some(segment) = fold
+            .current
+            .as_mut()
+            .filter(|segment| len <= segment.remaining)
+        else {
+            return Err(RarError::internal("stored bytes outside their segment").into_io());
+        };
+        segment.crc.update(data);
+        segment.remaining -= len;
+        if segment.remaining > 0 {
+            return Ok(());
+        }
+        let Some(segment) = fold.current.take() else {
+            return Ok(());
+        };
+        let crc = fold.append(segment.len, segment.crc);
+        segment.check.map_or(Ok(()), |check| check(crc))
+    }
+
+    /// CRC32 of every byte the member's copy took.
+    fn finalize(&self) -> u32 {
+        let mut fold = self
+            .fold
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A member can end before its last segment does.
+        if let Some(segment) = fold.current.take() {
+            fold.append(segment.len - segment.remaining, segment.crc);
+        }
+        fold.crc
     }
 }
 
@@ -810,6 +1111,19 @@ enum StreamState {
     Finished,
 }
 
+/// `buffer` at exactly `len` bytes. Bytes it already held may stay in it, for
+/// a caller that overwrites them.
+pub(crate) fn resized_buffer(mut buffer: Vec<u8>, len: usize) -> Vec<u8> {
+    if buffer.capacity() < len {
+        // Nothing in a buffer this small is worth copying to a larger one.
+        vec![0u8; len]
+    } else {
+        // Zeroes only what lies past the bytes written before.
+        buffer.resize(len, 0);
+        buffer
+    }
+}
+
 /// Shared, thread-safe hashing front-end for extraction output streams.
 ///
 /// One instance tracks the checksums of a single member's output stream and
@@ -819,39 +1133,199 @@ enum StreamState {
 /// still serves recycled buffers so call sites need no branching.
 pub(crate) struct SharedHashStream {
     state: std::sync::Mutex<StreamState>,
+    /// See [`Self::write_span`].
+    write_span: usize,
+    /// Bytes [`Self::update`] gathers before it hands them to the pipeline.
+    flush_bytes: usize,
+    /// See [`Self::overlaps_copy`].
+    overlaps_copy: bool,
+    /// See [`Self::segment_crcs`].
+    segments: Option<Arc<SegmentCrcs>>,
+}
+
+/// Whether a member of `expected_len` bytes is large enough to hash beside the
+/// thread that produces it, and may be.
+///
+/// `!cfg!(target_family = "wasm")` const-folds to `true` on native (LLVM drops
+/// it, leaving the native decision unchanged) and to `false` on wasm, forcing
+/// the `StreamState::Inline` path so no worker thread is ever spawned there.
+fn off_thread(
+    compute_crc: bool,
+    compute_rar14: bool,
+    compute_blake: bool,
+    expected_len: u64,
+) -> bool {
+    !cfg!(target_family = "wasm")
+        && !compute_rar14
+        && (compute_crc || compute_blake)
+        && expected_len >= PIPELINE_MIN_BYTES
+        && !crate::decompress::policy::inline_hashing()
 }
 
 impl SharedHashStream {
+    /// The hash stream of a member whose threshold is [`PIPELINE_MIN_BYTES`]
+    /// whatever its hashes are.
     pub(crate) fn new(
         compute_crc: bool,
         compute_rar14: bool,
         compute_blake: bool,
         expected_len: u64,
     ) -> std::sync::Arc<Self> {
-        // `!cfg!(target_family = "wasm")` const-folds to `true` on native (LLVM
-        // drops it, leaving the native decision unchanged) and to `false` on
-        // wasm, forcing the `StreamState::Inline` path so `HashPipeline::new`
-        // (which spawns worker threads) is never constructed on wasm.
-        let pipelined = !cfg!(target_family = "wasm")
-            && !compute_rar14
-            && (compute_crc || compute_blake)
-            && expected_len >= PIPELINE_MIN_BYTES;
-        let state = if pipelined {
-            StreamState::Pipelined {
-                pipeline: HashPipeline::new(compute_crc, compute_blake),
-                pending: Vec::new(),
-            }
+        if off_thread(compute_crc, compute_rar14, compute_blake, expected_len) {
+            Self::pipelined(HashPipeline::new(compute_crc, compute_blake))
         } else {
-            StreamState::Inline {
+            Self::inline(compute_crc, compute_rar14, compute_blake)
+        }
+    }
+
+    /// The hash stream of a stored member whose copy reads and writes on the
+    /// calling thread: as [`Self::new`], but on one thread at most.
+    pub(crate) fn for_stored(
+        compute_crc: bool,
+        compute_blake: bool,
+        expected_len: u64,
+    ) -> std::sync::Arc<Self> {
+        if off_thread(compute_crc, false, compute_blake, expected_len) {
+            Self::pipelined(HashPipeline::stored(compute_crc, compute_blake))
+        } else {
+            Self::inline(compute_crc, false, compute_blake)
+        }
+    }
+
+    /// The hash stream of a stored member whose copy can read ahead. A large
+    /// one starts no hashing thread: [`Self::overlaps_copy`] tells the copy to
+    /// share the hash between its own threads. In serial mode the copy stays
+    /// on the calling thread, and this is [`Self::for_stored`].
+    pub(crate) fn for_stored_copy(
+        compute_crc: bool,
+        compute_rar14: bool,
+        compute_blake: bool,
+        expected_len: u64,
+    ) -> std::sync::Arc<Self> {
+        if !off_thread(compute_crc, compute_rar14, compute_blake, expected_len) {
+            return Self::inline(compute_crc, compute_rar14, compute_blake);
+        }
+        if crate::decompress::policy::serial() {
+            return Self::for_stored(compute_crc, compute_blake, expected_len);
+        }
+        std::sync::Arc::new(Self {
+            overlaps_copy: true,
+            ..Self::hashing_inline(compute_crc, false, compute_blake)
+        })
+    }
+
+    /// The hash stream of a plain stored member that spans volumes and is
+    /// checked against a CRC32 only. Its reader must take
+    /// [`Self::segment_crcs`]. No hashing thread is started at any size; as
+    /// with [`Self::for_stored_copy`], a large member's copy overlaps and
+    /// shares the checksum between its two threads, if it `can_read_ahead`.
+    pub(crate) fn for_stored_segments(
+        expected_len: u64,
+        can_read_ahead: bool,
+    ) -> std::sync::Arc<Self> {
+        let overlaps_copy = can_read_ahead
+            && off_thread(true, false, false, expected_len)
+            && !crate::decompress::policy::serial();
+        std::sync::Arc::new(Self {
+            overlaps_copy,
+            segments: Some(Arc::new(SegmentCrcs::new(overlaps_copy))),
+            ..Self::hashing_inline(false, false, false)
+        })
+    }
+
+    /// Where this stream's CRC32 comes from when it is combined from the
+    /// member's segments. The reader of the member's bytes has to be given it.
+    pub(crate) fn segment_crcs(&self) -> Option<Arc<SegmentCrcs>> {
+        self.segments.clone()
+    }
+
+    fn pipelined(pipeline: HashPipeline) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StreamState::Pipelined {
+                pipeline,
+                pending: Vec::new(),
+            }),
+            write_span: usize::MAX,
+            flush_bytes: PENDING_FLUSH_BYTES,
+            overlaps_copy: false,
+            segments: None,
+        })
+    }
+
+    /// The hash stream of a compressed member. As [`Self::new`], but a member
+    /// with a BLAKE2sp digest leaves the decoding thread from
+    /// [`BLAKE_PIPELINE_MIN_BYTES`] on hosts with more than two logical CPUs.
+    ///
+    /// Stored members do not take this threshold: their copy moves 1 MiB spans
+    /// and has constructors of its own ([`Self::for_stored_copy`]).
+    pub(crate) fn for_decoded(
+        compute_crc: bool,
+        compute_blake: bool,
+        expected_len: u64,
+    ) -> std::sync::Arc<Self> {
+        let small = !cfg!(target_family = "wasm")
+            && compute_blake
+            && (BLAKE_PIPELINE_MIN_BYTES..PIPELINE_MIN_BYTES).contains(&expected_len)
+            && parallel_hashing()
+            && !crate::decompress::policy::inline_hashing();
+        if !small {
+            return Self::new(compute_crc, false, compute_blake, expected_len);
+        }
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(StreamState::Pipelined {
+                pipeline: HashPipeline::small(compute_crc, compute_blake),
+                pending: Vec::new(),
+            }),
+            write_span: SMALL_PIPELINE_SPAN,
+            flush_bytes: SMALL_PIPELINE_SPAN,
+            overlaps_copy: false,
+            segments: None,
+        })
+    }
+
+    /// A BLAKE2sp-only [`Self::for_decoded`] that stays on the decoding thread
+    /// at every size when the host has at most two logical CPUs.
+    pub(crate) fn blake_for_decoded(expected_len: u64) -> std::sync::Arc<Self> {
+        if expected_len >= BLAKE_PIPELINE_MIN_BYTES && hash_cpus() > 2 {
+            Self::for_decoded(false, true, expected_len)
+        } else {
+            Self::inline(false, false, true)
+        }
+    }
+
+    /// A stream hashed on the submitting thread, whatever its length.
+    pub(crate) fn inline(
+        compute_crc: bool,
+        compute_rar14: bool,
+        compute_blake: bool,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::hashing_inline(
+            compute_crc,
+            compute_rar14,
+            compute_blake,
+        ))
+    }
+
+    fn hashing_inline(compute_crc: bool, compute_rar14: bool, compute_blake: bool) -> Self {
+        Self {
+            state: std::sync::Mutex::new(StreamState::Inline {
                 crc: compute_crc.then(|| Box::new(crate::crc::Crc32::new())),
                 rar14: compute_rar14.then_some(0u16),
                 blake: compute_blake.then(|| Box::new(crate::crypto::Blake2spHasher::new())),
                 pool: Vec::new(),
-            }
-        };
-        std::sync::Arc::new(Self {
-            state: std::sync::Mutex::new(state),
-        })
+            }),
+            write_span: usize::MAX,
+            flush_bytes: PENDING_FLUSH_BYTES,
+            overlaps_copy: false,
+            segments: None,
+        }
+    }
+
+    /// The most a writer wrapper should write before it calls
+    /// [`Self::update`], so that the hash of a small member overlaps the
+    /// writes that follow.
+    pub(crate) fn write_span(&self) -> usize {
+        self.write_span
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, StreamState> {
@@ -860,8 +1334,16 @@ impl SharedHashStream {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether chunks are hashed on worker threads: a large member on a
-    /// native target. The store copy overlaps its reads and writes only then.
+    /// Whether the store copy reads ahead on another thread, and
+    /// [`Self::update`]s this stream from that one and the calling one: a large
+    /// member on a native target, unless the caller asked for inline hashing or
+    /// serial decoding.
+    pub(crate) fn overlaps_copy(&self) -> bool {
+        self.overlaps_copy
+    }
+
+    /// Whether chunks are hashed on worker threads.
+    #[cfg(test)]
     pub(crate) fn is_pipelined(&self) -> bool {
         matches!(*self.lock(), StreamState::Pipelined { .. })
     }
@@ -869,7 +1351,13 @@ impl SharedHashStream {
     /// Borrow-slice update (writer wrappers). May copy into an internal
     /// accumulation buffer in pipelined mode. Do not mix with
     /// [`Self::submit`] on the same stream.
+    ///
+    /// With [`Self::segment_crcs`] this can fail for the segment `data`
+    /// completes, and `data` must then not be written.
     pub(crate) fn update(&self, data: &[u8]) -> io::Result<()> {
+        if let Some(segments) = self.segments.as_ref().filter(|segments| segments.in_copy) {
+            return segments.update(data);
+        }
         let mut state = self.lock();
         match &mut *state {
             StreamState::Inline {
@@ -886,10 +1374,10 @@ impl SharedHashStream {
                 }
                 let mut remaining = data;
                 while !remaining.is_empty() {
-                    let take = remaining.len().min(PENDING_FLUSH_BYTES - pending.len());
+                    let take = remaining.len().min(self.flush_bytes - pending.len());
                     pending.extend_from_slice(&remaining[..take]);
                     remaining = &remaining[take..];
-                    if pending.len() == PENDING_FLUSH_BYTES {
+                    if pending.len() == self.flush_bytes {
                         let chunk = std::mem::replace(pending, pipeline.take_buffer());
                         pipeline.submit(chunk)?;
                     }
@@ -914,7 +1402,7 @@ impl SharedHashStream {
     /// beyond previously written data are zeroed: recycled bytes may hold
     /// stale chunk data, which callers overwrite via `Read` before use.
     pub(crate) fn take_buffer_len(&self, len: usize) -> Vec<u8> {
-        let mut buf = {
+        let buf = {
             let mut state = self.lock();
             match &mut *state {
                 StreamState::Inline { pool, .. } => pool.pop().unwrap_or_default(),
@@ -922,19 +1410,14 @@ impl SharedHashStream {
                 StreamState::Finished => Vec::new(),
             }
         };
-        if buf.len() < len {
-            buf.resize(len, 0);
-        } else {
-            buf.truncate(len);
-        }
-        buf
+        resized_buffer(buf, len)
     }
 
     /// Submit an owned in-order chunk previously obtained from
     /// [`Self::take_buffer_len`]. Do not mix with [`Self::update`].
     pub(crate) fn submit(&self, chunk: Vec<u8>) -> io::Result<()> {
         let mut state = self.lock();
-        match &mut *state {
+        let chunk_tx = match &mut *state {
             StreamState::Inline {
                 crc,
                 rar14,
@@ -945,13 +1428,17 @@ impl SharedHashStream {
                 if pool.len() < MAX_IN_FLIGHT {
                     pool.push(chunk);
                 }
-                Ok(())
+                return Ok(());
             }
-            StreamState::Pipelined { pipeline, .. } => pipeline.submit(chunk),
+            StreamState::Pipelined { pipeline, .. } => pipeline.chunk_sender(),
             StreamState::Finished => {
-                Err(RarError::internal("hash stream already finalized").into_io())
+                return Err(RarError::internal("hash stream already finalized").into_io());
             }
-        }
+        };
+        // The send waits while the hash is behind. Another thread may take
+        // its next buffer through the same lock, so do not wait under it.
+        drop(state);
+        send_chunk(&chunk_tx, chunk)
     }
 
     /// Finish the stream and return the digests.
@@ -961,7 +1448,10 @@ impl SharedHashStream {
             StreamState::Inline {
                 crc, rar14, blake, ..
             } => Ok(StreamHashOutputs {
-                crc32: crc.map(|hasher| hasher.finalize()),
+                crc32: match &self.segments {
+                    Some(segments) => Some(segments.finalize()),
+                    None => crc.map(|hasher| hasher.finalize()),
+                },
                 rar14,
                 blake2sp: blake.map(|hasher| hasher.finalize()),
             }),
@@ -1345,6 +1835,97 @@ mod tests {
 mod scheduling_tests {
     use super::*;
 
+    /// However a member is cut into segments and reads, one pass yields each
+    /// segment's CRC32 and the member's, updated by the reader or by the copy.
+    #[test]
+    fn segment_crcs_combine_to_the_member_crc() {
+        let data: Vec<u8> = (0..700_001usize)
+            .map(|i| ((i * 131) ^ (i >> 9)) as u8)
+            .collect();
+        let many: Vec<usize> = (0..300).map(|i| 1 + i * 13 % 5000).collect();
+        for lens in [
+            vec![data.len()],
+            vec![1],
+            vec![data.len() - 1, 1],
+            vec![1, data.len() - 1],
+            vec![1, 1, 1, 65_536, 1],
+            many,
+        ] {
+            let total = lens.iter().sum::<usize>();
+            for (expected_len, in_copy) in [(0, false), (PIPELINE_MIN_BYTES, true)] {
+                for step in [4_099, usize::MAX] {
+                    let case = format!("{} segments, copy {in_copy}, {step}", lens.len());
+                    let stream = SharedHashStream::for_stored_segments(expected_len, true);
+                    assert_eq!(stream.overlaps_copy(), in_copy);
+                    let segments = stream.segment_crcs().expect("segment checksums");
+                    let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let mut wanted = Vec::new();
+                    let mut rest = &data[..total];
+                    for (index, &len) in lens.iter().enumerate() {
+                        let (segment, after) = rest.split_at(len);
+                        rest = after;
+                        // The last segment states no packed checksum.
+                        let check = (index + 1 < lens.len()).then(|| {
+                            wanted.push(crc32fast::hash(segment));
+                            let checked = Arc::clone(&checked);
+                            Box::new(move |crc| {
+                                checked.lock().unwrap().push(crc);
+                                Ok(())
+                            }) as SegmentCrcCheck
+                        });
+                        segments.begin(len as u64, check);
+                        for span in segment.chunks(step) {
+                            segments.read(span).unwrap();
+                            stream.update(span).unwrap();
+                        }
+                    }
+                    let outputs = stream.finalize().unwrap();
+                    assert_eq!(
+                        outputs.crc32,
+                        Some(crc32fast::hash(&data[..total])),
+                        "{case}"
+                    );
+                    assert_eq!(*checked.lock().unwrap(), wanted, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A member can end inside a segment, whose check then never runs, and
+    /// bytes no segment holds are refused.
+    #[test]
+    fn segment_crcs_stop_where_the_member_does() {
+        let stream = SharedHashStream::for_stored_segments(0, true);
+        let segments = stream.segment_crcs().expect("segment checksums");
+        assert!(segments.read(b"early").is_err());
+        segments.begin(3, None);
+        segments.read(b"abc").unwrap();
+        segments.begin(10, Some(Box::new(|_| panic!("the segment is not whole"))));
+        segments.read(b"defg").unwrap();
+        assert!(segments.read(b"seven more").is_err());
+        assert_eq!(
+            stream.finalize().unwrap().crc32,
+            Some(crc32fast::hash(b"abcdefg"))
+        );
+    }
+
+    /// Only a large member whose copy can read ahead overlaps, and no mode
+    /// starts a hashing thread.
+    #[test]
+    fn segment_crcs_start_no_hashing_thread() {
+        let overlaps = |len, can_read_ahead| {
+            test_policy::take_pipelines();
+            let stream = SharedHashStream::for_stored_segments(len, can_read_ahead);
+            assert_eq!(test_policy::take_pipelines(), 0);
+            stream.overlaps_copy()
+        };
+        assert!(overlaps(PIPELINE_MIN_BYTES, true));
+        assert!(!overlaps(PIPELINE_MIN_BYTES, false));
+        assert!(!overlaps(PIPELINE_MIN_BYTES - 1, true));
+        let _serial = crate::DecodeMode::Serial.enter();
+        assert!(!overlaps(PIPELINE_MIN_BYTES, true));
+    }
+
     #[test]
     fn crc_folds_during_acquisition_with_bounded_results_and_operator_cache() {
         let mut lanes = CrcLanes::spawn();
@@ -1382,12 +1963,16 @@ mod scheduling_tests {
 
     #[test]
     fn single_hash_worker_and_parallel_lanes_agree_on_irregular_chunks() {
-        for parallel in [false, true] {
+        for on_lanes in [(false, false), (false, true), (true, false), (true, true)] {
+            let on_lanes = LaneChoice {
+                crc: on_lanes.0,
+                blake: on_lanes.1,
+            };
             for (crc, blake) in [(true, false), (false, true), (true, true)] {
                 let (tx, rx) = mpsc::sync_channel(MAX_IN_FLIGHT);
                 let (free_tx, _free_rx) = mpsc::channel();
                 let worker =
-                    std::thread::spawn(move || coordinator_loop(rx, free_tx, crc, blake, parallel));
+                    std::thread::spawn(move || coordinator_loop(rx, free_tx, crc, blake, on_lanes));
                 let mut expected = Vec::new();
                 for seq in 0..128 {
                     let chunk = vec![seq as u8; 1 + (seq * 107) % 8192];
@@ -1402,6 +1987,144 @@ mod scheduling_tests {
                     blake.then(|| *blake2s_simd::blake2sp::blake2sp(&expected).as_array())
                 );
             }
+        }
+    }
+
+    /// A returned buffer is handed out again before any other, whatever its
+    /// last length was, and comes back at the length asked for.
+    #[test]
+    fn the_last_returned_buffer_is_reused_first() {
+        let (free_tx, free_rx) = mpsc::channel();
+        let pipeline = HashPipeline {
+            chunk_tx: None,
+            free_rx,
+            free: RefCell::new(Vec::new()),
+            chunk_capacity: CHUNK_CAPACITY,
+            coordinator: None,
+            compute_crc: true,
+            compute_blake: false,
+        };
+        for marker in 1..=3u8 {
+            free_tx.send(vec![marker; 8]).unwrap();
+        }
+        assert_eq!(pipeline.take_buffer_raw(), [3; 8]);
+        free_tx.send(vec![4; 5]).unwrap();
+        assert_eq!(pipeline.take_buffer_raw(), [4; 5]);
+        assert_eq!(pipeline.take_buffer_raw(), [2; 8]);
+        assert_eq!(pipeline.take_buffer_raw(), [1; 8]);
+        assert_eq!(pipeline.take_buffer_raw().len(), CHUNK_CAPACITY);
+
+        for expected_len in [0, PIPELINE_MIN_BYTES] {
+            let stream = SharedHashStream::new(true, false, false, expected_len);
+            for len in [10usize, 0, CHUNK_CAPACITY, 3, 4096] {
+                let buf = stream.take_buffer_len(len);
+                assert_eq!(buf.len(), len);
+                stream.submit(buf).unwrap();
+            }
+        }
+    }
+
+    /// The BLAKE2sp threshold applies to decoded members with that digest, on
+    /// hosts with more than two CPUs, and to nothing else.
+    #[test]
+    fn blake_threshold_applies_to_decoded_blake_members_on_wide_hosts() {
+        const BELOW: u64 = BLAKE_PIPELINE_MIN_BYTES - 1;
+        const AT: u64 = BLAKE_PIPELINE_MIN_BYTES;
+        for cpus in [1, 2, 3, 16] {
+            test_policy::with_cpus(cpus, || {
+                let wide = cpus > 2;
+                let decoded =
+                    |crc, blake, len| SharedHashStream::for_decoded(crc, blake, len).is_pipelined();
+                for crc in [false, true] {
+                    assert!(!decoded(crc, true, BELOW), "{cpus} CPUs");
+                    assert_eq!(decoded(crc, true, AT), wide, "{cpus} CPUs");
+                    assert_eq!(decoded(crc, true, PIPELINE_MIN_BYTES - 1), wide);
+                    assert!(decoded(crc, true, PIPELINE_MIN_BYTES));
+                }
+                assert!(!decoded(true, false, PIPELINE_MIN_BYTES - 1));
+                assert!(decoded(true, false, PIPELINE_MIN_BYTES));
+
+                let blake_only = |len| SharedHashStream::blake_for_decoded(len).is_pipelined();
+                assert!(!blake_only(BELOW));
+                assert_eq!(blake_only(AT), wide);
+                assert_eq!(blake_only(PIPELINE_MIN_BYTES), wide);
+
+                // Stored members keep the one threshold.
+                assert!(
+                    !SharedHashStream::new(true, false, true, PIPELINE_MIN_BYTES - 1)
+                        .is_pipelined()
+                );
+            });
+        }
+        // An input-limited chase does not gain from the lower threshold.
+        let _serial = crate::DecodeMode::Serial.enter();
+        test_policy::with_cpus(16, || {
+            assert!(!SharedHashStream::for_decoded(false, true, AT).is_pipelined());
+        });
+    }
+
+    #[test]
+    fn small_pipeline_matches_reference_and_keeps_its_buffers_small() {
+        let data: Vec<u8> = (0..BLAKE_PIPELINE_MIN_BYTES as usize + 777)
+            .map(|at| (at * 31 % 251) as u8)
+            .collect();
+        test_policy::with_cpus(8, || {
+            let stream = SharedHashStream::for_decoded(true, true, data.len() as u64);
+            assert_eq!(stream.write_span(), SMALL_PIPELINE_SPAN);
+            for piece in data.chunks(200_003) {
+                stream.update(piece).unwrap();
+            }
+            {
+                let state = stream.lock();
+                let StreamState::Pipelined { pending, .. } = &*state else {
+                    panic!("expected worker path")
+                };
+                assert_eq!(pending.capacity(), SMALL_PIPELINE_SPAN);
+            }
+            let result = stream.finalize().unwrap();
+            assert_eq!(result.crc32, Some(crc32fast::hash(&data)));
+            assert_eq!(
+                result.blake2sp,
+                Some(*blake2s_simd::blake2sp::blake2sp(&data).as_array())
+            );
+        });
+    }
+
+    /// A stream whose hashing thread died fails, on the update that finds out
+    /// or at the end. It never yields a digest.
+    #[test]
+    fn a_dead_hashing_thread_fails_the_stream() {
+        for panics in [false, true] {
+            let (chunk_tx, chunk_rx) = mpsc::sync_channel::<ChunkMsg>(MAX_IN_FLIGHT);
+            let (_free_tx, free_rx) = mpsc::channel();
+            let coordinator = std::thread::spawn(move || {
+                let _ = chunk_rx.recv();
+                if panics {
+                    // Unwinds as a panic does, without the hook's message.
+                    std::panic::resume_unwind(Box::new("scripted panic"));
+                }
+                Err(RarError::internal("scripted hash failure").into_io())
+            });
+            let stream = SharedHashStream {
+                state: std::sync::Mutex::new(StreamState::Pipelined {
+                    pipeline: HashPipeline {
+                        chunk_tx: Some(chunk_tx),
+                        free_rx,
+                        free: RefCell::new(Vec::new()),
+                        chunk_capacity: SMALL_PIPELINE_SPAN,
+                        coordinator: Some(coordinator),
+                        compute_crc: false,
+                        compute_blake: true,
+                    },
+                    pending: Vec::new(),
+                }),
+                write_span: SMALL_PIPELINE_SPAN,
+                flush_bytes: SMALL_PIPELINE_SPAN,
+                overlaps_copy: false,
+                segments: None,
+            };
+            let _ = stream.update(&vec![7; 2 * SMALL_PIPELINE_SPAN + 1]);
+            assert!(stream.finalize().is_err(), "panics: {panics}");
         }
     }
 

@@ -304,7 +304,7 @@ impl RarArchive {
             solid_poison: None,
             verify: true,
             restore_owners: false,
-            decode_mode: crate::DecodeMode::Auto,
+            execution: crate::decompress::policy::ExecutionPolicy::DEFAULT,
             limits: Limits::default(),
             password: password.map(String::from),
             kdf_cache,
@@ -462,7 +462,7 @@ impl RarArchive {
             solid_poison: None,
             verify: true,
             restore_owners: false,
-            decode_mode: crate::DecodeMode::Auto,
+            execution: crate::decompress::policy::ExecutionPolicy::DEFAULT,
             limits: Limits::default(),
             password: password.map(String::from),
             kdf_cache,
@@ -509,7 +509,7 @@ impl RarArchive {
             solid_poison: None,
             verify: true,
             restore_owners: false,
-            decode_mode: crate::DecodeMode::Auto,
+            execution: crate::decompress::policy::ExecutionPolicy::DEFAULT,
             limits: Limits::default(),
             password: password.map(String::from),
             kdf_cache,
@@ -664,12 +664,11 @@ impl RarArchive {
         let current = reader.stream_position().map_err(RarError::from)?;
         let mut parsed = None;
 
-        if reader.seek(SeekFrom::Start(headers_start)).is_ok() {
+        if reader.seek(SeekFrom::Start(headers_start)).is_ok()
+            && let Ok(mut window) = crate::header::window::scan_window(reader)
+        {
             loop {
-                let raw = {
-                    let mut rr_reader = reader.as_mut();
-                    crate::header::common::read_raw_header(&mut rr_reader)
-                };
+                let raw = crate::header::common::read_raw_header(&mut window);
                 let Ok(Some(raw)) = raw else {
                     break;
                 };
@@ -689,7 +688,7 @@ impl RarArchive {
                     }
                 }
 
-                if crate::header::common::skip_data_area(reader, &raw).is_err() {
+                if crate::header::common::skip_data_area(&mut window, &raw).is_err() {
                     break;
                 }
             }
