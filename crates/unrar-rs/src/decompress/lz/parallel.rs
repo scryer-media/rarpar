@@ -63,6 +63,12 @@ const SHARED_POOL_RUNS: usize = 4;
 /// Per-block decoded item buffer size.
 const DECODED_ITEMS_CAPACITY: usize = 256;
 
+/// Literals the wide loop writes at once.
+const LITERAL_ROOM: usize = 4;
+
+/// Items one symbol can add: a literal run too long to fuse, and its own.
+const ITEM_ROOM: usize = 2;
+
 /// Maximum worker count to consider when sizing parallel decode batches.
 const MAX_PARALLEL_THREADS: usize = 8;
 
@@ -128,7 +134,10 @@ pub enum DecodedItem {
 /// retain at most the existing bounded worker/block count.
 #[derive(Default)]
 pub(super) struct DecodedItems {
+    /// Storage that stays initialised across blocks, as [`LiteralTape`]'s does
+    /// and for the same reason; `len` marks what the current block wrote.
     ops: Vec<DecodedItem>,
+    len: usize,
     literals: LiteralTape,
 }
 
@@ -198,18 +207,72 @@ impl DecodedItems {
     }
     fn with_capacity(capacity: usize) -> Self {
         Self {
-            ops: Vec::with_capacity(capacity),
+            ops: vec![DecodedItem::RepeatPrev; capacity],
+            len: 0,
             literals: LiteralTape::default(),
         }
     }
+    fn capacity(&self) -> usize {
+        self.ops.len()
+    }
+    /// Make room for `additional` more items.
+    fn reserve(&mut self, additional: usize) {
+        if self.ops.len() - self.len < additional {
+            self.ops
+                .resize(self.len + additional, DecodedItem::RepeatPrev);
+        }
+    }
     fn clear(&mut self) {
-        self.ops.clear();
+        self.len = 0;
         self.literals.clear();
     }
+
+    #[inline(always)]
+    fn push(&mut self, item: DecodedItem) {
+        if self.len == self.ops.len() {
+            self.grow();
+        }
+        self.ops[self.len] = item;
+        self.len += 1;
+    }
+
+    /// Lengthen the item storage. Its allocation doubles as a pushed-to
+    /// vector's does, but only a quarter more of it is touched at a time.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let grown = self.ops.len() + (self.ops.len() / 4).max(DECODED_ITEMS_CAPACITY);
+        self.ops.resize(grown, DecodedItem::RepeatPrev);
+    }
+
+    /// Writable storage after the current contents, for at least
+    /// [`LITERAL_ROOM`] literals and [`ITEM_ROOM`] items.
+    fn space(&mut self) -> (&mut [u8], &mut [DecodedItem]) {
+        if self.literals.bytes.len() - self.literals.len < LITERAL_ROOM {
+            self.literals.grow();
+        }
+        if self.ops.len() - self.len < ITEM_ROOM {
+            self.grow();
+        }
+        (
+            &mut self.literals.bytes[self.literals.len..],
+            &mut self.ops[self.len..],
+        )
+    }
+
+    /// Append what was written to [`Self::space`], given how much of each half
+    /// is still unused.
+    fn commit(&mut self, literals_left: usize, items_left: usize) {
+        debug_assert!(literals_left <= self.literals.bytes.len() - self.literals.len);
+        debug_assert!(items_left <= self.ops.len() - self.len);
+        self.literals.len = self.literals.bytes.len() - literals_left;
+        self.len = self.ops.len() - items_left;
+    }
+
     fn finish_literals(&mut self, start: &mut usize) {
         let len = self.literals.len() - *start;
         if len != 0 {
-            self.ops.push(DecodedItem::LiteralRun {
+            self.push(DecodedItem::LiteralRun {
                 start: *start as u32,
                 len: len as u32,
             });
@@ -233,27 +296,23 @@ impl DecodedItems {
 }
 
 impl std::ops::Deref for DecodedItems {
-    type Target = Vec<DecodedItem>;
+    type Target = [DecodedItem];
     fn deref(&self) -> &Self::Target {
-        &self.ops
-    }
-}
-impl std::ops::DerefMut for DecodedItems {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.ops
+        &self.ops[..self.len]
     }
 }
 impl<'a> IntoIterator for &'a DecodedItems {
     type Item = &'a DecodedItem;
     type IntoIter = std::slice::Iter<'a, DecodedItem>;
     fn into_iter(self) -> Self::IntoIter {
-        self.ops.iter()
+        self.iter()
     }
 }
 #[cfg(test)]
 impl From<Vec<DecodedItem>> for DecodedItems {
     fn from(ops: Vec<DecodedItem>) -> Self {
         Self {
+            len: ops.len(),
             ops,
             literals: LiteralTape::default(),
         }
@@ -1081,11 +1140,6 @@ mod x86_v3 {
 /// [`decode_block_symbols_fast_body`] for a block large enough to have the wide
 /// lookups built: the same symbols, items, final position and end check.
 ///
-/// Literals come out in groups of up to four per refill. The block end is
-/// tested once per group, far enough ahead that its fourth code still starts
-/// inside the block; nearer the end, and for a literal code past the lookup's
-/// width, symbols are taken one at a time.
-///
 /// Every symbol starts before the block end, so [`SpanCursor`]'s bound keeps
 /// each load inside the reader's [`LOOKAHEAD_BYTES`]. `inline(always)` for the
 /// reason given on [`decode_block_symbols_fast_body`].
@@ -1097,55 +1151,30 @@ fn decode_block_symbols_wide_body(
 ) -> RarResult<()> {
     let start = reader.position();
     let end = reader.end();
-    let group_end = end.saturating_sub(GROUP_LEAD_BITS);
     let mut bits = SpanCursor::new(reader.data(), start);
     let mut literal_start = items.literals.len();
 
     loop {
-        let (written, entry) =
-            decode_literal_groups(tables.nc_wide, &mut bits, group_end, items.literals.space());
-        items.literals.commit(written);
-        if bits.position() >= end {
+        let committed = items.literals.len();
+        let (text, ops) = items.space();
+        let (done, text_left, ops_left) = decode_wide_items(
+            tables.nc,
+            tables.nc_wide,
+            tables.dc,
+            tables.dc_wide,
+            tables.ldc,
+            tables.rc,
+            &mut bits,
+            end,
+            committed + text.len(),
+            &mut literal_start,
+            text,
+            ops,
+        );
+        items.commit(text_left, ops_left);
+        if done {
             break;
         }
-
-        // One symbol from at least 56 bits: 15 for its code and at most 24 for
-        // a length, before a distance refills.
-        let (symbol, code_bits) = tables.nc_wide.resolve(entry, bits.window(), tables.nc);
-        bits.consume(code_bits);
-        let symbol = usize::from(symbol);
-        if symbol < 256 {
-            items.literals.push(symbol as u8);
-            continue;
-        }
-
-        let item = if symbol >= 262 {
-            let literals = items.fuse_literals(&mut literal_start);
-            let length = span_length(&mut bits, symbol - 262);
-            bits.refill();
-            let distance = span_distance(&mut bits, tables);
-            DecodedItem::Match {
-                literals,
-                length: adjust_length_for_distance(length, distance) as u32,
-                distance: distance as u64,
-            }
-        } else if symbol == 256 {
-            items.finish_literals(&mut literal_start);
-            span_filter_descriptor(&mut bits)
-        } else if symbol == 257 {
-            items.finish_literals(&mut literal_start);
-            DecodedItem::RepeatPrev
-        } else {
-            let literals = items.fuse_literals(&mut literal_start);
-            let (slot, code_bits) = tables.rc.lookup(bits.bit_field());
-            bits.consume(code_bits);
-            DecodedItem::CacheRef {
-                cache_idx: (symbol - 258) as u8,
-                literals,
-                length: span_length(&mut bits, usize::from(slot)) as u32,
-            }
-        };
-        items.push(item);
     }
 
     items.finish_literals(&mut literal_start);
@@ -1154,61 +1183,238 @@ fn decode_block_symbols_wide_body(
     DecodeBits::validate_end(reader, end)
 }
 
-/// Write the literals at the cursor into `out`, up to four per refill.
+/// Decode symbols into `text` and `ops` up to the one that starts at or past
+/// `end`, or until either slice is too full for the next symbol.
 ///
-/// Returns how many bytes were written and the lookup slot of the code the
-/// cursor stopped at, with the cursor refilled. It stops at the first code that
-/// is not a literal of the lookup's width, at `group_end`, or with fewer than
-/// four bytes of `out` left; the caller still has to test the block end.
+/// Returns whether the end was reached and how much of each slice is unused.
+/// `text` is the end of a literal storage of `tape_len` bytes, in which the
+/// literals no item has taken yet start at `*literal_start`.
+///
+/// Literals come out of [`decode_literal_groups`]; near the end of the block or
+/// of `text`, and for a literal code past the lookup's width, they are taken one
+/// at a time. Room is tested before a symbol is consumed, which leaves it to be
+/// decoded again once there is some.
 ///
 /// The arguments are separate references for the reason given on
+/// [`decode_literal_run`]. What is left of the two slices is the only output
+/// state, so it stays in registers with the bit cursor.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn decode_wide_items(
+    nc: &HuffmanTable,
+    nc_wide: &WideTable<4096>,
+    dc: &HuffmanTable,
+    dc_wide: &WideTable<1024>,
+    ldc: &HuffmanTable,
+    rc: &HuffmanTable,
+    cursor: &mut SpanCursor<'_>,
+    end: usize,
+    tape_len: usize,
+    literal_start: &mut usize,
+    mut text: &mut [u8],
+    mut ops: &mut [DecodedItem],
+) -> (bool, usize, usize) {
+    let tables = &SpanTables {
+        nc,
+        nc_wide,
+        dc,
+        dc_wide,
+        ldc,
+        rc,
+    };
+    let group_end = end.saturating_sub(GROUP_LEAD_BITS);
+    let mut bits = *cursor;
+    // What was left of `text` where the open literal run starts.
+    let mut run_left = tape_len - *literal_start;
+
+    let done = loop {
+        bits.refill();
+        let mut entry = nc_wide.entry(bits.window());
+
+        if entry.is_literal() {
+            let written;
+            (written, entry) = decode_literal_groups(nc_wide, &mut bits, entry, group_end, text);
+            text = &mut std::mem::take(&mut text)[written..];
+        }
+        if bits.position() >= end {
+            break true;
+        }
+
+        // One symbol from at least 44 bits: 15 for its code and at most 24 for
+        // a cached match's length, or 9 for a length and 18 before a distance
+        // refills.
+        let (symbol, code_bits) = nc_wide.resolve(entry, bits.window(), nc);
+        let symbol = usize::from(symbol);
+        if symbol >= 262 {
+            if ops.len() < ITEM_ROOM {
+                break false;
+            }
+            bits.consume(code_bits);
+            let length = span_length(&mut bits, symbol - 262);
+            let (distance, length_step) = span_distance(&mut bits, tables);
+            push_fused(&mut ops, tape_len, run_left, text.len(), |literals| {
+                DecodedItem::Match {
+                    literals,
+                    length: (length + length_step) as u32,
+                    distance: distance as u64,
+                }
+            });
+        } else if symbol < 256 {
+            // Close to the end or to a full `text`, or a code past the lookup's
+            // width.
+            let Some((slot, rest)) = std::mem::take(&mut text).split_first_mut() else {
+                break false;
+            };
+            bits.consume(code_bits);
+            *slot = symbol as u8;
+            text = rest;
+            continue;
+        } else {
+            if ops.len() < ITEM_ROOM {
+                break false;
+            }
+            bits.consume(code_bits);
+            if symbol >= 258 {
+                let (slot, code_bits) = rc.lookup(bits.bit_field());
+                bits.consume(code_bits);
+                let length = span_length(&mut bits, usize::from(slot));
+                push_fused(&mut ops, tape_len, run_left, text.len(), |literals| {
+                    DecodedItem::CacheRef {
+                        cache_idx: (symbol - 258) as u8,
+                        literals,
+                        length: length as u32,
+                    }
+                });
+            } else {
+                push_run(&mut ops, tape_len, run_left, text.len());
+                let item = if symbol == 257 {
+                    DecodedItem::RepeatPrev
+                } else {
+                    // A copy, because this one is a call: lending it `bits`
+                    // would keep the cursor in memory for the whole loop.
+                    let mut lent = bits;
+                    let item = span_filter_descriptor(&mut lent);
+                    bits = lent;
+                    item
+                };
+                push_item(&mut ops, item);
+            }
+        }
+        // Whatever the item was, it took or closed the open run.
+        run_left = text.len();
+    };
+
+    *cursor = bits;
+    *literal_start = tape_len - run_left;
+    (done, text.len(), ops.len())
+}
+
+/// Write the literals at the cursor into `out`, up to four per refill.
+///
+/// `entry` is the lookup slot at the cursor, which was just refilled. Returns
+/// how many bytes were written and the slot of the code the cursor stopped at,
+/// with at least 44 valid bits. It stops at the first code that is not a
+/// literal of the lookup's width, at `group_end`, or with fewer than four bytes
+/// of `out` left. `group_end` is far enough ahead of the block end that a fourth
+/// code still starts inside the block; the caller has to test the end itself.
+///
+/// This is a loop of its own inside the symbol loop so that a run of literals
+/// keeps only its own state in registers, not that of the matches. The
+/// arguments are separate references for the reason given on
 /// [`decode_literal_run`].
 #[inline(always)]
 fn decode_literal_groups(
     nc: &WideTable<4096>,
     bits: &mut SpanCursor<'_>,
+    mut entry: WideEntry,
     group_end: usize,
     out: &mut [u8],
 ) -> (usize, WideEntry) {
     let mut written = 0usize;
-    bits.refill();
-    let mut entry = nc.entry(bits.window());
-    for group in out.as_chunks_mut::<4>().0 {
+    for group in out.as_chunks_mut::<LITERAL_ROOM>().0 {
         if !entry.is_literal() || bits.position() >= group_end {
             break;
         }
+        // The bytes past the last literal of a group are overwritten by
+        // whatever comes next.
         bits.consume(entry.length());
         let mut packed = u32::from(entry.literal());
-        let mut count = 1;
+        entry = nc.entry(bits.window());
+        if !entry.is_literal() {
+            *group = packed.to_le_bytes();
+            written += 1;
+            // One code of at most 12 bits leaves enough for the symbol.
+            break;
+        }
+        bits.consume(entry.length());
+        packed |= u32::from(entry.literal()) << 8;
         entry = nc.entry(bits.window());
         if entry.is_literal() {
             bits.consume(entry.length());
-            packed |= u32::from(entry.literal()) << 8;
-            count = 2;
+            packed |= u32::from(entry.literal()) << 16;
             entry = nc.entry(bits.window());
             if entry.is_literal() {
                 bits.consume(entry.length());
-                packed |= u32::from(entry.literal()) << 16;
-                count = 3;
+                packed |= u32::from(entry.literal()) << 24;
+                *group = packed.to_le_bytes();
+                written += 4;
+                bits.refill();
                 entry = nc.entry(bits.window());
-                if entry.is_literal() {
-                    bits.consume(entry.length());
-                    packed |= u32::from(entry.literal()) << 24;
-                    *group = packed.to_le_bytes();
-                    written += 4;
-                    bits.refill();
-                    entry = nc.entry(bits.window());
-                    continue;
-                }
+                continue;
             }
+            *group = packed.to_le_bytes();
+            written += 3;
+        } else {
+            *group = packed.to_le_bytes();
+            written += 2;
         }
-        // The bytes past `count` are overwritten by whatever comes next.
-        *group = packed.to_le_bytes();
-        written += count;
         bits.refill();
         break;
     }
     (written, entry)
+}
+
+#[inline(always)]
+fn push_item(ops: &mut &mut [DecodedItem], item: DecodedItem) {
+    let (slot, rest) = std::mem::take(ops)
+        .split_first_mut()
+        .expect("room was tested before the symbol was consumed");
+    *slot = item;
+    *ops = rest;
+}
+
+/// Push the literals between `run_left` and `text_left`, both counted from the
+/// end of a storage of `tape_len` bytes, as an item of their own, if any.
+#[inline(always)]
+fn push_run(ops: &mut &mut [DecodedItem], tape_len: usize, run_left: usize, text_left: usize) {
+    let len = run_left - text_left;
+    if len != 0 {
+        push_item(
+            ops,
+            DecodedItem::LiteralRun {
+                start: (tape_len - run_left) as u32,
+                len: len as u32,
+            },
+        );
+    }
+}
+
+/// Push `item` with the literals in front of it, or after them when they are
+/// too many for its field. Arguments as for [`push_run`].
+#[inline(always)]
+fn push_fused(
+    ops: &mut &mut [DecodedItem],
+    tape_len: usize,
+    run_left: usize,
+    text_left: usize,
+    item: impl FnOnce(u16) -> DecodedItem,
+) {
+    if let Ok(literals) = u16::try_from(run_left - text_left) {
+        push_item(ops, item(literals));
+    } else {
+        push_run(ops, tape_len, run_left, text_left);
+        push_item(ops, item(0));
+    }
 }
 
 /// [`read_filter_descriptor`] driven off a [`SpanCursor`].
@@ -1926,6 +2132,7 @@ fn decode_worker_block(
     }
     let previous_capacity = items.capacity();
     if items.capacity() < DECODED_ITEMS_CAPACITY {
+        // `items` is empty here, so this is all it holds.
         items.reserve(DECODED_ITEMS_CAPACITY);
     }
     if options.diagnostics_enabled {
@@ -3516,7 +3723,7 @@ impl LzDecoder {
                         output_size,
                     );
                 }
-                let Some(item) = block_items.ops.get(next) else {
+                let Some(item) = block_items.get(next) else {
                     break;
                 };
                 next += 1;
@@ -3656,13 +3863,24 @@ impl LzDecoder {
         // past a run.
         let tape = block.literals.bytes.as_slice();
         let mut at = *literal_pos;
-        let mut dist_cache = self.dist_cache;
+        // The distance cache as a ring: `newest` is the slot, modulo the length,
+        // of the last distance, with older ones after it. A new distance is then
+        // one store over the oldest instead of moving all four.
+        const SLOTS: usize = super::DIST_CACHE_SIZE - 1;
+        const { assert!(super::DIST_CACHE_SIZE == 4) };
+        let mut cache = self.dist_cache;
+        let mut newest = 0usize;
         let mut last_length = self.last_length;
         let mut span = self.window.replay_span::<FIRST_LAP>(budget);
-        let mut applied = 0usize;
 
-        for item in &block.ops[next..] {
-            match *item {
+        let ops = &block[next..];
+        let mut rest = ops.iter();
+        // An item that is refused stays, and has changed nothing.
+        let applied = loop {
+            let Some(item) = rest.next() else {
+                break ops.len();
+            };
+            let taken = match *item {
                 DecodedItem::Match {
                     literals,
                     length,
@@ -3670,56 +3888,70 @@ impl LzDecoder {
                 } => {
                     let literals = usize::from(literals);
                     let (distance, length) = (distance as usize, length as usize);
-                    if !span.literals_and_match(tape, at, literals, distance, length) {
-                        break;
+                    let taken = span.literals_and_match(tape, at, literals, distance, length);
+                    if taken {
+                        at += literals;
+                        newest = newest.wrapping_sub(1);
+                        cache[newest & SLOTS] = distance;
+                        last_length = length;
                     }
-                    at += literals;
-                    dist_cache = [distance, dist_cache[0], dist_cache[1], dist_cache[2]];
-                    last_length = length;
-                }
-                DecodedItem::LiteralRun { start, len } => {
-                    let (start, len) = (start as usize, len as usize);
-                    if !span.literals(tape, start, len) {
-                        break;
-                    }
-                    at = start + len;
+                    taken
                 }
                 DecodedItem::CacheRef {
                     cache_idx,
                     literals,
                     length,
                 } => {
-                    let [a, b, c, d] = dist_cache;
-                    let rotated = match cache_idx {
-                        0 => [a, b, c, d],
-                        1 => [b, a, c, d],
-                        2 => [c, a, b, d],
-                        _ => [d, a, b, c],
-                    };
+                    let index = usize::from(cache_idx);
+                    let distance = cache[newest.wrapping_add(index) & SLOTS];
                     let (literals, length) = (usize::from(literals), length as usize);
-                    if !span.literals_and_match(tape, at, literals, rotated[0], length) {
-                        break;
+                    let taken = span.literals_and_match(tape, at, literals, distance, length);
+                    if taken {
+                        at += literals;
+                        last_length = length;
+                        // Move the distance to the front, the newer ones back.
+                        let second = newest.wrapping_add(1) & SLOTS;
+                        match index {
+                            0 => {}
+                            1 => {
+                                cache[second] = cache[newest & SLOTS];
+                                cache[newest & SLOTS] = distance;
+                            }
+                            2 => {
+                                cache[newest.wrapping_add(2) & SLOTS] = cache[second];
+                                cache[second] = cache[newest & SLOTS];
+                                cache[newest & SLOTS] = distance;
+                            }
+                            // The oldest is next to the newest in the ring.
+                            _ => newest = newest.wrapping_sub(1),
+                        }
                     }
-                    at += literals;
-                    dist_cache = rotated;
-                    last_length = length;
+                    taken
                 }
+                DecodedItem::LiteralRun { start, len } => {
+                    let (start, len) = (start as usize, len as usize);
+                    let taken = span.literals(tape, start, len);
+                    if taken {
+                        at = start + len;
+                    }
+                    taken
+                }
+                // With no earlier match the length is 0, which is refused.
                 DecodedItem::RepeatPrev => {
-                    // With no earlier match the length is 0, which is refused.
-                    if !span.literals_and_match(tape, at, 0, dist_cache[0], last_length) {
-                        break;
-                    }
+                    span.literals_and_match(tape, at, 0, cache[newest & SLOTS], last_length)
                 }
-                _ => break,
+                _ => false,
+            };
+            if !taken {
+                break ops.len() - rest.len() - 1;
             }
-            applied += 1;
-        }
+        };
 
         let written = span.written();
         self.window.commit_replay(written);
         *output_size += written as u64;
         *literal_pos = at;
-        self.dist_cache = dist_cache;
+        self.dist_cache = std::array::from_fn(|age| cache[newest.wrapping_add(age) & SLOTS]);
         self.last_length = last_length;
         applied
     }

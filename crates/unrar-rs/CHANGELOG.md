@@ -69,6 +69,11 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   The derived key and IV are unchanged.
 - RAR 1.5 to 4.x decode tables are rebuilt in place, and the RAR 2.9 to 4.x
   wide tables are built once a table set has decoded 512 bytes.
+- A RAR5 match costs less on both decode paths: workers write decoded
+  items straight into reserved storage, distances come from one table, the
+  distance history is a ring, and 17 to 32 byte matches are copied inline.
+  On a 256 MiB member of text the multi-threaded path executes 20% fewer
+  instructions on the i5-1240P and the single-threaded path 15% fewer.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
   buffer carries each span through decryption, writing and hashing, where
   every span was copied once before it was decrypted.

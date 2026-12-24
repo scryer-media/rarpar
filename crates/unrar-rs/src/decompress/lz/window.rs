@@ -123,10 +123,12 @@ unsafe fn copy_short_exact(src: *const u8, dst: *mut u8, length: usize) {
 ///   indices `>= i`, which this copy has not written yet — exactly what the
 ///   oracle's byte loop reads there.
 ///
-/// The final partial chunk is emitted as one 8 byte store overlapping the
-/// previous chunk (`length >= 8` holds), so nothing past `dst + length` is
-/// touched. Its load covers indices `<= length - 1 - gap <= length - 9`, and at
-/// least `length - 7` bytes have already been stored, so those are final too.
+/// The last chunk is one store ending at `dst + length`, which may overlap the
+/// chunk before it, so nothing past `dst + length` is touched. For `src < dst`
+/// its load covers indices `<= length - 1 - gap`, so `<= length - 17` with the
+/// 16 byte stride and `<= length - 9` with the 8 byte one, and at least
+/// `length - 16` or `length - 7` bytes have already been stored, so those are
+/// final too. For `src > dst` it reads at or past `length`, as above.
 #[inline(always)]
 unsafe fn copy_chunked(src: *const u8, dst: *mut u8, gap: usize, length: usize) {
     debug_assert!(length > 16);
@@ -134,13 +136,14 @@ unsafe fn copy_chunked(src: *const u8, dst: *mut u8, gap: usize, length: usize) 
     unsafe {
         let mut i = 0usize;
         if gap >= 16 {
-            while i + 16 <= length {
-                let lo = load_u64(src.add(i));
-                let hi = load_u64(src.add(i + 8));
-                store_u64(dst.add(i), lo);
-                store_u64(dst.add(i + 8), hi);
+            while i + 16 < length {
+                let chunk = src.add(i).cast::<[u8; 16]>().read();
+                dst.add(i).cast::<[u8; 16]>().write(chunk);
                 i += 16;
             }
+            let last = src.add(length - 16).cast::<[u8; 16]>().read();
+            dst.add(length - 16).cast::<[u8; 16]>().write(last);
+            return;
         }
         while i + 8 <= length {
             let chunk = load_u64(src.add(i));
@@ -292,6 +295,27 @@ fn copy_short_slice(out: &mut [u8], src: &[u8]) {
     }
 }
 
+/// Copy `length` bytes within `ring`, `WIDTH..=2 * WIDTH` of them, with two
+/// stores that overlap in the middle.
+///
+/// Both ends are loaded before either is stored, so the source is read as it
+/// was before the copy.
+#[inline(always)]
+fn copy_ends<const WIDTH: usize>(ring: &mut [u8], src: usize, dst: usize, length: usize) {
+    debug_assert!((WIDTH..=2 * WIDTH).contains(&length));
+    let run = &ring[src..src + length];
+    let (Some(&head), Some(&tail)) = (run.first_chunk::<WIDTH>(), run.last_chunk::<WIDTH>()) else {
+        return;
+    };
+    let out = &mut ring[dst..dst + length];
+    if let Some(out) = out.first_chunk_mut::<WIDTH>() {
+        *out = head;
+    }
+    if let Some(out) = out.last_chunk_mut::<WIDTH>() {
+        *out = tail;
+    }
+}
+
 /// A stretch of the ring that decoded items can be replayed into with no wrap,
 /// flush or size check between them.
 ///
@@ -400,26 +424,33 @@ impl<const FIRST_LAP: bool> ReplaySpan<'_, FIRST_LAP> {
 
         self.store_literals(tape, at, literals);
 
-        if length <= REPLAY_BLOCK {
-            // The whole block is loaded before any of it is stored, so a source
-            // ahead of the cursor is read as the byte loop reads it. One behind
-            // it by less than a block repeats; that one never comes from a
-            // wrapped source, which the margin above keeps out.
-            let mut block = self.load(src);
-            if distance < REPLAY_BLOCK {
-                block = repeat_block(block, distance);
-            }
+        if distance < length && length <= REPLAY_BLOCK {
+            // The match runs into its own output. This one never comes from a
+            // wrapped source: its distance is more than the margin above.
+            let block = repeat_block(self.load(src), distance);
             if FIRST_LAP {
                 self.store(dst, block);
             } else {
                 copy_short_slice(&mut self.ring[dst..dst + length], &block[..length]);
             }
-        } else if FIRST_LAP && length <= 2 * REPLAY_BLOCK && distance >= REPLAY_BLOCK {
+        } else if FIRST_LAP && length <= REPLAY_BLOCK {
             let block = self.load(src);
             self.store(dst, block);
-            // Loaded after the first store, which it may read from.
-            let block = self.load(src + REPLAY_BLOCK);
-            self.store(dst + REPLAY_BLOCK, block);
+        } else if distance >= length && length <= 2 * REPLAY_BLOCK {
+            // Everything is loaded before any of it is stored, so a source just
+            // ahead of the cursor, a wrapped one, is read as the byte loop
+            // reads it. A source behind the cursor ends at or before it.
+            if length > REPLAY_BLOCK {
+                copy_ends::<REPLAY_BLOCK>(self.ring, src, dst, length);
+            } else if length >= 8 {
+                copy_ends::<8>(self.ring, src, dst, length);
+            } else if length >= 4 {
+                copy_ends::<4>(self.ring, src, dst, length);
+            } else if length >= 2 {
+                copy_ends::<2>(self.ring, src, dst, length);
+            } else {
+                copy_ends::<1>(self.ring, src, dst, length);
+            }
         } else {
             self.copy_long(src, dst, distance, length);
         }
@@ -447,13 +478,16 @@ impl<const FIRST_LAP: bool> ReplaySpan<'_, FIRST_LAP> {
             && count <= REPLAY_ROUNDING
             && let Some(rounded) = tape.get(at..at + REPLAY_ROUNDING)
         {
+            // The margin past `stop` has room for all of it.
+            let out = &mut self.ring[self.pos..self.pos + REPLAY_ROUNDING];
             let blocks = rounded.as_chunks::<REPLAY_BLOCK>().0;
-            for (index, block) in blocks.iter().enumerate() {
-                let offset = index * REPLAY_BLOCK;
-                if offset >= count {
-                    break;
-                }
-                self.store(self.pos + offset, *block);
+            let outs = out.as_chunks_mut::<REPLAY_BLOCK>().0;
+            for (out, block) in outs
+                .iter_mut()
+                .zip(blocks)
+                .take(count.div_ceil(REPLAY_BLOCK))
+            {
+                *out = *block;
             }
             return;
         }

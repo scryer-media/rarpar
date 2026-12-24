@@ -129,6 +129,49 @@ static SHORT_DISTANCES: [(u8, u8); 10] = [
     (25, 3),
 ];
 
+/// How a distance code becomes a distance.
+#[derive(Clone, Copy)]
+struct DistanceSlot {
+    /// The distance with all extra bits zero.
+    base: u64,
+    /// Extra bits to take from the stream, without the low four that come from
+    /// the LDC table for the codes past [`SHORT_DISTANCES`].
+    extra: u8,
+    /// What `adjust_length_for_distance` adds for every distance of this code.
+    length_step: u8,
+}
+
+/// Every distance code: 64 in RAR5, 80 in RAR7. Rounded up to a power of two,
+/// so that a masked code needs no bounds check.
+static DISTANCE_SLOTS: [DistanceSlot; 128] = {
+    let mut slots = [DistanceSlot {
+        base: 0,
+        extra: 0,
+        length_step: 0,
+    }; 128];
+    let mut code = 0;
+    while code < 80 {
+        let (base, extra) = if code < SHORT_DISTANCES.len() {
+            let (base, extra) = SHORT_DISTANCES[code];
+            (base as u64, extra)
+        } else {
+            let num_bits = (code >> 1) - 1;
+            (
+                ((2 | (code as u64 & 1)) << num_bits) + 1,
+                num_bits as u8 - 4,
+            )
+        };
+        // The thresholds are powers of two, each the last distance of a code.
+        slots[code] = DistanceSlot {
+            base,
+            extra,
+            length_step: (base > 0x100) as u8 + (base > 0x2000) as u8 + (base > 0x40000) as u8,
+        };
+        code += 1;
+    }
+    slots
+};
+
 /// `slot_to_length` driven off a [`SpanCursor`]. Takes at most 9 bits.
 #[inline(always)]
 fn span_length(bits: &mut SpanCursor<'_>, slot: usize) -> usize {
@@ -138,29 +181,34 @@ fn span_length(bits: &mut SpanCursor<'_>, slot: usize) -> usize {
     usize::from(base) + bits.take(u32::from(extra)) as usize
 }
 
-/// `decode_distance` driven off a [`SpanCursor`] that was just refilled.
+/// `decode_distance` driven off a [`SpanCursor`]. Returns the distance and what
+/// it adds to the length of its match.
 ///
-/// A RAR5 distance takes at most 56 bits (15 distance code + 26 extra + 15
-/// low-distance code), which one refill covers. Only RAR7's codes past 63 are
-/// wider, and they refill again.
+/// Needs 18 valid bits: 15 for the distance code and 3 extra. A longer distance
+/// refills once, which covers its other extra bits (26 at most in RAR5, 34 in
+/// RAR7) and the 15 of a low-distance code.
 #[inline(always)]
-fn span_distance(bits: &mut SpanCursor<'_>, tables: &SpanTables<'_>) -> usize {
+fn span_distance(bits: &mut SpanCursor<'_>, tables: &SpanTables<'_>) -> (usize, usize) {
     let (code, code_bits) = tables.dc_wide.lookup(bits.window(), tables.dc);
     bits.consume(code_bits);
     let code = usize::from(code);
-    if let Some(&(base, extra)) = SHORT_DISTANCES.get(code) {
-        return usize::from(base) + bits.take(u32::from(extra)) as usize;
-    }
-
-    // The low four extra bits come from the LDC table.
-    let num_bits = (code >> 1) - 1;
-    if num_bits > 30 {
+    // The mask is a no-op: the table has at most 80 codes.
+    let slot = &DISTANCE_SLOTS[code & (DISTANCE_SLOTS.len() - 1)];
+    let distance = if code < SHORT_DISTANCES.len() {
+        slot.base + bits.take(u32::from(slot.extra))
+    } else {
         bits.refill();
-    }
-    let high = bits.take(num_bits as u32 - 4) << 4;
-    let (low, code_bits) = tables.ldc.lookup(bits.bit_field());
-    bits.consume(code_bits);
-    LzDecoder::distance_from_slot_parts(code, num_bits, high, u64::from(low))
+        let high = bits.take(u32::from(slot.extra)) << 4;
+        // The low four extra bits come from the LDC table.
+        let (low, code_bits) = tables.ldc.lookup(bits.bit_field());
+        bits.consume(code_bits);
+        slot.base + high + u64::from(low)
+    };
+    // As in `distance_from_slot_parts`: past `usize` is past any dictionary.
+    (
+        usize::try_from(distance).unwrap_or(usize::MAX),
+        usize::from(slot.length_step),
+    )
 }
 
 /// The tables of one block as the [`SpanCursor`] loops read them.
@@ -359,47 +407,40 @@ fn decode_span_symbols<O: SpanOutput>(
                             break Ok(SpanStep::Literals { packed, count: 3 });
                         }
                         out += 3;
+                        bits.refill();
                     } else {
                         if !output.put_literals(packed, 2) {
                             break Ok(SpanStep::Literals { packed, count: 2 });
                         }
                         out += 2;
+                        bits.refill();
                     }
                 } else {
                     if !output.put_literals(packed, 1) {
                         break Ok(SpanStep::Literals { packed, count: 1 });
                     }
                     out += 1;
+                    // One code of at most 12 bits leaves enough for the symbol.
                 }
                 // `entry` is the code after the run, not consumed yet.
-                bits.refill();
             }
         } else if out >= limits.decode_limit || bits.position() >= limits.stop {
             break Ok(SpanStep::Stopped);
         }
 
-        // One symbol from at least 56 bits: 15 for its code and at most 24
-        // for a length, before a distance refills.
+        // One symbol from at least 44 bits: 15 for its code and at most 24 for
+        // a cached match's length, or 9 for a length and 18 before a distance
+        // refills.
         let (symbol, code_bits) = tables.nc_wide.resolve(entry, bits.window(), tables.nc);
         bits.consume(code_bits);
         let symbol = usize::from(symbol);
 
-        if symbol < 256 {
-            // Close to a limit, or a code past the lookup's width.
-            let packed = symbol as u32;
-            if !output.put_literals(packed, 1) {
-                break Ok(SpanStep::Literals { packed, count: 1 });
-            }
-            out += 1;
-        } else if symbol == 256 {
-            break Ok(SpanStep::Filter);
-        } else {
+        if symbol > 256 {
             if symbol >= 262 {
                 let length = span_length(&mut bits, symbol - 262);
-                bits.refill();
-                let distance = span_distance(&mut bits, tables);
+                let (distance, length_step) = span_distance(&mut bits, tables);
                 dist_cache = [distance, dist_cache[0], dist_cache[1], dist_cache[2]];
-                last_length = LzDecoder::adjust_length_for_distance(length, distance);
+                last_length = length + length_step;
             } else if symbol != 257 {
                 let [a, b, c, d] = dist_cache;
                 dist_cache = match symbol - 258 {
@@ -423,6 +464,15 @@ fn decode_span_symbols<O: SpanOutput>(
                     Err(error) => break Err(error),
                 }
             }
+        } else if symbol == 256 {
+            break Ok(SpanStep::Filter);
+        } else {
+            // Close to a limit, or a code past the lookup's width.
+            let packed = symbol as u32;
+            if !output.put_literals(packed, 1) {
+                break Ok(SpanStep::Literals { packed, count: 1 });
+            }
+            out += 1;
         }
 
         if out >= limits.pause {
@@ -4435,6 +4485,116 @@ mod tests {
                 .decompress_reader_to_writer(stream.as_slice(), size, &mut output)
                 .unwrap();
             assert!(output == expected, "trial {trial}: reader");
+        }
+    }
+
+    /// Match-heavy members have to come out of the block-parallel path as they
+    /// come out of the serial one: every repeat form, length-2 matches far back,
+    /// overlapping copies, matches after literal runs of every kind, the ones
+    /// around the longest a match can carry included, and matches that cross
+    /// blocks, batches and the end of the ring.
+    #[test]
+    fn parallel_path_decodes_match_heavy_members_like_the_serial_one() {
+        const DICT: usize = 128 * 1024;
+        // Runs at and around what fits the literal count of a match.
+        const LONG_RUNS: [usize; 5] = [65_534, 65_535, 65_536, 65_537, 70_000];
+
+        let mut state = 0x6a09_e667_f3bc_c908u64;
+        for trial in 0..3 {
+            let mut model = TestModel::new(DICT);
+            let mut stream = Vec::new();
+            let mut tables = TestTables::random(&mut state);
+            for block in 0..60usize {
+                let mut payload = Vec::new();
+                let fresh = block % 4 == 0;
+                if fresh {
+                    tables = TestTables::random(&mut state);
+                    tables.write(&mut payload);
+                }
+                let long_run = (block % 8 == 5)
+                    .then(|| LONG_RUNS.get(block / 8))
+                    .flatten()
+                    .copied();
+                let matches = if long_run.is_some() { 8 } else { 700 };
+                for index in 0..matches {
+                    let literals = match (index, long_run) {
+                        (0, Some(run)) => run,
+                        // A block that opens with a match.
+                        (0, None) => 0,
+                        _ => match test_rng(&mut state) % 40 {
+                            0..=15 => 0,
+                            16..=24 => 1,
+                            25..=36 => 2 + test_rng(&mut state) % 7,
+                            37 => 14 + test_rng(&mut state) % 6,
+                            _ => 60 + test_rng(&mut state) % 10,
+                        },
+                    };
+                    let slot = match test_rng(&mut state) % 32 {
+                        0 => test_rng(&mut state) % NUM_LENGTH_SLOTS,
+                        1..=6 => 8 + test_rng(&mut state) % 16,
+                        7..=12 => 0,
+                        _ => test_rng(&mut state) % 8,
+                    };
+                    let extra = (test_rng(&mut state) % (1 << LENGTH_SLOTS[slot].1)) as u32;
+                    // Every repeat form right after a long run, then a mix.
+                    let kind = match (index, long_run) {
+                        (0..5, Some(_)) => 11 + (block / 8 + index) % 5,
+                        _ => test_rng(&mut state) % 16,
+                    };
+                    let known = (model.output.len() + literals).clamp(1, DICT);
+                    let last = match kind {
+                        0..=3 => TestSymbol::Match(slot, extra, 1 + test_rng(&mut state) % 40),
+                        // The far end of the dictionary, a little past included.
+                        4 => TestSymbol::Match(slot, extra, DICT + 2 - test_rng(&mut state) % 60),
+                        5 => TestSymbol::Match(0, 0, known - test_rng(&mut state) % known.min(9)),
+                        6..=10 => TestSymbol::Match(slot, extra, 1 + test_rng(&mut state) % known),
+                        11..=14 => TestSymbol::Cached(kind - 11, slot, extra),
+                        _ => TestSymbol::RepeatLast,
+                    };
+                    for _ in 0..literals {
+                        let literal = TestSymbol::Literal(test_rng(&mut state) as u8);
+                        tables.symbol(&mut payload, literal);
+                        model.apply(literal);
+                    }
+                    tables.symbol(&mut payload, last);
+                    model.apply(last);
+                }
+                // Some blocks end in literals, the next one opening with a match.
+                for _ in 0..block % 3 {
+                    let literal = TestSymbol::Literal(test_rng(&mut state) as u8);
+                    tables.symbol(&mut payload, literal);
+                    model.apply(literal);
+                }
+                // A larger block would be decoded inline.
+                assert!(payload.len() < STREAMING_LARGE_BLOCK_BYTES as usize * 8);
+                write_test_block(&mut stream, &payload, fresh, block == 59);
+            }
+            let expected = model.output;
+            assert!(expected.len() > 4 * DICT);
+
+            // The whole member, and one whose declared size ends inside it.
+            for size in [expected.len(), expected.len() - 12_345] {
+                let serial = {
+                    let _serial = crate::DecodeMode::Serial.enter();
+                    let mut output = Vec::new();
+                    LzDecoder::new(DICT, 0)
+                        .decompress_to_writer(&stream, size as u64, &mut output)
+                        .unwrap();
+                    output
+                };
+                let mut decoder = LzDecoder::new(DICT, 0);
+                let mut parallel = Vec::new();
+                decoder.begin_file_decode(size as u64);
+                let taken = decoder
+                    .try_decompress_parallel(&stream, size as u64, &mut parallel)
+                    .unwrap();
+                if taken.is_none() {
+                    // One processor, or the parallel path is switched off.
+                    return;
+                }
+                assert!(serial == expected[..size], "trial {trial}: serial");
+                assert!(parallel == serial, "trial {trial}: parallel");
+            }
         }
     }
 
