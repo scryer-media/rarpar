@@ -27,6 +27,10 @@ documented in each crate's own changelog so those notes ship with the crate.
 - `par verify` and `par repair`, with and without `--strict`, check the
   recovery rows of a set with the index at any slice size, hashing rows over
   16 MiB in pieces.
+- RAR4 and RAR5 decoding and stored extraction use less processor time
+  (unrar-rs 0.16.15).
+- Builds use sevenz-turbo 0.31.7, lzma-turbo 0.12.5, bzip2-turbo 0.2.4,
+  ppmd-turbo 0.2.4, mzstd 0.2.19, crc-turbo 1.13.1 and zip 9.10.1.
 
 ## rarpar 0.11.0
 
