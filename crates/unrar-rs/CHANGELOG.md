@@ -76,8 +76,6 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 - RAR 3.x to 4.x key derivation assembles 64 iterations at a time and
   compresses them in place when the password and salt fit one SHA-1 block.
   The derived key and IV are unchanged.
-- RAR 1.5 to 4.x decode tables are rebuilt in place, and the RAR 2.9 to 4.x
-  wide tables are built once a table set has decoded 512 bytes.
 - A RAR5 match costs less on both decode paths: workers write decoded
   items straight into reserved storage, distances come from one table, the
   distance history is a ring, and 17 to 32 byte matches are copied inline.

@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use tracing::trace;
 
 use super::lz::bitstream::{BitRead, BitReader, LzSpan, StreamingBitReader};
-use super::lz::huffman::{HuffmanTable, WideEntry, WideTable};
+use super::lz::huffman::{HuffmanTable, WideTable};
 use super::lz::window::{ReplaySpan, Window, WindowSource};
 use super::ppm_arena::{ArenaLender, lent_arena_error};
 use crate::error::{LimitKind, RarError, RarResult};
@@ -190,26 +190,6 @@ type Rar4WideLd = WideTable<4096>;
 
 /// Leased-span lookup for the DD table: 10 bits, 2 KiB.
 type Rar4WideDd = WideTable<1024>;
-
-/// Compressed bits a table set decodes through its own narrow tables before
-/// [`Rar4WideTables`] fills the wide lookups over it.
-///
-/// A RAR4 block does not say how long it is, so what a table set has decoded
-/// already is the only evidence of what it will decode, and the budget is what
-/// a fill costs in the same currency. A fill writes 5,120 slots (10 KiB, about
-/// 640 16-byte stores) in up to 359 runs of a few instructions each, plus a
-/// mispredicted loop exit or two for each of the 22 code lengths: some 2,000 to
-/// 3,000 cycles. A symbol through the narrow tables costs a compare and a load
-/// more, and a mispredicted branch whenever its code outgrows the 9 (LD) or 6
-/// (DD) quick bits: some 4 to 6 cycles on average. That breaks even around 500
-/// symbols, or 4,096 bits at eight bits a symbol. These are counts, not
-/// measurements.
-///
-/// Stopping at the break-even point bounds the regret both ways: a set that
-/// ends just past it has paid for at most one fill it did not need, and a long
-/// one has given up at most about one fill's worth of time on its first 512
-/// bytes.
-const NARROW_LOOKUP_BITS: usize = 4 * 1024;
 
 /// Length decode base values (28 entries).
 const LDECODE: [u16; 28] = [
@@ -419,235 +399,20 @@ fn decode_failed_at(name: &str, output_size: u64, err: &RarError) -> RarError {
     }
 }
 
-/// How a leased span looks up the codes that lead a symbol: through the
-/// [`HuffmanTable`]s alone, or through the wide lookups over them.
-///
-/// Both decode every bit pattern to the same symbol and length, so which one a
-/// span runs with changes its speed and nothing else.
-trait Rar4Lookups: Copy {
-    /// What one LD lookup yields, before a code that did not fit is resolved.
-    type Entry: Copy;
-
-    /// The LD entry for the code at the top of `window`, which must hold at
-    /// least 15 valid bits, as for the two lookups below.
-    fn entry(self, window: u64, ld: &HuffmanTable) -> Self::Entry;
-
-    /// Whether the entry is a literal whose code is no longer than
-    /// [`BATCH_CODE_BITS`].
-    fn is_literal(entry: Self::Entry) -> bool;
-
-    /// The literal, when [`Self::is_literal`].
-    fn literal(entry: Self::Entry) -> u8;
-
-    /// The code length, when [`Self::is_literal`].
-    fn length(entry: Self::Entry) -> u32;
-
-    /// Symbol and code length for an entry read at `window`.
-    fn resolve(self, entry: Self::Entry, window: u64, ld: &HuffmanTable) -> (u16, u32);
-
-    /// Symbol and code length for the DD code at the top of `window`.
-    fn distance(self, window: u64, dd: &HuffmanTable) -> (u16, u32);
-}
-
-/// The longest code a batch of literals takes. Four of them fit in one
-/// [`SpanBits::refill`], with 15 bits still valid for the lookup of the last.
-const BATCH_CODE_BITS: u32 = 12;
-
-/// No lookups beyond the tables themselves: nothing to build, for a table set
-/// that has not shown yet that it will decode enough to repay
-/// [`Rar4WideLookups`].
-#[derive(Clone, Copy)]
-struct Rar4NarrowLookups;
-
-impl Rar4Lookups for Rar4NarrowLookups {
-    type Entry = (u16, u32);
-
-    #[inline(always)]
-    fn entry(self, window: u64, ld: &HuffmanTable) -> (u16, u32) {
-        ld.lookup(((window >> 48) as u32) & 0xfffe)
-    }
-
-    #[inline(always)]
-    fn is_literal((symbol, length): (u16, u32)) -> bool {
-        symbol < 256 && length <= BATCH_CODE_BITS
-    }
-
-    #[inline(always)]
-    fn literal((symbol, _): (u16, u32)) -> u8 {
-        symbol as u8
-    }
-
-    #[inline(always)]
-    fn length((_, length): (u16, u32)) -> u32 {
-        length
-    }
-
-    #[inline(always)]
-    fn resolve(self, entry: (u16, u32), _window: u64, _ld: &HuffmanTable) -> (u16, u32) {
-        entry
-    }
-
-    #[inline(always)]
-    fn distance(self, window: u64, dd: &HuffmanTable) -> (u16, u32) {
-        dd.lookup(((window >> 48) as u32) & 0xfffe)
-    }
-}
-
-/// The wide lookups, each built from the table it is used with.
-#[derive(Clone, Copy)]
-struct Rar4WideLookups<'a> {
-    ld: &'a Rar4WideLd,
-    dd: &'a Rar4WideDd,
-}
-
-impl Rar4Lookups for Rar4WideLookups<'_> {
-    type Entry = WideEntry;
-
-    #[inline(always)]
-    fn entry(self, window: u64, _ld: &HuffmanTable) -> WideEntry {
-        self.ld.entry(window)
-    }
-
-    #[inline(always)]
-    fn is_literal(entry: WideEntry) -> bool {
-        entry.is_literal()
-    }
-
-    #[inline(always)]
-    fn literal(entry: WideEntry) -> u8 {
-        entry.literal()
-    }
-
-    #[inline(always)]
-    fn length(entry: WideEntry) -> u32 {
-        entry.length()
-    }
-
-    #[inline(always)]
-    fn resolve(self, entry: WideEntry, window: u64, ld: &HuffmanTable) -> (u16, u32) {
-        self.ld.resolve(entry, window, ld)
-    }
-
-    #[inline(always)]
-    fn distance(self, window: u64, dd: &HuffmanTable) -> (u16, u32) {
-        self.dd.lookup(window, dd)
-    }
-}
-
-/// The wide lookups of the live table set, filled only once the set has decoded
-/// [`NARROW_LOOKUP_BITS`]. The allocations outlive the table sets.
-#[derive(Default)]
-struct Rar4WideTables {
-    ld: Option<Rar4WideLd>,
-    dd: Option<Rar4WideDd>,
-    /// Compressed bits the live table set still decodes narrow.
-    narrow_bits_left: usize,
-    /// Whether `ld` and `dd` were filled from the live table set.
-    filled: bool,
-}
-
-impl Rar4WideTables {
-    /// Start over for a new table set.
-    fn restart(&mut self) {
-        self.filled = false;
-        self.narrow_bits_left = NARROW_LOOKUP_BITS;
-        #[cfg(test)]
-        if lookup_test_hooks::eager() {
-            self.narrow_bits_left = 0;
-        }
-    }
-
-    /// The lookups over `ld` and `dd`, which must be the live table set; filled
-    /// now if this is the set's first use of them.
-    #[inline]
-    fn lookups(&mut self, ld: &HuffmanTable, dd: &HuffmanTable) -> Rar4WideLookups<'_> {
-        if !self.filled {
-            self.fill(ld, dd);
-        }
-        Rar4WideLookups {
-            ld: self.ld.as_ref().expect("LD lookup filled above"),
-            dd: self.dd.as_ref().expect("DD lookup filled above"),
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fill(&mut self, ld: &HuffmanTable, dd: &HuffmanTable) {
-        self.ld.get_or_insert_with(WideTable::new).rebuild(ld);
-        self.dd.get_or_insert_with(WideTable::new).rebuild(dd);
-        self.filled = true;
-        #[cfg(test)]
-        lookup_test_hooks::note_wide_fill();
-    }
-}
-
-/// Test-only switch and counter for the lazy wide lookups; thread-local for the
-/// same reason as [`mt_test_hooks`].
-#[cfg(test)]
-mod lookup_test_hooks {
-    use std::cell::Cell;
-
-    thread_local! {
-        static EAGER: Cell<bool> = const { Cell::new(false) };
-        static WIDE_FILLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    struct Restore(bool);
-
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            EAGER.with(|cell| cell.set(self.0));
-        }
-    }
-
-    /// Run `body` with every table set decoding through the wide lookups from
-    /// its first leased span on.
-    pub(super) fn with_eager_wide<T>(body: impl FnOnce() -> T) -> T {
-        let _restore = Restore(EAGER.with(|cell| cell.replace(true)));
-        body()
-    }
-
-    pub(super) fn eager() -> bool {
-        EAGER.with(Cell::get)
-    }
-
-    pub(super) fn note_wide_fill() {
-        WIDE_FILLS.with(|cell| cell.set(cell.get() + 1));
-    }
-
-    /// Fills of the wide lookups on this thread so far.
-    pub(super) fn wide_fills() -> usize {
-        WIDE_FILLS.with(Cell::get)
-    }
-}
-
-/// Fill the table in `slot` from `lengths`, in place when it holds one already.
-/// An error leaves the slot as it was.
-pub(super) fn rebuild_table<'t>(
-    slot: &'t mut Option<HuffmanTable>,
-    lengths: &[u8],
-) -> RarResult<&'t HuffmanTable> {
-    match slot {
-        Some(table) => {
-            table.rebuild(lengths)?;
-            Ok(table)
-        }
-        None => Ok(slot.insert(HuffmanTable::build(lengths)?)),
-    }
-}
-
 /// The Huffman and distance tables a leased span decodes against.
 ///
 /// Borrowed once per lease instead of being re-reached through
 /// `self.ld_table.as_ref().ok_or_else(..)?` on every symbol, which is where
 /// UnRAR simply has `&BlockTables.LD` (unpack30.cpp:139).
-struct Rar4FastTables<'a, L = Rar4WideLookups<'a>> {
+struct Rar4FastTables<'a> {
     ld: &'a HuffmanTable,
+    /// Built from `ld`.
+    ld_wide: &'a Rar4WideLd,
     dd: &'a HuffmanTable,
+    /// Built from `dd`.
+    dd_wide: &'a Rar4WideDd,
     ldd: &'a HuffmanTable,
     rd: &'a HuffmanTable,
-    /// How `ld` and `dd` are looked up.
-    lookups: L,
     ddecode: &'a [u32; DC],
     dbits: &'a [u8; DC],
 }
@@ -1187,13 +952,8 @@ impl<W: Write + ?Sized> Rar4LeaseDriver for Rar4ThreadedLease<'_, W> {
         reader: &mut R,
         decode_limit: u64,
         output_size: &mut u64,
-        yield_threshold: Option<usize>,
+        _yield_threshold: Option<usize>,
     ) -> RarResult<Option<Rar4FastExit>> {
-        // A table set that is still decoding narrow may be a few symbols long,
-        // which is no work to start a thread for either.
-        if decoder.wide.narrow_bits_left > 0 {
-            return decoder.lease_fast_symbols(reader, decode_limit, output_size, yield_threshold);
-        }
         decoder.lease_fast_symbols_mt(
             reader,
             decode_limit,
@@ -1432,12 +1192,12 @@ impl<'a> SpanBits<'a> {
 /// (15 distance code + 14 extra + 15 low-distance code), which one refill
 /// covers.
 #[inline(always)]
-fn fast_decode_distance<L: Rar4Lookups>(
+fn fast_decode_distance(
     bits: &mut SpanBits<'_>,
-    tables: &Rar4FastTables<'_, L>,
+    tables: &Rar4FastTables<'_>,
     state: &mut Rar4FastState,
 ) -> usize {
-    let (dist_number, code_bits) = tables.lookups.distance(bits.window, tables.dd);
+    let (dist_number, code_bits) = tables.dd_wide.lookup(bits.window, tables.dd);
     bits.consume(code_bits);
     let dist_number = dist_number as usize;
     // The DD table is built from exactly `DC` code lengths, and a lookup cannot
@@ -1490,16 +1250,16 @@ fn fast_decode_distance<L: Rar4Lookups>(
 ///
 /// Always inlined, so that a sink the caller owns is a local of the loop too.
 #[inline(always)]
-fn run_fast_symbols<L: Rar4Lookups, S: Rar4Sink>(
+fn run_fast_symbols<S: Rar4Sink>(
     span: &LzSpan<'_>,
-    tables: &Rar4FastTables<'_, L>,
+    tables: &Rar4FastTables<'_>,
     state: &mut Rar4FastState,
     sink: &mut S,
     decode_limit: u64,
     output_size: &mut u64,
 ) -> (usize, Result<Rar4FastExit, S::Stop>) {
-    /// Bits the first three codes of a batch can take.
-    const BATCH_LEAD_BITS: usize = 3 * BATCH_CODE_BITS as usize;
+    /// Bits the first three codes of a batch can take, at 12 each.
+    const BATCH_LEAD_BITS: usize = 36;
 
     let mut bits = SpanBits::new(span.data, span.start_bit);
     let mut st = *state;
@@ -1544,25 +1304,25 @@ fn run_fast_symbols<L: Rar4Lookups, S: Rar4Sink>(
 
     let outcome = loop {
         bits.refill();
-        let mut entry = tables.lookups.entry(bits.window, tables.ld);
+        let mut entry = tables.ld_wide.entry(bits.window);
 
         if out < batch_out && bits.position() < batch_border {
             // Literals (most common — first).
-            if L::is_literal(entry) {
-                bits.consume(L::length(entry));
-                let mut packed = u32::from(L::literal(entry));
-                entry = tables.lookups.entry(bits.window, tables.ld);
-                if L::is_literal(entry) {
-                    bits.consume(L::length(entry));
-                    packed |= u32::from(L::literal(entry)) << 8;
-                    entry = tables.lookups.entry(bits.window, tables.ld);
-                    if L::is_literal(entry) {
-                        bits.consume(L::length(entry));
-                        packed |= u32::from(L::literal(entry)) << 16;
-                        entry = tables.lookups.entry(bits.window, tables.ld);
-                        if L::is_literal(entry) {
-                            bits.consume(L::length(entry));
-                            packed |= u32::from(L::literal(entry)) << 24;
+            if entry.is_literal() {
+                bits.consume(entry.length());
+                let mut packed = u32::from(entry.literal());
+                entry = tables.ld_wide.entry(bits.window);
+                if entry.is_literal() {
+                    bits.consume(entry.length());
+                    packed |= u32::from(entry.literal()) << 8;
+                    entry = tables.ld_wide.entry(bits.window);
+                    if entry.is_literal() {
+                        bits.consume(entry.length());
+                        packed |= u32::from(entry.literal()) << 16;
+                        entry = tables.ld_wide.entry(bits.window);
+                        if entry.is_literal() {
+                            bits.consume(entry.length());
+                            packed |= u32::from(entry.literal()) << 24;
                             put_literals!(packed, 4);
                             continue;
                         }
@@ -1588,7 +1348,7 @@ fn run_fast_symbols<L: Rar4Lookups, S: Rar4Sink>(
 
         // One symbol, with at least 56 bits in the window: 15 for its code and
         // up to 20 for the length that follows, before the distance refills.
-        let (number, code_bits) = tables.lookups.resolve(entry, bits.window, tables.ld);
+        let (number, code_bits) = tables.ld_wide.resolve(entry, bits.window, tables.ld);
         bits.consume(code_bits);
         let number = number as usize;
 
@@ -1681,9 +1441,9 @@ fn run_fast_symbols<L: Rar4Lookups, S: Rar4Sink>(
 /// baseline and once as the [`x86_v3`] clone, selected here on a cached CPU
 /// probe. A stretch covers many symbols, so the probe is not a per-symbol cost.
 #[inline(never)]
-fn run_span_symbols<const FIRST_LAP: bool, L: Rar4Lookups>(
+fn run_span_symbols<const FIRST_LAP: bool>(
     span: &LzSpan<'_>,
-    tables: &Rar4FastTables<'_, L>,
+    tables: &Rar4FastTables<'_>,
     state: &mut Rar4FastState,
     window: &mut Window,
     yield_room: u64,
@@ -1694,7 +1454,7 @@ fn run_span_symbols<const FIRST_LAP: bool, L: Rar4Lookups>(
     if x86_v3::available() {
         // SAFETY: `available` proved every feature the clone is compiled with.
         return unsafe {
-            x86_v3::run_span_symbols::<FIRST_LAP, L>(
+            x86_v3::run_span_symbols::<FIRST_LAP>(
                 span,
                 tables,
                 state,
@@ -1705,7 +1465,7 @@ fn run_span_symbols<const FIRST_LAP: bool, L: Rar4Lookups>(
             )
         };
     }
-    run_span_symbols_body::<FIRST_LAP, L>(
+    run_span_symbols_body::<FIRST_LAP>(
         span,
         tables,
         state,
@@ -1725,9 +1485,7 @@ fn run_span_symbols<const FIRST_LAP: bool, L: Rar4Lookups>(
 /// any x86-64.
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86_v3 {
-    use super::{
-        LzSpan, Rar4FastExit, Rar4FastState, Rar4FastTables, Rar4Lookups, Rar4Refused, Window,
-    };
+    use super::{LzSpan, Rar4FastExit, Rar4FastState, Rar4FastTables, Rar4Refused, Window};
     use std::sync::OnceLock;
 
     /// Set to `0` to pin the baseline loop on a capable CPU. The same knob as
@@ -1753,16 +1511,16 @@ mod x86_v3 {
     /// The CPU must support every feature named in the attribute, which is
     /// exactly the set [`available`] tests.
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt,popcnt")]
-    pub(super) unsafe fn run_span_symbols<const FIRST_LAP: bool, L: Rar4Lookups>(
+    pub(super) unsafe fn run_span_symbols<const FIRST_LAP: bool>(
         span: &LzSpan<'_>,
-        tables: &Rar4FastTables<'_, L>,
+        tables: &Rar4FastTables<'_>,
         state: &mut Rar4FastState,
         window: &mut Window,
         yield_room: u64,
         decode_limit: u64,
         output_size: &mut u64,
     ) -> (usize, Result<Rar4FastExit, Rar4Refused>) {
-        super::run_span_symbols_body::<FIRST_LAP, L>(
+        super::run_span_symbols_body::<FIRST_LAP>(
             span,
             tables,
             state,
@@ -1777,9 +1535,9 @@ mod x86_v3 {
 /// The body of [`run_span_symbols`]. `inline(always)` so that each caller
 /// compiles the loop under its own feature set.
 #[inline(always)]
-fn run_span_symbols_body<const FIRST_LAP: bool, L: Rar4Lookups>(
+fn run_span_symbols_body<const FIRST_LAP: bool>(
     span: &LzSpan<'_>,
-    tables: &Rar4FastTables<'_, L>,
+    tables: &Rar4FastTables<'_>,
     state: &mut Rar4FastState,
     window: &mut Window,
     yield_room: u64,
@@ -1810,9 +1568,9 @@ fn run_span_symbols_body<const FIRST_LAP: bool, L: Rar4Lookups>(
 /// and derive their stop positions from the window as it stands, so where one
 /// ends and the next begins changes nothing.
 #[expect(clippy::too_many_arguments)]
-fn run_serial_symbols<L: Rar4Lookups>(
+fn run_serial_symbols(
     span: &LzSpan<'_>,
-    tables: &Rar4FastTables<'_, L>,
+    tables: &Rar4FastTables<'_>,
     state: &mut Rar4FastState,
     window: &mut Window,
     yield_threshold: Option<usize>,
@@ -1853,9 +1611,9 @@ fn run_serial_symbols<L: Rar4Lookups>(
 
         let yield_room = fast_yield_room(window, yield_threshold, pending_head);
         let run = if window.has_wrapped() {
-            run_span_symbols::<false, L>
+            run_span_symbols::<false>
         } else {
-            run_span_symbols::<true, L>
+            run_span_symbols::<true>
         };
         let (end_bit, stopped) = run(
             &rest,
@@ -1911,14 +1669,14 @@ pub struct Rar4LzDecoder {
     /// [`Rar4Decoder::shared_lz_state`](super::rar4_old::Rar4Decoder).
     carried_old_dist_ptr: usize,
     carried_last_dist: usize,
-    /// Huffman tables. A table read refills the ones that are here in place.
+    /// Huffman tables.
     ld_table: Option<HuffmanTable>,
     dd_table: Option<HuffmanTable>,
-    /// Leased-span lookups over `ld_table` and `dd_table`. Nothing reads them
-    /// while the table they were filled from is absent.
-    wide: Rar4WideTables,
-    /// Storage for the bit-length table, live only inside a table read.
-    bc_table: Option<HuffmanTable>,
+    /// Leased-span lookups over `ld_table` and `dd_table`, refilled with them.
+    /// Their allocations outlive a table reset; nothing reads them while the
+    /// table they were built from is absent.
+    ld_wide: Option<Rar4WideLd>,
+    dd_wide: Option<Rar4WideDd>,
     ldd_table: Option<HuffmanTable>,
     rd_table: Option<HuffmanTable>,
     /// Code lengths for delta encoding persistence across blocks.
@@ -2066,8 +1824,8 @@ impl Rar4LzDecoder {
             carried_last_dist: usize::MAX,
             ld_table: None,
             dd_table: None,
-            wide: Rar4WideTables::default(),
-            bc_table: None,
+            ld_wide: None,
+            dd_wide: None,
             ldd_table: None,
             rd_table: None,
             code_lengths: vec![0u8; HUFF_TABLE_SIZE],
@@ -3572,12 +3330,7 @@ impl Rar4LzDecoder {
             }
             i += 1;
         }
-        let bc_table = Self::build_table(
-            &mut self.bc_table,
-            "BC",
-            &bc_lengths,
-            self.window.total_written(),
-        )?;
+        let bc_table = Self::build_table("BC", &bc_lengths, self.window.total_written())?;
         if rar4_debug_filters_enabled() {
             let total_written = self.window.total_written();
             if (39_000_000..=41_000_000).contains(&total_written) {
@@ -3653,13 +3406,8 @@ impl Rar4LzDecoder {
         Ok(())
     }
 
-    fn build_table<'t>(
-        slot: &'t mut Option<HuffmanTable>,
-        name: &str,
-        lengths: &[u8],
-        total_written: u64,
-    ) -> RarResult<&'t HuffmanTable> {
-        rebuild_table(slot, lengths).map_err(|err| {
+    fn build_table(name: &str, lengths: &[u8], total_written: u64) -> RarResult<HuffmanTable> {
+        HuffmanTable::build(lengths).map_err(|err| {
             if rar4_debug_filters_enabled() {
                 eprintln!(
                     "RAR4 invalid {name} table at total_written={total_written}: lengths={lengths:?}"
@@ -3671,19 +3419,24 @@ impl Rar4LzDecoder {
         })
     }
 
-    /// Build the four main tables from `code_lengths`. The wide lookups over two
-    /// of them wait until the set has decoded enough to repay them.
+    /// Build the four main tables, and the leased-span lookups over two of
+    /// them, from `code_lengths`.
     fn build_lz_tables(&mut self) -> RarResult<()> {
         let total_written = self.window.total_written();
         let (ld_lengths, rest) = self.code_lengths.split_at(NC);
         let (dd_lengths, rest) = rest.split_at(DC);
         let (ldd_lengths, rd_lengths) = rest.split_at(LDC);
 
-        Self::build_table(&mut self.ld_table, "LD", ld_lengths, total_written)?;
-        self.wide.restart();
-        Self::build_table(&mut self.dd_table, "DD", dd_lengths, total_written)?;
-        Self::build_table(&mut self.ldd_table, "LDD", ldd_lengths, total_written)?;
-        Self::build_table(&mut self.rd_table, "RD", rd_lengths, total_written)?;
+        let ld = self
+            .ld_table
+            .insert(Self::build_table("LD", ld_lengths, total_written)?);
+        self.ld_wide.get_or_insert_with(WideTable::new).rebuild(ld);
+        let dd = self
+            .dd_table
+            .insert(Self::build_table("DD", dd_lengths, total_written)?);
+        self.dd_wide.get_or_insert_with(WideTable::new).rebuild(dd);
+        self.ldd_table = Some(Self::build_table("LDD", ldd_lengths, total_written)?);
+        self.rd_table = Some(Self::build_table("RD", rd_lengths, total_written)?);
         Ok(())
     }
 
@@ -3747,11 +3500,6 @@ impl Rar4LzDecoder {
     /// mutable state into locals, and writes everything back before returning
     /// — including on the error path, so a failed match leaves the decoder
     /// exactly where the per-symbol path would have left it.
-    ///
-    /// A table set's first [`NARROW_LOOKUP_BITS`] run through its own tables, by
-    /// moving the span's border up to where they end; the next lease carries on
-    /// from there with the wide lookups. Beyond those bits, a long table set
-    /// pays one more lease in all, and a compare and a test in each.
     fn lease_fast_symbols<R: BitRead>(
         &mut self,
         reader: &mut R,
@@ -3766,6 +3514,8 @@ impl Rar4LzDecoder {
             || self.dd_table.is_none()
             || self.ldd_table.is_none()
             || self.rd_table.is_none()
+            || self.ld_wide.is_none()
+            || self.dd_wide.is_none()
         {
             return Ok(None);
         }
@@ -3784,48 +3534,14 @@ impl Rar4LzDecoder {
                 .first()
                 .map(|filter| (filter.block_start_total, filter.block_length));
 
-            let ld = self.ld_table.as_ref().expect("LD table checked above");
-            let dd = self.dd_table.as_ref().expect("DD table checked above");
-            let ldd = self.ldd_table.as_ref().expect("LDD table checked above");
-            let rd = self.rd_table.as_ref().expect("RD table checked above");
-
-            let outcome = if self.wide.narrow_bits_left > 0 {
-                let narrow_border = span.start_bit.saturating_add(self.wide.narrow_bits_left);
-                let narrow_span = LzSpan {
-                    data: span.data,
-                    start_bit: span.start_bit,
-                    border_bit: span.border_bit.min(narrow_border),
-                };
+            let outcome = {
                 let tables = Rar4FastTables {
-                    ld,
-                    dd,
-                    ldd,
-                    rd,
-                    lookups: Rar4NarrowLookups,
-                    ddecode: &self.ddecode,
-                    dbits: &self.dbits,
-                };
-                let outcome = run_serial_symbols(
-                    &narrow_span,
-                    &tables,
-                    &mut state,
-                    &mut self.window,
-                    yield_threshold,
-                    pending_head,
-                    decode_limit,
-                    output_size,
-                );
-                let decoded_bits = outcome.0 - span.start_bit;
-                self.wide.narrow_bits_left =
-                    self.wide.narrow_bits_left.saturating_sub(decoded_bits);
-                outcome
-            } else {
-                let tables = Rar4FastTables {
-                    ld,
-                    dd,
-                    ldd,
-                    rd,
-                    lookups: self.wide.lookups(ld, dd),
+                    ld: self.ld_table.as_ref().expect("LD table checked above"),
+                    ld_wide: self.ld_wide.as_ref().expect("LD lookup checked above"),
+                    dd: self.dd_table.as_ref().expect("DD table checked above"),
+                    dd_wide: self.dd_wide.as_ref().expect("DD lookup checked above"),
+                    ldd: self.ldd_table.as_ref().expect("LDD table checked above"),
+                    rd: self.rd_table.as_ref().expect("RD table checked above"),
                     ddecode: &self.ddecode,
                     dbits: &self.dbits,
                 };
@@ -3929,13 +3645,16 @@ impl Rar4LzDecoder {
             || self.dd_table.is_none()
             || self.ldd_table.is_none()
             || self.rd_table.is_none()
+            || self.ld_wide.is_none()
+            || self.dd_wide.is_none()
         {
             return Ok(None);
         }
 
         let ld = self.ld_table.take().expect("LD table checked above");
+        let ld_wide = self.ld_wide.take().expect("LD lookup checked above");
         let dd = self.dd_table.take().expect("DD table checked above");
-        let mut wide = std::mem::take(&mut self.wide);
+        let dd_wide = self.dd_wide.take().expect("DD lookup checked above");
         let ldd = self.ldd_table.take().expect("LDD table checked above");
         let rd = self.rd_table.take().expect("RD table checked above");
         let ddecode = self.ddecode;
@@ -3961,10 +3680,11 @@ impl Rar4LzDecoder {
             };
             let tables = Rar4FastTables {
                 ld: &ld,
+                ld_wide: &ld_wide,
                 dd: &dd,
+                dd_wide: &dd_wide,
                 ldd: &ldd,
                 rd: &rd,
-                lookups: wide.lookups(&ld, &dd),
                 ddecode: &ddecode,
                 dbits: &dbits,
             };
@@ -4080,8 +3800,9 @@ impl Rar4LzDecoder {
         });
 
         self.ld_table = Some(ld);
+        self.ld_wide = Some(ld_wide);
         self.dd_table = Some(dd);
-        self.wide = wide;
+        self.dd_wide = Some(dd_wide);
         self.ldd_table = Some(ldd);
         self.rd_table = Some(rd);
         self.dist_cache = state.dist_cache;
@@ -6183,13 +5904,11 @@ mod tests {
             dd_wide.rebuild(&dd);
             let tables = Rar4FastTables {
                 ld: &ld,
+                ld_wide: &ld_wide,
                 dd: &dd,
+                dd_wide: &dd_wide,
                 ldd: &ldd,
                 rd: &rd,
-                lookups: Rar4WideLookups {
-                    ld: &ld_wide,
-                    dd: &dd_wide,
-                },
                 ddecode: &ddecode,
                 dbits: &dbits,
             };
@@ -6772,20 +6491,14 @@ mod tests {
             rng: u64,
             context: &str,
         ) -> u64 {
-            // Closures, because a lookup type that borrows from the tables keeps
-            // the functions themselves from being this general.
-            let body: Run = |span, tables, state, window, yield_room, limit, out| {
-                run_span_symbols_body::<FIRST_LAP, _>(
-                    span, tables, state, window, yield_room, limit, out,
-                )
-            };
-            let picked_loop: Run = |span, tables, state, window, yield_room, limit, out| {
-                run_span_symbols::<FIRST_LAP, _>(
-                    span, tables, state, window, yield_room, limit, out,
-                )
-            };
-            let baseline = trace(body, FIRST_LAP, input, tables, rng);
-            let picked = trace(picked_loop, FIRST_LAP, input, tables, rng);
+            let baseline = trace(
+                run_span_symbols_body::<FIRST_LAP>,
+                FIRST_LAP,
+                input,
+                tables,
+                rng,
+            );
+            let picked = trace(run_span_symbols::<FIRST_LAP>, FIRST_LAP, input, tables, rng);
             assert!(picked == baseline, "{context}: the picked loop differs");
 
             // Past the cached probe, so that its override cannot hide the clone.
@@ -6799,7 +6512,7 @@ mod tests {
                 let clone: Run = |span, tables, state, window, yield_room, limit, out| {
                     // SAFETY: the feature set was detected just above.
                     unsafe {
-                        x86_v3::run_span_symbols::<FIRST_LAP, _>(
+                        x86_v3::run_span_symbols::<FIRST_LAP>(
                             span, tables, state, window, yield_room, limit, out,
                         )
                     }
@@ -6832,13 +6545,11 @@ mod tests {
             dd_wide.rebuild(&dd);
             let tables = Rar4FastTables {
                 ld: &ld,
+                ld_wide: &ld_wide,
                 dd: &dd,
+                dd_wide: &dd_wide,
                 ldd: &ldd,
                 rd: &rd,
-                lookups: Rar4WideLookups {
-                    ld: &ld_wide,
-                    dd: &dd_wide,
-                },
                 ddecode: &ddecode,
                 dbits: &dbits,
             };
@@ -6848,220 +6559,6 @@ mod tests {
             later_lap_bytes += check::<false>(&input, &tables, rng, &context);
         }
         assert!(first_lap_bytes > 0 && later_lap_bytes > 0);
-    }
-
-    /// Packed bytes of one member that carries a table set of random codes for
-    /// each entry of `sets`, followed by that many random symbols: literals and
-    /// matches of every kind.
-    fn table_set_stream(sets: &[usize], rng: &mut u64) -> Vec<u8> {
-        /// Canonical codes: ascending by length, then by symbol.
-        fn codes(lengths: &[u8]) -> Vec<(u32, usize)> {
-            let mut codes = vec![(0, 0); lengths.len()];
-            let mut next = 0u32;
-            for length in 1..=15u8 {
-                for (code, _) in codes.iter_mut().zip(lengths).filter(|(_, l)| **l == length) {
-                    *code = (next, usize::from(length));
-                    next += 1;
-                }
-                next <<= 1;
-            }
-            codes
-        }
-
-        let (_, dbits) = build_ddecode_tables();
-        let mut bits = EmptyMemberBits::default();
-        for (index, &symbols) in sets.iter().enumerate() {
-            // LZ block, old lengths cleared. The bit-length code gives each of
-            // the sixteen plain lengths its own four bits.
-            bits.align().put(0, 2);
-            for symbol in 0..BC {
-                bits.put(if symbol < 16 { 4 } else { 0 }, 4);
-            }
-            let [ld, dd, ldd, rd] = [NC, DC, LDC, RC].map(|size| {
-                let mut lengths = random_code_lengths(size, rng);
-                if index % 2 == 1 {
-                    for i in (1..lengths.len()).rev() {
-                        lengths.swap(i, test_rng(rng) % (i + 1));
-                    }
-                }
-                for &length in &lengths {
-                    bits.put(u32::from(length), 4);
-                }
-                codes(&lengths)
-            });
-            let extra = |bits: &mut EmptyMemberBits, count: u8, rng: &mut u64| {
-                let value = test_rng(rng) as u32 & ((1 << count) - 1);
-                bits.put(value, usize::from(count));
-            };
-
-            let mut low_dist_repeats = 0;
-            for _ in 0..symbols {
-                let symbol = match test_rng(rng) % 2 {
-                    0 => test_rng(rng) % 256,
-                    _ => 258 + test_rng(rng) % (NC - 258),
-                };
-                bits.put(ld[symbol].0, ld[symbol].1);
-                match symbol {
-                    259..=262 => {
-                        let slot = test_rng(rng) % RC;
-                        bits.put(rd[slot].0, rd[slot].1);
-                        extra(&mut bits, LBITS[slot], rng);
-                    }
-                    263..=270 => extra(&mut bits, SDBITS[symbol - 263], rng),
-                    271.. => {
-                        extra(&mut bits, LBITS[symbol - 271], rng);
-                        let slot = test_rng(rng) % DC;
-                        bits.put(dd[slot].0, dd[slot].1);
-                        if slot <= 9 {
-                            extra(&mut bits, dbits[slot], rng);
-                            continue;
-                        }
-                        extra(&mut bits, dbits[slot] - 4, rng);
-                        if low_dist_repeats > 0 {
-                            low_dist_repeats -= 1;
-                            continue;
-                        }
-                        let low = test_rng(rng) % LDC;
-                        bits.put(ldd[low].0, ldd[low].1);
-                        if low == 16 {
-                            low_dist_repeats = LOW_DIST_REP_COUNT - 1;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // Symbol 256, then "1" for new tables or "00" for the end.
-            bits.put(ld[256].0, ld[256].1);
-            if index + 1 < sets.len() {
-                bits.put(1, 1);
-            } else {
-                bits.put(0, 2);
-            }
-        }
-        bits.take()
-    }
-
-    /// Everything a member's decode leaves behind that the lookups could touch.
-    #[derive(Debug, PartialEq)]
-    struct TableSetRun {
-        result: Result<u64, String>,
-        output: Vec<u8>,
-        dist_cache: [usize; 4],
-        last_length: usize,
-        low_dist: (usize, usize),
-        tables_read: bool,
-    }
-
-    /// Decode `packed` and count the wide fills that took. `fill` streams it in
-    /// reads of at most that many bytes.
-    fn run_table_sets(packed: &[u8], size: u64, fill: Option<usize>) -> (TableSetRun, usize) {
-        use super::super::lz::bitstream::test_hooks::with_fill_cap;
-
-        let before = lookup_test_hooks::wide_fills();
-        let mut decoder = Rar4LzDecoder::new(0x8000);
-        // A damaged header may ask for a PPMd model, which is not under test.
-        decoder.set_ppm_arena_limit(0x1000);
-        let mut output = Vec::new();
-        let result = match fill {
-            None => decoder.decompress_to_writer(packed, size, &mut output),
-            Some(bytes) => with_fill_cap(bytes, || {
-                decoder.decompress_reader_to_writer(packed, size, &mut output)
-            }),
-        };
-        let run = TableSetRun {
-            result: result.map_err(|err| err.to_string()),
-            output,
-            dist_cache: decoder.dist_cache,
-            last_length: decoder.last_length,
-            low_dist: (decoder.low_dist_rep_count, decoder.prev_low_dist),
-            tables_read: decoder.tables_read,
-        };
-        (run, lookup_test_hooks::wide_fills() - before)
-    }
-
-    /// Symbols per table set, and how many of the sets are long enough to fill
-    /// the wide lookups. A symbol takes at most 64 bits, so forty stay below
-    /// [`NARROW_LOOKUP_BITS`], and thousands are far past it.
-    const TABLE_SET_SHAPES: [(&[usize], usize); 4] = [
-        (&[5; 60], 0),
-        (&[6000], 1),
-        (&[5, 3000, 0, 40, 4000, 7, 1], 2),
-        (&[40; 12], 0),
-    ];
-
-    #[test]
-    fn table_set_lookups_fill_only_for_sets_that_repay_them() {
-        use super::super::lz::bitstream::test_hooks::without_lz_span;
-        use lookup_test_hooks::with_eager_wide;
-
-        const _: () = assert!(40 * 64 < NARROW_LOOKUP_BITS);
-
-        let mut rng = 0x4528_21e6_38d0_1377u64;
-        for (sets, long_sets) in TABLE_SET_SHAPES {
-            let packed = table_set_stream(sets, &mut rng);
-            let (reference, _) = without_lz_span(|| run_table_sets(&packed, 1 << 30, None));
-            assert!(reference.result.is_ok(), "{sets:?}: {:?}", reference.result);
-            let total = reference.output.len() as u64;
-
-            for fill in [None, Some(700)] {
-                let context = format!("{sets:?}, fill {fill:?}");
-                let (lazy, lazy_fills) = run_table_sets(&packed, 1 << 30, fill);
-                assert!(lazy == reference, "{context}: lazy differs");
-                assert_eq!(lazy_fills, long_sets, "{context}");
-
-                let (eager, eager_fills) =
-                    with_eager_wide(|| run_table_sets(&packed, 1 << 30, fill));
-                assert!(eager == reference, "{context}: eager differs");
-                // The last set may fit in the tail no span is lent for.
-                if fill.is_none() {
-                    assert!(eager_fills + 1 >= sets.len(), "{context}: {eager_fills}");
-                }
-
-                let (threaded, threaded_fills) =
-                    mt_test_hooks::with_mt_threads(2, || run_table_sets(&packed, 1 << 30, fill));
-                assert!(threaded == reference, "{context}: threaded differs");
-                assert_eq!(threaded_fills, long_sets, "{context}");
-            }
-
-            // Declared sizes that end the member inside the stream.
-            for size in [1, total / 3, total / 2, total - 1, total] {
-                let (lazy, _) = run_table_sets(&packed, size, None);
-                let (eager, _) = with_eager_wide(|| run_table_sets(&packed, size, None));
-                assert!(lazy == eager, "{sets:?}: differs at size {size}");
-            }
-        }
-    }
-
-    #[test]
-    fn table_set_damage_reads_the_same_through_either_lookup() {
-        use lookup_test_hooks::with_eager_wide;
-
-        let mut rng = 0xbe54_66cf_34e9_0c6cu64;
-        // Sets that end on both sides of the point where the lookups change.
-        let around: Vec<usize> = (0..12).map(|_| 100 + test_rng(&mut rng) % 500).collect();
-        let shapes = TABLE_SET_SHAPES.map(|(sets, _)| sets);
-        let mut failed = 0;
-        for sets in shapes.into_iter().chain([around.as_slice()]) {
-            let packed = table_set_stream(sets, &mut rng);
-            let (clean, _) = run_table_sets(&packed, 1 << 30, None);
-            let size = clean.output.len() as u64;
-            for trial in 0..60 {
-                let mut damaged = packed.clone();
-                if trial % 3 != 0 {
-                    let at = test_rng(&mut rng) % damaged.len();
-                    damaged[at] ^= 1 << (test_rng(&mut rng) % 8);
-                }
-                if trial % 3 != 1 {
-                    damaged.truncate(test_rng(&mut rng) % damaged.len());
-                }
-                let fill = (trial % 2 == 1).then_some(700);
-                let (lazy, _) = run_table_sets(&damaged, size, fill);
-                let (eager, _) = with_eager_wide(|| run_table_sets(&damaged, size, fill));
-                assert!(lazy == eager, "{sets:?}, trial {trial}: differs");
-                failed += usize::from(lazy.result.is_err());
-            }
-        }
-        assert!(failed > 0, "no damage ever surfaced as an error");
     }
 
     /// D5: a filter block spanning nearly the whole dictionary pins the write
