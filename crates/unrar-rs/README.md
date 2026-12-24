@@ -131,8 +131,8 @@ A cap is for leaving cores to other work, not for saving energy. Decoding a
 256 MiB RAR5 member on one thread took three times the energy of the default
 on an Intel Core i5-1240P and about the same energy on an Apple M1 Max,
 because the default finishes three to five times sooner. Inline hashing
-lowers the energy of a stored extraction on the M1 Max by 14 to 22% and
-lengthens it by 12 to 70%.
+lowers the energy of a stored extraction to files on the M1 Max by up to 10%
+and lengthens it by 23 to 70%.
 
 ### Volumes that are not files yet
 

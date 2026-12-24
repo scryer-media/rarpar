@@ -1435,7 +1435,7 @@ impl SharedHashStream {
                 return Err(RarError::internal("hash stream already finalized").into_io());
             }
         };
-        // The send waits while the hash is behind. The reader thread takes
+        // The send waits while the hash is behind. Another thread may take
         // its next buffer through the same lock, so do not wait under it.
         drop(state);
         send_chunk(&chunk_tx, chunk)
