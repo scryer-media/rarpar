@@ -2873,6 +2873,18 @@ struct BlockJob<'a> {
 }
 
 /// One thread's table state and scratch, kept across the runs it decodes.
+/// The block whose tables a worker reads again before it decodes block
+/// `index`: `root`, unless `index` is that block or the worker holds its tables
+/// already (`held`).
+///
+/// Out of line, once per block: inlined, the compiled test reads `root`'s
+/// value before its variant, and ARM64 Memcheck reports the bytes a `None`
+/// leaves unwritten.
+#[inline(never)]
+fn tables_to_reread(root: Option<usize>, index: usize, held: Option<usize>) -> Option<usize> {
+    root.filter(|&root| root != index && held != Some(root))
+}
+
 struct BlockWorker<'a> {
     job: BlockJob<'a>,
     tables: Option<TableSet>,
@@ -2927,7 +2939,7 @@ impl<'a> BlockWorker<'a> {
             options,
             ..
         } = self.job;
-        if let Some(root) = root.filter(|&root| root != index && self.root != Some(root)) {
+        if let Some(root) = tables_to_reread(root, index, self.root) {
             // Another thread decoded the block these tables came with. Reading
             // them again costs less than a hand-off and cannot wait on anyone.
             // If they are bad, the root itself fails, and it comes first.

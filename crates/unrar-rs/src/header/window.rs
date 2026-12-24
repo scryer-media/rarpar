@@ -319,8 +319,8 @@ pub(crate) mod testing {
         pub(crate) chunk: usize,
         /// Whether end-relative seeks are answered.
         pub(crate) sized: bool,
-        /// Reads that touch bytes at or past this offset fail whole.
-        pub(crate) bad_from: Option<u64>,
+        /// Reads that touch bytes past this offset fail whole.
+        pub(crate) bad_from: u64,
         pub(crate) reads: usize,
         pub(crate) seeks: usize,
     }
@@ -332,7 +332,7 @@ pub(crate) mod testing {
                 position: 0,
                 chunk: usize::MAX,
                 sized: true,
-                bad_from: None,
+                bad_from: u64::MAX,
                 reads: 0,
                 seeks: 0,
             }
@@ -351,8 +351,7 @@ pub(crate) mod testing {
                 .unwrap_or(usize::MAX)
                 .min(self.bytes.len());
             let read = out.len().min(self.chunk).min(self.bytes.len() - start);
-            let bad = self.bad_from.unwrap_or(u64::MAX);
-            if read > 0 && (start + read) as u64 > bad {
+            if read > 0 && (start + read) as u64 > self.bad_from {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             out[..read].copy_from_slice(&self.bytes[start..start + read]);
@@ -392,7 +391,7 @@ pub(crate) mod testing {
         type Make<'m> = &'m dyn Fn() -> Box<dyn crate::ReadSeek>;
         let bad = |from: u64| {
             let mut probe = Probe::new(bytes);
-            probe.bad_from = Some(from);
+            probe.bad_from = from;
             Box::new(probe) as Box<dyn crate::ReadSeek>
         };
         let readers: [(&str, Make<'_>); 6] = [
