@@ -1,6 +1,5 @@
 use std::cell::RefCell;
 use std::io::{BufReader, BufWriter, Write};
-use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(windows)]
@@ -10,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::debug;
 use zeroize::Zeroize;
 
-use super::store_copy::{FinishSpan, StoreSpans, copy_overlapped};
+use super::store_copy::{FinishSpan, STORE_READ_AHEAD_CHUNKS, StoreSpans, copy_overlapped};
 use super::*;
 use crate::crypto::Blake2spHasher;
 use crate::hash_pipeline::{SegmentCrcs, SharedHashStream};
@@ -301,87 +300,16 @@ const WINDOWS_FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 /// A member's ciphertext as its decrypting reader takes it.
 type StoreCiphertext<'r> = Box<dyn Read + Send + 'r>;
 
-/// Finishes the spans of a plain stored member: checksums them. The span that
-/// shows a segment of the member to be damaged is not written.
+/// Finishes the spans of a stored member: checksums them. The span that shows a
+/// segment of the member to be damaged is not written.
 struct HashStoredSpans<'a>(&'a SharedHashStream);
 
 impl FinishSpan for HashStoredSpans<'_> {
-    type Read = RarResult<u64>;
-
-    fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
-        match self.0.update(span) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(error) => {
-                span.clear();
-                ControlFlow::Break(Err(error.into()))
-            }
-        }
-    }
-
-    fn end(self, read: RarResult<u64>) -> RarResult<u64> {
-        read
-    }
-}
-
-/// Finishes the spans of an encrypted stored member: decrypts them in place,
-/// cuts them to the copy limit and checksums the plaintext.
-struct DecryptStoredSpans<'a, R: Read> {
-    cipher: crate::crypto::DecryptingReader<R>,
-    stream_hash: &'a SharedHashStream,
-    limit: StoreCopyLimit,
-    member_name: &'a str,
-    written: u64,
-    /// Whether the last span ended inside a cipher block.
-    partial_block: bool,
-}
-
-impl<R: Read> FinishSpan for DecryptStoredSpans<'_, R> {
-    /// How reading the ciphertext ended.
-    type Read = std::io::Result<()>;
-
-    fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
-        if self.partial_block {
+    fn finish(&mut self, span: &mut Vec<u8>) -> RarResult<()> {
+        self.0.update(span).map_err(|error| {
             span.clear();
-            return ControlFlow::Break(Err(RarError::internal(
-                "encrypted store copy continued after a partial cipher block",
-            )));
-        }
-        let whole = self.cipher.decrypt_in_place(span);
-        self.partial_block = whole < span.len();
-        // The member's last block is padded past its declared size.
-        let take = self.limit.next_read_len(self.written, whole);
-        span.truncate(take);
-        if let Err(error) = self.stream_hash.update(span) {
-            return ControlFlow::Break(Err(error.into()));
-        }
-        self.written += take as u64;
-        if self.limit.is_ceiling() && take < whole {
-            return ControlFlow::Break(Err(RarArchive::resource_limit_error(
-                self.member_name,
-                self.limit.bytes().saturating_add(1),
-                self.limit.bytes(),
-            )));
-        }
-        if self.limit.is_exact() && self.written == self.limit.bytes() {
-            return ControlFlow::Break(Ok(self.written));
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn end(self, read: std::io::Result<()>) -> RarResult<u64> {
-        read.map_err(RarError::from)?;
-        if self.partial_block {
-            return Err(RarError::corrupt(
-                "encrypted data not aligned to AES block size",
-            ));
-        }
-        if self.limit.is_exact() {
-            return Err(RarError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF while copying member data",
-            )));
-        }
-        Ok(self.written)
+            error.into()
+        })
     }
 }
 
@@ -5204,15 +5132,7 @@ impl RarArchive {
                         |len| spans.take_buffer(len),
                         limit,
                         member_name,
-                        |chunk| {
-                            // The copy has ended early: the writer failed, and
-                            // its error is the one returned.
-                            if spans.push(chunk) {
-                                Ok(())
-                            } else {
-                                Err(RarError::internal("store copy writer stopped"))
-                            }
-                        },
+                        |chunk| Self::push_store_span(spans, chunk),
                     )
                 },
                 HashStoredSpans(stream_hash),
@@ -5231,15 +5151,28 @@ impl RarArchive {
         )
     }
 
+    /// Queues a span of an overlapped copy for the calling thread. Fails once
+    /// the copy has ended early, for a write or a checksum error, which is the
+    /// one returned.
+    fn push_store_span(spans: &StoreSpans<HashStoredSpans<'_>>, span: Vec<u8>) -> RarResult<()> {
+        if spans.push(span) {
+            Ok(())
+        } else {
+            Err(RarError::internal("store copy writer stopped"))
+        }
+    }
+
     /// [`Self::copy_reader_hashed`] for an encrypted member. `decrypt` wraps
     /// the member's ciphertext in its decrypting reader.
     ///
-    /// When the copy overlaps, the reading thread only reads ciphertext, and
-    /// the two threads share the decryption as they do the checksum: a span is
-    /// decrypted and hashed in place, in one step, by whichever of them would
-    /// otherwise wait. The copy limit and every error behave as in the serial
-    /// loop; a read error surfaces after every whole block read before it is
-    /// written.
+    /// When the copy overlaps, the ciphertext reads get a thread of their own,
+    /// ahead of the one that decrypts, so the kernel's copy out of the volume,
+    /// the decryption and the kernel's copy into the output run side by side.
+    /// The decrypting and the calling thread share the checksum, as the two
+    /// threads of a plain copy do. One buffer carries a span through all of
+    /// it: it is read into, decrypted in place, hashed, written and then
+    /// reused. The copy limit and every error behave as in the serial loop; a
+    /// read error surfaces after every whole block read before it is written.
     fn copy_encrypted_reader_hashed<'r, R: Read + Send + 'r, W: Write + ?Sized>(
         ciphertext: R,
         decrypt: impl FnOnce(
@@ -5255,26 +5188,99 @@ impl RarArchive {
             return Self::copy_reader_hashed(reader, writer, stream_hash, limit, member_name);
         }
 
-        let finish = DecryptStoredSpans {
-            // Only the cipher is used: the spans reach it already read.
-            cipher: decrypt(Box::new(std::io::empty()))?,
-            stream_hash,
-            limit,
-            member_name,
-            written: 0,
-            partial_block: false,
-        };
+        // Only the cipher is used: the spans reach it already read.
+        let cipher = decrypt(Box::new(std::io::empty()))?;
+        // Counted here because the count is the calling thread's.
+        #[cfg(test)]
+        crate::hash_pipeline::test_policy::count_reader();
         copy_overlapped(
-            |spans: &StoreSpans<DecryptStoredSpans<'_, StoreCiphertext<'r>>>| {
-                Self::fetch_store_ciphertext(
-                    ciphertext,
-                    |len| spans.take_buffer(len),
-                    |span| spans.push(span),
-                )
+            |spans: &StoreSpans<HashStoredSpans<'_>>| {
+                let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(STORE_READ_AHEAD_CHUNKS);
+                std::thread::scope(|scope| {
+                    let fetch_thread = std::thread::Builder::new()
+                        .name("weaver-rar-fetch".into())
+                        .spawn_scoped(scope, move || {
+                            // A closed channel means the decryption is done.
+                            let end = Self::fetch_store_ciphertext(
+                                ciphertext,
+                                |len| spans.take_buffer(len),
+                                |span| raw_tx.send(Ok(span)).is_ok(),
+                            );
+                            if let Err(error) = end {
+                                let _ = raw_tx.send(Err(error));
+                            }
+                        })
+                        .map_err(RarError::from)?;
+                    // This takes the receiver, so when it stops, for any
+                    // reason, the channel closes and the fetch thread stops
+                    // with it.
+                    let result =
+                        Self::decrypt_store_chunks(raw_rx, cipher, limit, member_name, |span| {
+                            Self::push_store_span(spans, span)
+                        });
+                    fetch_thread
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    result
+                })
             },
-            finish,
+            HashStoredSpans(stream_hash),
             writer,
         )
+    }
+
+    /// The decrypting side of an overlapped encrypted copy: decrypts each
+    /// fetched span in place and passes its plaintext to `sink`, up to `limit`.
+    /// Returns the plaintext bytes passed on.
+    fn decrypt_store_chunks<R: Read>(
+        spans: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+        mut cipher: crate::crypto::DecryptingReader<R>,
+        limit: StoreCopyLimit,
+        member_name: &str,
+        mut sink: impl FnMut(Vec<u8>) -> RarResult<()>,
+    ) -> RarResult<u64> {
+        let mut written = 0u64;
+        // Whether the last span ended inside a cipher block.
+        let mut partial_block = false;
+        for span in spans {
+            let mut span = span.map_err(RarError::from)?;
+            if partial_block {
+                return Err(RarError::internal(
+                    "encrypted store copy continued after a partial cipher block",
+                ));
+            }
+            let whole = cipher.decrypt_in_place(&mut span);
+            partial_block = whole < span.len();
+            // The member's last block is padded past its declared size.
+            let take = limit.next_read_len(written, whole);
+            span.truncate(take);
+            if take > 0 {
+                written += take as u64;
+                sink(span)?;
+            }
+            if limit.is_ceiling() && take < whole {
+                return Err(Self::resource_limit_error(
+                    member_name,
+                    limit.bytes().saturating_add(1),
+                    limit.bytes(),
+                ));
+            }
+            if limit.is_exact() && written == limit.bytes() {
+                return Ok(written);
+            }
+        }
+        if partial_block {
+            return Err(RarError::corrupt(
+                "encrypted data not aligned to AES block size",
+            ));
+        }
+        if limit.is_exact() {
+            return Err(RarError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while copying member data",
+            )));
+        }
+        Ok(written)
     }
 
     /// The reading side of an overlapped encrypted copy: reads the member's
@@ -12992,7 +12998,7 @@ mod tests {
         );
     }
 
-    /// A write error stops both threads without leaving a thread blocked.
+    /// A write error stops all three threads without leaving one blocked.
     #[test]
     fn staged_encrypted_store_copy_returns_the_write_error() {
         let data = stored_payload(overlapped_store_len());
@@ -13802,8 +13808,10 @@ mod tests {
                 // Decoded beside the volumes, a CRC32 stays on the decoder.
                 (Self::CompressedCrc, false) => (0, 0),
                 // A stored copy reads ahead on one thread and hashes on that
-                // one and the calling one.
-                (Self::StoredCrc | Self::StoredBlake | Self::EncryptedStoredCrc, false) => (0, 1),
+                // one and the calling one. An encrypted one fetches its
+                // ciphertext on another.
+                (Self::StoredCrc | Self::StoredBlake, false) => (0, 1),
+                (Self::EncryptedStoredCrc, false) => (0, 2),
                 _ => (1, 0),
             }
         }
@@ -13998,8 +14006,8 @@ mod tests {
     /// A stored member that spans volumes, large enough to overlap, copies
     /// alike by default, in serial mode and with inline hashing: the same
     /// bytes, the same bytes per volume and the same errors. A copy to a
-    /// writer starts one thread by default. The others start one unless the
-    /// checksum is combined from the volumes'.
+    /// writer starts one thread by default, or two for an encrypted member.
+    /// The others start one unless the checksum is combined from the volumes'.
     #[test]
     fn stored_member_across_volumes_copies_alike_in_every_mode() {
         let threshold = crate::hash_pipeline::PIPELINE_MIN_BYTES as usize;
@@ -14040,7 +14048,8 @@ mod tests {
                         let copy = copy_stored_member(volumes, route, mode);
                         let threads =
                             if mode == StoredMode::Default && route == StoredRoute::ToWriter {
-                                [1, 0, 0]
+                                let encrypted = member == HashedMember::EncryptedStoredCrc;
+                                [1 + usize::from(encrypted), 0, 0]
                             } else if member == HashedMember::StoredCrc {
                                 [0, 0, 0]
                             } else {

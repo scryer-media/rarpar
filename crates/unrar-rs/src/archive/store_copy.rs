@@ -1,17 +1,19 @@
 //! The overlapped copy of a large stored member, on two threads.
 //!
 //! One thread reads the member's spans, the calling thread writes them, and
-//! the work between the two (the checksum, and the decryption of an encrypted
-//! member) has no thread of its own. Whichever of the two would otherwise wait
-//! for the other does it: the writer when it reaches a span that is not
-//! finished yet, the reader when it is a full queue ahead. So the copy settles
-//! on the split that suits the source and the output, a fast output leaving
-//! the work to the writer and a slow one to the reader, and a span changes
-//! threads once.
+//! the checksum between the two has no thread of its own. Whichever of the two
+//! would otherwise wait for the other computes it: the writer when it reaches
+//! a span that is not finished yet, the reader when it is a full queue ahead.
+//! So the copy settles on the split that suits the source and the output, a
+//! fast output leaving the work to the writer and a slow one to the reader,
+//! and a span changes threads once.
+//!
+//! The spans of an encrypted member are read by decrypting them. The caller
+//! fetches their ciphertext on a third thread, ahead of the reader here, so
+//! that a slow output does not leave one thread to do all of the rest.
 
 use std::collections::VecDeque;
 use std::io::Write;
-use std::ops::ControlFlow;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{RarError, RarResult};
@@ -19,21 +21,16 @@ use crate::hash_pipeline::resized_buffer;
 
 /// Spans the reader may queue ahead of the writer. Two keep both kernel copies
 /// busy; more only adds resident buffers. With the span being read and the one
-/// being written, a copy holds two more than this.
+/// being written, a copy holds two more than this. The ciphertext of an
+/// encrypted member queues as many again ahead of its decryption.
 pub(super) const STORE_READ_AHEAD_CHUNKS: usize = 2;
 
 /// The work between reading a span and writing it, done span by span in stream
 /// order, on either thread.
 pub(super) trait FinishSpan {
-    /// What the reading side returns.
-    type Read;
-
-    /// Turns `span` into the bytes to write, which may be none. `Break` ends
-    /// the copy with that result once they are written.
-    fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>>;
-
-    /// The copy's result when the input ended before any `Break`.
-    fn end(self, read: Self::Read) -> RarResult<u64>;
+    /// Turns `span` into the bytes to write, which may be none. An error ends
+    /// the copy once they are written.
+    fn finish(&mut self, span: &mut Vec<u8>) -> RarResult<()>;
 }
 
 enum Span {
@@ -50,8 +47,9 @@ struct State<F> {
     /// Taken by the thread that is finishing a span.
     finish: Option<F>,
     free: Vec<Vec<u8>>,
-    /// Set by a `Break`. The spans still queued then are the last to write.
-    stopped: Option<RarResult<u64>>,
+    /// Why finishing a span failed. The spans still queued then are the last
+    /// to write.
+    stopped: Option<RarError>,
     reader_done: bool,
     writer_done: bool,
     reader_waits: bool,
@@ -176,7 +174,7 @@ impl<F> StoreSpans<F> {
         };
         drop(guard);
 
-        let flow = finish.finish(&mut bytes);
+        let result = finish.finish(&mut bytes);
 
         let mut state = self.lock();
         state.finish = Some(finish);
@@ -187,9 +185,9 @@ impl<F> StoreSpans<F> {
             .position(|span| matches!(span, Span::Finishing))
         {
             state.spans[index] = Span::Finished(bytes);
-            if let ControlFlow::Break(result) = flow {
+            if let Err(error) = result {
                 state.spans.truncate(index + 1);
-                state.stopped = Some(result);
+                state.stopped = Some(error);
             }
         }
         self.unlock_waking_writer(state);
@@ -233,12 +231,12 @@ impl<F> StoreSpans<F> {
         // Every span before this one is finished, so nobody else holds this.
         let mut finish = state.finish.take()?;
         self.unlock_waking_reader(state);
-        let flow = finish.finish(&mut bytes);
+        let result = finish.finish(&mut bytes);
         let mut state = self.lock();
         state.finish = Some(finish);
-        if let ControlFlow::Break(result) = flow {
+        if let Err(error) = result {
             state.spans.clear();
-            state.stopped = Some(result);
+            state.stopped = Some(error);
         }
         if state.can_finish() || state.stopped.is_some() {
             self.unlock_waking_reader(state);
@@ -294,17 +292,16 @@ impl<F> Drop for WriterDone<'_, F> {
 
 /// Copy a stored member: `read` runs on a scoped thread and pushes the spans
 /// it reads in order, the calling thread writes them, and `finish` runs on
-/// each in between. A write error is returned before any other, a `Break` of
-/// `finish` before what `read` returned, and both only after every span before
-/// them is written.
+/// each in between. Returns what `read` returned, unless writing or finishing
+/// failed: a write error comes before any other and an error of `finish`
+/// before one of `read`, both only after every span before them is written.
 pub(super) fn copy_overlapped<F, W>(
-    read: impl FnOnce(&StoreSpans<F>) -> F::Read + Send,
+    read: impl FnOnce(&StoreSpans<F>) -> RarResult<u64> + Send,
     finish: F,
     writer: &mut W,
 ) -> RarResult<u64>
 where
     F: FinishSpan + Send,
-    F::Read: Send,
     W: Write + ?Sized,
 {
     let spans = StoreSpans::new(finish);
@@ -332,11 +329,7 @@ where
         .state
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    match (state.stopped, state.finish) {
-        (Some(result), _) => result,
-        (None, Some(finish)) => finish.end(read),
-        (None, None) => Err(RarError::internal("store copy lost its checksum state")),
-    }
+    state.stopped.map_or(read, Err)
 }
 
 #[cfg(test)]
@@ -346,7 +339,7 @@ mod tests {
     use std::thread::ThreadId;
 
     /// Reports the first byte of each span it finishes, inverts that byte, and
-    /// breaks after `stop_after` spans.
+    /// fails on span number `stop_after`.
     struct Recorder {
         seen: mpsc::Sender<(u8, ThreadId)>,
         stop_after: usize,
@@ -354,20 +347,14 @@ mod tests {
     }
 
     impl FinishSpan for Recorder {
-        type Read = RarResult<u64>;
-
-        fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
+        fn finish(&mut self, span: &mut Vec<u8>) -> RarResult<()> {
             let _ = self.seen.send((span[0], std::thread::current().id()));
             span[0] ^= 0xFF;
             self.finished += 1;
             if self.finished == self.stop_after {
-                return ControlFlow::Break(Ok(self.stop_after as u64));
+                return Err(RarError::internal("scripted finish failure"));
             }
-            ControlFlow::Continue(())
-        }
-
-        fn end(self, read: RarResult<u64>) -> RarResult<u64> {
-            read
+            Ok(())
         }
     }
 
@@ -434,15 +421,16 @@ mod tests {
         assert_eq!(writer.output, numbers_written(12));
     }
 
-    /// A `Break` writes its own span and nothing after it, whichever thread
-    /// it happened on, and wins over what the reader returned.
+    /// A span that fails to finish is written and nothing after it, whichever
+    /// thread it happened on, and its error wins over what the reader returned.
     #[test]
-    fn store_copy_break_ends_the_copy_after_its_span() {
+    fn store_copy_finish_error_ends_the_copy_after_its_span() {
         for stop_after in 1..=8u8 {
             let (finish, reports) = recorder(usize::from(stop_after));
             let mut output = Vec::new();
             let copied = copy_overlapped(|spans| push_numbers(spans, 40), finish, &mut output);
-            assert_eq!(copied.expect("copy"), u64::from(stop_after));
+            let err = copied.expect_err("finish error").to_string();
+            assert!(err.contains("scripted finish failure"), "{err}");
             assert_eq!(output, numbers_written(stop_after));
             let seen: Vec<u8> = reports.iter().map(|(number, _)| number).collect();
             assert_eq!(seen, (0..stop_after).collect::<Vec<_>>());
@@ -473,19 +461,17 @@ mod tests {
     fn store_copy_panics_reach_the_caller() {
         struct Panics;
         impl FinishSpan for Panics {
-            type Read = ();
-
-            fn finish(&mut self, _: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
+            fn finish(&mut self, _: &mut Vec<u8>) -> RarResult<()> {
                 std::panic::resume_unwind(Box::new("scripted panic"))
-            }
-            fn end(self, (): ()) -> RarResult<u64> {
-                Ok(0)
             }
         }
 
         let caught = std::panic::catch_unwind(|| {
             copy_overlapped(
-                |spans| while spans.push(vec![1; 4]) {},
+                |spans| {
+                    while spans.push(vec![1; 4]) {}
+                    Ok(0)
+                },
                 Panics,
                 &mut Vec::new(),
             )

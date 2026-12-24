@@ -82,16 +82,20 @@ runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
   On a 256 MiB member of text the multi-threaded path executes 20% fewer
   instructions on the i5-1240P and the single-threaded path 15% fewer.
 - An encrypted stored member of 8 MiB or more is decrypted in place: one
-  buffer carries each span through decryption, writing and hashing, where
+  buffer carries each span through decryption, hashing and writing, where
   every span was copied once before it was decrypted.
+- A stored member of 8 MiB or more is copied by two threads and starts no
+  hashing thread: one reads ahead of the calling thread, which writes, and
+  whichever of the two would wait for the other computes the checksum. An
+  encrypted member takes one thread more, which reads the ciphertext ahead of
+  the thread that decrypts it.
 - A stored member's reads are passed on as they arrive. For an encrypted
   member each is cut to whole cipher blocks, and at most 15 bytes are
   carried to the next.
-- On Apple silicon the hash coordinator computes a stored member's CRC-32
+- On Apple silicon the hash coordinator computes a compressed member's CRC-32
   itself instead of handing it to two lane threads. BLAKE2sp keeps its lanes.
 - Stored-copy buffers are sized to the member when it is smaller than the
-  buffer, pooled buffers are reused most-recent-first, and a full hash queue
-  no longer holds the lock the reader needs for its next buffer.
+  buffer, and pooled buffers are reused most-recent-first.
 - `RarArchive::listed_member_infos` returns the members `metadata()` lists,
   each with the index `by_index` takes. A position in `metadata().members`
   is not that index when the archive holds a continuation entry whose first

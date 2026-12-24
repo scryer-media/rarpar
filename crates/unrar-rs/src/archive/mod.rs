@@ -532,8 +532,9 @@ impl RarArchive {
     /// By default (`false`) a large compressed member's checksums are computed
     /// on threads of their own. A large stored member is copied by two threads:
     /// one reads ahead of the calling thread, which writes, and the two share
-    /// the checksum and the decryption. With `true` none of those threads is
-    /// started, for any member size or checksum kind. What is verified and
+    /// the checksum. An encrypted one takes a third, which reads the ciphertext
+    /// ahead of the thread that decrypts it. With `true` none of those threads
+    /// is started, for any member size or checksum kind. What is verified and
     /// which error is returned stay the same.
     ///
     /// Together with [`DecodeMode::Serial`](crate::DecodeMode::Serial), or a

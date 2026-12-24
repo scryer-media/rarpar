@@ -26,8 +26,9 @@
 //! hashes together on the coordinator, without additional lane threads. So
 //! does every stored member that gets a pipeline: its copy costs little beside
 //! its checksum, and each further thread adds a wakeup per span. A stored copy
-//! that overlaps its reads and writes gets no pipeline at all: its two threads
-//! share the checksum (see `archive::store_copy`).
+//! that overlaps its reads and writes gets no pipeline at all: the thread that
+//! writes and the one that reads or decrypts ahead of it share the checksum
+//! (see `archive::store_copy`).
 //! A plain stored member that spans volumes has no pipeline either when its
 //! only checksum is a CRC32: one pass over its bytes serves the packed CRC32 of
 //! each volume and, combined, the member's (see [`SegmentCrcs`]).
@@ -184,7 +185,7 @@ pub(crate) mod test_policy {
         LANES.replace(0)
     }
 
-    /// A stored copy is about to start the thread that reads ahead.
+    /// A stored copy is about to start a thread that reads or decrypts ahead.
     pub(crate) fn count_reader() {
         READERS.set(READERS.get() + 1);
     }
@@ -1193,8 +1194,8 @@ impl SharedHashStream {
 
     /// The hash stream of a stored member whose copy can read ahead. A large
     /// one starts no hashing thread: [`Self::overlaps_copy`] tells the copy to
-    /// share the hash between its own two. In serial mode the copy stays on
-    /// the calling thread, and this is [`Self::for_stored`].
+    /// share the hash between its own threads. In serial mode the copy stays
+    /// on the calling thread, and this is [`Self::for_stored`].
     pub(crate) fn for_stored_copy(
         compute_crc: bool,
         compute_rar14: bool,
@@ -1333,10 +1334,10 @@ impl SharedHashStream {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the store copy reads ahead on a second thread, and
-    /// [`Self::update`]s this stream from either of the two: a large member on
-    /// a native target, unless the caller asked for inline hashing or serial
-    /// decoding.
+    /// Whether the store copy reads ahead on another thread, and
+    /// [`Self::update`]s this stream from that one and the calling one: a large
+    /// member on a native target, unless the caller asked for inline hashing or
+    /// serial decoding.
     pub(crate) fn overlaps_copy(&self) -> bool {
         self.overlaps_copy
     }
