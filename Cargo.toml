@@ -92,6 +92,11 @@ opt-level = 3
 # PAR3 and corpus-manifest hashing: par3-tests 36 s instead of 6 s, test-corpus verify 9.1 s instead of 1 s.
 [profile.dev.package.blake3]
 opt-level = 3
+# The BLAKE3 kernel par2-rs and par3-rs hash through on AArch64: two par2-rs
+# blake3_extension tests take 345 s instead of 3 s. x86-64 hashes in blake3's assembly.
+# The platform-tests jobs still run this crate's own tests at opt-level 0.
+[profile.dev.package.blake3-scryer-media]
+opt-level = 3
 
 # Deflate in the rarpar CLI tests: par3_archive_zip 16 s instead of 8 s.
 [profile.dev.package.zlib-rs]

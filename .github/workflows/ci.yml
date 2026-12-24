@@ -1133,13 +1133,20 @@ jobs:
       - name: Run platform unit tests
         # `--lib --bins` never selected doctests, so nextest loses none.
         run: cargo nextest run --locked --workspace --lib --bins --no-fail-fast
+      - name: Run the BLAKE3 kernel unoptimised
+        # Test builds optimise blake3-scryer-media (root Cargo.toml), so the
+        # step above runs its kernel optimised, with debug assertions. A
+        # consumer's debug build runs it at opt-level 0, where the kernel's
+        # frames are largest; `kernel_runs_on_a_small_stack` checks those.
+        if: needs.changes.outputs.blake3-scryer-media == 'true'
+        run: cargo nextest run --locked -p blake3-scryer-media --lib --no-fail-fast --config "profile.dev.package.blake3-scryer-media.opt-level=0"
       - name: Sweep the BLAKE3 kernel's boundaries as shipped
         # Every input length to eight chunks past the widest batch and each
         # tree, batch and `update_rayon` boundary to 4 MiB, through every
         # entry point and on the NEON and (where the CPU has it) SVE2 builds,
         # against the `blake3` crate. The release profile is the code that
         # ships: without debug assertions the quarter-round is inlined, which
-        # no other lane runs. The unoptimised build ran above.
+        # no other lane runs.
         if: needs.changes.outputs.blake3-scryer-media == 'true'
         run: |
           grep -m1 '^Features' /proc/cpuinfo || true
@@ -1229,6 +1236,13 @@ jobs:
       - name: Run platform unit tests
         # `--lib --bins` never selected doctests, so nextest loses none.
         run: cargo nextest run --locked --workspace --lib --bins --no-fail-fast
+      - name: Run the BLAKE3 kernel unoptimised
+        # Test builds optimise blake3-scryer-media (root Cargo.toml), so the
+        # step above runs its kernel optimised, with debug assertions. A
+        # consumer's debug build runs it at opt-level 0, where the kernel's
+        # frames are largest; `kernel_runs_on_a_small_stack` checks those.
+        if: needs.changes.outputs.blake3-scryer-media == 'true'
+        run: cargo nextest run --locked -p blake3-scryer-media --lib --no-fail-fast --config "profile.dev.package.blake3-scryer-media.opt-level=0"
       - name: Sweep the BLAKE3 kernel's boundaries as shipped
         # As on Linux ARM64, for the four-state batch only Apple targets build.
         if: matrix.target == 'aarch64-apple-darwin' && needs.changes.outputs.blake3-scryer-media == 'true'
@@ -1330,6 +1344,13 @@ jobs:
       - name: Run platform unit tests
         # `--lib --bins` never selected doctests, so nextest loses none.
         run: cargo nextest run --locked --workspace --lib --bins --no-fail-fast
+      - name: Run the BLAKE3 kernel unoptimised
+        # Test builds optimise blake3-scryer-media (root Cargo.toml), so the
+        # step above runs its kernel optimised, with debug assertions. A
+        # consumer's debug build runs it at opt-level 0, where the kernel's
+        # frames are largest; `kernel_runs_on_a_small_stack` checks those.
+        if: needs.changes.outputs.blake3-scryer-media == 'true'
+        run: cargo nextest run --locked -p blake3-scryer-media --lib --no-fail-fast --config "profile.dev.package.blake3-scryer-media.opt-level=0"
       - name: Show sccache stats
         if: always()
         shell: bash
