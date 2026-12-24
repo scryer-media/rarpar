@@ -352,7 +352,8 @@ pub struct RarArchive {
     pub(super) verify: bool,
     /// Whether extraction applies archived Unix owner and group.
     pub(super) restore_owners: bool,
-    pub(super) decode_mode: crate::DecodeMode,
+    /// Decode mode, decode thread cap and hashing choice of this archive.
+    pub(super) execution: crate::decompress::policy::ExecutionPolicy,
     /// Cache for expensive key derivation (shared across member extractions).
     pub(super) kdf_cache: Arc<crate::crypto::KdfCache>,
     /// Forward-only physical header walk, independent of decoder seeks.
@@ -483,14 +484,73 @@ impl RarArchive {
 
     /// Select compressed-member execution for this archive. Existing solid
     /// dictionary state is preserved; the next entry consumption uses this mode.
-    /// Serial decoding does not disable independent checksum workers.
+    /// Serial decoding does not disable independent checksum workers; see
+    /// [`set_inline_hashing`](Self::set_inline_hashing) for that.
     pub fn set_decode_mode(&mut self, mode: crate::DecodeMode) {
-        self.decode_mode = mode;
+        self.execution.mode = mode;
     }
 
     /// The archive's compressed-member execution policy (Auto by default).
     pub fn decode_mode(&self) -> crate::DecodeMode {
-        self.decode_mode
+        self.execution.mode
+    }
+
+    /// Decode each of this archive's members on at most `threads` threads.
+    ///
+    /// `None`, the default, leaves the count to the library: one worker per
+    /// logical CPU up to a fixed limit, beside the calling thread. More threads
+    /// finish a member sooner but use more processor time, so a caller that
+    /// values efficiency over speed can ask for fewer.
+    ///
+    /// The calling thread counts, since it decodes too: a cap of two is the
+    /// calling thread and one worker. The decoded blocks held in memory shrink
+    /// with the count. A cap of one is [`DecodeMode::Serial`](crate::DecodeMode::Serial),
+    /// whatever [`set_decode_mode`](Self::set_decode_mode) says. A cap above
+    /// what the host and the library's own limit allow changes nothing.
+    ///
+    /// The worker threads belong to a pool shared by the whole process. The cap
+    /// limits how many of them this archive uses at a time, not how many the
+    /// pool has.
+    ///
+    /// Checksums ([`set_inline_hashing`](Self::set_inline_hashing)) and
+    /// recovery-volume restore
+    /// ([`RecoveryOptions`](crate::recovery::RecoveryOptions)) are not covered.
+    /// The next entry consumption uses the new value.
+    pub fn set_max_decode_threads(&mut self, threads: Option<std::num::NonZeroUsize>) {
+        self.execution.max_decode_threads = threads;
+    }
+
+    /// The most threads one member is decoded on, or `None` for the library's
+    /// own choice (the default).
+    pub fn max_decode_threads(&self) -> Option<std::num::NonZeroUsize> {
+        self.execution.max_decode_threads
+    }
+
+    /// Compute checksums on the thread that produces the bytes.
+    ///
+    /// By default (`false`) a large member's checksums are computed on threads
+    /// of their own, and a large stored member is also read, and decrypted,
+    /// ahead of the thread that writes it. With `true` none of those threads is
+    /// started, for any member size or checksum kind. What is verified and
+    /// which error is returned stay the same.
+    ///
+    /// Together with [`DecodeMode::Serial`](crate::DecodeMode::Serial), or a
+    /// [decode thread cap](Self::set_max_decode_threads) of one, extracting a
+    /// member starts no thread at all. Outside its reach are recovery-volume
+    /// restore, which has its own
+    /// [`RecoveryOptions`](crate::recovery::RecoveryOptions), and whatever the
+    /// caller's own readers, writers and
+    /// [`VolumeProvider`](crate::VolumeProvider) do.
+    ///
+    /// The next entry consumption uses the new value.
+    pub fn set_inline_hashing(&mut self, inline: bool) {
+        self.execution.inline_hashing = inline;
+    }
+
+    /// Whether checksums are computed on the thread that produces the bytes
+    /// (`false` by default).
+    pub fn inline_hashing(&self) -> bool {
+        self.execution.inline_hashing
     }
 
     /// Set resource limits for archive processing.
@@ -1167,7 +1227,7 @@ mod tests {
             solid_poison: None,
             verify: true,
             restore_owners: false,
-            decode_mode: crate::DecodeMode::Auto,
+            execution: crate::decompress::policy::ExecutionPolicy::DEFAULT,
             limits: Limits::default(),
             password: None,
             kdf_cache: Arc::new(crate::crypto::KdfCache::new()),

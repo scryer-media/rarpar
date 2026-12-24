@@ -1,6 +1,8 @@
-//! Scoped decoder policy. Never changes process environment or hash workers.
+//! Scoped execution policy: how an archive decodes and hashes its members.
+//! Never changes process environment.
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 /// How an archive decodes compressed members.
@@ -14,32 +16,32 @@ pub enum DecodeMode {
     /// Keeps the live dictionary; RAR4 and chunked extraction retain Auto behavior.
     Adaptive,
     /// Decode on the calling thread, including solid dictionary continuation.
-    /// Hashing retains its independent execution policy.
+    /// Hashing retains its independent execution policy, which
+    /// [`RarArchive::set_inline_hashing`](crate::RarArchive::set_inline_hashing)
+    /// selects.
     Serial,
 }
 
-thread_local! {
-    static MODE: Cell<DecodeMode> = const { Cell::new(DecodeMode::Auto) };
+/// Every execution setting of one archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ExecutionPolicy {
+    pub(crate) mode: DecodeMode,
+    /// Most threads that decode one member, the calling one included.
+    pub(crate) max_decode_threads: Option<NonZeroUsize>,
+    /// Start no thread for hashing or for reading a stored member ahead.
+    pub(crate) inline_hashing: bool,
 }
 
-pub(crate) fn serial() -> bool {
-    MODE.get() == DecodeMode::Serial
-}
+impl ExecutionPolicy {
+    pub(crate) const DEFAULT: Self = Self {
+        mode: DecodeMode::Auto,
+        max_decode_threads: None,
+        inline_hashing: false,
+    };
 
-pub(crate) fn adaptive() -> bool {
-    MODE.get() == DecodeMode::Adaptive
-}
-
-pub(crate) struct Scope {
-    previous: DecodeMode,
-    // The policy must be restored on the same thread, even during unwinding.
-    _thread: PhantomData<Rc<()>>,
-}
-
-impl DecodeMode {
     pub(crate) fn enter(self) -> Scope {
         // Reentrant callbacks may consume an independent archive with its own policy.
-        let previous = MODE.replace(self);
+        let previous = POLICY.replace(self);
         Scope {
             previous,
             _thread: PhantomData,
@@ -47,9 +49,54 @@ impl DecodeMode {
     }
 }
 
+thread_local! {
+    static POLICY: Cell<ExecutionPolicy> = const { Cell::new(ExecutionPolicy::DEFAULT) };
+}
+
+/// Whether members decode on the calling thread: asked for by mode, or by a
+/// cap of one thread.
+pub(crate) fn serial() -> bool {
+    let policy = POLICY.get();
+    policy.mode == DecodeMode::Serial || policy.max_decode_threads == Some(NonZeroUsize::MIN)
+}
+
+pub(crate) fn adaptive() -> bool {
+    POLICY.get().mode == DecodeMode::Adaptive
+}
+
+/// Most threads that may decode one member, the calling one included;
+/// `usize::MAX` without a cap.
+pub(crate) fn max_decode_threads() -> usize {
+    POLICY
+        .get()
+        .max_decode_threads
+        .map_or(usize::MAX, NonZeroUsize::get)
+}
+
+pub(crate) fn inline_hashing() -> bool {
+    POLICY.get().inline_hashing
+}
+
+pub(crate) struct Scope {
+    previous: ExecutionPolicy,
+    // The policy must be restored on the same thread, even during unwinding.
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl DecodeMode {
+    /// Change the mode alone, keeping the other settings in force.
+    pub(crate) fn enter(self) -> Scope {
+        ExecutionPolicy {
+            mode: self,
+            ..POLICY.get()
+        }
+        .enter()
+    }
+}
+
 impl Drop for Scope {
     fn drop(&mut self) {
-        MODE.set(self.previous);
+        POLICY.set(self.previous);
     }
 }
 
@@ -64,12 +111,55 @@ mod tests {
             for inner in [DecodeMode::Auto, DecodeMode::Adaptive, DecodeMode::Serial] {
                 {
                     let _inner = inner.enter();
-                    assert_eq!(MODE.get(), inner);
+                    assert_eq!(POLICY.get().mode, inner);
                 }
-                assert_eq!(MODE.get(), outer);
+                assert_eq!(POLICY.get().mode, outer);
             }
         }
-        assert_eq!(MODE.get(), DecodeMode::Auto);
+        assert_eq!(POLICY.get(), ExecutionPolicy::DEFAULT);
+    }
+
+    #[test]
+    fn nested_archives_install_their_own_execution_policy_and_restore_the_caller() {
+        let mut policies = Vec::new();
+        for mode in [DecodeMode::Auto, DecodeMode::Serial] {
+            for threads in [0, 1, 2, 3] {
+                for inline_hashing in [false, true] {
+                    policies.push(ExecutionPolicy {
+                        mode,
+                        max_decode_threads: NonZeroUsize::new(threads),
+                        inline_hashing,
+                    });
+                }
+            }
+        }
+        let check = |policy: ExecutionPolicy| {
+            let cap = policy.max_decode_threads.map(NonZeroUsize::get);
+            assert_eq!(POLICY.get(), policy);
+            assert_eq!(
+                serial(),
+                policy.mode == DecodeMode::Serial || cap == Some(1)
+            );
+            assert_eq!(max_decode_threads(), cap.unwrap_or(usize::MAX));
+            assert_eq!(inline_hashing(), policy.inline_hashing);
+        };
+        for &outer in &policies {
+            let _outer = outer.enter();
+            for &inner in &policies {
+                {
+                    let _inner = inner.enter();
+                    check(inner);
+                    // A round decoded inline changes the mode and nothing else.
+                    let _round = DecodeMode::Serial.enter();
+                    check(ExecutionPolicy {
+                        mode: DecodeMode::Serial,
+                        ..inner
+                    });
+                }
+                check(outer);
+            }
+        }
+        assert_eq!(POLICY.get(), ExecutionPolicy::DEFAULT);
     }
 
     #[test]

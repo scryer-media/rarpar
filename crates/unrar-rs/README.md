@@ -120,6 +120,14 @@ For an archive that is still downloading, call
 the calling thread, which suits waiting for input. Finished archives keep
 the default, `DecodeMode::Auto`.
 
+How many threads an extraction uses is the caller's choice.
+`archive.set_max_decode_threads(NonZeroUsize::new(2))` bounds the threads
+that decode a member at once; a cap of one decodes on the calling thread.
+`archive.set_inline_hashing(true)` computes checksums on the thread that
+produces the bytes and starts no hashing or read-ahead thread. With a cap of
+one and inline hashing, an extraction starts no threads of its own, which
+costs the least processor time and the most elapsed time.
+
 ### Volumes that are not files yet
 
 `by_index_via` reads a member's volumes from a `VolumeProvider` you supply,

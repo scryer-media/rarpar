@@ -24,6 +24,9 @@
 //!
 //! Serial chases and hosts with at most two logical CPUs compute requested
 //! hashes together on the coordinator, without additional lane threads.
+//! A caller that asked for inline hashing
+//! ([`RarArchive::set_inline_hashing`](crate::RarArchive::set_inline_hashing))
+//! gets no pipeline at any size.
 //! Pipelines spawn threads per instance, so callers should only use them for
 //! members large enough to amortize spawn cost (see [`PIPELINE_MIN_BYTES`] and
 //! [`BLAKE_PIPELINE_MIN_BYTES`]).
@@ -135,6 +138,7 @@ pub(crate) mod test_policy {
     thread_local! {
         static CPUS: Cell<Option<usize>> = const { Cell::new(None) };
         static PIPELINES: Cell<usize> = const { Cell::new(0) };
+        static READERS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn cpus() -> Option<usize> {
@@ -153,13 +157,23 @@ pub(crate) mod test_policy {
         body()
     }
 
-    pub(super) fn count_pipeline() {
+    pub(crate) fn count_pipeline() {
         PIPELINES.set(PIPELINES.get() + 1);
     }
 
     /// Pipelines this thread started since the last call.
     pub(crate) fn take_pipelines() -> usize {
         PIPELINES.replace(0)
+    }
+
+    /// A stored copy is about to start a thread that reads or decrypts ahead.
+    pub(crate) fn count_reader() {
+        READERS.set(READERS.get() + 1);
+    }
+
+    /// Read-ahead threads this thread started since the last call.
+    pub(crate) fn take_readers() -> usize {
+        READERS.replace(0)
     }
 }
 
@@ -981,7 +995,8 @@ impl SharedHashStream {
         let pipelined = !cfg!(target_family = "wasm")
             && !compute_rar14
             && (compute_crc || compute_blake)
-            && expected_len >= PIPELINE_MIN_BYTES;
+            && expected_len >= PIPELINE_MIN_BYTES
+            && !crate::decompress::policy::inline_hashing();
         if pipelined {
             std::sync::Arc::new(Self {
                 state: std::sync::Mutex::new(StreamState::Pipelined {
@@ -1010,7 +1025,8 @@ impl SharedHashStream {
         let small = !cfg!(target_family = "wasm")
             && compute_blake
             && (BLAKE_PIPELINE_MIN_BYTES..PIPELINE_MIN_BYTES).contains(&expected_len)
-            && parallel_hashing();
+            && parallel_hashing()
+            && !crate::decompress::policy::inline_hashing();
         if !small {
             return Self::new(compute_crc, false, compute_blake, expected_len);
         }
@@ -1066,7 +1082,7 @@ impl SharedHashStream {
     }
 
     /// Whether chunks are hashed on worker threads: a large member on a
-    /// native target. The store copy overlaps its reads and writes only then.
+    /// native target, unless the caller asked for inline hashing. The store copy overlaps its reads and writes only then.
     pub(crate) fn is_pipelined(&self) -> bool {
         matches!(*self.lock(), StreamState::Pipelined { .. })
     }

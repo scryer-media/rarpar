@@ -5,6 +5,15 @@
 Decoding speed. Output is unchanged. Figures are medians of interleaved
 runs against 0.16.14 on an Apple M1 Max and an Intel Core i5-1240P.
 
+- New: `RarArchive::set_max_decode_threads` bounds the threads that decode a
+  member at once, and `RarArchive::set_inline_hashing` computes checksums on
+  the thread that produces the bytes, with no hashing or read-ahead thread.
+  Both are off by default and scoped to the archive, as `DecodeMode` is. A
+  cap of one takes the `DecodeMode::Serial` path. On the i5-1240P a 256 MiB
+  RAR5 member takes 1,452 ms of processor time and 266 ms elapsed by
+  default, 906 ms and 512 ms at a cap of two, and 769 ms and 786 ms at one.
+- `RarArchive::comment` honours the archive's decode mode.
+
 - RAR5 multi-threaded decoding keeps its workers running across consecutive
   batches instead of starting and joining them once per batch. Workers claim
   blocks in stream order; the calling thread applies them in order and

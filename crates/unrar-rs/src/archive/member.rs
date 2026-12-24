@@ -434,6 +434,7 @@ impl RarArchive {
             return Ok(None);
         };
 
+        let _execution = self.execution.enter();
         let payload = self.read_service_subdata_to_memory(&service)?;
         let comment = if Self::rar4_comment_is_raw_unicode(&service) {
             Self::decode_raw_utf16le_comment(&payload)
@@ -1656,7 +1657,7 @@ impl RarArchive {
     /// these checks. A redirection restored without its raw bytes is checked
     /// as the decoded target text.
     pub fn read_link_target(&mut self, index: usize, max_bytes: usize) -> RarResult<String> {
-        let _decode = self.decode_mode.enter();
+        let _decode = self.execution.enter();
         let limit = max_bytes.min(MAX_LINK_TARGET_BYTES);
         if let Some(redirection) = self.member_redirection(index)? {
             if matches!(redirection.redir_type, header::RedirectionType::Unknown(_)) {
@@ -5134,6 +5135,8 @@ impl RarArchive {
         W: Write + ?Sized,
     {
         let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel(STORE_READ_AHEAD_CHUNKS);
+        #[cfg(test)]
+        crate::hash_pipeline::test_policy::count_reader();
         std::thread::scope(|scope| {
             let read_thread = std::thread::Builder::new()
                 .name("weaver-rar-read".into())
@@ -5197,6 +5200,8 @@ impl RarArchive {
         // Only the cipher is used: the spans reach it already read.
         let cipher = decrypt(Box::new(std::io::empty()))?;
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(STORE_READ_AHEAD_CHUNKS);
+        #[cfg(test)]
+        crate::hash_pipeline::test_policy::count_reader();
         std::thread::scope(|scope| {
             let fetch_thread = std::thread::Builder::new()
                 .name("weaver-rar-fetch".into())
@@ -11001,7 +11006,7 @@ mod tests {
             solid_poison: None,
             verify: true,
             restore_owners: false,
-            decode_mode: crate::DecodeMode::Auto,
+            execution: crate::decompress::policy::ExecutionPolicy::DEFAULT,
             limits: Limits::default(),
             password: None,
             kdf_cache: Arc::new(crate::crypto::KdfCache::default()),
@@ -13494,6 +13499,283 @@ mod tests {
         }
         bytes.extend_from_slice(&rar5_block(5, 0, &[], &vint(0)));
         bytes
+    }
+
+    /// The kinds of RAR5 member whose hashing or copy may start threads.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum HashedMember {
+        StoredCrc,
+        StoredBlake,
+        EncryptedStoredCrc,
+        CompressedCrc,
+        CompressedBlake,
+    }
+
+    const HASHED_MEMBER_PASSWORD: &str = "inline-hashing";
+
+    impl HashedMember {
+        const ALL: [Self; 5] = [
+            Self::StoredCrc,
+            Self::StoredBlake,
+            Self::EncryptedStoredCrc,
+            Self::CompressedCrc,
+            Self::CompressedBlake,
+        ];
+
+        /// A one-member archive holding `content` with the checksum of
+        /// `digest_of`.
+        fn archive(self, content: &[u8], digest_of: &[u8]) -> Vec<u8> {
+            use crate::header::common::flags;
+            let vint = crate::vint::encode_vint;
+
+            let compressed = matches!(self, Self::CompressedCrc | Self::CompressedBlake);
+            let mut extra = Vec::new();
+            let mut packed = if compressed {
+                rar5_literal_stream(content)
+            } else {
+                content.to_vec()
+            };
+            let crc = if matches!(self, Self::StoredBlake | Self::CompressedBlake) {
+                let mut hasher = Blake2spHasher::new();
+                hasher.update(digest_of);
+                extra.extend_from_slice(&[34, 2, 0]);
+                extra.extend_from_slice(&hasher.finalize());
+                None
+            } else {
+                Some(crate::crc::hash(digest_of))
+            };
+            if self == Self::EncryptedStoredCrc {
+                let salt = [0x5a; 16];
+                let (key, _) = crate::crypto::derive_key(HASHED_MEMBER_PASSWORD, &salt, 0)
+                    .expect("test key derives");
+                packed.resize(packed.len().next_multiple_of(crate::crypto::AES_BLOCK), 0);
+                packed = crate::crypto::encrypt_aes256_cbc_for_test(&key, &STAGED_AES_IV, &packed);
+                // Encryption record: version 0, no flags, KDF count 0.
+                extra.extend_from_slice(&[36, 1, 0, 0, 0]);
+                extra.extend_from_slice(&salt);
+                extra.extend_from_slice(&STAGED_AES_IV);
+            }
+
+            let file_flags = if crc.is_some() { 4 } else { 0 };
+            let mut body = Vec::new();
+            for field in [file_flags, content.len() as u64, 0o644] {
+                body.extend_from_slice(&vint(field));
+            }
+            if let Some(crc) = crc {
+                body.extend_from_slice(&crc.to_le_bytes());
+            }
+            // Method 3 with a 4 MiB dictionary, or stored.
+            let info = if compressed { (3 << 7) | (5 << 10) } else { 0 };
+            for field in [info, 1, 1] {
+                body.extend_from_slice(&vint(field));
+            }
+            body.push(b'a');
+            body.extend_from_slice(&extra);
+
+            let mut sizes = Vec::new();
+            let mut header_flags = flags::DATA_AREA;
+            if !extra.is_empty() {
+                header_flags |= flags::EXTRA_AREA;
+                sizes.push(extra.len() as u64);
+            }
+            sizes.push(packed.len() as u64);
+
+            let mut bytes = crate::signature::RAR5_SIGNATURE.to_vec();
+            bytes.extend_from_slice(&rar5_block(1, 0, &[], &vint(0)));
+            bytes.extend_from_slice(&rar5_block(2, header_flags, &sizes, &body));
+            bytes.extend_from_slice(&packed);
+            bytes.extend_from_slice(&rar5_block(5, 0, &[], &vint(0)));
+            bytes
+        }
+
+        /// Hash pipelines and read-ahead threads an extraction starts by
+        /// default on a wide host.
+        fn default_threads(self, via_provider: bool) -> (usize, usize) {
+            match (self, via_provider) {
+                // Decoded beside the volumes, a CRC32 stays on the decoder.
+                (Self::CompressedCrc, false) => (0, 0),
+                (Self::StoredCrc | Self::StoredBlake, false) => (1, 1),
+                (Self::EncryptedStoredCrc, false) => (1, 2),
+                _ => (1, 0),
+            }
+        }
+    }
+
+    /// Volume 0 of a test archive, from memory.
+    struct MemoryVolume<'a>(&'a [u8]);
+
+    impl VolumeProvider for MemoryVolume<'_> {
+        fn get_volume(
+            &self,
+            index: usize,
+        ) -> Result<Box<dyn ReadSeek>, crate::VolumeProviderError> {
+            assert_eq!(index, 0);
+            Ok(Box::new(Cursor::new(self.0.to_vec())))
+        }
+    }
+
+    /// Extract the member through the public API, and count the hash pipelines
+    /// and read-ahead threads that took.
+    fn extract_counting_threads(
+        bytes: &[u8],
+        inline: bool,
+        via_provider: bool,
+    ) -> (RarResult<Vec<u8>>, (usize, usize)) {
+        use crate::hash_pipeline::test_policy;
+
+        let mut archive = open_test_archive(bytes);
+        archive.set_password(HASHED_MEMBER_PASSWORD);
+        archive.set_inline_hashing(inline);
+        assert_eq!(archive.inline_hashing(), inline);
+        let provider = MemoryVolume(bytes);
+        test_policy::take_pipelines();
+        test_policy::take_readers();
+        let mut output = Vec::new();
+        let result = test_policy::with_cpus(8, || {
+            if via_provider {
+                archive.by_index_via(0, &provider)?.copy_to(&mut output)
+            } else {
+                archive.by_index(0)?.copy_to(&mut output)
+            }
+        });
+        (
+            result.map(|_| output),
+            (test_policy::take_pipelines(), test_policy::take_readers()),
+        )
+    }
+
+    /// With inline hashing no member starts a hashing or read-ahead thread,
+    /// and it passes and fails exactly as it does with them.
+    #[test]
+    fn inline_hashing_starts_no_threads_and_verifies_alike() {
+        let threshold = crate::hash_pipeline::PIPELINE_MIN_BYTES as usize;
+        for len in [threshold, threshold + 1] {
+            let content = stored_payload(len);
+            let mut wrong = content.clone();
+            wrong[len - 2] ^= 0x10;
+            for member in HashedMember::ALL {
+                let right_bytes = member.archive(&content, &content);
+                let wrong_bytes = member.archive(&wrong, &content);
+                for via_provider in [false, true] {
+                    let case = format!("{member:?}, len {len}, provider {via_provider}");
+                    let mut errors = Vec::new();
+                    for inline in [false, true] {
+                        let wanted = if inline {
+                            (0, 0)
+                        } else {
+                            member.default_threads(via_provider)
+                        };
+                        let (output, threads) =
+                            extract_counting_threads(&right_bytes, inline, via_provider);
+                        let output = output.unwrap_or_else(|err| panic!("{case}: {err}"));
+                        assert!(output == content, "{case}, inline {inline}: output differs");
+                        assert_eq!(threads, wanted, "{case}, inline {inline}");
+
+                        let (output, threads) =
+                            extract_counting_threads(&wrong_bytes, inline, via_provider);
+                        let err = output.expect_err("one wrong byte must fail");
+                        assert_eq!(threads, wanted, "{case}, inline {inline}");
+                        let blake = matches!(
+                            member,
+                            HashedMember::StoredBlake | HashedMember::CompressedBlake
+                        );
+                        assert!(
+                            if blake {
+                                matches!(err, RarError::Blake2Mismatch { .. })
+                            } else {
+                                matches!(err, RarError::DataCrcMismatch { .. })
+                            },
+                            "{case}, inline {inline}: {err:?}"
+                        );
+                        errors.push(err.to_string());
+                    }
+                    assert_eq!(errors[0], errors[1], "{case}");
+                }
+            }
+        }
+    }
+
+    /// A writer that extracts another archive leaves the settings of the
+    /// archive being written in force.
+    #[test]
+    fn nested_archives_keep_their_own_hashing_and_thread_settings() {
+        use crate::decompress::policy;
+        use crate::hash_pipeline::test_policy;
+
+        struct NestingWriter<'a> {
+            other: &'a [u8],
+            other_inline: bool,
+            writes: usize,
+            nested: (usize, usize),
+        }
+
+        impl NestingWriter<'_> {
+            fn check(&self) {
+                assert_eq!(policy::inline_hashing(), !self.other_inline);
+                assert_eq!(policy::max_decode_threads(), 2);
+            }
+        }
+
+        impl Write for NestingWriter<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.check();
+                if self.writes == 0 {
+                    let before = (test_policy::take_pipelines(), test_policy::take_readers());
+                    let (output, threads) =
+                        extract_counting_threads(self.other, self.other_inline, false);
+                    output.expect("nested member extracts");
+                    self.nested = threads;
+                    for _ in 0..before.0 {
+                        test_policy::count_pipeline();
+                    }
+                    for _ in 0..before.1 {
+                        test_policy::count_reader();
+                    }
+                    self.check();
+                }
+                self.writes += 1;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let content = stored_payload(crate::hash_pipeline::PIPELINE_MIN_BYTES as usize);
+        let member = HashedMember::StoredCrc;
+        let bytes = member.archive(&content, &content);
+        for inline in [false, true] {
+            let threads = |inline: bool| {
+                if inline {
+                    (0, 0)
+                } else {
+                    member.default_threads(false)
+                }
+            };
+            let mut writer = NestingWriter {
+                other: &bytes,
+                other_inline: !inline,
+                writes: 0,
+                nested: (0, 0),
+            };
+            let mut archive = open_test_archive(&bytes);
+            archive.set_inline_hashing(inline);
+            archive.set_max_decode_threads(std::num::NonZeroUsize::new(2));
+            test_policy::take_pipelines();
+            test_policy::take_readers();
+            test_policy::with_cpus(8, || archive.by_index(0).unwrap().copy_to(&mut writer))
+                .expect("outer member extracts");
+            assert!(writer.writes > 1);
+            assert_eq!(writer.nested, threads(!inline), "inline {inline}");
+            assert_eq!(
+                (test_policy::take_pipelines(), test_policy::take_readers()),
+                threads(inline),
+                "inline {inline}"
+            );
+            assert!(!policy::inline_hashing());
+            assert_eq!(policy::max_decode_threads(), usize::MAX);
+        }
     }
 
     fn open_test_archive(bytes: &[u8]) -> RarArchive {

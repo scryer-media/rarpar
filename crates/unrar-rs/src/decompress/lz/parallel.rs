@@ -2410,8 +2410,14 @@ fn parallel_decode_static(
     let pool = rar_decode_pool().ok_or_else(|| RarError::CorruptArchive {
         detail: "RAR5 parallel controller has no worker pool".into(),
     })?;
-    let worker_count = pool.current_num_threads().min(MAX_PARALLEL_THREADS);
+    // This thread only waits for the batch, so every capped thread is a worker.
+    let worker_count = pool
+        .current_num_threads()
+        .min(MAX_PARALLEL_THREADS)
+        .min(crate::decompress::policy::max_decode_threads());
     plan_batch_dispatch(blocks, range, items.len(), worker_count, scratch)?;
+    #[cfg(test)]
+    note_dispatch_shape(worker_count, scratch.assignments.len(), items.len());
     let mut diagnostics = BatchDiagnostics::start(scratch.assignments.len(), worker_count);
     let worker_options = WorkerOptions {
         extra_dist,
@@ -2600,15 +2606,18 @@ struct BlockRing {
 
 impl BlockRing {
     /// A ring over `range` holding `buffers`, with `max_active` jobs already
-    /// accounted for; the caller spawns them.
+    /// accounted for; the caller spawns them. There are never more than
+    /// `max_jobs`, nor more than `worker_count`, which sizes the ring.
     fn new(
         range: std::ops::Range<usize>,
         mut buffers: Vec<DecodedItems>,
         worker_count: usize,
+        max_jobs: usize,
     ) -> Self {
-        let slots = (range.end - range.start)
-            .min(batch_plan::capacity(worker_count) * PIPELINE_DEPTH)
-            .max(buffers.len());
+        let bound = batch_plan::capacity(worker_count) * PIPELINE_DEPTH;
+        // An earlier member may have run with more workers than this one.
+        buffers.truncate(bound);
+        let slots = (range.end - range.start).min(bound).max(buffers.len());
         buffers.resize_with(slots, || {
             DecodedItems::with_capacity(DECODED_ITEMS_CAPACITY)
         });
@@ -2617,7 +2626,7 @@ impl BlockRing {
         }
         // The controller decodes too, so a ring of n blocks has work for at
         // most n - 1 jobs.
-        let max_active = worker_count.min(range.end - range.start - 1);
+        let max_active = worker_count.min(max_jobs).min(range.end - range.start - 1);
         LIVE_RINGS.fetch_add(1, Ordering::Relaxed);
         Self {
             state: Mutex::new(RingState {
@@ -3092,7 +3101,8 @@ fn rar_decode_threads() -> usize {
     })
 }
 
-/// Workers a round can use. The first call builds the pool.
+/// Workers a round can use: the pool's threads, or fewer under the caller's
+/// decode thread cap. The first call builds the pool.
 fn rar_decode_worker_count() -> usize {
     #[cfg(test)]
     WORKER_COUNT_REQUESTS.set(WORKER_COUNT_REQUESTS.get() + 1);
@@ -3100,6 +3110,7 @@ fn rar_decode_worker_count() -> usize {
         .map(ThreadPool::current_num_threads)
         .unwrap_or(0)
         .min(MAX_PARALLEL_THREADS)
+        .min(crate::decompress::policy::max_decode_threads())
 }
 
 #[cfg(test)]
@@ -3109,6 +3120,38 @@ thread_local! {
     static FAST_READER_SELECTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PADDED_READER_SELECTION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STREAMING_BLOCK_FALLBACK_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What the dispatches of one test used at most.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct DispatchShape {
+    /// Worker count the plan and the buffers were sized for.
+    workers: usize,
+    /// Pool jobs that could run at once.
+    jobs: usize,
+    buffers: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DISPATCH_SHAPE: std::cell::Cell<DispatchShape> = const {
+        std::cell::Cell::new(DispatchShape {
+            workers: 0,
+            jobs: 0,
+            buffers: 0,
+        })
+    };
+}
+
+#[cfg(test)]
+fn note_dispatch_shape(workers: usize, jobs: usize, buffers: usize) {
+    let seen = DISPATCH_SHAPE.get();
+    DISPATCH_SHAPE.set(DispatchShape {
+        workers: seen.workers.max(workers),
+        jobs: seen.jobs.max(jobs),
+        buffers: seen.buffers.max(buffers),
+    });
 }
 
 #[cfg(test)]
@@ -3372,7 +3415,11 @@ impl LzDecoder {
             start..end,
             std::mem::take(&mut self.parallel_item_buffers),
             worker_count,
+            // This thread decodes blocks too, so it is one of the capped ones.
+            crate::decompress::policy::max_decode_threads() - 1,
         );
+        #[cfg(test)]
+        note_dispatch_shape(worker_count, ring.max_active, ring.slots());
         // Returning buffers in quarters keeps the workers fed during a long
         // apply without a hand-off per block.
         let group = (ring.slots() / 4).max(1);
@@ -6252,6 +6299,144 @@ mod tests {
             let (damaged, ..) = framed_stream(&damaged);
             let (result, ..) = compare(&damaged, expected.len());
             assert!(result.is_err(), "block {block}");
+        }
+    }
+
+    /// Decode on at most `threads` threads until the scope ends; 0 is no cap.
+    fn cap_threads(threads: usize) -> crate::decompress::policy::Scope {
+        crate::decompress::policy::ExecutionPolicy {
+            max_decode_threads: std::num::NonZeroUsize::new(threads),
+            ..crate::decompress::policy::ExecutionPolicy::DEFAULT
+        }
+        .enter()
+    }
+
+    #[test]
+    fn a_thread_cap_bounds_the_workers_and_buffers_of_both_controllers() {
+        let pool = rar_decode_worker_count();
+        if pool <= 1 {
+            return;
+        }
+        let (input, blocks, expected) =
+            literal_block_stream(batch_plan::capacity(MAX_PARALLEL_THREADS) * PIPELINE_DEPTH * 2);
+        for cap in [0, 1, 2, 3, MAX_PARALLEL_THREADS + 2] {
+            for pipelined in [true, false] {
+                let case = format!("cap {cap} pipelined {pipelined}");
+                let _cap = cap_threads(cap);
+                DISPATCH_SHAPE.set(DispatchShape::default());
+                WORKER_COUNT_REQUESTS.set(0);
+                let (result, size, output, _) =
+                    run_controller(&input, &blocks, expected.len() as u64, pipelined);
+                result.unwrap();
+                assert_eq!(size, expected.len() as u64, "{case}");
+                assert!(output == expected, "{case}: output differs");
+
+                let shape = DISPATCH_SHAPE.get();
+                if cap == 1 {
+                    // The inline decoder, without a look at the pool.
+                    assert_eq!(shape, DispatchShape::default(), "{case}");
+                    assert_eq!(WORKER_COUNT_REQUESTS.get(), 0, "{case}");
+                    continue;
+                }
+                let threads = if cap == 0 { usize::MAX } else { cap };
+                let workers = pool.min(threads);
+                let round = batch_plan::capacity(workers);
+                let wanted = if pipelined {
+                    DispatchShape {
+                        workers,
+                        // The calling thread decodes beside the jobs.
+                        jobs: workers.min(threads - 1),
+                        buffers: round * PIPELINE_DEPTH,
+                    }
+                } else {
+                    DispatchShape {
+                        workers,
+                        jobs: workers,
+                        buffers: round,
+                    }
+                };
+                assert_eq!(shape, wanted, "{case}");
+            }
+        }
+    }
+
+    /// A decoder that ran with more workers gives the surplus buffers up.
+    #[test]
+    fn a_thread_cap_shrinks_the_buffers_an_earlier_round_left() {
+        if rar_decode_worker_count() <= 1 {
+            return;
+        }
+        let (input, blocks, expected) =
+            literal_block_stream(batch_plan::capacity(MAX_PARALLEL_THREADS) * PIPELINE_DEPTH);
+        let mut decoder = LzDecoder::new(128 * 1024, 1);
+        decoder.install_inline_tables(&rar7_tables());
+        for cap in [0, 2, 0] {
+            let _cap = cap_threads(cap);
+            let mut output_size = 0;
+            let mut output = Vec::new();
+            decoder
+                .run_block_controller(
+                    &input,
+                    &blocks,
+                    expected.len() as u64,
+                    &mut output_size,
+                    &mut output,
+                    true,
+                )
+                .unwrap();
+            decoder.flush_filters_and_write(&mut output).unwrap();
+            assert!(output == expected, "cap {cap}");
+            assert_eq!(
+                decoder.parallel_item_buffers.len(),
+                batch_plan::capacity(rar_decode_worker_count()) * PIPELINE_DEPTH,
+                "cap {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_members_decode_alike_under_every_thread_cap() {
+        let layout = reuse_layout(&[50, 0, 0, 0, 1, 30, 2, 28], 4000);
+        let (stream, starts, expected, _) = framed_stream(&layout);
+        let size = expected.len() as u64;
+        let boundaries = [starts[45] + 700, starts[100]];
+        let (volumes, ..) = run_chunked(&stream, &boundaries, size, false);
+        // The single-threaded decoder may put a block at a volume boundary on
+        // the other side of it, so a cap of one is held to serial mode.
+        let (serial_volumes, ..) = {
+            let _serial = crate::DecodeMode::Serial.enter();
+            run_chunked(&stream, &boundaries, size, false)
+        };
+        for cap in [0, 1, 2, 3] {
+            let _cap = cap_threads(cap);
+
+            DISPATCH_SHAPE.set(DispatchShape::default());
+            let mut decoder = LzDecoder::new(128 * 1024, 1);
+            let mut output = Vec::new();
+            decoder
+                .decompress_reader_to_writer(&stream[..], size, &mut output)
+                .unwrap();
+            assert!(output == expected, "cap {cap}");
+            if cap == 1 {
+                // The single-threaded reader never stages input.
+                assert!(decoder.staged_input.is_none());
+                assert_eq!(DISPATCH_SHAPE.get(), DispatchShape::default());
+            }
+
+            let mut output = Vec::new();
+            LzDecoder::new(128 * 1024, 1)
+                .decompress_to_writer(&stream, size, &mut output)
+                .unwrap();
+            assert!(output == expected, "cap {cap} in memory");
+
+            let (capped_volumes, writes, _) = run_chunked(&stream, &boundaries, size, false);
+            let wanted = if cap == 1 { &serial_volumes } else { &volumes };
+            assert_eq!(&capped_volumes, wanted, "cap {cap}");
+            let written: Vec<u8> = writes.into_iter().flat_map(|(_, bytes)| bytes).collect();
+            assert!(written == expected, "cap {cap} per volume");
+            if cap == 1 {
+                assert_eq!(DISPATCH_SHAPE.get(), DispatchShape::default());
+            }
         }
     }
 

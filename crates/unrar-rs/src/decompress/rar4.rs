@@ -1282,7 +1282,11 @@ pub(crate) mod mt_test_hooks {
 /// The split is one producer plus one consumer, so any width at or above two
 /// engages the same two threads; the value is still read (rather than treated
 /// as a bool) so a harness can sweep it the way it sweeps the RAR5 worker
-/// count, and so `1` means "serial" everywhere.
+/// count, and so `1` means "serial" everywhere. For the same reason a caller's
+/// decode thread cap needs no more than [`serial`] here, which a cap of one is:
+/// any larger one has room for both threads.
+///
+/// [`serial`]: crate::decompress::policy::serial
 fn rar4_mt_threads() -> usize {
     if crate::decompress::policy::serial() {
         return 1;
@@ -8190,6 +8194,17 @@ mod tests {
                  per byte and has no crossover"
             );
         }
+        // A caller's cap of one thread outranks an explicit width.
+        super::mt_test_hooks::with_mt_threads(2, || {
+            for (threads, admitted) in [(0, true), (1, false), (2, true), (3, true)] {
+                let _cap = crate::decompress::policy::ExecutionPolicy {
+                    max_decode_threads: std::num::NonZeroUsize::new(threads),
+                    ..crate::decompress::policy::ExecutionPolicy::DEFAULT
+                }
+                .enter();
+                assert_eq!(super::rar4_mt_admitted(1 << 20), admitted, "cap {threads}");
+            }
+        });
         // Deliberately a compile-time check: flipping the default should break
         // the build here and send the author back to the measurement.
         const {
