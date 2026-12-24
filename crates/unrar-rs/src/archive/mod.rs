@@ -11,6 +11,7 @@ mod legacy;
 mod link_anchor;
 mod member;
 mod parse;
+mod store_copy;
 mod volume;
 
 pub use cache::CachedArchiveHeaders;
@@ -528,9 +529,10 @@ impl RarArchive {
 
     /// Compute checksums on the thread that produces the bytes.
     ///
-    /// By default (`false`) a large member's checksums are computed on threads
-    /// of their own, and a large stored member is also read, and decrypted,
-    /// ahead of the thread that writes it. With `true` none of those threads is
+    /// By default (`false`) a large compressed member's checksums are computed
+    /// on threads of their own. A large stored member is copied by two threads:
+    /// one reads ahead of the calling thread, which writes, and the two share
+    /// the checksum and the decryption. With `true` none of those threads is
     /// started, for any member size or checksum kind. What is verified and
     /// which error is returned stay the same.
     ///

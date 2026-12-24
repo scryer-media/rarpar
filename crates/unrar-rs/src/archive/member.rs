@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::io::{BufReader, BufWriter, Write};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(windows)]
@@ -9,21 +10,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tracing::debug;
 use zeroize::Zeroize;
 
+use super::store_copy::{FinishSpan, StoreSpans, copy_overlapped};
 use super::*;
 use crate::crypto::Blake2spHasher;
 use crate::hash_pipeline::SharedHashStream;
 use crate::volume::VolumeProvider;
 
 const STREAMING_STORE_CHUNK_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// Span of a hashed store copy: the read buffer is the chunk the hash lanes
-/// receive, so it is sized to the pipeline's flush span (1 MiB). That keeps
+/// Span of a hashed store copy: the read buffer is the chunk a pipeline
+/// receives, so it is sized to the pipeline's flush span (1 MiB). That keeps
 /// each span inside a small core's L2 between the read and the write, and
 /// stays at or above [`OUTPUT_WRITE_BUFFER_BYTES`] so writes bypass the
 /// `BufWriter`.
 const STORE_HASHED_CHUNK_BYTES: usize = crate::hash_pipeline::PENDING_FLUSH_BYTES;
-/// Spans an overlapped store copy's reader thread may queue ahead of the
-/// writer. Two keep both kernel copies busy; more only adds resident buffers.
-const STORE_READ_AHEAD_CHUNKS: usize = 2;
 // A staged encrypted copy decrypts each span on its own, so a span must hold
 // whole cipher blocks. A full one does without cutting a tail off it.
 const _: () = assert!(STORE_HASHED_CHUNK_BYTES.is_multiple_of(crate::crypto::AES_BLOCK));
@@ -301,6 +300,86 @@ const WINDOWS_SYMLINK_FLAG_RELATIVE: u32 = 1;
 const WINDOWS_FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 /// A member's ciphertext as its decrypting reader takes it.
 type StoreCiphertext<'r> = Box<dyn Read + Send + 'r>;
+
+/// Finishes the spans of a plain stored member: checksums them.
+struct HashStoredSpans<'a>(&'a SharedHashStream);
+
+impl FinishSpan for HashStoredSpans<'_> {
+    type Read = RarResult<u64>;
+
+    fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
+        match self.0.update(span) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(error) => ControlFlow::Break(Err(error.into())),
+        }
+    }
+
+    fn end(self, read: RarResult<u64>) -> RarResult<u64> {
+        read
+    }
+}
+
+/// Finishes the spans of an encrypted stored member: decrypts them in place,
+/// cuts them to the copy limit and checksums the plaintext.
+struct DecryptStoredSpans<'a, R: Read> {
+    cipher: crate::crypto::DecryptingReader<R>,
+    stream_hash: &'a SharedHashStream,
+    limit: StoreCopyLimit,
+    member_name: &'a str,
+    written: u64,
+    /// Whether the last span ended inside a cipher block.
+    partial_block: bool,
+}
+
+impl<R: Read> FinishSpan for DecryptStoredSpans<'_, R> {
+    /// How reading the ciphertext ended.
+    type Read = std::io::Result<()>;
+
+    fn finish(&mut self, span: &mut Vec<u8>) -> ControlFlow<RarResult<u64>> {
+        if self.partial_block {
+            span.clear();
+            return ControlFlow::Break(Err(RarError::internal(
+                "encrypted store copy continued after a partial cipher block",
+            )));
+        }
+        let whole = self.cipher.decrypt_in_place(span);
+        self.partial_block = whole < span.len();
+        // The member's last block is padded past its declared size.
+        let take = self.limit.next_read_len(self.written, whole);
+        span.truncate(take);
+        if let Err(error) = self.stream_hash.update(span) {
+            return ControlFlow::Break(Err(error.into()));
+        }
+        self.written += take as u64;
+        if self.limit.is_ceiling() && take < whole {
+            return ControlFlow::Break(Err(RarArchive::resource_limit_error(
+                self.member_name,
+                self.limit.bytes().saturating_add(1),
+                self.limit.bytes(),
+            )));
+        }
+        if self.limit.is_exact() && self.written == self.limit.bytes() {
+            return ControlFlow::Break(Ok(self.written));
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn end(self, read: std::io::Result<()>) -> RarResult<u64> {
+        read.map_err(RarError::from)?;
+        if self.partial_block {
+            return Err(RarError::corrupt(
+                "encrypted data not aligned to AES block size",
+            ));
+        }
+        if self.limit.is_exact() {
+            return Err(RarError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while copying member data",
+            )));
+        }
+        Ok(self.written)
+    }
+}
 
 #[cfg(test)]
 const WINDOWS_FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -5075,16 +5154,16 @@ impl RarArchive {
     }
 
     /// [`copy_reader_to_writer`](Self::copy_reader_to_writer) for a hashed
-    /// store copy: each span is read straight into a buffer from
-    /// `stream_hash`'s pool, written, and then handed to the hash lanes, so no
-    /// byte is copied a second time on the way to the hasher.
+    /// store copy: each span is read straight into a pooled buffer, written
+    /// from it and hashed in it, so no byte is copied a second time on the way
+    /// to the hasher.
     ///
-    /// When the stream hashes on worker threads (a large member on a native
-    /// target), the reads run on a scoped thread ahead of the writes, so the
-    /// kernel's copy out of the volume and its copy into the output overlap
-    /// instead of taking turns. Chunks still reach the writer and the hasher in
-    /// order, a read error surfaces after every span read before it is
-    /// written, as in the serial loop, and the I/O calls are the same ones.
+    /// For a large member on a native target the reads run on a scoped thread
+    /// ahead of the writes, so the kernel's copy out of the volume and its copy
+    /// into the output overlap instead of taking turns. The two threads share
+    /// the checksum (see [`copy_overlapped`]). Spans still reach the writer and
+    /// the hash in order, a read error surfaces after every span read before it
+    /// is written, as in the serial loop, and the I/O calls are the same ones.
     fn copy_reader_hashed<R: Read + Send, W: Write + ?Sized>(
         reader: R,
         writer: &mut W,
@@ -5092,96 +5171,50 @@ impl RarArchive {
         limit: StoreCopyLimit,
         member_name: &str,
     ) -> RarResult<u64> {
-        if stream_hash.is_pipelined() && !crate::decompress::policy::serial() {
-            return Self::copy_reader_hashed_overlapped(
-                reader,
+        if stream_hash.overlaps_copy() {
+            return copy_overlapped(
+                |spans: &StoreSpans<HashStoredSpans<'_>>| {
+                    Self::read_store_chunks(
+                        reader,
+                        |len| spans.take_buffer(len),
+                        limit,
+                        member_name,
+                        |chunk| {
+                            // The copy has ended early: the writer failed, and
+                            // its error is the one returned.
+                            if spans.push(chunk) {
+                                Ok(())
+                            } else {
+                                Err(RarError::internal("store copy writer stopped"))
+                            }
+                        },
+                    )
+                },
+                HashStoredSpans(stream_hash),
                 writer,
-                stream_hash,
-                limit,
-                member_name,
             );
         }
-        Self::read_store_chunks(reader, stream_hash, limit, member_name, |chunk| {
-            writer.write_all(&chunk).map_err(RarError::from)?;
-            stream_hash.submit(chunk).map_err(RarError::from)
-        })
-    }
-
-    fn copy_reader_hashed_overlapped<R: Read + Send, W: Write + ?Sized>(
-        reader: R,
-        writer: &mut W,
-        stream_hash: &SharedHashStream,
-        limit: StoreCopyLimit,
-        member_name: &str,
-    ) -> RarResult<u64> {
-        Self::write_overlapped_store_chunks(
-            move |sink| Self::read_store_chunks(reader, stream_hash, limit, member_name, sink),
-            writer,
-            stream_hash,
+        Self::read_store_chunks(
+            reader,
+            |len| stream_hash.take_buffer_len(len),
+            limit,
+            member_name,
+            |chunk| {
+                writer.write_all(&chunk).map_err(RarError::from)?;
+                stream_hash.submit(chunk).map_err(RarError::from)
+            },
         )
-    }
-
-    /// Runs `produce` on a scoped thread, which passes the member's plaintext
-    /// spans in order to the sink it is given, while the calling thread writes
-    /// each span and hands it to the hash. Returns what `produce` returns,
-    /// unless a write failed.
-    fn write_overlapped_store_chunks<P, W>(
-        produce: P,
-        writer: &mut W,
-        stream_hash: &SharedHashStream,
-    ) -> RarResult<u64>
-    where
-        P: FnOnce(&mut dyn FnMut(Vec<u8>) -> RarResult<()>) -> RarResult<u64> + Send,
-        W: Write + ?Sized,
-    {
-        let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel(STORE_READ_AHEAD_CHUNKS);
-        #[cfg(test)]
-        crate::hash_pipeline::test_policy::count_reader();
-        std::thread::scope(|scope| {
-            let read_thread = std::thread::Builder::new()
-                .name("weaver-rar-read".into())
-                .spawn_scoped(scope, move || {
-                    produce(&mut |chunk| {
-                        // A closed channel means the writer failed; its error
-                        // is the one returned.
-                        chunk_tx
-                            .send(chunk)
-                            .map_err(|_| RarError::internal("store copy writer stopped"))
-                    })
-                })
-                .map_err(RarError::from)?;
-
-            let mut write_result = Ok(());
-            for chunk in &chunk_rx {
-                write_result = writer
-                    .write_all(&chunk)
-                    .and_then(|()| stream_hash.submit(chunk))
-                    .map_err(RarError::from);
-                if write_result.is_err() {
-                    break;
-                }
-            }
-            // Unblocks a reader waiting on a full channel after a write error.
-            drop(chunk_rx);
-            let read_result = read_thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            write_result?;
-            read_result
-        })
     }
 
     /// [`Self::copy_reader_hashed`] for an encrypted member. `decrypt` wraps
     /// the member's ciphertext in its decrypting reader.
     ///
-    /// When the copy overlaps (see [`Self::copy_reader_hashed`]), the
-    /// ciphertext reads move to a thread of their own, ahead of the thread
-    /// that decrypts, so the kernel's copy out of the volume, the decryption
-    /// and the kernel's copy into the output each run on their own core. One
-    /// buffer carries a span through all of them: it is read into, decrypted
-    /// in place, written, hashed and then reused. The copy limit and every
-    /// error behave as in the serial loop; a read error surfaces after every
-    /// whole block read before it is written.
+    /// When the copy overlaps, the reading thread only reads ciphertext, and
+    /// the two threads share the decryption as they do the checksum: a span is
+    /// decrypted and hashed in place, in one step, by whichever of them would
+    /// otherwise wait. The copy limit and every error behave as in the serial
+    /// loop; a read error surfaces after every whole block read before it is
+    /// written.
     fn copy_encrypted_reader_hashed<'r, R: Read + Send + 'r, W: Write + ?Sized>(
         ciphertext: R,
         decrypt: impl FnOnce(
@@ -5192,41 +5225,38 @@ impl RarArchive {
         limit: StoreCopyLimit,
         member_name: &str,
     ) -> RarResult<u64> {
-        if !stream_hash.is_pipelined() || crate::decompress::policy::serial() {
+        if !stream_hash.overlaps_copy() {
             let reader = decrypt(Box::new(ciphertext))?;
             return Self::copy_reader_hashed(reader, writer, stream_hash, limit, member_name);
         }
 
-        // Only the cipher is used: the spans reach it already read.
-        let cipher = decrypt(Box::new(std::io::empty()))?;
-        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel(STORE_READ_AHEAD_CHUNKS);
-        #[cfg(test)]
-        crate::hash_pipeline::test_policy::count_reader();
-        std::thread::scope(|scope| {
-            let fetch_thread = std::thread::Builder::new()
-                .name("weaver-rar-fetch".into())
-                .spawn_scoped(scope, move || {
-                    Self::fetch_store_ciphertext(ciphertext, stream_hash, &raw_tx)
-                })
-                .map_err(RarError::from)?;
-            // The decrypt stage owns the receiver, so when it stops, for any
-            // reason, the channel closes and the fetch thread stops with it.
-            let result = Self::write_overlapped_store_chunks(
-                move |sink| Self::decrypt_store_chunks(raw_rx, cipher, limit, member_name, sink),
-                writer,
-                stream_hash,
-            );
-            fetch_thread
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            result
-        })
+        let finish = DecryptStoredSpans {
+            // Only the cipher is used: the spans reach it already read.
+            cipher: decrypt(Box::new(std::io::empty()))?,
+            stream_hash,
+            limit,
+            member_name,
+            written: 0,
+            partial_block: false,
+        };
+        copy_overlapped(
+            |spans: &StoreSpans<DecryptStoredSpans<'_, StoreCiphertext<'r>>>| {
+                Self::fetch_store_ciphertext(
+                    ciphertext,
+                    |len| spans.take_buffer(len),
+                    |span| spans.push(span),
+                )
+            },
+            finish,
+            writer,
+        )
     }
 
-    /// The fetch stage of a staged encrypted copy: reads the member's
-    /// ciphertext into pooled spans until it ends, fails or the receiver is
-    /// gone. Every span holds whole cipher blocks except one directly before
-    /// the end or an error.
+    /// The reading side of an overlapped encrypted copy: reads the member's
+    /// ciphertext into buffers from `take_buffer` and passes them to `sink`
+    /// until the ciphertext ends, fails or `sink` returns false. Every span
+    /// holds whole cipher blocks except one directly before the end or an
+    /// error.
     ///
     /// As in [`Self::read_store_chunks`], a span is what one read returned,
     /// never topped up to full, so a read that ends early at a volume boundary
@@ -5240,20 +5270,20 @@ impl RarArchive {
     /// way on the serial path.
     fn fetch_store_ciphertext<R: Read>(
         mut ciphertext: R,
-        stream_hash: &SharedHashStream,
-        spans: &std::sync::mpsc::SyncSender<std::io::Result<Vec<u8>>>,
-    ) {
+        mut take_buffer: impl FnMut(usize) -> Vec<u8>,
+        mut sink: impl FnMut(Vec<u8>) -> bool,
+    ) -> std::io::Result<()> {
         const BLOCK: usize = crate::crypto::AES_BLOCK;
         let mut tail = [0u8; BLOCK];
         let mut tail_len = 0;
         loop {
-            let mut span = stream_hash.take_buffer_len(STORE_HASHED_CHUNK_BYTES);
+            let mut span = take_buffer(STORE_HASHED_CHUNK_BYTES);
             span[..tail_len].copy_from_slice(&tail[..tail_len]);
             let mut filled = tail_len;
             // One read, unless it leaves less than a block to pass on.
-            let stopped = loop {
+            let ended = loop {
                 match ciphertext.read(&mut span[filled..]) {
-                    Ok(0) => break Some(None),
+                    Ok(0) => break Some(Ok(())),
                     Ok(read) => {
                         filled += read;
                         if filled >= BLOCK {
@@ -5261,89 +5291,31 @@ impl RarArchive {
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(error) => break Some(Some(error)),
+                    Err(error) => break Some(Err(error)),
                 }
             };
-            if let Some(error) = stopped {
+            if let Some(end) = ended {
                 // Nothing completes the block now, but its bytes were read: a
-                // stream cipher still decrypts them, and a block cipher's
-                // stage reports ciphertext that ends here as corrupt.
+                // stream cipher still decrypts them, and a block cipher
+                // reports ciphertext that ends here as corrupt.
                 span.truncate(filled);
-                if filled > 0 && spans.send(Ok(span)).is_err() {
-                    return;
+                if filled > 0 {
+                    sink(span);
                 }
-                if let Some(error) = error {
-                    let _ = spans.send(Err(error));
-                }
-                return;
+                return end;
             }
             tail_len = filled % BLOCK;
             let whole = filled - tail_len;
             tail[..tail_len].copy_from_slice(&span[whole..filled]);
             span.truncate(whole);
-            // A closed channel means the decrypt stage is done.
-            if spans.send(Ok(span)).is_err() {
-                return;
+            if !sink(span) {
+                return Ok(());
             }
         }
     }
 
-    /// The decrypt stage of a staged encrypted copy: decrypts each fetched
-    /// span in place and passes its plaintext to `sink`, up to `limit`.
-    /// Returns the plaintext bytes passed on.
-    fn decrypt_store_chunks<R: Read>(
-        spans: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
-        mut cipher: crate::crypto::DecryptingReader<R>,
-        limit: StoreCopyLimit,
-        member_name: &str,
-        sink: &mut dyn FnMut(Vec<u8>) -> RarResult<()>,
-    ) -> RarResult<u64> {
-        let mut written = 0u64;
-        // Whether the last span ended inside a cipher block.
-        let mut partial_block = false;
-        for span in spans {
-            let mut span = span.map_err(RarError::from)?;
-            if partial_block {
-                return Err(RarError::internal(
-                    "encrypted store copy continued after a partial cipher block",
-                ));
-            }
-            let whole = cipher.decrypt_in_place(&mut span);
-            partial_block = whole < span.len();
-            // The member's last block is padded past its declared size.
-            let take = limit.next_read_len(written, whole);
-            span.truncate(take);
-            if take > 0 {
-                written += take as u64;
-                sink(span)?;
-            }
-            if limit.is_ceiling() && take < whole {
-                return Err(Self::resource_limit_error(
-                    member_name,
-                    limit.bytes().saturating_add(1),
-                    limit.bytes(),
-                ));
-            }
-            if limit.is_exact() && written == limit.bytes() {
-                return Ok(written);
-            }
-        }
-        if partial_block {
-            return Err(RarError::corrupt(
-                "encrypted data not aligned to AES block size",
-            ));
-        }
-        if limit.is_exact() {
-            return Err(RarError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "unexpected EOF while copying member data",
-            )));
-        }
-        Ok(written)
-    }
-
-    /// The hashed store copy's read loop: reads into pooled spans up to
-    /// `limit` and passes each to `sink` in order. Returns the bytes read.
+    /// The hashed store copy's read loop: reads into spans from `take_buffer`
+    /// up to `limit` and passes each to `sink` in order. Returns the bytes read.
     ///
     /// A span is whatever one read returned, never topped up to full, so a
     /// read that ends early at a volume boundary is a short span and the next
@@ -5352,7 +5324,7 @@ impl RarArchive {
     /// more processor time, in the kernel's copies and in the checksum alike.
     fn read_store_chunks<R: Read>(
         mut reader: R,
-        stream_hash: &SharedHashStream,
+        mut take_buffer: impl FnMut(usize) -> Vec<u8>,
         limit: StoreCopyLimit,
         member_name: &str,
         mut sink: impl FnMut(Vec<u8>) -> RarResult<()>,
@@ -5366,7 +5338,7 @@ impl RarArchive {
                 break;
             }
 
-            let mut chunk = stream_hash.take_buffer_len(to_read);
+            let mut chunk = take_buffer(to_read);
             let read = reader.read(&mut chunk).map_err(RarError::from)?;
             if read == 0 {
                 if limit.is_exact() {
@@ -5532,8 +5504,7 @@ impl RarArchive {
 
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            // Hashing runs off-thread for large members (see hash_pipeline).
-            let stream_hash = SharedHashStream::new(
+            let stream_hash = SharedHashStream::for_stored_copy(
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
                 expected_blake.is_some(),
@@ -6218,8 +6189,7 @@ impl RarArchive {
 
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            // Hashing runs off-thread for large members (see hash_pipeline).
-            let stream_hash = SharedHashStream::new(
+            let stream_hash = SharedHashStream::for_stored_copy(
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
                 expected_blake.is_some(),
@@ -6689,9 +6659,8 @@ impl RarArchive {
                 .with_volume_tracker(Arc::clone(&volume_tracker));
 
         let shared_hash = (expected_crc.is_some() || expected_blake.is_some()).then(|| {
-            SharedHashStream::new(
+            SharedHashStream::for_stored(
                 expected_crc.is_some(),
-                false,
                 expected_blake.is_some(),
                 unpacked_size,
             )
@@ -6886,7 +6855,7 @@ impl RarArchive {
             };
             let tracked_data_hash =
                 expected_data_hash.or(expected_crc.map(crate::types::DataHash::Crc32));
-            let stream_hash = SharedHashStream::new(
+            let stream_hash = SharedHashStream::for_stored_copy(
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Crc32(_))),
                 matches!(tracked_data_hash, Some(crate::types::DataHash::Rar14(_))),
                 expected_blake.is_some(),
@@ -7591,7 +7560,7 @@ impl RarArchive {
         // Wrap in DecryptingReader if encrypted, otherwise read directly.
         // Hashing runs off-thread for large members (see hash_pipeline).
         let stream_hash =
-            SharedHashStream::new(hash_plan.crc32, false, hash_plan.blake2sp, _unpacked_size);
+            SharedHashStream::for_stored(hash_plan.crc32, hash_plan.blake2sp, _unpacked_size);
         let mut written = 0u64;
 
         // For declared Store members, use the unpacked size to avoid copying
@@ -8033,7 +8002,7 @@ impl RarArchive {
             streaming_hash_plan(expected_crc, expected_blake, options.verify, split_after);
         // Hashing runs off-thread for large members (see hash_pipeline).
         let stream_hash =
-            SharedHashStream::new(hash_plan.crc32, false, hash_plan.blake2sp, _unpacked_size);
+            SharedHashStream::for_stored(hash_plan.crc32, hash_plan.blake2sp, _unpacked_size);
 
         let store_limit = self.store_copy_limit(fh);
 
@@ -12692,9 +12661,9 @@ mod tests {
         crate::hash_pipeline::PIPELINE_MIN_BYTES as usize + 3 * STORE_HASHED_CHUNK_BYTES + 777
     }
 
-    fn pipelined_store_hash(len: usize) -> Arc<SharedHashStream> {
-        let stream = SharedHashStream::new(true, false, true, len as u64);
-        assert!(stream.is_pipelined(), "expected the worker hash path");
+    fn overlapped_store_hash(len: usize) -> Arc<SharedHashStream> {
+        let stream = SharedHashStream::for_stored_copy(true, false, true, len as u64);
+        assert!(stream.overlaps_copy(), "expected the overlapped copy");
         stream
     }
 
@@ -12704,7 +12673,7 @@ mod tests {
         stream_hash: &SharedHashStream,
         limit: StoreCopyLimit,
     ) -> RarResult<u64> {
-        RarArchive::copy_reader_hashed_overlapped(reader, writer, stream_hash, limit, "member.bin")
+        RarArchive::copy_reader_hashed(reader, writer, stream_hash, limit, "member.bin")
     }
 
     /// The overlapped store copy writes and hashes exactly what the serial
@@ -12714,7 +12683,7 @@ mod tests {
         let data = stored_payload(overlapped_store_len());
         let limit = StoreCopyLimit::Exact(data.len() as u64);
 
-        let overlapped_hash = pipelined_store_hash(data.len());
+        let overlapped_hash = overlapped_store_hash(data.len());
         let mut overlapped = Vec::new();
         let written = overlapped_store_copy(
             scripted_store_reader(&data, None),
@@ -12726,7 +12695,7 @@ mod tests {
         let overlapped_outputs = overlapped_hash.finalize().expect("overlapped hashes");
 
         let serial_hash = SharedHashStream::new(true, false, true, 0);
-        assert!(!serial_hash.is_pipelined());
+        assert!(!serial_hash.overlaps_copy());
         let mut serial = Vec::new();
         RarArchive::copy_reader_hashed(
             scripted_store_reader(&data, None),
@@ -12756,7 +12725,7 @@ mod tests {
     fn overlapped_store_copy_reports_early_eof_after_writing_what_was_read() {
         let data = stored_payload(overlapped_store_len());
         let short = &data[..data.len() - 1000];
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut output = Vec::new();
         let err = overlapped_store_copy(
             scripted_store_reader(short, None),
@@ -12777,7 +12746,7 @@ mod tests {
     fn overlapped_store_copy_stops_at_a_read_error() {
         let data = stored_payload(overlapped_store_len());
         let fail_at = 5 * STORE_HASHED_CHUNK_BYTES + 3;
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut output = Vec::new();
         let err = overlapped_store_copy(
             scripted_store_reader(&data, Some(fail_at)),
@@ -12800,7 +12769,7 @@ mod tests {
     fn staged_encrypted_store_copy_preserves_the_stream_and_its_errors() {
         let data = stored_payload(overlapped_store_len());
         let ciphertext = StagedCipher::Rar15.encrypt(&data);
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut output = Vec::new();
         let written = RarArchive::copy_encrypted_reader_hashed(
             scripted_store_reader(&ciphertext, None),
@@ -12819,7 +12788,7 @@ mod tests {
         );
 
         let fail_at = 5 * STORE_HASHED_CHUNK_BYTES + 3;
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut output = Vec::new();
         let err = RarArchive::copy_encrypted_reader_hashed(
             scripted_store_reader(&ciphertext, Some(fail_at)),
@@ -12837,12 +12806,12 @@ mod tests {
         );
     }
 
-    /// A write error stops all three stages without leaving a thread blocked.
+    /// A write error stops both threads without leaving a thread blocked.
     #[test]
     fn staged_encrypted_store_copy_returns_the_write_error() {
         let data = stored_payload(overlapped_store_len());
         let ciphertext = StagedCipher::Rar15.encrypt(&data);
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut writer = FailingStoreWriter {
             accepted: Vec::new(),
             capacity: 2 * STORE_HASHED_CHUNK_BYTES + 5,
@@ -12959,7 +12928,7 @@ mod tests {
         let expected_blake = blake.finalize();
         for cipher in StagedCipher::ALL {
             let ciphertext = cipher.encrypt(&plain);
-            let stream_hash = pipelined_store_hash(plain.len());
+            let stream_hash = overlapped_store_hash(plain.len());
             let mut output = Vec::new();
             let written = RarArchive::copy_encrypted_reader_hashed(
                 scripted_store_reader(&ciphertext, None),
@@ -12987,7 +12956,7 @@ mod tests {
         let fail_at = 5 * STORE_HASHED_CHUNK_BYTES + 1_234;
         for cipher in StagedCipher::ALL {
             let ciphertext = cipher.encrypt(&plain);
-            let stream_hash = pipelined_store_hash(plain.len());
+            let stream_hash = overlapped_store_hash(plain.len());
             let mut output = Vec::new();
             let err = RarArchive::copy_encrypted_reader_hashed(
                 scripted_store_reader(&ciphertext, Some(fail_at)),
@@ -13042,7 +13011,7 @@ mod tests {
                             assert_eq!(crc, Some(crate::crc::hash(&output)));
                             (result, output)
                         };
-                        let staged = run(SharedHashStream::new(
+                        let staged = run(SharedHashStream::for_stored_copy(
                             true,
                             false,
                             false,
@@ -13089,29 +13058,19 @@ mod tests {
             (2 * MIB + 80, vec![], Some(MIB), vec![MIB]),
         ] {
             let case = format!("len {len}, ends {ends:?}, fail_at {fail_at:?}");
-            let stream_hash = SharedHashStream::new(true, false, false, 0);
-            let (span_tx, span_rx) = std::sync::mpsc::sync_channel(16);
-            RarArchive::fetch_store_ciphertext(
-                volume_store_reader(&data[..len], &ends, fail_at),
-                &stream_hash,
-                &span_tx,
-            );
-            drop(span_tx);
             let mut spans = Vec::new();
             let mut fetched = Vec::new();
-            let mut failed = false;
-            for span in span_rx {
-                assert!(!failed, "{case}: a span after the error");
-                match span {
-                    Ok(span) => {
-                        spans.push(span.len());
-                        fetched.extend_from_slice(&span);
-                    }
-                    Err(_) => failed = true,
-                }
-            }
+            let result = RarArchive::fetch_store_ciphertext(
+                volume_store_reader(&data[..len], &ends, fail_at),
+                |len| vec![0xEE; len],
+                |span| {
+                    spans.push(span.len());
+                    fetched.extend_from_slice(&span);
+                    true
+                },
+            );
             assert_eq!(spans, expected, "{case}");
-            assert_eq!(failed, fail_at.is_some(), "{case}");
+            assert_eq!(result.is_err(), fail_at.is_some(), "{case}");
             assert!(fetched == data[..fail_at.unwrap_or(len)], "{case}");
         }
     }
@@ -13136,8 +13095,9 @@ mod tests {
             ] {
                 for fail_at in [None, Some(MIB + 37)] {
                     let run = |expected_len: u64| {
-                        let stream_hash = SharedHashStream::new(true, false, true, expected_len);
-                        assert_eq!(stream_hash.is_pipelined(), expected_len > 0);
+                        let stream_hash =
+                            SharedHashStream::for_stored_copy(true, false, true, expected_len);
+                        assert_eq!(stream_hash.overlaps_copy(), expected_len > 0);
                         let mut output = Vec::new();
                         let result = RarArchive::copy_encrypted_reader_hashed(
                             volume_store_reader(&ciphertext, &ends, fail_at),
@@ -13186,7 +13146,7 @@ mod tests {
             let mut output = Vec::new();
             let result = RarArchive::read_store_chunks(
                 scripted_store_reader(&data[..len], fail_at),
-                &stream_hash,
+                |len| stream_hash.take_buffer_len(len),
                 StoreCopyLimit::Exact(len as u64),
                 "member.bin",
                 |chunk| {
@@ -13210,7 +13170,7 @@ mod tests {
     #[test]
     fn overlapped_store_copy_returns_the_write_error() {
         let data = stored_payload(overlapped_store_len());
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut writer = FailingStoreWriter {
             accepted: Vec::new(),
             capacity: 2 * STORE_HASHED_CHUNK_BYTES + 5,
@@ -13230,7 +13190,7 @@ mod tests {
     #[test]
     fn overlapped_store_copy_enforces_the_ceiling() {
         let data = stored_payload(overlapped_store_len());
-        let stream_hash = pipelined_store_hash(data.len());
+        let stream_hash = overlapped_store_hash(data.len());
         let mut output = Vec::new();
         let err = overlapped_store_copy(
             scripted_store_reader(&data, None),
@@ -13522,27 +13482,32 @@ mod tests {
             Self::CompressedBlake,
         ];
 
+        fn stored(self) -> bool {
+            !matches!(self, Self::CompressedCrc | Self::CompressedBlake)
+        }
+
+        fn blake(self) -> bool {
+            matches!(self, Self::StoredBlake | Self::CompressedBlake)
+        }
+
         /// A one-member archive holding `content` with the checksum of
         /// `digest_of`.
         fn archive(self, content: &[u8], digest_of: &[u8]) -> Vec<u8> {
+            self.volumes(content, digest_of, &[]).remove(0)
+        }
+
+        /// The volumes of that archive, its packed bytes split at the
+        /// ascending offsets `cuts`. Every volume but the last carries the
+        /// checksum of its own packed bytes.
+        fn volumes(self, content: &[u8], digest_of: &[u8], cuts: &[usize]) -> Vec<Vec<u8>> {
             use crate::header::common::flags;
             let vint = crate::vint::encode_vint;
 
-            let compressed = matches!(self, Self::CompressedCrc | Self::CompressedBlake);
-            let mut extra = Vec::new();
-            let mut packed = if compressed {
-                rar5_literal_stream(content)
-            } else {
+            let mut encryption = Vec::new();
+            let mut packed = if self.stored() {
                 content.to_vec()
-            };
-            let crc = if matches!(self, Self::StoredBlake | Self::CompressedBlake) {
-                let mut hasher = Blake2spHasher::new();
-                hasher.update(digest_of);
-                extra.extend_from_slice(&[34, 2, 0]);
-                extra.extend_from_slice(&hasher.finalize());
-                None
             } else {
-                Some(crate::crc::hash(digest_of))
+                rar5_literal_stream(content)
             };
             if self == Self::EncryptedStoredCrc {
                 let salt = [0x5a; 16];
@@ -13551,41 +13516,85 @@ mod tests {
                 packed.resize(packed.len().next_multiple_of(crate::crypto::AES_BLOCK), 0);
                 packed = crate::crypto::encrypt_aes256_cbc_for_test(&key, &STAGED_AES_IV, &packed);
                 // Encryption record: version 0, no flags, KDF count 0.
-                extra.extend_from_slice(&[36, 1, 0, 0, 0]);
-                extra.extend_from_slice(&salt);
-                extra.extend_from_slice(&STAGED_AES_IV);
+                encryption.extend_from_slice(&[36, 1, 0, 0, 0]);
+                encryption.extend_from_slice(&salt);
+                encryption.extend_from_slice(&STAGED_AES_IV);
             }
 
-            let file_flags = if crc.is_some() { 4 } else { 0 };
-            let mut body = Vec::new();
-            for field in [file_flags, content.len() as u64, 0o644] {
-                body.extend_from_slice(&vint(field));
-            }
-            if let Some(crc) = crc {
-                body.extend_from_slice(&crc.to_le_bytes());
-            }
-            // Method 3 with a 4 MiB dictionary, or stored.
-            let info = if compressed { (3 << 7) | (5 << 10) } else { 0 };
-            for field in [info, 1, 1] {
-                body.extend_from_slice(&vint(field));
-            }
-            body.push(b'a');
-            body.extend_from_slice(&extra);
+            let starts = std::iter::once(0).chain(cuts.iter().copied());
+            let ends = cuts.iter().copied().chain([packed.len()]);
+            let mut volumes = Vec::new();
+            for (number, (start, end)) in starts.zip(ends).enumerate() {
+                let part = &packed[start..end];
+                let last = number == cuts.len();
+                let hashed = if last { digest_of } else { part };
+                let mut extra = Vec::new();
+                let mut crc = None;
+                if self.blake() {
+                    let mut hasher = Blake2spHasher::new();
+                    hasher.update(hashed);
+                    extra.extend_from_slice(&[34, 2, 0]);
+                    extra.extend_from_slice(&hasher.finalize());
+                } else {
+                    crc = Some(crate::crc::hash(hashed));
+                }
+                extra.extend_from_slice(&encryption);
 
-            let mut sizes = Vec::new();
-            let mut header_flags = flags::DATA_AREA;
-            if !extra.is_empty() {
-                header_flags |= flags::EXTRA_AREA;
-                sizes.push(extra.len() as u64);
-            }
-            sizes.push(packed.len() as u64);
+                let file_flags = if crc.is_some() { 4 } else { 0 };
+                let mut body = Vec::new();
+                for field in [file_flags, content.len() as u64, 0o644] {
+                    body.extend_from_slice(&vint(field));
+                }
+                if let Some(crc) = crc {
+                    body.extend_from_slice(&crc.to_le_bytes());
+                }
+                // Method 3 with a 4 MiB dictionary, or stored.
+                let info = if self.stored() {
+                    0
+                } else {
+                    (3 << 7) | (5 << 10)
+                };
+                for field in [info, 1, 1] {
+                    body.extend_from_slice(&vint(field));
+                }
+                body.push(b'a');
+                body.extend_from_slice(&extra);
 
-            let mut bytes = crate::signature::RAR5_SIGNATURE.to_vec();
-            bytes.extend_from_slice(&rar5_block(1, 0, &[], &vint(0)));
-            bytes.extend_from_slice(&rar5_block(2, header_flags, &sizes, &body));
-            bytes.extend_from_slice(&packed);
-            bytes.extend_from_slice(&rar5_block(5, 0, &[], &vint(0)));
-            bytes
+                let mut sizes = Vec::new();
+                let mut header_flags = flags::DATA_AREA;
+                if !extra.is_empty() {
+                    header_flags |= flags::EXTRA_AREA;
+                    sizes.push(extra.len() as u64);
+                }
+                sizes.push(part.len() as u64);
+                if number > 0 {
+                    header_flags |= flags::SPLIT_BEFORE;
+                }
+                if !last {
+                    header_flags |= flags::SPLIT_AFTER;
+                }
+
+                // Archive flags: a volume (1), with a number field (2) after
+                // the first.
+                let mut main = Vec::new();
+                if cuts.is_empty() {
+                    main.extend_from_slice(&vint(0));
+                } else if number == 0 {
+                    main.extend_from_slice(&vint(1));
+                } else {
+                    main.extend_from_slice(&vint(3));
+                    main.extend_from_slice(&vint(number as u64));
+                }
+
+                let mut bytes = crate::signature::RAR5_SIGNATURE.to_vec();
+                bytes.extend_from_slice(&rar5_block(1, 0, &[], &main));
+                bytes.extend_from_slice(&rar5_block(2, header_flags, &sizes, &body));
+                bytes.extend_from_slice(part);
+                // End flag 1: more volumes follow.
+                bytes.extend_from_slice(&rar5_block(5, 0, &[], &vint(u64::from(!last))));
+                volumes.push(bytes);
+            }
+            volumes
         }
 
         /// Hash pipelines and read-ahead threads an extraction starts by
@@ -13594,23 +13603,23 @@ mod tests {
             match (self, via_provider) {
                 // Decoded beside the volumes, a CRC32 stays on the decoder.
                 (Self::CompressedCrc, false) => (0, 0),
-                (Self::StoredCrc | Self::StoredBlake, false) => (1, 1),
-                (Self::EncryptedStoredCrc, false) => (1, 2),
+                // A stored copy reads ahead on one thread and hashes on that
+                // one and the calling one.
+                (Self::StoredCrc | Self::StoredBlake | Self::EncryptedStoredCrc, false) => (0, 1),
                 _ => (1, 0),
             }
         }
     }
 
-    /// Volume 0 of a test archive, from memory.
-    struct MemoryVolume<'a>(&'a [u8]);
+    /// The volumes of a test archive, from memory.
+    struct MemoryVolumes<'a>(&'a [Vec<u8>]);
 
-    impl VolumeProvider for MemoryVolume<'_> {
+    impl VolumeProvider for MemoryVolumes<'_> {
         fn get_volume(
             &self,
             index: usize,
         ) -> Result<Box<dyn ReadSeek>, crate::VolumeProviderError> {
-            assert_eq!(index, 0);
-            Ok(Box::new(Cursor::new(self.0.to_vec())))
+            Ok(Box::new(Cursor::new(self.0[index].clone())))
         }
     }
 
@@ -13627,7 +13636,9 @@ mod tests {
         archive.set_password(HASHED_MEMBER_PASSWORD);
         archive.set_inline_hashing(inline);
         assert_eq!(archive.inline_hashing(), inline);
-        let provider = MemoryVolume(bytes);
+        let volumes = [bytes.to_vec()];
+        let provider = MemoryVolumes(&volumes);
+        test_policy::take_lanes();
         test_policy::take_pipelines();
         test_policy::take_readers();
         let mut output = Vec::new();
@@ -13670,17 +13681,17 @@ mod tests {
                         let output = output.unwrap_or_else(|err| panic!("{case}: {err}"));
                         assert!(output == content, "{case}, inline {inline}: output differs");
                         assert_eq!(threads, wanted, "{case}, inline {inline}");
+                        if inline || member.stored() {
+                            let lanes = crate::hash_pipeline::test_policy::take_lanes();
+                            assert_eq!(lanes, 0, "{case}, inline {inline}");
+                        }
 
                         let (output, threads) =
                             extract_counting_threads(&wrong_bytes, inline, via_provider);
                         let err = output.expect_err("one wrong byte must fail");
                         assert_eq!(threads, wanted, "{case}, inline {inline}");
-                        let blake = matches!(
-                            member,
-                            HashedMember::StoredBlake | HashedMember::CompressedBlake
-                        );
                         assert!(
-                            if blake {
+                            if member.blake() {
                                 matches!(err, RarError::Blake2Mismatch { .. })
                             } else {
                                 matches!(err, RarError::DataCrcMismatch { .. })
@@ -13691,6 +13702,176 @@ mod tests {
                     }
                     assert_eq!(errors[0], errors[1], "{case}");
                 }
+            }
+        }
+    }
+
+    /// How a stored member is taken from its volumes. Without a provider only
+    /// a solid archive can be extracted volume by volume.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum StoredRoute {
+        ToWriter,
+        ProviderToWriter,
+        ProviderToVolumes,
+    }
+
+    /// A stored member that spans volumes, large enough to overlap, copies
+    /// alike by default, in serial mode and with inline hashing: the same
+    /// bytes, the same bytes per volume and the same errors. Every route
+    /// starts one thread by default.
+    #[test]
+    fn stored_member_across_volumes_copies_alike_in_every_mode() {
+        use crate::hash_pipeline::test_policy;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Mode {
+            Default,
+            Serial,
+            Inline,
+        }
+        type Outcome = (Result<Vec<(usize, u64)>, String>, Vec<u8>);
+
+        fn run(volumes: &[Vec<u8>], route: StoredRoute, mode: Mode) -> (Outcome, [usize; 3]) {
+            struct Shared(Rc<RefCell<Vec<u8>>>);
+            impl Write for Shared {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.borrow_mut().extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+
+            let readers = volumes
+                .iter()
+                .map(|bytes| Box::new(Cursor::new(bytes.clone())) as Box<dyn ReadSeek>)
+                .collect();
+            let mut archive = RarArchive::open_volumes(readers).expect("test volumes open");
+            archive.set_password(HASHED_MEMBER_PASSWORD);
+            archive.set_inline_hashing(mode == Mode::Inline);
+            if mode == Mode::Serial {
+                archive.set_decode_mode(crate::DecodeMode::Serial);
+            }
+            let provider = MemoryVolumes(volumes);
+            let output = Rc::new(RefCell::new(Vec::new()));
+            test_policy::take_lanes();
+            test_policy::take_pipelines();
+            test_policy::take_readers();
+            let result = test_policy::with_cpus(8, || {
+                let entry = if route != StoredRoute::ToWriter {
+                    archive.by_index_via(0, &provider)?
+                } else {
+                    archive.by_index(0)?
+                };
+                match route {
+                    StoredRoute::ToWriter | StoredRoute::ProviderToWriter => entry
+                        .copy_to(&mut Shared(Rc::clone(&output)))
+                        .map(|_| Vec::new()),
+                    StoredRoute::ProviderToVolumes => {
+                        entry.copy_to_volumes(|_| Ok(Shared(Rc::clone(&output))))
+                    }
+                }
+            });
+            let threads = [
+                test_policy::take_readers(),
+                test_policy::take_pipelines(),
+                test_policy::take_lanes(),
+            ];
+            let output = output.take();
+            ((result.map_err(|err| err.to_string()), output), threads)
+        }
+
+        let threshold = crate::hash_pipeline::PIPELINE_MIN_BYTES as usize;
+        let content = stored_payload(threshold + 4_321);
+        // Inside a cipher block, inside a span, and a volume of a few bytes.
+        let cuts = [3_000_005, 3_000_012, 7_340_032];
+        for member in [
+            HashedMember::StoredCrc,
+            HashedMember::StoredBlake,
+            HashedMember::EncryptedStoredCrc,
+        ] {
+            let right = member.volumes(&content, &content, &cuts);
+            let mut wrong_member = content.clone();
+            wrong_member[7] ^= 1;
+            let wrong_member = member.volumes(&content, &wrong_member, &cuts);
+            // One wrong byte in the third volume's data.
+            let mut wrong_part = right.clone();
+            let end = rar5_block(5, 0, &[], &crate::vint::encode_vint(1)).len();
+            let at = wrong_part[2].len() - end - 1_000;
+            wrong_part[2][at] ^= 1;
+            for route in [
+                StoredRoute::ToWriter,
+                StoredRoute::ProviderToWriter,
+                StoredRoute::ProviderToVolumes,
+            ] {
+                for (volumes, fails) in
+                    [(&right, false), (&wrong_member, true), (&wrong_part, true)]
+                {
+                    let (inline, threads) = run(volumes, route, Mode::Inline);
+                    let case = format!("{member:?}, {route:?}, fails {fails}");
+                    assert_eq!(threads, [0, 0, 0], "{case}");
+                    assert_eq!(inline.0.is_err(), fails, "{case}: {:?}", inline.0);
+                    if !fails {
+                        assert!(inline.1 == content, "{case}: output differs");
+                    }
+                    for mode in [Mode::Default, Mode::Serial] {
+                        let (outcome, threads) = run(volumes, route, mode);
+                        let one_thread = if mode == Mode::Default && route == StoredRoute::ToWriter
+                        {
+                            [1, 0, 0]
+                        } else {
+                            [0, 1, 0]
+                        };
+                        assert_eq!(threads, one_thread, "{case}, {mode:?}");
+                        assert_eq!(outcome.0, inline.0, "{case}, {mode:?}");
+                        assert!(outcome.1 == inline.1, "{case}, {mode:?}: outputs differ");
+                    }
+                }
+            }
+        }
+    }
+
+    /// When a write error, a later read error and a wrong checksum coincide,
+    /// the write error is returned; without it, the read error.
+    #[test]
+    fn stored_copy_errors_keep_their_order() {
+        let data = stored_payload(overlapped_store_len());
+        let ciphertext = StagedCipher::Rar5Aes.encrypt(&data);
+        let limit = StoreCopyLimit::Exact(data.len() as u64);
+        let fail_at = 3 * STORE_HASHED_CHUNK_BYTES;
+        for encrypted in [false, true] {
+            for capacity in [STORE_HASHED_CHUNK_BYTES + 5, usize::MAX] {
+                let stream_hash = overlapped_store_hash(data.len());
+                let mut writer = FailingStoreWriter {
+                    accepted: Vec::new(),
+                    capacity,
+                };
+                let result = if encrypted {
+                    RarArchive::copy_encrypted_reader_hashed(
+                        volume_store_reader(&ciphertext, &[], Some(fail_at)),
+                        |source| StagedCipher::Rar5Aes.decrypt(source),
+                        &mut writer,
+                        &stream_hash,
+                        limit,
+                        "member.bin",
+                    )
+                } else {
+                    overlapped_store_copy(
+                        volume_store_reader(&data, &[], Some(fail_at)),
+                        &mut writer,
+                        &stream_hash,
+                        limit,
+                    )
+                };
+                let err = result.expect_err("the copy must fail").to_string();
+                let wanted = if capacity == usize::MAX {
+                    "scripted read failure"
+                } else {
+                    "scripted write failure"
+                };
+                assert!(err.contains(wanted), "encrypted {encrypted}: {err}");
+                assert!(writer.accepted == data[..capacity.min(fail_at)]);
             }
         }
     }
