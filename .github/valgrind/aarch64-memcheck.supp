@@ -15,50 +15,8 @@
 # under AddressSanitizer on both architectures, so this is Memcheck's ARM64
 # definedness tracking, not an uninitialised read. Remove this entry when a
 # newer Valgrind passes those tests without it.
-# The memcheck profile carries line tables, so Memcheck names inlined calls as
-# frames of their own: the report sits in the slice iterator's `next`, inlined
-# through `Enumerate::next` into add_tile.
 {
    reedsolomon-fft-add-tile-aarch64-cond
    Memcheck:Cond
-   fun:next<*>
-   fun:next<*>
    fun:*add_tile*
-}
-
-# 2026-12-24: three places in unrar-rs report "Conditional jump or move depends
-# on uninitialised value(s)" on ARM64, each where safe Rust tests an enum whose
-# other variant carries no value. Memcheck gives the origin as the stack slot
-# the enum was built in: the bytes a `None` leaves unwritten. Safe Rust uses
-# those bytes only after matching the variant that writes them, so this is
-# Memcheck's ARM64 definedness tracking, not an uninitialised read. None of the
-# three has `unsafe` in the flagged frame; the same tests
-# pass under x86-64 Memcheck and AddressSanitizer on both architectures.
-# Remove an entry when a newer Valgrind passes its tests without it.
-#
-# The ring worker's `root.filter(..)` on an `Option<usize>` in
-# BlockWorker::decode_block (decompress::lz::parallel::tests). The entry names
-# the inlined `Option::filter` frame only, not the decode loop around it.
-{
-   unrar-ring-worker-root-filter-aarch64-cond
-   Memcheck:Cond
-   fun:filter<usize, *decode_block*>
-   fun:decode_block
-}
-
-# `HeaderScan::reached_file_limit`, a `matches!` on an enum holding a
-# `NonZeroUsize`, inlined into the RAR4 header walk (rar4::tests). Inlined calls
-# that keep their own frame are not covered.
-{
-   unrar-rar4-walk-file-limit-aarch64-cond
-   Memcheck:Cond
-   fun:unrar_rs::rar4::walk_rar4_headers::<*>
-}
-
-# The header window's test reader comparing against its `bad_from:
-# Option<u64>` (test-only code, header::window::testing).
-{
-   unrar-header-window-probe-aarch64-cond
-   Memcheck:Cond
-   fun:<unrar_rs::header::window::testing::Probe as *>::read
 }

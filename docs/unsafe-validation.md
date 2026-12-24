@@ -71,9 +71,7 @@ the AES, BLAKE2sp, MD5 and BLAKE3 under the code being tested are
 Rust the sanitizer instruments; Memcheck uses the default backends (AWS-LC
 in `unrar-rs`, the `md5_asm` assembly in `par2-rs`), because assembly is what
 Memcheck can see and the sanitizers cannot. Memcheck builds the tests with the
-`memcheck` profile: optimised, with debug assertions and overflow checks kept,
-and with line tables, so a report names source lines and inlined calls and a
-suppression can name one inlined call instead of the function around it.
+`memcheck` profile: optimised, with debug assertions and overflow checks kept.
 
 The selected strict single-read tests cover both a permitted two-chain join
 and a one-worker execution context, so adaptive scheduling cannot leave the
@@ -269,10 +267,10 @@ write as a race, seen on x86-64 in
 `fft::differential_tests::light_decoders_agree_on_random_losses_and_consume_every_stripe_once`
 (par3-rs), with both stacks inside crossbeam-deque and no code of this
 repository on either side. Remove it when crossbeam-deque's ThreadSanitizer
-mode covers that read. Memcheck carries four suppressions, on ARM64 only, all
-`Memcheck:Cond` entries in `.github/valgrind/aarch64-memcheck.supp`, which the
-ARM64 `unsafe-valgrind` runner loads. The first, hit by the reedsolomon-rs and
-par3-rs lanes, is for `reedsolomon_rs::fft::add_tile`. ARM64 Memcheck
+mode covers that read. Memcheck carries one suppression, on ARM64 only:
+`.github/valgrind/aarch64-memcheck.supp`, loaded by the ARM64
+`unsafe-valgrind` runner (the reedsolomon-rs and par3-rs lanes hit it), holds
+one `Memcheck:Cond` entry for `reedsolomon_rs::fft::add_tile`. ARM64 Memcheck
 reports a conditional jump on uninitialised values there, reached from
 `transform_tiles_alone`/`transform_sum` in
 `fft::tests::tiled_transforms_match_whole_row_sweeps` (reedsolomon-rs) and
@@ -284,18 +282,3 @@ of `RowBank::zeroed` or collected `Vec`s, with no `set_len` or `MaybeUninit`
 in either crate's FFT), and the same tests pass under x86-64 Memcheck and
 under AddressSanitizer on both architectures. Remove it when a newer Valgrind
 passes those tests without it.
-
-The other three are hit by the unrar-rs lane. Each is a place where safe Rust
-tests an enum whose other variant carries no value, and ARM64 Memcheck reports
-a conditional jump on the bytes that variant leaves unwritten; it gives the
-stack slot the enum was built in as the origin. Safe Rust uses those bytes
-only after matching the variant that writes them. The places are the ring worker's `root.filter(..)` on an
-`Option<usize>` in `BlockWorker::decode_block` (15 tests in
-`decompress::lz::parallel::tests`), `HeaderScan::reached_file_limit` inlined
-into `walk_rar4_headers` (`rar4::tests`), and the header window's test reader
-comparing against its `bad_from: Option<u64>`. The first entry names only the
-inlined `Option::filter` call, so the decode loop around it stays checked; the
-second covers reports whose innermost frame is the RAR4 walk itself. They are
-judged false positives: no flagged frame has `unsafe`, and the same tests pass
-under x86-64 Memcheck and AddressSanitizer on both architectures. Remove
-each when a newer Valgrind passes its tests without it.
