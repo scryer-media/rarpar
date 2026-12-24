@@ -4496,11 +4496,13 @@ mod tests {
             (ascii, Some(&salt)),
             (ascii, None),
         ];
-        for (password, salt) in cases {
+        // A failure names the case by its place in the list, never by its
+        // password.
+        for (case, (password, salt)) in cases.into_iter().enumerate() {
             assert_eq!(
                 rar4_derive_key(password, salt),
                 naive_rar4_kdf(password, salt),
-                "password {password:?}, salt {salt:?}"
+                "case {case}"
             );
         }
     }
@@ -4538,7 +4540,8 @@ mod tests {
 
         let salt: [u8; 16] = core::array::from_fn(|index| (index as u8).wrapping_mul(29) ^ 0x6B);
         let long = "long-password-".repeat(6);
-        for password in ["", "password", "Grüße😀 ключ", long.as_str()] {
+        let passwords = ["", "password", "Grüße😀 ключ", long.as_str()];
+        for (index, password) in passwords.into_iter().enumerate() {
             for lg2 in [0u8, 1, 3, 7] {
                 let count = 1u32 << lg2;
                 let material = derive_rar5_material(password, &salt, lg2).unwrap();
@@ -4547,7 +4550,7 @@ mod tests {
                 let folded: [u8; 8] = core::array::from_fn(|index| {
                     check[index] ^ check[index + 8] ^ check[index + 16] ^ check[index + 24]
                 });
-                let case = format!("password {password:?}, lg2 {lg2}");
+                let case = format!("password {index}, lg2 {lg2}");
                 assert_eq!(material.key, run(0), "key: {case}");
                 assert_eq!(material.hash_key, run(16), "hash key: {case}");
                 assert_eq!(material.psw_check, folded, "password check: {case}");

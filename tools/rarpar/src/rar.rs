@@ -913,11 +913,11 @@ mod tests {
     fn password_retry_opens_a_header_encrypted_set_with_its_candidates() {
         let password = |password: &str| Some(password.to_string());
         let (result, opens, runs) = retry(HEADER_ENCRYPTED, &["right"], Some(1));
-        assert!(result.is_ok(), "{result:?}");
+        assert!(result.is_ok());
         assert_eq!((opens, runs), (vec![password("right")], 1));
 
         let (result, opens, runs) = retry(HEADER_ENCRYPTED, &["wrong", "right"], Some(2));
-        assert!(result.is_ok(), "{result:?}");
+        assert!(result.is_ok());
         assert_eq!(
             (opens, runs),
             (vec![password("wrong"), password("right")], 2)

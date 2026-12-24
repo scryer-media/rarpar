@@ -351,10 +351,8 @@ pub(crate) mod testing {
                 .unwrap_or(usize::MAX)
                 .min(self.bytes.len());
             let read = out.len().min(self.chunk).min(self.bytes.len() - start);
-            if self
-                .bad_from
-                .is_some_and(|bad| read > 0 && (start + read) as u64 > bad)
-            {
+            let bad = self.bad_from.unwrap_or(u64::MAX);
+            if read > 0 && (start + read) as u64 > bad {
                 return Err(ErrorKind::PermissionDenied.into());
             }
             out[..read].copy_from_slice(&self.bytes[start..start + read]);
