@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.15.6
+
+- Use `crc-turbo` 2.0 for PAR2 slice checksums.
+
 ## 0.15.5
 
 - Add `Par2Creator::with_source_access`: creation reads its sources through a

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.16.16
+
+- Use `crc-turbo` 2.0 for RAR and recovery record checksums.
+
 ## 0.16.15
 
 Decoding speed. Output is unchanged. Figures are medians of interleaved
