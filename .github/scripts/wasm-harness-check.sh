@@ -113,9 +113,10 @@ par2)
 	create_cases=(
 		"create rar5 lz plain (6 inputs)"
 		"create rar5 heavy (73MiB)"
+		"create striped (1MiB slices)"
 	)
-	require_tail "cases=10 failed=0"
-	canon_totals="cases=10 failed=0"
+	require_tail "cases=11 failed=0"
+	canon_totals="cases=11 failed=0"
 
 	for label in "${relocate_cases[@]}" "${reconstruct_cases[@]}"; do
 		row="$(require_row "$label |")"

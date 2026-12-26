@@ -3,6 +3,8 @@
 ## 0.15.6
 
 - Use `crc-turbo` 2.0 for PAR2 slice checksums.
+- Fix creation with large slices on threadless WebAssembly. The file digest
+  pass runs before striped encoding, avoiding an unsupported thread spawn.
 
 ## 0.15.5
 
