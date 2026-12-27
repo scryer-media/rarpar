@@ -3,6 +3,9 @@
 ## 0.16.16
 
 - Use `crc-turbo` 2.0 for RAR and recovery record checksums.
+- On WebAssembly with SIMD128, the four-channel RAR4 and RAR5 delta filter
+  decodes and interleaves sixteen rows at once. Short tails and other channel
+  counts retain the existing byte loop.
 
 ## 0.16.15
 
