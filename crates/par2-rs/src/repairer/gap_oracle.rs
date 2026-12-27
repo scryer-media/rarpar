@@ -516,7 +516,7 @@ impl RollingBlockScanner<'_> {
         }
         for (index, crc) in offsets_hit {
             let window = &data[index..index + slice_size];
-            self.collect_ordered_window_md5_matches(baseline, window, crc, scratch);
+            self.collect_ordered_window_md5_matches(baseline, window, crc, None, scratch);
             let matches = scratch.clone();
             if !budget.charge(matches.len() * std::mem::size_of::<u32>()) {
                 return Err(GapOracleError::Refused);

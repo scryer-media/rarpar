@@ -5,6 +5,10 @@
 - Use `crc-turbo` 2.0 for PAR2 slice checksums.
 - Fix creation with large slices on threadless WebAssembly. The file digest
   pass runs before striped encoding, avoiding an unsupported thread spawn.
+- On WebAssembly with SIMD128, verify four consecutive full slices together
+  after CRC checks, preserving ordered matching and scalar resynchronization.
+  Repair folds the internal checksum across eight lanes. The PAR2 file
+  format and repaired bytes are unchanged.
 
 ## 0.15.5
 
