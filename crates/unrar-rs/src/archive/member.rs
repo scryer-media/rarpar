@@ -11058,7 +11058,7 @@ mod tests {
         assert_eq!(std::fs::read(out_path).unwrap(), b"copied bytes");
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     #[test]
     fn rar5_unix_symlink_uses_rar_behavior_target_bytes() {
         use std::os::unix::ffi::OsStrExt;
