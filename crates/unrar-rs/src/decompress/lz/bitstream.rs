@@ -104,6 +104,12 @@ impl<'a> SpanCursor<'a> {
         bits
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    pub(crate) fn bytes(&self) -> &'a [u8] {
+        self.data
+    }
+
     /// Bit offset in `data` of the next unconsumed bit.
     #[inline(always)]
     pub(crate) fn position(&self) -> usize {

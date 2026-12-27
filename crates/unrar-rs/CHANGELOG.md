@@ -6,6 +6,9 @@
 - On WebAssembly with SIMD128, the four-channel RAR4 and RAR5 delta filter
   decodes and interleaves sixteen rows at once. Short tails and other channel
   counts retain the existing byte loop.
+- On WebAssembly with SIMD128, RAR4 and RAR5 decode sixteen literals at
+  once when at least 255 byte values use eight-bit codes and none are
+  shorter. Special codes, short tails and window edges use the regular decoder.
 
 ## 0.16.15
 

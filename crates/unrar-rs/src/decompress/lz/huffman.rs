@@ -83,7 +83,102 @@ pub struct HuffmanTable {
     num_symbols: usize,
 }
 
+/// Mapping for a canonical run of eight-bit literal codes. A gap of 256
+/// means that all 256 codes map to themselves.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ByteLiterals {
+    gap: u16,
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl ByteLiterals {
+    /// Return the number of literals committed. A refused group leaves the
+    /// cursor at its first code so the ordinary loop can handle it.
+    #[inline(always)]
+    pub(crate) fn write_run(
+        self,
+        data: &[u8],
+        start: usize,
+        stop: usize,
+        room: u64,
+        mut write: impl FnMut(&[u8; 16]) -> bool,
+    ) -> usize {
+        let mut count = 0;
+        let available = (stop.saturating_sub(start) / 8) as u64;
+        let limit = available.min(room) as usize;
+        while limit - count >= 16 {
+            let Some(block) = self.group(data, start + count * 8) else {
+                break;
+            };
+            if !write(&block) {
+                break;
+            }
+            count += 16;
+        }
+        count
+    }
+
+    #[inline(always)]
+    fn group(self, data: &[u8], pos: usize) -> Option<[u8; 16]> {
+        use core::arch::wasm32::{
+            i8x16_eq, i8x16_sub, u8x16_ge, u8x16_splat, u16x8_shl, u16x8_shr, v128_any_true,
+            v128_bitselect, v128_load, v128_store,
+        };
+        let bits = (pos & 7) as u32;
+        let bytes = data.get(pos >> 3..)?.first_chunk::<17>()?;
+        // SAFETY: each overlapping load fits in the 17-byte chunk.
+        let mut codes = unsafe { v128_load(bytes.as_ptr().cast()) };
+        if bits != 0 {
+            // Take the high bits of each lane from this byte and the low
+            // bits from the next. The mask discards cross-byte shift bits.
+            // SAFETY: bytes[1..] contains exactly 16 bytes.
+            let next = unsafe { v128_load(bytes.as_ptr().add(1).cast()) };
+            codes = v128_bitselect(
+                u16x8_shl(codes, bits),
+                u16x8_shr(next, 8 - bits),
+                u8x16_splat(255 << bits),
+            );
+        }
+        if self.gap != 256 {
+            // 0xff can introduce a match, a control code or a longer code.
+            if v128_any_true(i8x16_eq(codes, u8x16_splat(255))) {
+                return None;
+            }
+            // A true comparison gives -1, adding one to codes past the gap.
+            codes = i8x16_sub(codes, u8x16_ge(codes, u8x16_splat(self.gap as u8)));
+        }
+        let mut out = [0; 16];
+        // SAFETY: the destination has exactly sixteen writable bytes.
+        unsafe { v128_store(out.as_mut_ptr().cast(), codes) };
+        Some(out)
+    }
+}
+
 impl HuffmanTable {
+    /// With no shorter codes, eight-bit codes start at zero. Equal-length
+    /// symbols are sorted, so 255 literal symbols can skip at most one byte.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    pub(crate) fn byte_literals(&self) -> Option<ByteLiterals> {
+        if self.decode_pos[8] != 0
+            || !matches!(self.decode_pos[9], 255 | 256)
+            || self.decode_num[254] >= 256
+        {
+            return None;
+        }
+        let gap = if self.decode_pos[9] == 256 && self.decode_num[255] == 255 {
+            256
+        } else {
+            self.decode_num[..255]
+                .iter()
+                .enumerate()
+                .position(|(i, &v)| v as usize != i)
+                .unwrap_or(255) as u16
+        };
+        Some(ByteLiterals { gap })
+    }
+
     /// A table with no symbols, as storage for [`Self::rebuild`].
     pub(crate) const fn empty() -> Self {
         Self {
@@ -928,6 +1023,65 @@ mod tests {
         }
 
         bytes
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn literal_groups_match_canonical_decode_at_every_alignment() {
+        for gap in 0..=256 {
+            let mut lengths = [8; 257];
+            lengths[gap] = 0;
+            let table = HuffmanTable::build(&lengths).unwrap();
+            let map = table.byte_literals().unwrap();
+            for shift in 0..8 {
+                let mut data = [0u8; 17];
+                // Each lane exercises both halves of an unaligned load.
+                let mut expected = [0; 16];
+                for (i, byte) in expected.iter_mut().enumerate() {
+                    let code = ((gap + 37 * i + shift) % 255) as u8;
+                    data[i] |= code >> shift;
+                    data[i + 1] |= ((code as u16) << (8 - shift)) as u8;
+                    *byte = code + u8::from(usize::from(code) >= gap);
+                }
+                assert_eq!(map.group(&data, shift), Some(expected));
+            }
+            let mut special = [0; 17];
+            special[gap % 16] = 255;
+            assert_eq!(map.group(&special, 0).is_some(), gap == 256);
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn literal_run_respects_limits_and_declined_groups() {
+        let mut lengths = [8; 257];
+        lengths[23] = 9;
+        lengths[256] = 9;
+        let map = HuffmanTable::build(&lengths)
+            .unwrap()
+            .byte_literals()
+            .unwrap();
+        let mut data = [0; 49];
+        assert_eq!(map.write_run(&data, 3, 259, 32, |_| true), 32);
+        assert_eq!(map.write_run(&data, 3, 258, 32, |_| true), 16);
+        assert_eq!(map.write_run(&data, 3, 259, 31, |_| true), 16);
+        assert_eq!(map.write_run(&data, 3, 259, 32, |_| false), 0);
+        assert_eq!(map.write_run(&data[..16], 3, 259, 32, |_| true), 0);
+        data[17] = 255;
+        assert_eq!(map.write_run(&data, 0, 384, 48, |_| true), 16);
+        lengths[10] = 7;
+        assert!(
+            HuffmanTable::build(&lengths)
+                .unwrap()
+                .byte_literals()
+                .is_none()
+        );
+        assert!(
+            HuffmanTable::build(&[8; 254])
+                .unwrap()
+                .byte_literals()
+                .is_none()
+        );
     }
 
     #[test]
