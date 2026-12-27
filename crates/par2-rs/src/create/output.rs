@@ -1271,6 +1271,7 @@ impl<F: VolumeFile> StagedOutputs<F> {
         set_id: RecoverySetId,
         cancellation: &CancellationToken,
         observer: Option<&dyn super::CreateByteObserver>,
+        mut packed: impl Iterator<Item = [u8; 16]>,
     ) -> Result<()> {
         for volume in &mut self.volumes {
             for slot in &mut volume.recovery_slots {
@@ -1285,7 +1286,11 @@ impl<F: VolumeFile> StagedOutputs<F> {
                     });
                 }
                 let packet_length = recovery_packet_len(slice_size as u64)?;
-                let hash = std::mem::replace(&mut slot.hasher, Md5State::new()).finalize();
+                // Packed groups follow the global output order, including across
+                // volume boundaries. Any trailing rows use their streaming state.
+                let hash = packed.next().unwrap_or_else(|| {
+                    std::mem::replace(&mut slot.hasher, Md5State::new()).finalize()
+                });
                 if let Some(observer) = observer {
                     observer.recovery_header(slot.exponent, hash)?;
                 }
@@ -1718,6 +1723,8 @@ fn write_set(
         observer,
         lengths: Vec::new(),
         staged: None,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        row_hashes: Vec::new(),
     };
     let hashed_late = encode_set(
         plan,
@@ -1739,7 +1746,20 @@ fn write_set(
         let critical = build_critical_packets(plan, &sources)?;
         staged.rewrite_critical_packets(&critical, cancellation)?;
     }
-    staged.finish_recovery_headers(slice_size, plan.recovery_set_id, cancellation, observer)?;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let packed = writer
+        .row_hashes
+        .into_iter()
+        .flat_map(RecoveryGroup::finish);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let packed = std::iter::empty();
+    staged.finish_recovery_headers(
+        slice_size,
+        plan.recovery_set_id,
+        cancellation,
+        observer,
+        packed,
+    )?;
 
     #[cfg(feature = "blake3")]
     if let Some(observer) = observer {
@@ -2225,6 +2245,125 @@ fn validate_staged_layout<F: VolumeFile>(
     Ok(())
 }
 
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// Four equally striped packet digests. The 36-byte prefix leaves 28 bytes
+/// to complete the first MD5 block. Keep only the partial block between
+/// stripes and lend all intervening whole blocks directly to the kernel.
+struct RecoveryGroup {
+    stream: crate::md5_simd::Md5MultiStream,
+    heads: [[u8; 64]; 4],
+    held: usize,
+}
+
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+impl RecoveryGroup {
+    fn new(set: RecoverySetId, exponents: [RecoveryExponent; 4]) -> Self {
+        let heads = exponents.map(|exponent| {
+            let mut head = [0; 64];
+            head[..16].copy_from_slice(set.as_bytes());
+            head[16..32].copy_from_slice(crate::packet::header::TYPE_RECOVERY);
+            head[32..36].copy_from_slice(&exponent.to_le_bytes());
+            head
+        });
+        Self {
+            stream: crate::md5_simd::Md5MultiStream::new(4),
+            heads,
+            held: 36,
+        }
+    }
+
+    fn update(&mut self, mut data: [&[u8]; 4]) {
+        debug_assert!(data.iter().all(|part| part.len() == data[0].len()));
+        if self.held > 0 {
+            let take = (64 - self.held).min(data[0].len());
+            for (head, part) in self.heads.iter_mut().zip(&mut data) {
+                head[self.held..self.held + take].copy_from_slice(&part[..take]);
+                *part = &part[take..];
+            }
+            self.held += take;
+            if self.held < 64 {
+                return;
+            }
+            self.stream
+                .update(&self.heads.each_ref().map(|head| head.as_slice()));
+        }
+        let full = data[0].len() / 64 * 64;
+        if full != 0 {
+            self.stream.update(&data.map(|part| &part[..full]));
+        }
+        self.held = data[0].len() - full;
+        for (head, part) in self.heads.iter_mut().zip(data) {
+            head[..self.held].copy_from_slice(&part[full..]);
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn write_band<'d>(
+        groups: &mut Vec<Self>,
+        outputs: &mut StagedOutputs<Box<dyn OutputFile>>,
+        set_id: RecoverySetId,
+        slice_size: usize,
+        cancellation: &CancellationToken,
+        (chunks, chunk): RecoveryBand<'_, 'd>,
+        observer: Option<&dyn super::CreateByteObserver>,
+    ) -> Result<()> {
+        let mut rows = outputs.locations.chunks_exact(4);
+        for (index, group) in rows.by_ref().enumerate() {
+            if index == groups.len() {
+                let exponents = std::array::from_fn(|i| chunk(index * 4 + i, 0).0);
+                groups.push(Self::new(set_id, exponents));
+            }
+            for at in 0..chunks {
+                let mut data = [&[][..]; 4];
+                for (lane, location) in group.iter().enumerate() {
+                    check_cancel(cancellation)?;
+                    let volume = &mut outputs.volumes[location.volume_index];
+                    let slot = &mut volume.recovery_slots[location.slot_index];
+                    let (exponent, offset, bytes) = chunk(slot.output_index, at);
+                    check_chunk_bounds(slice_size, offset, bytes)?;
+                    if let Some(observer) = observer {
+                        observer.recovery_bytes(exponent, offset, bytes)?;
+                    }
+                    place_recovery_chunk(
+                        slot,
+                        &volume.file,
+                        &volume.stage_path,
+                        exponent,
+                        offset,
+                        bytes,
+                    )?;
+                    data[lane] = bytes;
+                }
+                groups[index].update(data);
+            }
+        }
+        for location in rows.remainder() {
+            let volume = &mut outputs.volumes[location.volume_index];
+            let slot = &mut volume.recovery_slots[location.slot_index];
+            store_slot_chunks(
+                slot,
+                &volume.file,
+                &volume.stage_path,
+                slice_size,
+                cancellation,
+                (chunks, chunk),
+                observer,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> [[u8; 16]; 4] {
+        let mut hashes = [[0; 16]; 4];
+        self.stream.finish(
+            &self.heads.each_ref().map(|head| &head[..self.held]),
+            None,
+            &mut hashes,
+        );
+        hashes
+    }
+}
+
 /// The outputs of a creation as the target of its recovery rows.
 struct RecoveryWriter<'a> {
     plan: &'a Par2CreatePlan,
@@ -2235,6 +2374,8 @@ struct RecoveryWriter<'a> {
     /// The bytes of each output, and the outputs, once opened.
     lengths: Vec<u64>,
     staged: Option<StagedOutputs<Box<dyn OutputFile>>>,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    row_hashes: Vec<RecoveryGroup>,
 }
 
 fn not_opened() -> Par2Error {
@@ -2272,6 +2413,8 @@ impl RecoveryTarget for RecoveryWriter<'_> {
     fn begin(&mut self, sources: &[CreationSource]) -> Result<()> {
         let critical = build_critical_packets(self.plan, sources)?;
         if let Some(staged) = &mut self.staged {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            self.row_hashes.clear();
             staged.restart_recovery(self.plan.recovery_set_id);
             return staged.rewrite_critical_packets(&critical, self.cancellation);
         }
@@ -2366,6 +2509,20 @@ impl ForwardRecoverySink for RecoveryWriter<'_> {
         if !reedsolomon_rs::threading::parallel_enabled()
             || super::encode::configured_create_threads() == 1
         {
+            // Keep the extra state bounded to 64 four-row groups. Smaller
+            // packets spend little of the creation time in this hash.
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if (4..=256).contains(&rows) && slice_size >= 32 * 1024 {
+                return RecoveryGroup::write_band(
+                    &mut self.row_hashes,
+                    outputs,
+                    self.plan.recovery_set_id,
+                    slice_size,
+                    cancellation,
+                    (chunks, chunk),
+                    observer,
+                );
+            }
             for volume in &mut outputs.volumes {
                 for pair in volume.recovery_slots.chunks_mut(2) {
                     store_slot_pair_chunks(
@@ -3107,6 +3264,34 @@ fn validation_error(path: &Path, reason: String) -> Par2Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_groups_match_scalar_packets_across_stripes() {
+        let set = RecoverySetId::from_bytes([0x52; 16]);
+        let exponents = [0, 1, 257, 65535];
+        let data = exponents.map(|exponent| {
+            (0..8192u32)
+                .map(|i| (i.wrapping_mul(71) ^ (i >> 8) ^ exponent) as u8)
+                .collect::<Vec<_>>()
+        });
+        // The 36-byte header leaves 28 bytes to the next block and 20
+        // to the MD5 padding boundary. Split on both sides of each.
+        for len in [0, 16, 20, 24, 28, 32, 64, 92, 8192] {
+            let expected = std::array::from_fn(|lane| {
+                let mut hash = recovery_hasher(set, exponents[lane]);
+                hash.update(&data[lane][..len]);
+                hash.finalize()
+            });
+            for stripe in [1, 20, 27, 28, 29, 63, 64, 65, 4096, 8192] {
+                let mut group = RecoveryGroup::new(set, exponents);
+                for start in (0..len).step_by(stripe) {
+                    let end = (start + stripe).min(len);
+                    group.update(data.each_ref().map(|bytes| &bytes[start..end]));
+                }
+                assert_eq!(group.finish(), expected, "length {len}, stripe {stripe}");
+            }
+        }
+    }
 
     /// The parallel band arm polls cancellation before every chunk of a slot,
     /// as the sequential arm does through `write_recovery_chunk`: a cancel

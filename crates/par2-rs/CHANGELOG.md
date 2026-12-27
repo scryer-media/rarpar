@@ -9,6 +9,8 @@
   after CRC checks, preserving ordered matching and scalar resynchronization.
   Repair folds the internal checksum across eight lanes. The PAR2 file
   format and repaired bytes are unchanged.
+- On WebAssembly with SIMD128, speed up creation of large recovery packets
+  by hashing four rows together, including across stripe boundaries.
 
 ## 0.15.5
 
