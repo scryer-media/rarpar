@@ -504,9 +504,9 @@ trait Rar4Sink {
     /// `8 * i`. The loop passes a constant `n` at every call.
     fn put_literals(&mut self, packed: u32, n: usize) -> Result<(), Self::Stop>;
 
-    /// Decline without writing when a group needs the ordinary path.
+    /// Write the first n literals or decline without changing the output.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    fn try_block(&mut self, _bytes: &[u8; 16]) -> bool {
+    fn try_block(&mut self, _bytes: &[u8; 16], _n: usize) -> bool {
         false
     }
 
@@ -596,8 +596,8 @@ impl<const FIRST_LAP: bool> Rar4Sink for Rar4SpanSink<'_, FIRST_LAP> {
     type Stop = Rar4Refused;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     #[inline(always)]
-    fn try_block(&mut self, bytes: &[u8; 16]) -> bool {
-        self.span.literals(bytes, 0, 16)
+    fn try_block(&mut self, bytes: &[u8; 16], n: usize) -> bool {
+        self.span.literals(bytes, 0, n)
     }
 
     #[inline(always)]
@@ -1321,8 +1321,8 @@ fn run_fast_symbols<S: Rar4Sink>(
             // The regular four-code group already reserves three bytes.
             let room = batch_out.saturating_add(3).saturating_sub(out);
             let at = bits.position();
-            let n = map.write_run(span.data, at, span.border_bit, room, |block| {
-                sink.try_block(block)
+            let n = map.write_run(span.data, at, span.border_bit, room, |block, n| {
+                sink.try_block(block, n)
             });
             if n != 0 {
                 bits = SpanBits::new(span.data, at + n * 8);
