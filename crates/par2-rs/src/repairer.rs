@@ -5882,6 +5882,62 @@ impl<'a> OrderedWindowCursor<'a> {
         self.bytes_read
     }
 
+    /// Borrow four consecutive windows for Wasm's four-lane kernel. Only
+    /// the digest work is speculative. Selection still uses the live state
+    /// at each offset, including duplicate ranking and CRC collisions.
+    fn batch_digests(
+        &mut self,
+        expected: &[usize],
+        blocks: &ScanBlockState<'_>,
+        path: &Path,
+    ) -> io::Result<Option<[[u8; 16]; 4]>> {
+        let size = self.block_size;
+        if self.out_index != 0
+            || expected.len() < 4
+            || size > SCANNER_MD5_BATCH_MEMORY_BYTES / 4
+            || self.len - self.current_offset < (4 * size) as u64
+        {
+            return Ok(None);
+        }
+        if self.buffer.len() < 4 * size {
+            let extra = 4 * size - self.buffer.len();
+            if self.buffer.try_reserve_exact(extra).is_err() {
+                return Ok(None);
+            }
+            self.buffer.resize(4 * size, 0);
+        }
+        self.fill_to(4 * size)?;
+        if self.tail_index < 4 * size {
+            return Ok(None);
+        }
+        let windows: [&[u8]; 4] = std::array::from_fn(|i| &self.buffer[i * size..(i + 1) * size]);
+        for (lane, &index) in expected[..4].iter().enumerate() {
+            let crc = if lane == 0 {
+                self.crc
+            } else {
+                checksum::crc32(windows[lane])
+            };
+            if blocks.block(index).checksum.crc32 != crc
+                || !can_select_ordered_match(index, Some(index), path, blocks)
+            {
+                return Ok(None);
+            }
+        }
+        let mut digests = [[0; 16]; 4];
+        md5_simd::md5_multi_into(&windows, None, &mut digests);
+        Ok(Some(digests))
+    }
+
+    /// Move to the next resident SIMD lane. Its CRC was checked against
+    /// the expected block before any digests were calculated.
+    fn advance_lane(&mut self, crc: u32) {
+        self.current_offset += self.block_size as u64;
+        self.in_index += self.block_size;
+        self.out_index += self.block_size;
+        debug_assert!(self.in_index <= self.tail_index);
+        self.crc = crc;
+    }
+
     fn step(&mut self) -> io::Result<bool> {
         debug_assert!(!self.parked, "a parked window has no bytes to slide");
         if self.current_offset >= self.last_full_offset() {
@@ -5889,6 +5945,15 @@ impl<'a> OrderedWindowCursor<'a> {
             return Ok(false);
         }
 
+        // A failed SIMD lane may start several slices into the buffer.
+        // Rebase it before sliding, including when the old window ended
+        // exactly at the end of the allocation.
+        if self.out_index >= self.block_size {
+            self.buffer.copy_within(self.out_index..self.tail_index, 0);
+            self.tail_index -= self.out_index;
+            self.in_index -= self.out_index;
+            self.out_index = 0;
+        }
         self.current_offset += 1;
         if self.tail_index <= self.in_index {
             self.fill(true)?;
@@ -5899,13 +5964,6 @@ impl<'a> OrderedWindowCursor<'a> {
         self.in_index += 1;
         self.out_index += 1;
         self.crc = crc_slide_char(self.crc, incoming, outgoing, self.window_table);
-
-        if self.out_index == self.block_size {
-            self.buffer.copy_within(self.out_index..self.tail_index, 0);
-            self.tail_index -= self.block_size;
-            self.in_index -= self.block_size;
-            self.out_index = 0;
-        }
 
         Ok(true)
     }
@@ -6802,6 +6860,16 @@ impl<'a> RollingBlockScanner<'a> {
         let mut current_step_run = 0u64;
         let mut steps_since_poll = 0u64;
         let mut scan_offset = scan_distance / 2;
+        // Only a contiguous walk can retain read-ahead. Never widen the ring
+        // for settled skips, the gap oracle, sampling, or mapped cursors.
+        let batch_windows = cfg!(any(
+            test,
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )) && settled_runs.is_empty()
+            && oracle_walk.is_none()
+            && !scan_options.skip_data
+            && scanner_md5_batch_lanes(slice_size) >= 4;
+        let mut pending = None;
 
         while cursor.offset() <= cursor.last_full_offset() {
             // Retire runs the cursor has already passed. A block match or a
@@ -6892,6 +6960,24 @@ impl<'a> RollingBlockScanner<'a> {
                 // A hash is a slice of work the step count does not see, so
                 // it counts towards the cancellation poll at its own size.
                 steps_since_poll = steps_since_poll.saturating_add(slice_len);
+                let mut digest = None;
+                if batch_windows
+                    && let Some(position) = preferred_next
+                    && let OrderedWalkCursor::Ring(ring) = &mut cursor
+                {
+                    if pending.is_none() {
+                        check_cancel_token(cancel)?;
+                        pending = ring
+                            .batch_digests(&ordered_full_blocks[position..], blocks, path)?
+                            .map(|digests| digests.into_iter());
+                    }
+                    if let Some(lanes) = pending.as_mut() {
+                        digest = lanes.next();
+                        if lanes.len() == 0 {
+                            pending = None;
+                        }
+                    }
+                }
                 match hit {
                     // The pre-pass hashed this window already; its match set
                     // is the one `scan_ordered_window` would compute.
@@ -6916,6 +7002,7 @@ impl<'a> RollingBlockScanner<'a> {
                             crc,
                             offset: cursor.offset(),
                         },
+                        digest,
                         blocks,
                     ),
                 }
@@ -6924,7 +7011,16 @@ impl<'a> RollingBlockScanner<'a> {
             };
 
             if let Some(selected) = selected {
-                if blocks.block(selected).file_id == target_file.file_id {
+                if Some(selected) != expected_block {
+                    pending = None;
+                }
+                if batch_windows && Some(selected) == expected_block {
+                    // The expected index is known even on the last lane. A
+                    // search from the start for every match is quadratic.
+                    preferred_next = preferred_next
+                        .map(|position| position + 1)
+                        .filter(|&position| position < ordered_full_blocks.len());
+                } else if blocks.block(selected).file_id == target_file.file_id {
                     preferred_next = ordered_full_blocks
                         .iter()
                         .position(|block_index| *block_index == selected)
@@ -6942,6 +7038,14 @@ impl<'a> RollingBlockScanner<'a> {
 
                 // A selected block is at most a slice long.
                 let distance = blocks.block(selected).expected_len.min(slice_len);
+                if pending.is_some()
+                    && let Some(position) = preferred_next
+                    && let OrderedWalkCursor::Ring(ring) = &mut cursor
+                {
+                    debug_assert_eq!(distance, slice_len);
+                    ring.advance_lane(blocks.block(ordered_full_blocks[position]).checksum.crc32);
+                    continue;
+                }
                 if oracle_walk.is_some() {
                     // Land without reading; the next pass of the loop reads
                     // the window only if the pre-pass does not vouch for it.
@@ -6958,6 +7062,7 @@ impl<'a> RollingBlockScanner<'a> {
                 continue;
             }
 
+            pending = None;
             preferred_next = None;
             if cursor.is_parked() {
                 // A recorded hit: its window was never read, so the step is a
@@ -7028,9 +7133,11 @@ impl<'a> RollingBlockScanner<'a> {
     fn scan_ordered_window(
         &self,
         window: OrderedWindowMatch<'_>,
+        digest: Option<[u8; 16]>,
         blocks: &mut ScanBlockState<'_>,
     ) -> Option<usize> {
-        let matches = self.ordered_window_md5_matches(blocks.baseline(), window.data, window.crc);
+        let matches =
+            self.ordered_window_md5_matches(blocks.baseline(), window.data, window.crc, digest);
         self.select_ordered_match(
             OrderedSelection {
                 path: window.path,
@@ -7073,9 +7180,10 @@ impl<'a> RollingBlockScanner<'a> {
         blocks: &[SourceBlock],
         data: &[u8],
         crc: u32,
+        digest: Option<[u8; 16]>,
     ) -> Vec<u32> {
         let mut matches = Vec::new();
-        self.collect_ordered_window_md5_matches(blocks, data, crc, &mut matches);
+        self.collect_ordered_window_md5_matches(blocks, data, crc, digest, &mut matches);
         matches
     }
 
@@ -7087,13 +7195,13 @@ impl<'a> RollingBlockScanner<'a> {
         blocks: &[SourceBlock],
         data: &[u8],
         crc: u32,
+        mut md5: Option<[u8; 16]>,
         matches: &mut Vec<u32>,
     ) {
         matches.clear();
         let Some(candidates) = self.table.candidates(crc) else {
             return;
         };
-        let mut md5 = None;
         for block_index in candidates {
             let block = &blocks[*block_index];
             if block.expected_len != self.table.slice_size {
@@ -7494,7 +7602,7 @@ impl<'a> RollingBlockScanner<'a> {
             read_exact_file_at(file, &mut read_buffer[..read_len], read_offset)?;
             for (index, window) in read_buffer[..read_len].chunks_exact(slice_size).enumerate() {
                 let crc = checksum::crc32(window);
-                self.collect_ordered_window_md5_matches(blocks, window, crc, candidates);
+                self.collect_ordered_window_md5_matches(blocks, window, crc, None, candidates);
                 if candidates.is_empty() {
                     continue;
                 }
@@ -7565,8 +7673,12 @@ impl<'a> RollingBlockScanner<'a> {
                 blocks,
             ) {
                 stats.windows_hashed += 1;
-                let matches =
-                    self.ordered_window_md5_matches(blocks.baseline(), cursor.data(), cursor.crc());
+                let matches = self.ordered_window_md5_matches(
+                    blocks.baseline(),
+                    cursor.data(),
+                    cursor.crc(),
+                    None,
+                );
                 self.select_ordered_match(selection, &matches, blocks)
             } else {
                 None
@@ -12032,6 +12144,78 @@ mod tests {
                     .wrapping_add((index as u8).wrapping_mul(11))
             })
             .collect()
+    }
+
+    #[test]
+    fn ordered_batch_borrows_four_full_windows_and_leaves_selection_to_the_walk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("target.bin");
+        let size = 68;
+        let mut data: Vec<_> = [0, 1, 1, 3, 4, 5, 6, 7]
+            .into_iter()
+            .flat_map(|seed| seeded_block(seed, size))
+            .collect();
+        data.extend_from_slice(b"tail");
+        let set = synthetic_set(&[("target.bin", &data)], size as u64);
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let scanner = RollingBlockScanner::new(&state.hash_table, size as u64);
+        let blocks = ScanBlockState::new(&state.blocks);
+
+        for damaged in [false, true] {
+            if damaged {
+                data[2 * size + 7] ^= 0xff;
+            }
+            fs::write(&path, &data).unwrap();
+            let mut ring =
+                OrderedWindowCursor::new_at(&path, size, &scanner.window_table, 0).unwrap();
+            let batch = ring.batch_digests(&[0, 1, 2, 3], &blocks, &path).unwrap();
+            if damaged {
+                assert!(batch.is_none(), "a CRC miss must decline the batch");
+            } else {
+                let expected =
+                    std::array::from_fn(|i| checksum::md5(&data[i * size..(i + 1) * size]));
+                assert_eq!(batch, Some(expected));
+            }
+            assert_eq!(ring.offset(), 0);
+            assert_eq!(ring.bytes_read(), (4 * size) as u64);
+            assert_ordered_scan_parity(&state, &path);
+        }
+    }
+
+    #[test]
+    fn ordered_batch_can_resume_sliding_from_any_lane() {
+        // WASI has no std::env::temp_dir. Use the test runner's preopen.
+        #[cfg(target_os = "wasi")]
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(target_os = "wasi"))]
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("target.bin");
+        let size = 68;
+        let data: Vec<_> = (0..8).flat_map(|seed| seeded_block(seed, size)).collect();
+        fs::write(&path, &data).unwrap();
+        let set = synthetic_set(&[("target.bin", &data)], size as u64);
+        let state = RepairState::from_set(dir.path(), set).unwrap();
+        let scanner = RollingBlockScanner::new(&state.hash_table, size as u64);
+        let blocks = ScanBlockState::new(&state.blocks);
+        for last in 1..=3 {
+            let mut ring =
+                OrderedWindowCursor::new_at(&path, size, &scanner.window_table, 0).unwrap();
+            ring.batch_digests(&[0, 1, 2, 3], &blocks, &path)
+                .unwrap()
+                .unwrap();
+            for lane in 1..=last {
+                ring.advance_lane(blocks.block(lane).checksum.crc32);
+            }
+            assert_eq!(ring.bytes_read(), (4 * size) as u64);
+            for offset in last * size..=data.len() - size {
+                let expected = &data[offset..offset + size];
+                assert_eq!(ring.offset(), offset as u64);
+                assert_eq!(ring.data(), expected);
+                assert_eq!(ring.crc(), checksum::crc32(expected));
+                assert_eq!(ring.step().unwrap(), offset + size < data.len());
+            }
+            assert_eq!(ring.bytes_read(), data.len() as u64);
+        }
     }
 
     #[test]

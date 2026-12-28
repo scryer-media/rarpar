@@ -1470,15 +1470,18 @@ impl CpuKernelKind {
     /// Complete method contract. Controller policy reads this value; the enum
     /// itself is only the arithmetic dispatch selector.
     fn method(self) -> CpuMethodContract {
+        // Wasm keeps plain byte order, but folds two vectors per block
+        // into eight independent GF(2^16) checksum lanes.
+        const WASM_SIMD: bool = cfg!(all(target_arch = "wasm32", target_feature = "simd128"));
         match self {
             Self::Plain => CpuMethodContract {
-                stride: 2,
+                stride: if WASM_SIMD { 32 } else { 2 },
                 alignment: 64,
                 ideal_input_multiple: 1,
                 preferred_input_grouping: crate::cpu_repair_controller::DEFAULT_INPUT_GROUPING,
                 staging_multiple: 1,
                 ideal_chunk_size: PLAIN_IDEAL_CHUNK_BYTES,
-                checksum_width: 2,
+                checksum_width: if WASM_SIMD { 16 } else { 2 },
                 prefetch: CpuPrefetch {
                     inputs_per_invoke: 0,
                     input_distance_shift: 0,
@@ -2324,6 +2327,29 @@ fn update_packed_checksum(checksum: &mut [u8], block: &[u8]) {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn fold_packed_checksum_wasm(data: &[u8]) -> [u8; 64] {
+    use core::arch::wasm32::{
+        i16x8_add, i16x8_shr, i16x8_splat, v128_and, v128_load, v128_store, v128_xor,
+    };
+
+    let mut acc = i16x8_splat(0);
+    for block in data.as_chunks::<32>().0 {
+        // SAFETY: the two unaligned loads cover exactly one 32-byte block.
+        let folded = unsafe {
+            let p = block.as_ptr();
+            v128_xor(v128_load(p.cast()), v128_load(p.add(16).cast()))
+        };
+        // Arithmetic shift broadcasts each lane's high bit as a mask.
+        let reduce = v128_and(i16x8_shr(acc, 15), i16x8_splat(0x100b));
+        acc = v128_xor(i16x8_add(acc, acc), v128_xor(reduce, folded));
+    }
+    let mut out = [0; 64];
+    // SAFETY: the accumulator fills the first 16 bytes of the result.
+    unsafe { v128_store(out.as_mut_ptr().cast(), acc) };
+    out
+}
+
 /// Fold `data` into a zero-initialized `checksum_width`-byte accumulator,
 /// block by block. Shared by the writer and the verifier so the two can never
 /// drift.
@@ -2332,6 +2358,10 @@ fn update_packed_checksum(checksum: &mut [u8], block: &[u8]) {
 /// rather than storing it back after every block — at `checksum_width == 2`
 /// with `block_len == 2` that store/reload is the entire cost of the loop.
 fn fold_packed_checksum(data: &[u8], block_len: usize, checksum_width: usize) -> [u8; 64] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if (block_len, checksum_width) == (32, 16) {
+        return fold_packed_checksum_wasm(data);
+    }
     // 16-byte-multiple widths have a faithful ParPar NEON form; see
     // [`parpar_neon_checksum`]. Shapes it declines fall through. NOTE: aarch64
     // currently only ever reaches width 2 — see that module's "Reachability".
@@ -8355,6 +8385,11 @@ pub(crate) mod tests {
                 assert_eq!(
                     got, want,
                     "checksum differs width={width} block_len={block_len} blocks={blocks}"
+                );
+                assert_eq!(
+                    &fold_packed_checksum(&data, block_len, width)[..width],
+                    want,
+                    "whole checksum differs width={width} block_len={block_len} blocks={blocks}"
                 );
 
                 #[cfg(any(

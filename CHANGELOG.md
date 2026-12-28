@@ -3,6 +3,10 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.11.2
+
+- Use `crc-turbo` 2.0 for CRC checks in the CLI, PAR2, PAR3 and RAR.
+
 ## rarpar 0.11.1
 
 - `rar extract`, `rar test`, `auto` and `cleanup` open a set once per run

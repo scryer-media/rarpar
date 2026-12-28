@@ -94,6 +94,69 @@ pub(crate) fn apply_delta_into(src: &[u8], out: &mut [u8], channels: u8) {
     }
 }
 
+/// Decode sixteen rows of four independent byte streams per iteration.
+/// A prefix sum of the deltas in each stream gives the distance from the
+/// last byte of the previous group. All additions wrap within byte lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn delta_four_wasm(lanes: [&[u8]; 4], out: &mut [u8]) {
+    use core::arch::wasm32::{
+        i8x16_add, i8x16_shuffle, i8x16_splat, i8x16_sub, v128, v128_load, v128_store,
+    };
+
+    #[inline(always)]
+    fn decode(mut sum: v128, carry: &mut v128) -> v128 {
+        let zero = i8x16_splat(0);
+        let shifted = i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+            zero, sum,
+        );
+        sum = i8x16_add(sum, shifted);
+        let shifted = i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
+            zero, sum,
+        );
+        sum = i8x16_add(sum, shifted);
+        let shifted = i8x16_shuffle::<12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27>(
+            zero, sum,
+        );
+        sum = i8x16_add(sum, shifted);
+        let shifted = i8x16_shuffle::<8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23>(
+            zero, sum,
+        );
+        sum = i8x16_add(sum, shifted);
+        let values = i8x16_sub(*carry, sum);
+        *carry = i8x16_shuffle::<15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15>(
+            values, values,
+        );
+        values
+    }
+
+    #[inline(always)]
+    fn zip(a: v128, b: v128) -> [v128; 2] {
+        [
+            i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(a, b),
+            i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(a, b),
+        ]
+    }
+
+    let mut carry = [i8x16_splat(0); 4];
+    let mut streams = lanes.map(|lane| lane.as_chunks::<16>().0.iter());
+    for block in out.as_chunks_mut::<64>().0 {
+        let [a, b, c, d] = std::array::from_fn(|i| {
+            let bytes = streams[i].next().unwrap();
+            // SAFETY: each stream iterator yields complete 16-byte arrays.
+            let deltas = unsafe { v128_load(bytes.as_ptr().cast()) };
+            decode(deltas, &mut carry[i])
+        });
+        let [ac0, ac1] = zip(a, c);
+        let [bd0, bd1] = zip(b, d);
+        let [x, y] = zip(ac0, bd0);
+        let [z, w] = zip(ac1, bd1);
+        for (dst, values) in block.as_chunks_mut::<16>().0.iter_mut().zip([x, y, z, w]) {
+            // SAFETY: each output slot has room for one unaligned vector.
+            unsafe { v128_store(dst.as_mut_ptr().cast(), values) };
+        }
+    }
+}
+
 /// Undo a delta with few channels one output row at a time.
 ///
 /// Each byte depends on the one before it in its own channel only, so a row's
@@ -109,7 +172,21 @@ fn delta_rows<const CHANNELS: usize>(src: &[u8], out: &mut [u8]) {
 
     let mut prev = [0u8; CHANNELS];
     let full = lanes.map(|lane| &lane[..rows.len()]);
-    for (index, row) in rows.iter_mut().enumerate() {
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    let start = 0;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let start = if CHANNELS == 4 && rows.len() >= 16 {
+        let rows_done = rows.len() / 16 * 16;
+        delta_four_wasm(
+            [full[0], full[1], full[2], full[3]],
+            rows[..rows_done].as_flattened_mut(),
+        );
+        prev = rows[rows_done - 1];
+        rows_done
+    } else {
+        0
+    };
+    for (index, row) in rows.iter_mut().enumerate().skip(start) {
         for (value, lane) in prev.iter_mut().zip(&full) {
             *value = value.wrapping_sub(lane[index]);
         }
@@ -543,7 +620,7 @@ mod tests {
     #[test]
     fn delta_matches_the_byte_loop_for_every_channel_count() {
         let mut state = 7u64;
-        for len in (0..70usize).chain([255, 256, 1021]) {
+        for len in (0..70usize).chain(125..=133).chain([255, 256, 1021, 4097]) {
             let src: Vec<u8> = (0..len).map(|_| filter_bytes(&mut state)).collect();
             for channels in 1..=32u8 {
                 let mut expected = vec![0u8; len];

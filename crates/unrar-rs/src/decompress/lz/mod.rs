@@ -317,6 +317,12 @@ struct SpanState<'a> {
 trait SpanOutput {
     /// Write 1..=4 literals, literal `i` in bits `8 * i` of `packed`.
     fn put_literals(&mut self, packed: u32, count: usize) -> bool;
+
+    /// Write the first n literals or decline without changing the output.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn try_block(&mut self, _bytes: &[u8; 16], _n: usize) -> bool {
+        false
+    }
     fn put_match(&mut self, distance: usize, length: usize) -> RarResult<bool>;
 }
 
@@ -340,6 +346,12 @@ impl SpanOutput for Window {
 }
 
 impl<const FIRST_LAP: bool> SpanOutput for ReplaySpan<'_, FIRST_LAP> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    fn try_block(&mut self, bytes: &[u8; 16], n: usize) -> bool {
+        self.literals(bytes, 0, n)
+    }
+
     #[inline(always)]
     fn put_literals(&mut self, packed: u32, count: usize) -> bool {
         self.short_literals(packed, count)
@@ -377,7 +389,22 @@ fn decode_span_symbols<O: SpanOutput>(
         mut last_length,
     } = *state;
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let literals = tables.nc.byte_literals();
     let outcome = loop {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(map) = literals {
+            // The regular four-code group already reserves three bytes.
+            let room = limits.group_out.saturating_add(3).saturating_sub(out);
+            let at = bits.position();
+            let n = map.write_run(bits.bytes(), at, limits.stop, room, |block, n| {
+                output.try_block(block, n)
+            });
+            if n != 0 {
+                bits = SpanCursor::new(bits.bytes(), at + n * 8);
+                out += n as u64;
+            }
+        }
         bits.refill();
         let mut entry = tables.nc_wide.entry(bits.window());
 

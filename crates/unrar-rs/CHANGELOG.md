@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.16
+
+- Use `crc-turbo` 2.0 for RAR and recovery record checksums.
+- On WebAssembly with SIMD128, the four-channel RAR4 and RAR5 delta filter
+  decodes and interleaves sixteen rows at once. Short tails and other channel
+  counts retain the existing byte loop.
+- On WebAssembly with SIMD128, RAR4 and RAR5 decode up to sixteen literals
+  at once when at least 248 byte values use eight-bit codes. Each group
+  stops before the first special symbol or different code length. The
+  regular decoder handles that symbol, short tails and window edges.
+- Speed up Huffman table construction on WebAssembly with SIMD128 by
+  counting groups of sixteen identical literal code lengths together.
+
 ## 0.16.15
 
 Decoding speed. Output is unchanged. Figures are medians of interleaved

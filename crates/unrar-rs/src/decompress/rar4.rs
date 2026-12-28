@@ -504,6 +504,12 @@ trait Rar4Sink {
     /// `8 * i`. The loop passes a constant `n` at every call.
     fn put_literals(&mut self, packed: u32, n: usize) -> Result<(), Self::Stop>;
 
+    /// Write the first n literals or decline without changing the output.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    fn try_block(&mut self, _bytes: &[u8; 16], _n: usize) -> bool {
+        false
+    }
+
     /// Apply a match of `length` bytes at `distance`.
     ///
     /// Nothing here knows about the declared unpacked size: `Unpack29` copies
@@ -588,6 +594,11 @@ struct Rar4SpanSink<'a, const FIRST_LAP: bool> {
 
 impl<const FIRST_LAP: bool> Rar4Sink for Rar4SpanSink<'_, FIRST_LAP> {
     type Stop = Rar4Refused;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    fn try_block(&mut self, bytes: &[u8; 16], n: usize) -> bool {
+        self.span.literals(bytes, 0, n)
+    }
 
     #[inline(always)]
     fn put_literals(&mut self, packed: u32, n: usize) -> Result<(), Rar4Refused> {
@@ -1302,7 +1313,22 @@ fn run_fast_symbols<S: Rar4Sink>(
         }};
     }
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let literals = tables.ld.byte_literals();
     let outcome = loop {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Some(map) = literals {
+            // The regular four-code group already reserves three bytes.
+            let room = batch_out.saturating_add(3).saturating_sub(out);
+            let at = bits.position();
+            let n = map.write_run(span.data, at, span.border_bit, room, |block, n| {
+                sink.try_block(block, n)
+            });
+            if n != 0 {
+                bits = SpanBits::new(span.data, at + n * 8);
+                out += n as u64;
+            }
+        }
         bits.refill();
         let mut entry = tables.ld_wide.entry(bits.window);
 

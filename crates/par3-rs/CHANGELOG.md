@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.5
+
+- Use `crc-turbo` 2.0 for PAR3 and embedded archive checksums.
+
 ## 0.9.4
 
 - Add `creation::CreationInput` and `CreationPlan::from_inputs`: protect files

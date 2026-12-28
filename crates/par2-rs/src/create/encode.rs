@@ -3333,8 +3333,8 @@ pub(crate) fn plan_creation_feed(
     }
 }
 
-/// The dense plan when the hashing read runs beside it, or `None` when whole
-/// slices fit and the pass hashes the sources itself.
+/// The dense plan when the hashing read runs beside it. Return `None` when
+/// threads are unavailable or whole slices fit and the pass hashes them.
 ///
 /// The read's windows come out of the memory limit and the encoder plans
 /// within the rest. The windows take the first shape of
@@ -3353,6 +3353,11 @@ fn plan_beside_hash(
     requested_kernel: ForwardKernel,
     stripe: StripePolicy,
 ) -> Result<Option<(super::source::HashReads, ResolvedKernel, BufferPlan)>> {
+    // A striped pass needs an ordered hash scan. On threadless Wasm let
+    // encode_set run it first, without reserving a second reader's buffers.
+    if !reedsolomon_rs::threading::parallel_enabled() {
+        return Ok(None);
+    }
     let plan = |limit| {
         select_kernel_for_memory(
             slice_size,

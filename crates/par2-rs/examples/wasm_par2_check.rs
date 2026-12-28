@@ -464,6 +464,7 @@ struct CreateCase {
     dir: &'static str,
     /// Input file names within `dir` that the created set protects.
     inputs: &'static [&'static str],
+    block_bytes: Option<u64>,
 }
 
 const CREATE_CASES: &[CreateCase] = &[
@@ -471,6 +472,7 @@ const CREATE_CASES: &[CreateCase] = &[
     // rayon task per file) as well as banded recovery accumulation.
     CreateCase {
         label: "create rar5 lz plain (6 inputs)",
+        block_bytes: None,
         dir: "rar5_lz_plain",
         inputs: &[
             "fixture_rar5_lz_plain.part1.rar",
@@ -485,6 +487,15 @@ const CREATE_CASES: &[CreateCase] = &[
     // where creation-side threading actually has something to divide.
     CreateCase {
         label: "create rar5 heavy (73MiB)",
+        block_bytes: None,
+        dir: "rar5_heavy_damage",
+        inputs: &["fixture_rar5_heavy_damage.rar"],
+    },
+    // The dense encoder splits large slices across stripes. A threadless
+    // runtime must finish hashing the file before starting those passes.
+    CreateCase {
+        label: "create striped (1MiB slices)",
+        block_bytes: Some(1 << 20),
         dir: "rar5_heavy_damage",
         inputs: &["fixture_rar5_heavy_damage.rar"],
     },
@@ -520,6 +531,9 @@ fn run_create(fixtures_root: &Path, scratch_root: &Path, case: &CreateCase) -> R
     // 5% default matches a realistic set; raising it via the env knob produces a
     // compute-bound workload where thread scaling is observable rather than
     // buried under I/O and hashing.
+    if let Some(bytes) = case.block_bytes {
+        options.block_sizing = par2_rs::BlockSizing::Bytes(bytes);
+    }
     options.recovery_amount = RecoveryAmount::Percent(recovery_percent());
     options.memory_limit = Some(memory_limit());
     options.overwrite = true;

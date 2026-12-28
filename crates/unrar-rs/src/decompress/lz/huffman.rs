@@ -83,7 +83,156 @@ pub struct HuffmanTable {
     num_symbols: usize,
 }
 
+/// A contiguous range of eight-bit literal codes, with up to eight
+/// missing byte values. Each gap stores the first index affected by it.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[derive(Clone, Copy)]
+pub(crate) struct ByteLiterals {
+    first: u8,
+    count: u16,
+    gaps: [u8; 8],
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+impl ByteLiterals {
+    /// Return the number of literals committed. A refused group leaves the
+    /// cursor at its first code so the ordinary loop can handle it.
+    #[inline(always)]
+    pub(crate) fn write_run(
+        self,
+        data: &[u8],
+        start: usize,
+        stop: usize,
+        room: u64,
+        mut write: impl FnMut(&[u8; 16], usize) -> bool,
+    ) -> usize {
+        let mut count = 0;
+        let available = (stop.saturating_sub(start) / 8) as u64;
+        let limit = available.min(room) as usize;
+        while limit - count >= 16 {
+            let Some((block, n)) = self.group(data, start + count * 8) else {
+                break;
+            };
+            // Commit only the literal prefix. The ordinary decoder must
+            // see the following code at its original bit position.
+            if n != 16 {
+                if write(&block, n) {
+                    count += n;
+                }
+                break;
+            }
+            if !write(&block, 16) {
+                break;
+            }
+            count += 16;
+        }
+        count
+    }
+
+    /// Only the first n bytes returned are literals. Later lanes may be
+    /// derived from special codes or from bits past the end of that code.
+    #[inline(always)]
+    fn group(self, data: &[u8], pos: usize) -> Option<([u8; 16], usize)> {
+        use core::arch::wasm32::{
+            i8x16_sub, u8x16_ge, u8x16_splat, u16x8_shl, u16x8_shr, v128_any_true, v128_bitselect,
+            v128_load, v128_store,
+        };
+        let bits = (pos & 7) as u32;
+        let bytes = data.get(pos >> 3..)?.first_chunk::<17>()?;
+        // SAFETY: each overlapping load fits in the 17-byte chunk.
+        let mut codes = unsafe { v128_load(bytes.as_ptr().cast()) };
+        if bits != 0 {
+            // Take the high bits of each lane from this byte and the low
+            // bits from the next. The mask discards cross-byte shift bits.
+            // SAFETY: bytes[1..] contains exactly 16 bytes.
+            let next = unsafe { v128_load(bytes.as_ptr().add(1).cast()) };
+            codes = v128_bitselect(
+                u16x8_shl(codes, bits),
+                u16x8_shr(next, 8 - bits),
+                u8x16_splat(255 << bits),
+            );
+        }
+        let mut n = 16;
+        if self.count != 256 {
+            // Subtraction wraps shorter prefixes above the range, so one
+            // unsigned comparison rejects them and the non-literal suffix.
+            let index = i8x16_sub(codes, u8x16_splat(self.first));
+            let outside = u8x16_ge(index, u8x16_splat(self.count as u8));
+            if v128_any_true(outside) {
+                n = core::arch::wasm32::u8x16_bitmask(outside).trailing_zeros() as usize;
+                if n == 0 {
+                    return None;
+                }
+            }
+            // Each true comparison gives -1. Compare the original index
+            // throughout so that adjacent gaps also increase the symbol.
+            let skip = |i| u8x16_ge(index, u8x16_splat(self.gaps[i]));
+            codes = i8x16_sub(index, skip(0));
+            if self.count < 255 {
+                codes = i8x16_sub(codes, skip(1));
+                codes = i8x16_sub(codes, skip(2));
+                codes = i8x16_sub(codes, skip(3));
+                if self.count < 252 {
+                    codes = i8x16_sub(codes, skip(4));
+                    codes = i8x16_sub(codes, skip(5));
+                    codes = i8x16_sub(codes, skip(6));
+                    codes = i8x16_sub(codes, skip(7));
+                }
+            }
+        }
+        let mut out = [0; 16];
+        // SAFETY: the destination has exactly sixteen writable bytes.
+        unsafe { v128_store(out.as_mut_ptr().cast(), codes) };
+        Some((out, n))
+    }
+}
+
+/// Many literal alphabets consist almost entirely of one code length.
+/// Treat an equal group as a single histogram update and two consecutive
+/// stores into the canonical table. Mixed groups keep symbol order.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn uniform_length(group: &[u8; 16]) -> Option<usize> {
+    use core::arch::wasm32::{u8x16_splat, v128_any_true, v128_load, v128_xor};
+    // SAFETY: the array holds a full unaligned vector.
+    let lengths = unsafe { v128_load(group.as_ptr().cast()) };
+    (!v128_any_true(v128_xor(lengths, u8x16_splat(group[0])))).then_some(usize::from(group[0] & 15))
+}
+
 impl HuffmanTable {
+    /// Shorter codes occupy the prefixes below `first`. Within the
+    /// eight-bit codes, symbols are sorted and literals precede controls.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline]
+    pub(crate) fn byte_literals(&self) -> Option<ByteLiterals> {
+        let start = self.decode_pos[8] as usize;
+        let end = self.decode_pos[9] as usize;
+        let first = (self.decode_len[7] >> 8) as usize;
+        if end - start < 248 || first + (end - start) > 256 {
+            return None;
+        }
+        let symbols = &self.decode_num[start..end];
+        let count = symbols.partition_point(|&symbol| symbol < 256);
+        if count < 248 {
+            return None;
+        }
+        // Consecutive missing symbols share the same index. An unused
+        // threshold of 255 never matches a valid index when count < 256.
+        let mut gaps = [255; 8];
+        let mut index = 0;
+        for (skipped, gap) in gaps[..256 - count].iter_mut().enumerate() {
+            while index < count && symbols[index] as usize == index + skipped {
+                index += 1;
+            }
+            *gap = index as u8;
+        }
+        Some(ByteLiterals {
+            first: first as u8,
+            count: count as u16,
+            gaps,
+        })
+    }
+
     /// A table with no symbols, as storage for [`Self::rebuild`].
     pub(crate) const fn empty() -> Self {
         Self {
@@ -130,9 +279,29 @@ impl HuffmanTable {
         // makes every increment wait for the one before it. Two halves with
         // counters of their own run side by side. Absent symbols are counted
         // like any other length: whether one is absent is not predictable.
-        let (front, back) = bit_lengths.split_at(num_symbols.div_ceil(2));
+        // Large alphabets start with 256 literal lengths. Count those in
+        // the front histogram before splitting the remaining symbols.
+        let bulk = if cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
+            && num_symbols >= 256
+        {
+            256
+        } else {
+            0
+        };
+        let rest = &bit_lengths[bulk..];
+        let (front, back) = rest.split_at(rest.len().div_ceil(2));
         let mut front_count = [0u32; 16];
         let mut back_count = [0u32; 16];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        for group in bit_lengths[..bulk].as_chunks::<16>().0 {
+            if let Some(length) = uniform_length(group) {
+                front_count[length] += 16;
+            } else {
+                for &v in group {
+                    front_count[usize::from(v & 15)] += 1;
+                }
+            }
+        }
         for (&f, &b) in front.iter().zip(back) {
             front_count[usize::from(f & 0xF)] += 1;
             back_count[usize::from(b & 0xF)] += 1;
@@ -167,14 +336,33 @@ impl HuffmanTable {
         } = self;
 
         if used != 0 {
-            // Absent symbols go behind the used ones, so the positions handed
-            // out are exactly `0..num_symbols`, each once, and no symbol needs
-            // a test. The back half continues where the front half ends.
+            // Absent symbols go behind the used ones. The back half
+            // continues where the prefix and front half end. Equal runs
+            // of absent symbols need no stores as the tail is cleared below.
             let mut front_pos = decode_pos;
             front_pos[0] = used;
             let mut back_pos = front_pos;
             for (pos, &count) in back_pos.iter_mut().zip(&front_count) {
                 *pos += count;
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            for (i, group) in bit_lengths[..bulk].as_chunks::<16>().0.iter().enumerate() {
+                let base = i * 16;
+                if let Some(length) = uniform_length(group) {
+                    let start = front_pos[length] as usize;
+                    if length != 0 {
+                        for (j, slot) in decode_num[start..start + 16].iter_mut().enumerate() {
+                            *slot = (base + j) as u16;
+                        }
+                    }
+                    front_pos[length] += 16;
+                } else {
+                    for (j, &v) in group.iter().enumerate() {
+                        let pos = &mut front_pos[usize::from(v & 15)];
+                        decode_num[*pos as usize] = (base + j) as u16;
+                        *pos += 1;
+                    }
+                }
             }
             let mut place = |next: &mut [u32; 16], sym: usize, bl: u8| {
                 let next = &mut next[usize::from(bl & 0xF)];
@@ -182,11 +370,11 @@ impl HuffmanTable {
                 *next += 1;
             };
             for (sym, (&f, &b)) in front.iter().zip(back).enumerate() {
-                place(&mut front_pos, sym, f);
-                place(&mut back_pos, front.len() + sym, b);
+                place(&mut front_pos, bulk + sym, f);
+                place(&mut back_pos, bulk + front.len() + sym, b);
             }
             for (sym, &f) in front.iter().enumerate().skip(back.len()) {
-                place(&mut front_pos, sym, f);
+                place(&mut front_pos, bulk + sym, f);
             }
         }
         // An incomplete code can reach the positions behind the used symbols,
@@ -928,6 +1116,136 @@ mod tests {
         }
 
         bytes
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn literal_groups_match_canonical_decode_at_every_alignment() {
+        for gap in 0..=256 {
+            let mut lengths = [8; 257];
+            lengths[gap] = 0;
+            let table = HuffmanTable::build(&lengths).unwrap();
+            let map = table.byte_literals().unwrap();
+            for shift in 0..8 {
+                let mut data = [0u8; 17];
+                // Each lane exercises both halves of an unaligned load.
+                let mut expected = [0; 16];
+                for (i, byte) in expected.iter_mut().enumerate() {
+                    let code = ((gap + 37 * i + shift) % 255) as u8;
+                    data[i] |= code >> shift;
+                    data[i + 1] |= ((code as u16) << (8 - shift)) as u8;
+                    *byte = code + u8::from(usize::from(code) >= gap);
+                }
+                assert_eq!(map.group(&data, shift), Some((expected, 16)));
+            }
+            let mut special = [0; 17];
+            special[gap % 16] = 255;
+            let valid = if gap == 256 { 16 } else { gap % 16 };
+            assert_eq!(map.group(&special, 0).map_or(0, |(_, n)| n), valid);
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn literal_groups_match_scalar_across_short_codes_and_gaps() {
+        // Every possible prefix, including short literals, an eight-bit
+        // control code, longer codes and gaps at either end of the alphabet.
+        for missing in [
+            &[0, 1, 2, 3][..],
+            &[0, 23, 24, 255],
+            &[37, 95, 137, 215],
+            &[252, 253, 254, 255],
+            &[0, 47, 48, 233, 255],
+            &[0, 1, 2, 3, 4, 5, 6],
+            &[0, 8, 32, 33, 34, 35, 254, 255],
+            &[248, 249, 250, 251, 252, 253, 254, 255],
+        ] {
+            for short in 0..=missing.len() / 2 {
+                let mut lengths = [8; 259];
+                for (i, &symbol) in missing.iter().enumerate() {
+                    lengths[symbol] = if i < short { 7 } else { 0 };
+                }
+                lengths[256..].copy_from_slice(match missing.len() - 2 * short {
+                    0 => &[0, 0, 0],
+                    1 => &[8, 0, 0],
+                    _ => &[8, 9, 9],
+                });
+                let table = HuffmanTable::build(&lengths).unwrap();
+                let map = table.byte_literals().unwrap();
+                for code in 0..=255u8 {
+                    let data = [code; 17];
+                    let actual = map.group(&data, 0);
+                    if (2 * short..2 * short + 256 - missing.len()).contains(&usize::from(code)) {
+                        let mut reader = BitReader::new(&data);
+                        let expected = table.decode(&mut reader).unwrap();
+                        assert!(expected < 256);
+                        assert_eq!(actual, Some(([expected as u8; 16], 16)));
+                    } else {
+                        assert_eq!(actual, None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[test]
+    fn literal_run_respects_limits_and_declined_groups() {
+        let mut lengths = [8; 257];
+        lengths[23] = 9;
+        lengths[256] = 9;
+        let map = HuffmanTable::build(&lengths)
+            .unwrap()
+            .byte_literals()
+            .unwrap();
+        let mut data = [0; 49];
+        assert_eq!(map.write_run(&data, 3, 259, 32, |_, _| true), 32);
+        assert_eq!(map.write_run(&data, 3, 258, 32, |_, _| true), 16);
+        assert_eq!(map.write_run(&data, 3, 259, 31, |_, _| true), 16);
+        assert_eq!(map.write_run(&data, 3, 259, 32, |_, _| false), 0);
+        assert_eq!(map.write_run(&data[..16], 3, 259, 32, |_, _| true), 0);
+        data[17] = 255;
+        assert_eq!(map.write_run(&data, 0, 384, 48, |_, _| true), 17);
+        // An output that refuses the partial group keeps the previous 16.
+        assert_eq!(map.write_run(&data, 0, 384, 48, |_, n| n == 16), 16);
+        for at in 0..16 {
+            let mut bytes = [2; 17];
+            bytes[at] = 255;
+            let mut written = Vec::new();
+            let n = map.write_run(&bytes, 0, 128, 16, |block, n| {
+                written.extend_from_slice(&block[..n]);
+                true
+            });
+            assert_eq!(n, at);
+            assert_eq!(written, vec![2; at]);
+        }
+
+        // A seven-bit code occupies prefixes 0 and 1. After the
+        // missing literal, the last eight-bit prefix is still a literal.
+        let mut lengths = [8; 255];
+        lengths[10] = 7;
+        let map = HuffmanTable::build(&lengths)
+            .unwrap()
+            .byte_literals()
+            .unwrap();
+        assert_eq!(map.group(&[1; 17], 0), None);
+        assert_eq!(map.group(&[2; 17], 0), Some(([0; 16], 16)));
+        assert_eq!(map.group(&[12; 17], 0), Some(([11; 16], 16)));
+        assert_eq!(map.group(&[255; 17], 0), Some(([254; 16], 16)));
+        // Four short prefixes would overfill this eight-bit table.
+        lengths[10] = 6;
+        assert!(
+            HuffmanTable::build(&lengths)
+                .unwrap()
+                .byte_literals()
+                .is_none()
+        );
+        assert!(
+            HuffmanTable::build(&[8; 247])
+                .unwrap()
+                .byte_literals()
+                .is_none()
+        );
     }
 
     #[test]
