@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.17.3
+
+- Dependency floors: `aws-lc-rs` 1.20, `ppmd-turbo` 0.2.5 and, on Windows,
+  `windows-sys` 0.101.
+
 ## 0.17.2
 
 - A volume facts walk (`RarArchive::parse_volume_facts` and its variants,
