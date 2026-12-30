@@ -476,22 +476,30 @@ pub(crate) fn resume_headers_for_facts<R: Read + Seek>(
 ///
 /// Quick Open is suppressed. The cache is forgeable and this walk exists to
 /// report what the physical stream states.
+///
+/// The reader is asked for the headers' own bytes only, so a volume kept
+/// without its data areas answers as the whole one does.
 pub fn parse_header_encryption<R: Read + Seek>(
     reader: &mut R,
 ) -> RarResult<Option<encryption::EncryptionHeader>> {
     // A no-password walk stops at the type-4 record before anything is keyed,
     // so this parse never derives and has no cache to share.
     let kdf_cache = crate::crypto::KdfCache::new();
-    let walk = walk_all_headers(
-        reader,
-        None,
-        &kdf_cache,
-        HeaderParseOptions {
-            allow_quick_open: false,
-        },
-        HeaderScan::ForDecode,
-        MetadataBudget::default(),
-    )?;
+    let options = HeaderParseOptions {
+        allow_quick_open: false,
+    };
+    let walk = window::walk_exact(reader, |reader| {
+        walk_headers_from(
+            reader,
+            None,
+            &kdf_cache,
+            options,
+            HeaderScan::ForDecode,
+            &mut None,
+            empty_parsed_headers(MetadataBudget::default()),
+            &mut 0,
+        )
+    })?;
     Ok(match walk {
         HeaderWalk::HeaderEncrypted(encryption) => Some(encryption),
         HeaderWalk::Parsed(_) => None,
@@ -2527,6 +2535,74 @@ mod tests {
 
         assert_walks_match_unbuffered("-hp", &archive, Some("pw"));
         assert_walks_match_unbuffered("-hp, no password", &archive, None);
+    }
+
+    /// Volumes of three stored members whose data areas are far larger than,
+    /// and smaller than, a read window: plain, with enciphered members, and
+    /// with enciphered headers.
+    #[test]
+    fn a_facts_walk_never_reads_a_data_area() {
+        let salt = [0x37; 16];
+        let (key, _) = crate::crypto::derive_key("pw", &salt, 4).unwrap();
+        let mut record = [vint::encode_vint(0), vint::encode_vint(0)].concat();
+        record.push(4); // KDF count.
+        record.extend_from_slice(&salt);
+        record.extend_from_slice(&[0x43; 16]); // IV.
+        let record = build_test_extra_record(extra::record_type::FILE_ENCRYPTION, &record);
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Enciphered {
+            Nothing,
+            Members,
+            Headers,
+        }
+        for enciphered in [
+            Enciphered::Nothing,
+            Enciphered::Members,
+            Enciphered::Headers,
+        ] {
+            let mut volume = RAR5_SIGNATURE.to_vec();
+            if enciphered == Enciphered::Headers {
+                volume.extend_from_slice(&build_test_crypt_header(4, salt, None));
+            }
+            let mut ivs = 0u8;
+            let mut put = |volume: &mut Vec<u8>, header: &[u8]| {
+                if enciphered != Enciphered::Headers {
+                    volume.extend_from_slice(header);
+                    return;
+                }
+                ivs += 1;
+                volume.extend_from_slice(&[ivs; 16]);
+                volume.extend_from_slice(&encrypt_cbc_blocks(&key, &[ivs; 16], header));
+            };
+            let main = build_test_raw_header(1, 0, &vint::encode_vint(0), &[], None);
+            put(&mut volume, &main);
+            let mut holes = Vec::new();
+            for (name, data) in [("a.bin", 40_000u64), ("b.bin", 48), ("c.bin", 20_000)] {
+                let mut body = Vec::new();
+                for field in [0, data, 0, 0, 1, name.len() as u64] {
+                    body.extend_from_slice(&vint::encode_vint(field));
+                }
+                body.extend_from_slice(name.as_bytes());
+                let extra: &[u8] = match enciphered {
+                    Enciphered::Members => &record,
+                    Enciphered::Nothing | Enciphered::Headers => &[],
+                };
+                let header = build_test_raw_header(2, 0, &body, extra, Some(data));
+                put(&mut volume, &header);
+                let start = volume.len() as u64;
+                holes.push(start..start + data);
+                volume.resize((start + data) as usize, 0xC3);
+            }
+            put(&mut volume, &build_test_end_header());
+
+            window::testing::assert_facts_leave_data_areas_alone(
+                &format!("RAR5, enciphered {enciphered:?}"),
+                &volume,
+                &holes,
+                (enciphered != Enciphered::Nothing).then_some("pw"),
+            );
+        }
     }
 
     /// Header key, salt, IV and KDF count of a test archive with `-hp`.

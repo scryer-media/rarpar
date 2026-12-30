@@ -11,6 +11,10 @@
 //! failed. When it cannot supply all of a read, it puts the caller's reader
 //! where the walk stands and repeats the read there directly: the error, the
 //! position after it and every quirk of that reader are its own.
+//!
+//! Reading ahead is only for a volume that is all there. A walk whose reader
+//! may lack bytes between the headers asks it for the headers' own bytes and
+//! nothing else, because such a reader may wait for whatever it is asked for.
 
 use std::io::{ErrorKind, Read, Result, Seek, SeekFrom};
 
@@ -27,8 +31,9 @@ const QUICK_OPEN_WINDOW: usize = 64 * 1024;
 
 /// A reader for one header walk over `inner`; see the module docs.
 ///
-/// Only [`walk`] and [`scan_window`] make one, and nothing outside the walk
-/// may use `inner` until [`Self::settle`] has put it at the walk's position.
+/// Only [`walk`], [`walk_exact`] and [`scan_window`] make one, and nothing
+/// outside the walk may use `inner` until [`Self::settle`] has put it at the
+/// walk's position.
 pub(crate) struct HeaderWindow<'a, R> {
     inner: &'a mut R,
     /// Whether this walk may read past what it was asked for at all.
@@ -51,15 +56,36 @@ pub(crate) struct HeaderWindow<'a, R> {
 /// Run a header walk over `reader` through a window, leaving `reader` at the
 /// position the walk ended at whether it succeeded or not.
 ///
-/// A [`HeaderScan::ThroughFile`] walk gets no window. Its reader is a volume
-/// still arriving that waits for missing bytes, and the walk promises to need
-/// nothing past the last header it was asked for.
+/// Only a [`HeaderScan::ForDecode`] walk gets a window: its volume must be
+/// whole. A [`HeaderScan::ThroughFile`] walk reads a volume still arriving
+/// that waits for missing bytes, and promises to need nothing past the last
+/// header it was asked for. A [`HeaderScan::ForFacts`] walk may be given a
+/// volume that holds its headers and not the data between them.
 pub(crate) fn walk<R: Read + Seek, T>(
     reader: &mut R,
     scan: HeaderScan,
     run: impl FnOnce(&mut HeaderWindow<'_, R>) -> RarResult<T>,
 ) -> RarResult<T> {
-    let enabled = !matches!(scan, HeaderScan::ThroughFile(_));
+    match scan {
+        HeaderScan::ForDecode => walk_with(reader, true, run),
+        HeaderScan::ForFacts | HeaderScan::ThroughFile(_) => walk_exact(reader, run),
+    }
+}
+
+/// [`walk`] without a window, whatever the headers are for: `reader` is asked
+/// for the bytes the walk uses and no others.
+pub(crate) fn walk_exact<R: Read + Seek, T>(
+    reader: &mut R,
+    run: impl FnOnce(&mut HeaderWindow<'_, R>) -> RarResult<T>,
+) -> RarResult<T> {
+    walk_with(reader, false, run)
+}
+
+fn walk_with<R: Read + Seek, T>(
+    reader: &mut R,
+    enabled: bool,
+    run: impl FnOnce(&mut HeaderWindow<'_, R>) -> RarResult<T>,
+) -> RarResult<T> {
     let mut window = HeaderWindow::new(reader, enabled).map_err(RarError::from)?;
     let result = run(&mut window);
     let settled = window.settle();
@@ -284,6 +310,8 @@ impl<R: Read + Seek> Seek for HeaderWindow<'_, R> {
 pub(crate) mod testing {
     use super::*;
     use std::cell::Cell;
+    use std::ops::Range;
+    use std::sync::{Arc, Mutex};
 
     thread_local! {
         static CAPACITY: Cell<Option<usize>> = const { Cell::new(None) };
@@ -376,6 +404,107 @@ pub(crate) mod testing {
         }
     }
 
+    /// A volume that holds everything but `holes`, which stand in for data
+    /// areas that were never kept. A read that would touch one is refused
+    /// whole and its range noted.
+    pub(crate) struct Holed {
+        bytes: std::io::Cursor<Vec<u8>>,
+        holes: Vec<Range<u64>>,
+        refused: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    impl Holed {
+        pub(crate) fn new(bytes: &[u8], holes: &[Range<u64>]) -> Self {
+            Self {
+                bytes: std::io::Cursor::new(bytes.to_vec()),
+                holes: holes.to_vec(),
+                refused: Arc::default(),
+            }
+        }
+
+        /// The ranges refused so far, readable once a walk owns the reader.
+        pub(crate) fn refused(&self) -> Arc<Mutex<Vec<Range<u64>>>> {
+            Arc::clone(&self.refused)
+        }
+    }
+
+    impl Read for Holed {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+            let start = self.bytes.position();
+            let end = (start + out.len() as u64).min(self.bytes.get_ref().len() as u64);
+            let touches = |hole: &Range<u64>| start < hole.end && hole.start < end;
+            if self.holes.iter().any(touches) {
+                self.refused.lock().unwrap().push(start..end);
+                return Err(ErrorKind::NotFound.into());
+            }
+            self.bytes.read(out)
+        }
+    }
+
+    impl Seek for Holed {
+        fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+            self.bytes.seek(to)
+        }
+    }
+
+    /// Every way of asking a volume for its facts must answer over a volume
+    /// without its data areas, `holes`, as over the whole one, and never ask
+    /// for a byte of them.
+    pub(crate) fn assert_facts_leave_data_areas_alone(
+        what: &str,
+        volume: &[u8],
+        holes: &[Range<u64>],
+        password: Option<&str>,
+    ) {
+        use crate::{RarArchive, RarVolumeFactsCursor};
+
+        let ask = |holes: &[Range<u64>], run: &dyn Fn(Holed) -> String| {
+            let reader = Holed::new(volume, holes);
+            let refused = reader.refused();
+            let answer = run(reader);
+            let refused = refused.lock().unwrap().clone();
+            (answer, refused)
+        };
+        let walk = |reader: Holed| {
+            let walk = RarArchive::parse_volume_facts_walk(reader, password).unwrap();
+            assert_eq!(walk.facts.members.len(), holes.len(), "{what}");
+            for (member, hole) in walk.facts.members.iter().zip(holes) {
+                assert_eq!(member.data_offset, hole.start, "{what}");
+                assert_eq!(member.data_size, hole.end - hole.start, "{what}");
+            }
+            format!("{walk:?}")
+        };
+        let strict = |reader: Holed| {
+            format!(
+                "{:?}",
+                RarArchive::parse_volume_facts(reader, password).unwrap()
+            )
+        };
+        let cursor = |reader: Holed| {
+            let kdf = Arc::new(crate::crypto::KdfCache::new());
+            let step = RarVolumeFactsCursor::new().step(reader, password, kdf);
+            format!("{:?}", step.unwrap())
+        };
+        let encryption = |reader: Holed| {
+            format!(
+                "{:?}",
+                RarArchive::parse_volume_header_encryption(reader).unwrap()
+            )
+        };
+        let ways: [(&str, &dyn Fn(Holed) -> String); 4] = [
+            ("walk", &walk),
+            ("strict", &strict),
+            ("cursor", &cursor),
+            ("header encryption", &encryption),
+        ];
+        for (way, run) in ways {
+            let (whole, _) = ask(&[], run);
+            let (holed, refused) = ask(holes, run);
+            assert_eq!(refused, [], "{what}, {way}: ranges asked for in data areas");
+            assert_eq!(holed, whole, "{what}, {way}");
+        }
+    }
+
     /// Everything a walk over `bytes` from `start` shows its caller: what it
     /// returned and where it left the reader. `run` renders the walk's result
     /// and whatever else it reports.
@@ -462,7 +591,7 @@ mod tests {
         assert_eq!(probe.stream_position().unwrap(), 40);
 
         // And when the walk fails.
-        let failed: RarResult<()> = walk(&mut probe, HeaderScan::ForFacts, |window| {
+        let failed: RarResult<()> = walk(&mut probe, HeaderScan::ForDecode, |window| {
             window.read_exact(&mut [0u8; 5])?;
             Err(RarError::InvalidSignature)
         });
@@ -497,16 +626,22 @@ mod tests {
     }
 
     #[test]
-    fn header_window_never_reads_ahead_for_a_prefix_walk() {
-        let mut probe = Probe::new(&bytes(100));
+    fn header_window_never_reads_ahead_for_a_prefix_or_facts_walk() {
         let through = HeaderScan::ThroughFile(std::num::NonZeroUsize::MIN);
-        walk(&mut probe, through, |window| {
-            window.read_exact(&mut [0u8; 4])?;
-            Ok(())
-        })
-        .unwrap();
-        // Neither a longer read, nor a position query, nor a seek back.
-        assert_eq!((probe.reads, probe.seeks, probe.position()), (1, 0, 4));
+        for scan in [through, HeaderScan::ForFacts] {
+            let mut probe = Probe::new(&bytes(100));
+            walk(&mut probe, scan, |window| {
+                window.read_exact(&mut [0u8; 4])?;
+                Ok(())
+            })
+            .unwrap();
+            // Neither a longer read, nor a position query, nor a seek back.
+            assert_eq!(
+                (probe.reads, probe.seeks, probe.position()),
+                (1, 0, 4),
+                "{scan:?}"
+            );
+        }
     }
 
     #[test]

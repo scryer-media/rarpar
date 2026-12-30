@@ -1977,6 +1977,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rar4_facts_walk_never_reads_a_data_area() {
+        let content = [0xC3; 20_000];
+        for password in [None, Some("pw")] {
+            let mut volume = crate::signature::RAR4_SIGNATURE.to_vec();
+            volume.extend_from_slice(&build_test_many_member_archive(3, &content, password));
+            let mut holes = Vec::new();
+            let mut from = 0;
+            while let Some(at) = volume[from..]
+                .windows(content.len())
+                .position(|bytes| bytes == content)
+            {
+                let start = from + at;
+                from = start + content.len();
+                holes.push(start as u64..from as u64);
+            }
+            assert_eq!(holes.len(), 3);
+            window::testing::assert_facts_leave_data_areas_alone(
+                &format!("RAR4, password {password:?}"),
+                &volume,
+                &holes,
+                password,
+            );
+        }
+    }
+
+    #[test]
     fn header_window_reads_many_small_rar4_headers_together() {
         let files = 1000;
         let archive = build_test_many_member_archive(files, b"0123456789", None);
