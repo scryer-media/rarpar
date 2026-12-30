@@ -5092,6 +5092,15 @@ impl RepairState {
         repair: &RepairInstall,
         options: &Par2RepairerOptions,
     ) -> Result<()> {
+        if repair.staged_file_ids.is_empty() {
+            return Ok(());
+        }
+        // One handle on the working directory for the whole install, and one
+        // on the staging folder beneath it: the renames, the rollback and the
+        // backup purge all act on the directories opened here, whatever their
+        // paths come to name meanwhile.
+        let root = crate::disk::RepairRoot::open(&options.base_dir)?;
+        let staging = root.staging(&repair.install_dir)?;
         let canonical_paths: HashSet<PathBuf> = self
             .files
             .iter()
@@ -5127,7 +5136,7 @@ impl RepairState {
                 .iter()
                 .filter(|file| repair.staged_file_ids.contains(&file.file_id))
             {
-                let src = repair.install_dir.join(&file.safe_name);
+                let staged = Path::new(&file.safe_name);
                 let dst = &file.safe_path;
                 match fs::symlink_metadata(dst) {
                     Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -5150,17 +5159,17 @@ impl RepairState {
                             )));
                         }
                         #[cfg(unix)]
-                        match_original_permissions(&src, &target_metadata)?;
+                        match_original_permissions(&staging, staged, &target_metadata)?;
                         let backup = unique_backup_path(dst)?;
-                        crate::disk::rename_within_base(&options.base_dir, dst, &backup)?;
+                        root.rename(dst, &backup)?;
                         crate::file_cache::drop_path_cache(&backup);
                         backups.push((dst.clone(), backup));
                     }
                     Ok(metadata) if metadata.file_type().is_file() => {
                         #[cfg(unix)]
-                        match_original_permissions(&src, &metadata)?;
+                        match_original_permissions(&staging, staged, &metadata)?;
                         let backup = unique_backup_path(dst)?;
-                        crate::disk::rename_within_base(&options.base_dir, dst, &backup)?;
+                        root.rename(dst, &backup)?;
                         crate::file_cache::drop_path_cache(&backup);
                         backups.push((dst.clone(), backup));
                     }
@@ -5176,7 +5185,7 @@ impl RepairState {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
-                crate::disk::rename_within_base(&options.base_dir, &src, dst)?;
+                staging.install(staged, dst)?;
                 crate::file_cache::drop_path_cache(dst);
                 installed_targets.push(dst.clone());
             }
@@ -5185,7 +5194,7 @@ impl RepairState {
         })();
 
         if install_result.is_err() {
-            rollback_installed_files(&options.base_dir, &installed_targets, &backups);
+            rollback_installed_files(&root, &installed_targets, &backups);
         } else {
             // The repaired targets are now accepted. Removing duplicate extra
             // sources is cleanup, not part of the rollback transaction: a
@@ -5193,7 +5202,11 @@ impl RepairState {
             // restore a damaged target.
             purge_files_best_effort(&consumed_complete_sources);
             if options.purge {
-                purge_files_best_effort(backups.iter().map(|(_, backup)| backup));
+                for (_, backup) in &backups {
+                    if root.remove_file(backup).is_ok() {
+                        crate::file_cache::drop_path_cache(backup);
+                    }
+                }
             }
         }
         install_result
@@ -9836,18 +9849,18 @@ fn create_private_repair_dir(path: &Path) -> io::Result<()> {
 
 /// Gives a staged file its original's permission bits before it is renamed
 /// over that original, so a repaired file keeps the mode it had. `original`
-/// is the metadata the install already read for the target. The staged file
-/// sits in the owner-only staging folder, so another user cannot swap its
-/// name for a link to redirect the mode set by path; a process running as
-/// the same user, or one that can rename a folder above the staging folder,
-/// still could. Setting it by path needs no extra open.
+/// is the metadata the install already read for the target. The staged file is
+/// opened beneath the install's handle on the staging folder without
+/// following a link, and the mode set through that handle, so a name swapped
+/// for a link fails the install rather than redirecting the change.
 #[cfg(unix)]
-fn match_original_permissions(staged: &Path, original: &fs::Metadata) -> io::Result<()> {
+fn match_original_permissions(
+    staging: &crate::disk::RepairStaging<'_>,
+    staged: &Path,
+    original: &fs::Metadata,
+) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(
-        staged,
-        fs::Permissions::from_mode(original.permissions().mode() & 0o777),
-    )
+    staging.set_mode(staged, original.permissions().mode() & 0o777)
 }
 
 fn unique_repair_dir(base_dir: &Path) -> PathBuf {
@@ -9878,18 +9891,18 @@ fn unique_backup_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn rollback_installed_files(
-    base_dir: &Path,
+    root: &crate::disk::RepairRoot<'_>,
     installed_targets: &[PathBuf],
     backups: &[(PathBuf, PathBuf)],
 ) {
     for target in installed_targets.iter().rev() {
-        let _ = crate::disk::remove_file_within_base(base_dir, target);
+        let _ = root.remove_file(target);
         crate::file_cache::drop_path_cache(target);
     }
 
     for (target, backup) in backups.iter().rev() {
-        let _ = crate::disk::remove_file_within_base(base_dir, target);
-        if crate::disk::rename_within_base(base_dir, backup, target).is_ok() {
+        let _ = root.remove_file(target);
+        if root.rename(backup, target).is_ok() {
             crate::file_cache::drop_path_cache(backup);
             crate::file_cache::drop_path_cache(target);
         }
@@ -14708,6 +14721,51 @@ mod tests {
         assert!(matches!(error, Par2Error::Io(_)));
         assert!(target.is_dir());
         assert_eq!(fs::read(extra).unwrap(), data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_refuses_a_swapped_staging_entry_without_touching_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = b"target--target--".to_vec();
+        for swap_folder in [false, true] {
+            let dir = tempdir().unwrap();
+            let outside = tempdir().unwrap();
+            let victim = outside.path().join("target.bin");
+            fs::write(&victim, b"outside").unwrap();
+            fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+            let set = synthetic_set(&[("target.bin", &data)], 8);
+            let extra = dir.path().join("target.extra");
+            let target = dir.path().join("target.bin");
+            fs::write(&extra, &data).unwrap();
+            fs::write(&target, b"damaged-target--").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let mut state = RepairState::from_set(dir.path(), set).unwrap();
+            let mut options = Par2RepairerOptions::new(dir.path().to_path_buf(), Vec::new());
+            options.extra_paths = vec![extra];
+            state.scan(&options).unwrap();
+            let verification = state.verification_result();
+            let repair = state.repair(&options, &verification).unwrap();
+            let staged = repair.install_dir.join("target.bin");
+            if swap_folder {
+                fs::rename(&repair.install_dir, dir.path().join("moved")).unwrap();
+                std::os::unix::fs::symlink(outside.path(), &repair.install_dir).unwrap();
+            } else {
+                fs::remove_file(&staged).unwrap();
+                std::os::unix::fs::symlink(&victim, &staged).unwrap();
+            }
+
+            state
+                .install_repaired_files(&repair, &options)
+                .expect_err("a swapped staging entry must fail the install");
+            assert_eq!(fs::read(&victim).unwrap(), b"outside");
+            assert_eq!(
+                fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"damaged-target--");
+        }
     }
 
     #[cfg(unix)]

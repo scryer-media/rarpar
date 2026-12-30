@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.7
+
+- Installing repaired files opens the working directory and the staging
+  folder once each. Backup renames, installs, rollback and the backup purge
+  act on those handles, so they stay in the directories the install opened.
+- On Unix, a staged file is given its original's mode through a handle
+  opened without following a link. An install fails when the staged entry
+  has been replaced by a link.
+
 ## 0.15.6
 
 - Use `crc-turbo` 2.0 for PAR2 slice checksums.

@@ -564,12 +564,19 @@ enum RepairParent<'a> {
 }
 
 #[cfg(unix)]
+impl RepairParent<'_> {
+    fn file(&self) -> &File {
+        match self {
+            Self::Base(directory) => directory,
+            Self::Below(directory) => directory,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl AsRawFd for RepairParent<'_> {
     fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        match self {
-            Self::Base(directory) => directory.as_raw_fd(),
-            Self::Below(directory) => directory.as_raw_fd(),
-        }
+        self.file().as_raw_fd()
     }
 }
 
@@ -582,37 +589,214 @@ fn unix_repair_parent<'a>(
     let (filename, parent_components) = components.split_last().expect("checked non-empty");
     let mut parent = RepairParent::Base(base);
     for component in parent_components {
-        let below = match &parent {
-            RepairParent::Base(directory) => open_directory_at(directory, component, create)?,
-            RepairParent::Below(directory) => open_directory_at(directory, component, create)?,
-        };
-        parent = RepairParent::Below(below);
+        parent = RepairParent::Below(open_directory_at(parent.file(), component, create)?);
     }
     Ok((parent, c_component(filename)?))
 }
 
-#[cfg(unix)]
+/// Rename `from` to `to`, both inside `base_dir`; see [`RepairRoot::rename`].
+/// Opens the directory for this one call: a caller with several to make holds
+/// a [`RepairRoot`] instead.
 pub(crate) fn rename_within_base(base_dir: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    let from_relative = from.strip_prefix(base_dir).map_err(|_| {
+    RepairRoot::open(base_dir)?.rename(from, to)
+}
+
+/// Remove the file or link at `path`, inside `base_dir`; see
+/// [`RepairRoot::remove_file`].
+pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Result<()> {
+    RepairRoot::open(base_dir)?.remove_file(path)
+}
+
+/// `path` relative to `base_dir`, or an error naming `what` when it is not
+/// inside it or steps outside it by its components.
+fn relative_repair_path<'a>(base_dir: &Path, path: &'a Path, what: &str) -> io::Result<&'a Path> {
+    let relative = path.strip_prefix(base_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "repair rename source is outside the working directory",
+            format!("repair {what} is outside the working directory"),
         )
     })?;
-    let to_relative = to.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair rename destination is outside the working directory",
-        )
-    })?;
-    let from_components = repair_path_components(from_relative)?;
-    let to_components = repair_path_components(to_relative)?;
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(base_dir)?;
-    let (from_parent, from_name) = unix_repair_parent(&root, &from_components, false)?;
-    let (to_parent, to_name) = unix_repair_parent(&root, &to_components, true)?;
+    repair_path_components(relative)?;
+    Ok(relative)
+}
+
+/// The working directory of a repair, opened once.
+///
+/// Every rename and removal is made relative to the open directory, so they
+/// all land in the directory that was opened even if its path comes to name
+/// another one in between. A link supplied as the directory itself is
+/// followed, as the caller chooses that root; on Unix nothing below it is.
+/// Targets without directory handles resolve each path as it is used.
+pub(crate) struct RepairRoot<'a> {
+    base_dir: &'a Path,
+    #[cfg(unix)]
+    directory: File,
+    #[cfg(windows)]
+    directory: cap_std::fs::Dir,
+}
+
+impl<'a> RepairRoot<'a> {
+    #[cfg(unix)]
+    pub(crate) fn open(base_dir: &'a Path) -> io::Result<Self> {
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(base_dir)?;
+        Ok(Self {
+            base_dir,
+            directory,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn open(base_dir: &'a Path) -> io::Result<Self> {
+        let directory = cap_std::fs::Dir::open_ambient_dir(base_dir, cap_std::ambient_authority())?;
+        Ok(Self {
+            base_dir,
+            directory,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    pub(crate) fn open(base_dir: &'a Path) -> io::Result<Self> {
+        Ok(Self { base_dir })
+    }
+
+    /// Rename `from` to `to`, creating the directories `to` lies in. Neither
+    /// last component is followed when it is a link.
+    pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let from_relative = relative_repair_path(self.base_dir, from, "rename source")?;
+        let to_relative = relative_repair_path(self.base_dir, to, "rename destination")?;
+        #[cfg(unix)]
+        {
+            rename_at(&self.directory, from_relative, &self.directory, to_relative)
+        }
+        #[cfg(windows)]
+        {
+            if let Some(parent) = to_relative.parent() {
+                self.directory.create_dir_all(parent)?;
+            }
+            self.directory
+                .rename(from_relative, &self.directory, to_relative)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (from_relative, to_relative);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(from, to)
+        }
+    }
+
+    /// Remove the file at `path`, or the link itself when it is one.
+    pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
+        let relative = relative_repair_path(self.base_dir, path, "removal target")?;
+        #[cfg(unix)]
+        {
+            let components = repair_path_components(relative)?;
+            let (parent, filename) = unix_repair_parent(&self.directory, &components, false)?;
+            // SAFETY: the directory descriptor and C string remain valid for
+            // the call. With no removal flags, `unlinkat` removes a file or
+            // symlink entry without following the final component.
+            let result = unsafe { libc::unlinkat(parent.as_raw_fd(), filename.as_ptr(), 0) };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.directory.remove_file(relative)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = relative;
+            fs::remove_file(path)
+        }
+    }
+
+    /// The staging folder `path` inside this directory, on Unix opened once
+    /// beneath it without following a link.
+    pub(crate) fn staging<'s>(&'s self, path: &'s Path) -> io::Result<RepairStaging<'s>> {
+        #[cfg(unix)]
+        {
+            let relative = relative_repair_path(self.base_dir, path, "staging folder")?;
+            let components = repair_path_components(relative)?;
+            let (name, parents) = components.split_last().expect("checked non-empty");
+            let mut parent = RepairParent::Base(&self.directory);
+            for component in parents {
+                parent = RepairParent::Below(open_directory_at(parent.file(), component, false)?);
+            }
+            let directory = open_directory_at(parent.file(), name, false)?;
+            Ok(RepairStaging {
+                root: self,
+                directory,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            relative_repair_path(self.base_dir, path, "staging folder")?;
+            Ok(RepairStaging { root: self, path })
+        }
+    }
+}
+
+/// The staging folder of a repair, whose files are installed into the
+/// [`RepairRoot`] it was opened under.
+pub(crate) struct RepairStaging<'a> {
+    root: &'a RepairRoot<'a>,
+    #[cfg(unix)]
+    directory: File,
+    #[cfg(not(unix))]
+    path: &'a Path,
+}
+
+impl RepairStaging<'_> {
+    /// Rename the staged file `name` to `to`, a path inside the root.
+    pub(crate) fn install(&self, name: &Path, to: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let to = relative_repair_path(self.root.base_dir, to, "rename destination")?;
+            rename_at(&self.directory, name, &self.root.directory, to)
+        }
+        #[cfg(not(unix))]
+        {
+            self.root.rename(&self.path.join(name), to)
+        }
+    }
+
+    /// Set the permission bits of the staged file `name` through a handle on
+    /// the file itself, opened without following a link.
+    #[cfg(unix)]
+    pub(crate) fn set_mode(&self, name: &Path, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let components = repair_path_components(name)?;
+        let (parent, filename) = unix_repair_parent(&self.directory, &components, false)?;
+        // Non-blocking, so a FIFO put in the file's place cannot hang the open.
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        // SAFETY: the directory descriptor and C string are valid for the
+        // call, and the returned descriptor is immediately adopted by `File`.
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), filename.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new, owned descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+}
+
+/// Rename `from`, relative to `from_root`, to `to`, relative to `to_root`,
+/// whose missing directories are created. No component of either is followed
+/// when it is a link.
+#[cfg(unix)]
+fn rename_at(from_root: &File, from: &Path, to_root: &File, to: &Path) -> io::Result<()> {
+    let from_components = repair_path_components(from)?;
+    let to_components = repair_path_components(to)?;
+    let (from_parent, from_name) = unix_repair_parent(from_root, &from_components, false)?;
+    let (to_parent, to_name) = unix_repair_parent(to_root, &to_components, true)?;
 
     // SAFETY: both directory descriptors and C strings remain valid for the
     // call. `renameat` operates on the link entries themselves and therefore
@@ -625,32 +809,6 @@ pub(crate) fn rename_within_base(base_dir: &Path, from: &Path, to: &Path) -> io:
             to_name.as_ptr(),
         )
     };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Result<()> {
-    let relative = path.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair removal target is outside the working directory",
-        )
-    })?;
-    let components = repair_path_components(relative)?;
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(base_dir)?;
-    let (parent, filename) = unix_repair_parent(&root, &components, false)?;
-
-    // SAFETY: the directory descriptor and C string remain valid for the
-    // call. With no removal flags, `unlinkat` removes a file or symlink entry
-    // without following the final component.
-    let result = unsafe { libc::unlinkat(parent.as_raw_fd(), filename.as_ptr(), 0) };
     if result < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -727,47 +885,6 @@ fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -
         .map(cap_std::fs::File::into_std)
 }
 
-#[cfg(windows)]
-pub(crate) fn rename_within_base(base_dir: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    use cap_std::ambient_authority;
-    use cap_std::fs::Dir;
-
-    let from_relative = from.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair rename source is outside the working directory",
-        )
-    })?;
-    let to_relative = to.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair rename destination is outside the working directory",
-        )
-    })?;
-    repair_path_components(from_relative)?;
-    repair_path_components(to_relative)?;
-    let directory = Dir::open_ambient_dir(base_dir, ambient_authority())?;
-    if let Some(parent) = to_relative.parent() {
-        directory.create_dir_all(parent)?;
-    }
-    directory.rename(from_relative, &directory, to_relative)
-}
-
-#[cfg(windows)]
-pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Result<()> {
-    use cap_std::ambient_authority;
-    use cap_std::fs::Dir;
-
-    let relative = path.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair removal target is outside the working directory",
-        )
-    })?;
-    repair_path_components(relative)?;
-    Dir::open_ambient_dir(base_dir, ambient_authority())?.remove_file(relative)
-}
-
 #[cfg(not(any(unix, windows)))]
 fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
     let relative = destination.strip_prefix(base_dir).map_err(|_| {
@@ -826,40 +943,6 @@ fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -
             .truncate(false)
             .open(destination),
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn rename_within_base(base_dir: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    let from_relative = from.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair rename source is outside the working directory",
-        )
-    })?;
-    let to_relative = to.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair rename destination is outside the working directory",
-        )
-    })?;
-    repair_path_components(from_relative)?;
-    repair_path_components(to_relative)?;
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::rename(from, to)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Result<()> {
-    let relative = path.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair removal target is outside the working directory",
-        )
-    })?;
-    repair_path_components(relative)?;
-    fs::remove_file(path)
 }
 
 /// A [`FileAccess`] implementation that reads and writes files on disk.
@@ -1961,6 +2044,80 @@ mod tests {
             std::fs::read(&outside_target).unwrap(),
             b"outside stays unchanged"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_root_stays_on_the_directory_it_opened() {
+        let parent = TempDir::new().unwrap();
+        let base = parent.path().join("job");
+        let moved = parent.path().join("moved");
+        let staging = base.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(base.join("target.dat"), b"original").unwrap();
+        std::fs::write(staging.join("target.dat"), b"repaired").unwrap();
+
+        let root = RepairRoot::open(&base).unwrap();
+        let staged = root.staging(&staging).unwrap();
+        // The path now names another directory with entries of the same names.
+        std::fs::rename(&base, &moved).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(base.join("target.dat"), b"unrelated").unwrap();
+        std::fs::write(base.join("target.dat.1"), b"unrelated backup").unwrap();
+        std::fs::write(staging.join("target.dat"), b"unrelated staged").unwrap();
+
+        let target = base.join("target.dat");
+        let backup = base.join("target.dat.1");
+        root.rename(&target, &backup).unwrap();
+        staged.install(Path::new("target.dat"), &target).unwrap();
+        assert_eq!(
+            std::fs::read(moved.join("target.dat")).unwrap(),
+            b"repaired"
+        );
+        assert_eq!(
+            std::fs::read(moved.join("target.dat.1")).unwrap(),
+            b"original"
+        );
+        root.remove_file(&backup).unwrap();
+        assert!(!moved.join("target.dat.1").exists());
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"unrelated backup");
+        assert_eq!(
+            std::fs::read(staging.join("target.dat")).unwrap(),
+            b"unrelated staged"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_mode_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("victim.dat");
+        std::fs::write(&victim, b"outside").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let staging = dir.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("staged.dat"), b"staged").unwrap();
+        std::os::unix::fs::symlink(&victim, staging.join("link.dat")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), staging.join("nested")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("swapped")).unwrap();
+
+        let root = RepairRoot::open(dir.path()).unwrap();
+        assert!(root.staging(&dir.path().join("swapped")).is_err());
+        let staged = root.staging(&staging).unwrap();
+        assert!(staged.set_mode(Path::new("link.dat"), 0o666).is_err());
+        assert!(
+            staged
+                .set_mode(Path::new("nested/victim.dat"), 0o666)
+                .is_err()
+        );
+        assert_eq!(mode(&victim), 0o600);
+        staged.set_mode(Path::new("staged.dat"), 0o640).unwrap();
+        assert_eq!(mode(&staging.join("staged.dat")), 0o640);
     }
 
     #[cfg(unix)]
