@@ -602,6 +602,49 @@ fn write_entries(path: &Path, entries: &[(&str, &[u8], bool)]) {
     std::fs::write(path, out).unwrap();
 }
 
+/// `*` in `-o` stands for the archive's stem. A stem of `..` or `.` would
+/// extract outside the folder given, so that archive is an error, is kept
+/// despite `-sdel`, and the next one is still extracted.
+#[test]
+fn an_archive_stem_never_leads_out_of_the_output_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    for name in ["...7z", "..7z", "crate.7z"] {
+        write_archive(&work.join(name), SOLID);
+    }
+    let output = facade(
+        &work,
+        &[
+            "x",
+            "-y",
+            "-sdel",
+            "-oout/*",
+            "...7z",
+            "-ai!..7z",
+            "-ai!crate.7z",
+        ],
+        b"",
+    );
+    let (out, err) = expect(&output, 2);
+    for (stem, name) in [("..", "...7z"), (".", "..7z")] {
+        let line = format!("ERROR: Cannot use archive name as output folder : {stem} : {name}");
+        assert!(err.contains(&line), "{err}");
+        assert!(work.join(name).exists());
+    }
+    assert!(out.contains("Archives with Errors: 2\n"), "{out}");
+    assert!(out.contains("OK archives: 1\n"), "{out}");
+    assert_tree(&work.join("out/crate"));
+    assert!(!work.join("crate.7z").exists());
+    assert!(!work.join("attic").exists());
+    assert!(!work.join("out/attic").exists());
+
+    // Without `*` the stem is not used, and testing extracts nothing.
+    expect(&facade(&work, &["x", "-y", "-oplain", "...7z"], b""), 0);
+    assert_tree(&work.join("plain"));
+    expect(&facade(&work, &["t", "-oout/*", "...7z"], b""), 0);
+}
+
 /// A link named `../../pivot` is created at `out/pivot`, so its target is
 /// judged from there: `../../outside` escapes and is refused, and the member
 /// meant to go through it cannot leave the output folder.

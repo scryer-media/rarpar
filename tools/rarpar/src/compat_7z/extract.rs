@@ -23,7 +23,7 @@ const MAX_LINK_TARGET: usize = 4096;
 
 /// Why a member's folders could not be made safely.
 #[derive(Debug)]
-enum FolderError {
+pub(crate) enum FolderError {
     /// A folder on the way is a symbolic link: writing through it could land
     /// outside the output folder.
     Link,
@@ -31,7 +31,7 @@ enum FolderError {
 }
 
 /// What is already at a name in the output tree.
-struct Existing {
+pub(crate) struct Existing {
     len: u64,
     is_dir: bool,
     /// Seconds since the Unix epoch.
@@ -44,7 +44,9 @@ struct Existing {
 /// it is resolved from that handle (`openat`, `mkdirat`, `symlinkat`,
 /// `renameat`, `unlinkat`), never by path: a folder already reached cannot
 /// be swapped for a link that leads outside the output folder, because
-/// nothing below it is looked up through its name again.
+/// nothing below it is looked up through its name again. `par3 archive`
+/// reaches its members the same way, through `open_lookup` and
+/// `lookup_child`.
 #[cfg(unix)]
 mod anchored {
     use std::ffi::{CStr, CString, OsStr};
@@ -52,11 +54,12 @@ mod anchored {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
     use super::{Existing, FolderError};
 
     /// An open folder.
-    pub(super) struct Dir(pub(super) File);
+    pub(crate) struct Dir(pub(super) File);
 
     fn c_name(name: &[u8]) -> io::Result<CString> {
         CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
@@ -79,7 +82,34 @@ mod anchored {
     const DIR_FLAGS: libc::c_int =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
+    /// Opens a folder only to look names up in it, which needs search
+    /// permission but not read permission where the system can say so.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const LOOKUP_FLAGS: libc::c_int = DIR_FLAGS | libc::O_PATH;
+    #[cfg(target_vendor = "apple")]
+    const LOOKUP_FLAGS: libc::c_int = DIR_FLAGS | libc::O_SEARCH;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    const LOOKUP_FLAGS: libc::c_int = DIR_FLAGS;
+
     impl Dir {
+        /// The folder at `path`, only to look names up in; a link at its
+        /// last component is refused.
+        pub fn open_lookup(path: &Path) -> io::Result<Dir> {
+            let path = c_name(path.as_os_str().as_bytes())?;
+            // SAFETY: a NUL-terminated path.
+            let fd = check(unsafe { libc::open(path.as_ptr(), LOOKUP_FLAGS) })?;
+            Ok(Dir(own(fd)))
+        }
+
+        /// The folder `name` in this one, only to look names up in; a link
+        /// there is refused.
+        pub fn lookup_child(&self, name: &str) -> io::Result<Dir> {
+            let name = c_name(name.as_bytes())?;
+            // SAFETY: an open folder and a NUL-terminated name.
+            let fd = check(unsafe { libc::openat(self.fd(), name.as_ptr(), LOOKUP_FLAGS) })?;
+            Ok(Dir(own(fd)))
+        }
+
         /// The output folder itself: the caller's own choice, so a link
         /// there is followed.
         pub fn open(path: &str) -> io::Result<Dir> {
@@ -181,8 +211,8 @@ mod anchored {
             Ok(own(fd))
         }
 
-        /// The file already at `name`, to set its metadata; never a link,
-        /// and never blocking on a FIFO or claiming a terminal.
+        /// The file already at `name`, to read it or set its metadata; never
+        /// a link, and never blocking on a FIFO or claiming a terminal.
         pub fn open_existing(&self, name: &str) -> io::Result<File> {
             let name = c_name(name.as_bytes())?;
             let flags = libc::O_RDONLY
@@ -413,7 +443,10 @@ mod anchored {
     }
 }
 
+#[cfg(not(unix))]
 use anchored::Dir;
+#[cfg(unix)]
+pub(crate) use anchored::Dir;
 
 /// Walks `parts` down from `root`, one folder at a time, making each absent
 /// one when `create` asks; the flag says whether the last was made.

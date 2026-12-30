@@ -236,11 +236,22 @@ impl Staged {
 
     /// Copies `input`'s permissions and times, then installs the file, over
     /// an existing one only with `--overwrite`.
+    ///
+    /// On Unix only the permission bits are copied: the output belongs to
+    /// whoever runs rarpar, not to the input's owner, so set-user-ID,
+    /// set-group-ID and sticky bits would mean something else on it.
     pub fn install(self, cli: &Cli, input: Option<&Metadata>) -> Result<(), RarparError> {
         if let Some(meta) = input {
+            #[cfg(unix)]
+            let permissions = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let permissions = meta.permissions();
             self.file
                 .as_file()
-                .set_permissions(meta.permissions())
+                .set_permissions(permissions)
                 .or_else(|error| match error.kind() {
                     io::ErrorKind::PermissionDenied => Ok(()),
                     _ => Err(error),

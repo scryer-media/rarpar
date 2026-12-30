@@ -1665,6 +1665,8 @@ fn common_base_dir(paths: &[PathBuf]) -> PathBuf {
         .to_path_buf()
 }
 
+/// `label` as the name of one directory inside another: never empty, and
+/// never only dots, so it cannot name the directory itself or its parent.
 fn safe_label(label: &str) -> String {
     let converted = label
         .chars()
@@ -1676,7 +1678,7 @@ fn safe_label(label: &str) -> String {
             }
         })
         .collect::<String>();
-    if converted.is_empty() {
+    if converted.chars().all(|ch| ch == '.') {
         "rarpar-set".to_string()
     } else {
         converted
@@ -1724,6 +1726,45 @@ mod tests {
         names
             .iter()
             .all(|name| fixture_is_hydrated(&rar4_fixture(name)))
+    }
+
+    #[test]
+    fn a_label_is_always_one_plain_directory_name() {
+        for (label, directory) in [
+            ("..", "rarpar-set"),
+            (".", "rarpar-set"),
+            ("...", "rarpar-set"),
+            ("", "rarpar-set"),
+            ("movie.2024-x_1", "movie.2024-x_1"),
+            ("..a", "..a"),
+            ("../a b", ".._a_b"),
+        ] {
+            assert_eq!(safe_label(label), directory, "{label:?}");
+        }
+    }
+
+    /// `...r00` and `...001` are labelled `..`: with several sets, theirs is
+    /// still extracted inside `--output`.
+    #[test]
+    fn a_set_labelled_as_the_parent_stays_under_the_output() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["rarpar", "--output", "out", "inspect", "."]).unwrap();
+        for name in ["...r00", "...001"] {
+            let set = RarSet {
+                id: "dir:..".to_string(),
+                label: set_hint(Path::new(name)).unwrap(),
+                base_dir: PathBuf::from("dir"),
+                volumes: Vec::new(),
+                recovery_volumes: Vec::new(),
+            };
+            assert_eq!(set.label, "..", "{name}");
+            assert_eq!(
+                output_dir_for_rar_set(&cli, &set, 2),
+                Path::new("out/rarpar-set")
+            );
+            assert_eq!(output_dir_for_rar_set(&cli, &set, 1), Path::new("out"));
+        }
     }
 
     fn real_path_calls() -> usize {

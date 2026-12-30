@@ -3,6 +3,27 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.11.3
+
+- Fix: `auto` with several sets and `--output` extracts a set whose name
+  gives an empty or dots-only label (such as `...r00`) into
+  `OUTPUT/rarpar-set`. Such a label named the output folder's parent.
+- Fix: the 7z commands refuse an archive whose name without its extension is
+  `.` or `..` when `-o` contains `*`. The archive is reported with
+  `ERROR: Cannot use archive name as output folder`, counted as an archive
+  with errors (exit code 2) and kept under `-sdel`; other archives are still
+  extracted.
+- `xz compress` and `xz decompress` give the output the input's permission
+  bits only, never its set-user-ID, set-group-ID or sticky bits.
+- On Unix, `par3 archive` reads each member from a handle on the base folder,
+  one path component at a time, following no symbolic link. A folder or
+  member replaced by a link after the inputs were checked fails the run, as
+  does a member that is no longer a regular file.
+- `rar restore` with `--overwrite` replaces a symbolic link found at the name
+  of a volume it rebuilds instead of writing through it (unrar-rs 0.16.17).
+- `par repair` installs repaired files through one handle on the working
+  directory and one on its staging folder (par2-rs 0.15.7).
+
 ## rarpar 0.11.2
 
 - Use `crc-turbo` 2.0 for CRC checks in the CLI, PAR2, PAR3 and RAR.

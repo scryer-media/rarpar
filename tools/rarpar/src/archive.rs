@@ -37,6 +37,8 @@ use sevenz_turbo::{
     ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader,
 };
 
+#[cfg(unix)]
+use crate::compat_7z::Dir;
 use crate::compat_7z::local_civil_at;
 use crate::error::RarparError;
 use crate::par3::{parent, reject_symlinks};
@@ -559,6 +561,7 @@ impl Seek for Tee {
 
 /// An input file opened on first read, counting what the encoder takes.
 struct Input {
+    source: Arc<Source>,
     path: PathBuf,
     file: Option<File>,
     done: bool,
@@ -571,7 +574,7 @@ impl Read for Input {
             return Ok(0);
         }
         if self.file.is_none() {
-            self.file = Some(open_input(&self.path)?);
+            self.file = Some(self.source.open(&self.path)?);
         }
         let read = self.file.as_mut().expect("opened above").read(buf)?;
         if read == 0 {
@@ -583,24 +586,106 @@ impl Read for Input {
     }
 }
 
-/// Open a member's file to read it into the archive.
-///
-/// `path` is the canonical path `collect` checked under `--base-path`: no
-/// component of it, the last included, was a symlink then. On Unix the open
-/// does not follow a symlink at the last component, so a member swapped for
-/// a link after that check (another process writing to the source tree)
-/// fails the run instead of pulling the link's target into the archive. A
-/// file still at its checked name opens as before.
-///
-/// Windows keeps a plain open: `FILE_FLAG_OPEN_REPARSE_POINT` would also open
-/// a OneDrive placeholder or a deduplicated file as its reparse stub rather
-/// than its content, which `collect` admits as ordinary files.
-fn open_input(path: &Path) -> io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+/// The `--base-path` tree the members' files are read from.
+struct Source {
+    base: PathBuf,
+    /// The base folder, opened once and held for the run.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    options.open(path)
+    root: Dir,
+    /// The folder of the last member opened, below the base, so that
+    /// members in one folder walk down to it once.
+    #[cfg(unix)]
+    recent: Mutex<Option<(PathBuf, Dir)>>,
+}
+
+impl Source {
+    /// `base` is canonical.
+    fn new(base: &Path) -> io::Result<Self> {
+        Ok(Self {
+            base: base.to_owned(),
+            #[cfg(unix)]
+            root: Dir::open_lookup(base)?,
+            #[cfg(unix)]
+            recent: Mutex::new(None),
+        })
+    }
+
+    /// Open a member's file to read it into the archive.
+    ///
+    /// `path` is the canonical path `collect` checked under `--base-path`: no
+    /// component of it was a symlink then. Another process writing to the
+    /// source tree can still change it before this open.
+    ///
+    /// On Unix the file is reached from the base folder's own handle, one
+    /// component at a time, following no symlink at any of them, so a member
+    /// or any folder between it and the base swapped for a link fails the run
+    /// instead of pulling a file from elsewhere into the archive. What the
+    /// base's own path leads to after the handle was opened does not matter.
+    /// Only the content is read this way; a member's times and mode are still
+    /// looked up by path.
+    ///
+    /// Elsewhere the file is opened by its path, and a link put at any
+    /// component since the check is followed. Windows keeps that plain open
+    /// because `FILE_FLAG_OPEN_REPARSE_POINT` would also open a OneDrive
+    /// placeholder or a deduplicated file as its reparse stub rather than its
+    /// content, which `collect` admits as ordinary files.
+    ///
+    /// On every platform what was opened must be a regular file.
+    fn open(&self, path: &Path) -> io::Result<File> {
+        let file = self.open_unchecked(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is no longer a regular file", path.display()),
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    fn open_unchecked(&self, path: &Path) -> io::Result<File> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not under {}", path.display(), self.base.display()),
+            )
+        };
+        let plain = |component: Option<std::path::Component<'_>>| match component {
+            Some(std::path::Component::Normal(name)) => {
+                name.to_str().map(str::to_owned).ok_or_else(invalid)
+            }
+            _ => Err(invalid()),
+        };
+        let relative = path.strip_prefix(&self.base).map_err(|_| invalid())?;
+        let name = plain(relative.components().next_back())?;
+        let folder = relative.parent().unwrap_or(Path::new(""));
+        let mut recent = self
+            .recent
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if recent.as_ref().is_none_or(|(at, _)| at != folder) {
+            *recent = None;
+            let mut dir: Option<Dir> = None;
+            for part in folder.components() {
+                let next = dir
+                    .as_ref()
+                    .unwrap_or(&self.root)
+                    .lookup_child(&plain(Some(part))?)?;
+                dir = Some(next);
+            }
+            *recent = dir.map(|dir| (folder.to_owned(), dir));
+        }
+        recent
+            .as_ref()
+            .map_or(&self.root, |(_, dir)| dir)
+            .open_existing(&name)
+    }
+
+    #[cfg(not(unix))]
+    fn open_unchecked(&self, path: &Path) -> io::Result<File> {
+        debug_assert!(path.starts_with(&self.base));
+        File::open(path)
+    }
 }
 
 /// One archive member.
@@ -849,6 +934,7 @@ pub fn run(cli: &Cli, args: &Par3ArchiveArgs) -> Result<(bool, Value), RarparErr
     let base = args.base_path.clone().unwrap_or(std::env::current_dir()?);
     reject_symlinks(&base)?;
     let base = base.canonicalize()?;
+    let source = Arc::new(Source::new(&base)?);
     let mut members = collect(&base, &args.inputs, cli.max_files)?;
 
     // A relative OUTPUT lands under the global -o directory; the inputs are
@@ -1003,9 +1089,9 @@ pub fn run(cli: &Cli, args: &Par3ArchiveArgs) -> Result<(bool, Value), RarparErr
         },
     };
     let written = if zip {
-        write_zip(tee, &members, args.level, &consumed)
+        write_zip(tee, &source, &members, args.level, &consumed)
     } else {
-        write_archive(tee, &members, methods, args.no_solid, &consumed)
+        write_archive(tee, &source, &members, methods, args.no_solid, &consumed)
     };
     let tee = match written {
         Ok(tee) => tee,
@@ -1371,6 +1457,7 @@ fn exact_lane(
 
 fn write_archive(
     tee: Tee,
+    source: &Arc<Source>,
     members: &[Member],
     methods: Vec<EncoderConfiguration>,
     no_solid: bool,
@@ -1389,6 +1476,7 @@ fn write_archive(
         entry
     };
     let input = |member: &Member| Input {
+        source: source.clone(),
         path: member.path.clone(),
         file: None,
         done: false,
@@ -1432,6 +1520,7 @@ const ZIP64_MEMBER: u64 = 0xFFFF_FFFF - (0xFFFF_FFFF >> 8);
 
 fn write_zip(
     tee: Tee,
+    source: &Arc<Source>,
     members: &[Member],
     level: u32,
     consumed: &Arc<AtomicU64>,
@@ -1484,6 +1573,7 @@ fn write_zip(
             .start_file(member.name.as_str(), options)
             .map_err(zip_error)?;
         let mut input = Input {
+            source: source.clone(),
             path: member.path.clone(),
             file: None,
             done: false,
@@ -1637,8 +1727,9 @@ fn archive_error(error: sevenz_turbo::Error) -> RarparError {
 mod tests {
     use super::*;
 
-    fn input_at(path: &Path) -> Input {
+    fn input_at(source: &Arc<Source>, path: &Path) -> Input {
         Input {
+            source: source.clone(),
             path: path.to_path_buf(),
             file: None,
             done: false,
@@ -1654,9 +1745,10 @@ mod tests {
             .map(|index| (index % 251) as u8)
             .collect();
         std::fs::write(base.join("member.bin"), &bytes).unwrap();
+        let source = Arc::new(Source::new(&base).unwrap());
         let members = collect(&base, &[PathBuf::from("member.bin")], 10).unwrap();
 
-        let mut input = input_at(&members[0].path);
+        let mut input = input_at(&source, &members[0].path);
         let mut read = Vec::new();
         input.read_to_end(&mut read).unwrap();
         assert_eq!(read, bytes);
@@ -1672,15 +1764,95 @@ mod tests {
         let private = outside.path().join("private");
         std::fs::write(&private, b"outside --base-path").unwrap();
         std::fs::write(base.join("member.bin"), b"checked").unwrap();
+        let source = Arc::new(Source::new(&base).unwrap());
         let members = collect(&base, &[PathBuf::from("member.bin")], 10).unwrap();
 
         std::fs::remove_file(base.join("member.bin")).unwrap();
         std::os::unix::fs::symlink(&private, base.join("member.bin")).unwrap();
 
-        let mut input = input_at(&members[0].path);
+        let mut input = input_at(&source, &members[0].path);
         let mut read = Vec::new();
         input.read_to_end(&mut read).unwrap_err();
         assert!(read.is_empty());
+    }
+
+    /// A folder above a member swapped for a link to an outside folder that
+    /// holds a file of the same name: the read fails, whether or not the link
+    /// is the folder the file is directly in.
+    #[cfg(unix)]
+    #[test]
+    fn folder_swapped_for_a_symlink_after_collection_is_not_followed() {
+        for swapped in ["shelf", "shelf/box"] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            for root in [&base, &outside.path().to_owned()] {
+                std::fs::create_dir_all(root.join("shelf/box")).unwrap();
+            }
+            std::fs::write(base.join("shelf/box/member.bin"), b"checked").unwrap();
+            std::fs::write(
+                outside.path().join("shelf/box/member.bin"),
+                b"outside --base-path",
+            )
+            .unwrap();
+            let source = Arc::new(Source::new(&base).unwrap());
+            let members = collect(&base, &[PathBuf::from("shelf/box/member.bin")], 10).unwrap();
+
+            std::fs::rename(base.join(swapped), base.join("moved")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join(swapped), base.join(swapped)).unwrap();
+            assert_eq!(
+                std::fs::read(&members[0].path).unwrap(),
+                b"outside --base-path"
+            );
+
+            let mut read = Vec::new();
+            input_at(&source, &members[0].path)
+                .read_to_end(&mut read)
+                .unwrap_err();
+            assert!(read.is_empty(), "{swapped}");
+        }
+    }
+
+    /// Members in the base, in one folder and in another each read their own
+    /// file, whichever folder was opened last.
+    #[test]
+    fn members_in_different_folders_each_read_their_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let names = ["a/x/one", "a/x/two", "a/y/one", "b/one", "one"];
+        for name in names {
+            let path = base.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name).unwrap();
+        }
+        let source = Arc::new(Source::new(&base).unwrap());
+        let members = collect(&base, &names.map(PathBuf::from), 10).unwrap();
+        assert_eq!(members.len(), names.len());
+        for member in members.iter().chain(members.iter().rev()) {
+            let mut read = String::new();
+            input_at(&source, &member.path)
+                .read_to_string(&mut read)
+                .unwrap();
+            assert_eq!(read, member.name);
+        }
+    }
+
+    /// Whatever replaced a member must still be a regular file: a FIFO there
+    /// fails at once instead of waiting for a writer.
+    #[cfg(unix)]
+    #[test]
+    fn member_replaced_by_a_fifo_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("member.bin");
+        std::fs::write(&path, b"checked").unwrap();
+        let source = Source::new(&base).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let error = source.open(&path).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
     }
 
     #[test]

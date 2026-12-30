@@ -9,6 +9,8 @@ mod list;
 mod switches;
 mod volume;
 
+#[cfg(unix)]
+pub(crate) use extract::Dir;
 pub(crate) use format::local_civil_at;
 
 use std::ffi::{OsStr, OsString};
@@ -951,6 +953,30 @@ fn inner_name(path: &str, set: &VolumeSet) -> String {
     }
 }
 
+/// What `*` in `-o` stands for: the archive's file name without its last
+/// extension.
+fn default_folder(inner: &str) -> String {
+    let file = Path::new(inner).file_name().map_or_else(
+        || inner.to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    match file.rfind('.') {
+        Some(dot) if dot > 0 => file[..dot].to_owned(),
+        _ => file,
+    }
+}
+
+/// Whether `name` names one folder directly inside another: a single path
+/// component that is neither `.` nor `..`. Windows drops trailing dots and
+/// spaces from a name, so one made only of those is no name there either.
+fn is_folder_name(name: &str, windows: bool) -> bool {
+    if windows {
+        !name.contains(['/', '\\', ':']) && !name.trim_end_matches(['.', ' ']).is_empty()
+    } else {
+        !name.contains('/') && !matches!(name, "" | "." | "..")
+    }
+}
+
 fn is_7z_name(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".7z")
 }
@@ -1121,16 +1147,20 @@ fn run_extract(session: &mut Session, options: Options, archives: Vec<(String, u
         }
         session.out(&info_block(path, &set, &opened));
         session.out("\n");
-        let default_name = {
-            let inner = inner_name(path, &set);
-            let file = Path::new(&inner)
-                .file_name()
-                .map_or(inner.clone(), |name| name.to_string_lossy().into_owned());
-            match file.rfind('.') {
-                Some(dot) if dot > 0 => file[..dot].to_owned(),
-                _ => file,
-            }
-        };
+        let default_name = default_folder(&inner_name(path, &set));
+        // `-o` with a `*` extracts into a folder named after the archive. A
+        // name such as `..` would lead out of the folder given.
+        if base_out.contains('*')
+            && !setup.test
+            && !setup.to_stdout
+            && !is_folder_name(&default_name, cfg!(windows))
+        {
+            with_errors += 1;
+            session.err(&format!(
+                "\nERROR: Cannot use archive name as output folder : {default_name} : {path}\n"
+            ));
+            continue;
+        }
         setup.out_dir = base_out.replace('*', &default_name);
         if setup.out_dir.is_empty() && !setup.test && !setup.to_stdout {
             setup.out_dir = String::new();
@@ -1240,6 +1270,31 @@ fn run_extract(session: &mut Session, options: Options, archives: Vec<(String, u
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// `*` in `-o` becomes the archive's stem only when that names a folder
+    /// inside the one given.
+    #[test]
+    fn an_archive_stem_is_an_output_folder_only_as_one_plain_name() {
+        for (archive, stem, usable) in [
+            ("a.7z", "a", true),
+            ("dir/a.b.7z", "a.b", true),
+            (".7z", ".7z", true),
+            ("..7z", ".", false),
+            ("...7z", "..", false),
+            ("dir/...7z", "..", false),
+            ("....7z", "...", true),
+        ] {
+            assert_eq!(default_folder(archive), stem, "{archive}");
+            assert_eq!(is_folder_name(stem, false), usable, "{archive}");
+        }
+        for name in ["", "a/b", "/"] {
+            assert!(!is_folder_name(name, false), "{name:?}");
+        }
+        for name in ["", ".", "..", "...", ".. ", "a/b", "a\\b", "c:", "a:b"] {
+            assert!(!is_folder_name(name, true), "{name:?}");
+        }
+        assert!(is_folder_name("a.b", true));
+    }
 
     /// The echo flag of the terminal `fd`.
     #[cfg(unix)]

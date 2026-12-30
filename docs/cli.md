@@ -544,8 +544,9 @@ OUTPUT wins and ignores `-o`, and `-` is always standard output; `par3 create`
 and `par3 archive` place their OUTPUT the same way. Inputs are
 always kept, so `--delete-sources` is refused. An existing output requires
 `--overwrite`; the output is staged beside its destination, installed only once
-complete, and keeps the input's permissions and modification time. Compressed
-data is not written to a terminal.
+complete, and keeps the input's permissions (never its set-user-ID, set-group-ID
+or sticky bits) and modification time. Compressed data is not written to a
+terminal.
 
 `--level` 0-9 and `--extreme` select the xz preset of that number; the default
 is 6 with a CRC-64 check, and `--check` selects `crc32`, `crc64`, `sha256` or
