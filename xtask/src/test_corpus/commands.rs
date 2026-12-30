@@ -714,20 +714,60 @@ fn verify_signature(lock: &Lock, manifest_bytes: &[u8]) -> Result<()> {
         return fail("cosign is not installed (install cosign, or set RARPAR_COSIGN)");
     }
     let bundle = http::get_to_vec(&lock.signature.bundle_url)?;
-    let dir = std::env::temp_dir().join(format!("rarpar-corpus-verify-{}", std::process::id()));
-    fs::create_dir_all(&dir)?;
-    let manifest_path = dir.join("manifest.json");
-    let bundle_path = dir.join("manifest.json.sigstore.json");
-    fs::write(&manifest_path, manifest_bytes)?;
-    fs::write(&bundle_path, &bundle)?;
-    let result = sigstore::verify_blob(
+    let dir = PrivateDir::create(&std::env::temp_dir())?;
+    let manifest_path = dir.write("manifest.json", manifest_bytes)?;
+    let bundle_path = dir.write("manifest.json.sigstore.json", &bundle)?;
+    sigstore::verify_blob(
         &manifest_path,
         &bundle_path,
         &lock.signature.certificate_identity,
         &lock.signature.certificate_oidc_issuer,
-    );
-    let _ = fs::remove_dir_all(&dir);
-    result
+    )
+}
+
+/// A new directory only this user can enter, removed with its files on drop.
+/// What `cosign` reads by name there is what this process wrote.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    /// Creates the directory under `parent`, under a name nothing holds.
+    fn create(parent: &Path) -> Result<Self> {
+        use std::hash::{BuildHasher, Hasher};
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for _ in 0..16 {
+            // Each `RandomState` carries fresh random keys.
+            let tag = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
+            let path = parent.join(format!("rarpar-corpus-verify-{tag:016x}"));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(source) => return Err(source.into()),
+            }
+        }
+        fail("no free name for a temporary directory")
+    }
+
+    /// Writes a new file in the directory and returns its path.
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let path = self.0.join(name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        Ok(path)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------- fetch ----
@@ -1350,6 +1390,27 @@ mod tests {
     use crate::test_corpus::blake3_bytes;
     use crate::test_corpus::http::ALLOW_PLAIN_HTTP_ENV;
     use crate::test_corpus::http::tests::{ENV_LOCK, FakeServer};
+
+    #[test]
+    fn a_private_directory_is_new_private_and_removed() {
+        let parent = std::env::temp_dir();
+        let first = PrivateDir::create(&parent).unwrap();
+        let second = PrivateDir::create(&parent).unwrap();
+        assert_ne!(first.0, second.0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&first.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        let file = first.write("blob", b"bytes").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"bytes");
+        assert!(first.write("blob", b"again").is_err());
+        let path = first.0.clone();
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.0.is_dir());
+    }
 
     /// A miniature repository: a ledger with three fixtures (two of them
     /// byte-identical), the checked-in toolchain lock, one profile per file
