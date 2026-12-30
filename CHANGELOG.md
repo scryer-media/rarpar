@@ -22,14 +22,19 @@ documented in each crate's own changelog so those notes ship with the crate.
   times and mode are read the same way.
 - On Windows, the `par3` commands refuse a set that records a member name
   Windows does not take as plain file names: one with a colon or another
-  character Windows forbids, a device name such as `NUL` or `com1.txt`, or a
-  trailing dot or space. The refusal is `unsafe PAR3 member path: <name>`
+  character Windows forbids, or one the running Windows version would open
+  as a device or as another file, such as `NUL` or a name with a trailing dot
+  or space. The refusal is `unsafe PAR3 member path: <name>`
   (exit 3; exit 7 from the par3cmdline-style commands).
 - `cleanup` keeps the carrier files of a PAR3 set that records an unsafe
   member name.
 - On Windows, `auto` with several sets and `--output` names a set's folder
-  with a leading `_` when its label is a device name, and with `_` in place
-  of trailing dots.
+  with a leading `_` when the running Windows version would open its label
+  as a device, and with `_` in place of trailing dots.
+- On Windows, extraction prefixes a RAR member name with `_` when the running
+  Windows version would open it as a device, and `par` commands look for a
+  PAR2 file named that way, or with a trailing dot or space, under a
+  percent-encoded name (unrar-rs 0.16.17, par2-rs 0.15.7).
 - `rar restore` with `--overwrite` replaces a symbolic link found at the name
   of a volume it rebuilds instead of writing through it. A rebuilt volume
   that fails its checksum is not installed and no volume is renamed

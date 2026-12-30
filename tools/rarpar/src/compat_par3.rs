@@ -1749,7 +1749,7 @@ fn member_path(root: &Path, name: &str, link_at_name: bool) -> Result<PathBuf, F
         )
     };
     let path = Path::new(name);
-    if !crate::par3::is_plain_member_name(name, cfg!(windows)) {
+    if !crate::par3::is_plain_member_name(name) {
         return Err(unsafe_name());
     }
     let mut joined = root.to_path_buf();

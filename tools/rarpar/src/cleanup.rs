@@ -47,7 +47,7 @@ pub fn add_par3_carriers(
         set.metadata_complete
             && !set.protected_files.is_empty()
             && set.protected_files.iter().all(|name| {
-                crate::par3::is_plain_member_name(name, cfg!(windows))
+                crate::par3::is_plain_member_name(name)
                     && working_dir
                         .unwrap_or(&set.base_dir)
                         .join(name)

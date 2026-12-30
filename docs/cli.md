@@ -301,9 +301,9 @@ during extraction and deletes its consumed volumes after successful extraction.
 PAR3 verification opens each supplied search directory before assessment.
 Smart placement enumerates candidates only when the set needs them.
 A set that records a member name leading outside its directory is refused
-(exit 3). On Windows so is a name with a component that Windows does not take
-as one plain file name: one with a colon or another character Windows forbids,
-a device name such as `NUL` or `com1.txt`, or a trailing dot or space.
+(exit 3). On Windows so is a name with a colon or another character Windows
+forbids, or one this version of Windows would open as a device or as another
+file: a device name such as `NUL`, or a trailing dot or space.
 
 For existing installations, change the prefix on kernel and benchmark
 environment overrides to `RARPAR_`. For PAR2 verification, select the policy

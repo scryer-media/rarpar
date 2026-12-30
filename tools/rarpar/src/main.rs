@@ -22,6 +22,7 @@ mod rar;
 mod report;
 mod sidecar;
 mod streams;
+mod windows_name;
 mod xz;
 mod xz_window;
 

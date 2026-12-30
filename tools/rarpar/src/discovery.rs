@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use par2_rs::FileStatFingerprint;
-use par3_rs::paths::{PathRule, validate_component};
 use serde::Serialize;
 
 use crate::cleanup::{CleanupManifest, CleanupResult};
 use crate::error::RarparError;
 use crate::par3_inside::fold_case;
+use crate::windows_name::reads_as_itself;
 use rarpar::cli::Cli;
 
 const PAR2_MAGIC: &[u8] = b"PAR2\0PKT";
@@ -1666,18 +1666,17 @@ fn common_base_dir(paths: &[PathBuf]) -> PathBuf {
         .to_path_buf()
 }
 
-/// `label` as the name of one directory inside another: never empty, and
-/// never only dots, so it cannot name the directory itself or its parent.
-/// The folder a set labelled `label` is extracted to under `--output`: one
-/// plain name on this host.
+/// `label` as the name of one directory inside another: never empty, never
+/// only dots, so it cannot name the directory itself or its parent, and read
+/// by this host as itself.
 fn safe_label(label: &str) -> String {
-    safe_label_for(label, cfg!(windows))
+    safe_label_for(label, &reads_as_itself)
 }
 
-/// [`safe_label`] for a Windows host or another. Windows drops trailing dots
-/// and opens a device for a name such as `nul` or `com1.backup`, so there
-/// the dots become `_` and a device name gets a leading `_`.
-fn safe_label_for(label: &str, windows: bool) -> String {
+/// [`safe_label`], with the host's answer to whether it reads a name as
+/// itself. Where Windows would drop trailing dots they become `_`, and a name
+/// it would open as a device gets a leading `_`.
+fn safe_label_for(label: &str, itself: &dyn Fn(&str) -> bool) -> String {
     let mut converted = label
         .chars()
         .map(|ch| {
@@ -1691,14 +1690,12 @@ fn safe_label_for(label: &str, windows: bool) -> String {
     if converted.chars().all(|ch| ch == '.') {
         return "rarpar-set".to_string();
     }
-    if windows {
+    if !itself(&converted) {
         let kept = converted.trim_end_matches('.').len();
         let dots = converted.len() - kept;
         converted.truncate(kept);
         converted.extend(std::iter::repeat_n('_', dots));
-        if validate_component(&converted)
-            .is_err_and(|violation| violation.rule == PathRule::ReservedDevice)
-        {
+        if !itself(&converted) {
             converted.insert(0, '_');
         }
     }
@@ -1767,31 +1764,38 @@ mod tests {
     /// there and only there.
     #[test]
     fn a_label_names_the_folder_windows_makes() {
-        for (label, elsewhere, windows) in [
-            ("nul", "nul", "_nul"),
-            ("CON", "CON", "_CON"),
-            ("Prn", "Prn", "_Prn"),
-            ("aux.tar.gz", "aux.tar.gz", "_aux.tar.gz"),
-            ("Com1.backup", "Com1.backup", "_Com1.backup"),
-            ("COM0", "COM0", "_COM0"),
-            ("lpt9", "lpt9", "_lpt9"),
+        use crate::windows_name::fakes::{before_windows_11, windows_11};
+
+        for (label, elsewhere, before_11, on_11) in [
+            ("nul", "nul", "_nul", "_nul"),
+            ("CON", "CON", "_CON", "_CON"),
+            ("Prn", "Prn", "_Prn", "_Prn"),
+            ("lpt9", "lpt9", "_lpt9", "_lpt9"),
+            ("aux.txt", "aux.txt", "_aux.txt", "aux.txt"),
+            ("aux.tar.gz", "aux.tar.gz", "_aux.tar.gz", "aux.tar.gz"),
+            ("Com1.backup", "Com1.backup", "_Com1.backup", "Com1.backup"),
             // The superscript digit is already replaced on every host.
-            ("COM\u{b9}", "COM_", "COM_"),
-            ("lpt\u{b3}.old", "lpt_.old", "lpt_.old"),
-            ("nul.", "nul.", "nul_"),
-            ("nul.txt.", "nul.txt.", "_nul.txt_"),
-            ("movie.", "movie.", "movie_"),
-            ("movie...", "movie...", "movie___"),
-            ("movie ", "movie_", "movie_"),
-            ("..a", "..a", "..a"),
-            ("..", "rarpar-set", "rarpar-set"),
-            ("movie.2024-x_1", "movie.2024-x_1", "movie.2024-x_1"),
-            ("console", "console", "console"),
-            ("com10", "com10", "com10"),
-            ("nul_", "nul_", "nul_"),
+            ("COM\u{b9}", "COM_", "COM_", "COM_"),
+            ("nul.", "nul.", "nul_", "nul_"),
+            ("nul.txt.", "nul.txt.", "_nul.txt_", "nul.txt_"),
+            ("notes.", "notes.", "notes_", "notes_"),
+            ("movie...", "movie...", "movie___", "movie___"),
+            ("movie ", "movie_", "movie_", "movie_"),
+            ("a:b", "a_b", "a_b", "a_b"),
+            ("..a", "..a", "..a", "..a"),
+            ("..", "rarpar-set", "rarpar-set", "rarpar-set"),
+            ("movie.x_1", "movie.x_1", "movie.x_1", "movie.x_1"),
+            ("console.txt", "console.txt", "console.txt", "console.txt"),
+            ("com10", "com10", "com10", "com10"),
+            ("nul_", "nul_", "nul_", "nul_"),
         ] {
-            assert_eq!(safe_label_for(label, false), elsewhere, "{label:?}");
-            assert_eq!(safe_label_for(label, true), windows, "{label:?}");
+            assert_eq!(safe_label_for(label, &|_| true), elsewhere, "{label:?}");
+            assert_eq!(
+                safe_label_for(label, &before_windows_11),
+                before_11,
+                "{label:?}"
+            );
+            assert_eq!(safe_label_for(label, &windows_11), on_11, "{label:?}");
         }
     }
 
