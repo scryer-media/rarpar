@@ -262,6 +262,9 @@ mod tests {
             })
     }
 
+    /// A stand-in for the system's answer on one Windows version.
+    type Resolver<'a> = &'a dyn Fn(&str) -> bool;
+
     #[test]
     fn windows_translation_encodes_devices_and_trailing_dots_and_spaces() {
         for (name, before_11, on_11) in [
@@ -285,7 +288,7 @@ mod tests {
             ("sub./con/a.bin", "sub%2E/%63on/a.bin", "sub%2E/%63on/a.bin"),
             ("dir \\NUL", "dir%20/%4EUL", "dir%20/%4EUL"),
         ] {
-            let versions: [(&dyn Fn(&str) -> bool, &str); 2] =
+            let versions: [(Resolver, &str); 2] =
                 [(&before_windows_11, before_11), (&on_windows_11, on_11)];
             for (read_as_itself, expected) in versions {
                 let translated = translate_for_host(name, true, read_as_itself).unwrap();

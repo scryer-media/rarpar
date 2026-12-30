@@ -988,7 +988,7 @@ impl RepairStaging {
     }
 
     /// Where the folder was made.
-    #[cfg(any(test, not(unix)))]
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
