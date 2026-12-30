@@ -7,6 +7,9 @@
   volume fails its CRC. With `overwrite_existing`, a symbolic link at an
   output name is replaced instead of written through, and a failed decode
   leaves no truncated output.
+- With `verify_restored`, a rebuilt RAR5 volume is compared with its recorded
+  CRC before anything is renamed or installed. A mismatch returns
+  `DataCrcMismatch` and leaves every volume where it was.
 
 ## 0.16.16
 

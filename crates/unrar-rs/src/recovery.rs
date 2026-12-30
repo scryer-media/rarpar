@@ -67,10 +67,11 @@ pub struct RecoveryOptions {
     /// the `.bad` name an invalid volume is set aside under. Off, the restore
     /// refuses and leaves every file where it was.
     pub overwrite_existing: bool,
-    /// Check each rebuilt volume and fail the restore if one does not pass.
-    /// A rebuilt RAR5 volume's CRC32 is compared with the `.rev` table. A
-    /// RAR3 set states no such CRC, so each rebuilt volume is read back and
-    /// judged as a data volume in its slot is, by its own headers.
+    /// Check each rebuilt volume and fail the restore if one does not pass,
+    /// before any volume is renamed, replaced or installed. A rebuilt RAR5
+    /// volume's CRC32 is compared with the `.rev` table. A RAR3 set states no
+    /// such CRC, so each rebuilt volume is read back and judged as a data
+    /// volume in its slot is, by its own headers.
     pub verify_restored: bool,
 }
 
@@ -1347,7 +1348,7 @@ fn restore_rar5(set: Rar5Set, options: &RecoveryOptions) -> RarResult<RecoveryRe
         _ => Rar5Folded::Unavailable,
     };
 
-    let (missing_volume_numbers, restored) = match folded {
+    let (missing_volume_numbers, restored_paths) = match folded {
         Rar5Folded::Restored { missing, restored } => (missing, restored),
         Rar5Folded::Verdicts(verdicts) => {
             match restore_rar5_checked(
@@ -1380,20 +1381,6 @@ fn restore_rar5(set: Rar5Set, options: &RecoveryOptions) -> RarResult<RecoveryRe
             }
         }
     };
-
-    if options.verify_restored {
-        for (&missing_idx, (path, actual)) in missing_volume_numbers.iter().zip(&restored) {
-            let expected_crc = data_slots[missing_idx].crc32;
-            if *actual != expected_crc {
-                return Err(RarError::DataCrcMismatch {
-                    member: path.display().to_string(),
-                    expected: expected_crc,
-                    actual: *actual,
-                });
-            }
-        }
-    }
-    let restored_paths = restored.into_iter().map(|(path, _)| path).collect();
 
     let used_recovery_paths = recovery_slots
         .iter()
@@ -1543,10 +1530,10 @@ fn data_volume_plan(
 /// The outcome of [`restore_rar5_folded`].
 enum Rar5Folded {
     /// Every size-matching data volume matched its CRC32: the missing ones
-    /// (by volume number) are restored, with the CRC32 of what was written.
+    /// (by volume number) are restored.
     Restored {
         missing: Vec<usize>,
-        restored: Vec<(PathBuf, u32)>,
+        restored: Vec<PathBuf>,
     },
     /// Some size-matching data volume failed its CRC32. Nothing was renamed
     /// or left behind; these are every data volume's verdicts.
@@ -1560,11 +1547,10 @@ enum Rar5Folded {
 /// it reads them.
 ///
 /// The decode writes to hidden partial files beside the outputs. Only once
-/// every CRC32 has matched does the restore act, and then in the serial
-/// path's order: bad volumes are renamed to `.bad`, existing outputs are
-/// refused, and the partial files are moved into place. A CRC32 failure
-/// removes the partial files and hands back the verdicts, so the serial path
-/// renames and refuses exactly as it would have after its own checks.
+/// every CRC32 has matched does the restore act, by [`finish_rar5_restore`]. A
+/// data volume that fails its CRC32 removes the partial files and hands back
+/// the verdicts, so the serial path renames and refuses exactly as it would
+/// have after its own checks.
 fn restore_rar5_folded(
     data_slots: &mut [Rar5DataSlot],
     recovery_slots: &[Rar5RecoverySlot],
@@ -1602,30 +1588,15 @@ fn restore_rar5_folded(
         return Ok(Rar5Folded::Verdicts(verdicts));
     }
 
-    let finish = (|| -> RarResult<()> {
-        refuse_taken_backups(
-            missing
-                .iter()
-                .filter_map(|&i| rar5_set_aside(&data_slots[i])),
-            options,
-        )?;
-        for &i in &missing {
-            rename_invalid_rar5_data_volume(&mut data_slots[i], options)?;
-        }
-        for &i in &missing {
-            let path = &data_slots[i].output_path;
-            if name_taken(path) && !options.overwrite_existing {
-                return Err(refuse_existing_restored(path));
-            }
-        }
-        install_rar5_partials(&partial_paths, data_slots, &missing, options)
-    })();
-    if let Err(error) = finish {
-        remove_rar5_partials(&partial_paths);
-        return Err(error);
-    }
+    finish_rar5_restore(
+        &partial_paths,
+        data_slots,
+        &missing,
+        &pass.restored_crcs,
+        options,
+    )?;
 
-    let restored = restored_rar5_volumes(data_slots, &missing, pass.restored_crcs);
+    let restored = restored_rar5_volumes(data_slots, &missing);
     Ok(Rar5Folded::Restored { missing, restored })
 }
 
@@ -1679,30 +1650,76 @@ fn install_rar5_partials(
     Ok(())
 }
 
-/// Each volume of `missing` by its output path, with the CRC32 of what was
-/// written to it.
-fn restored_rar5_volumes(
-    data_slots: &[Rar5DataSlot],
+/// Act on a finished decode of the data volumes `missing`, whose rebuilt
+/// bytes are in `partials` with the CRC32s `restored_crcs`.
+///
+/// With [`RecoveryOptions::verify_restored`] each CRC32 is first compared
+/// with the `.rev` table, so a rebuilt volume that fails leaves every volume
+/// where it was. Then taken `.bad` names are refused, invalid volumes are
+/// renamed to `.bad`, existing outputs are refused, and the partial files are
+/// moved into place. An error removes the partial files left.
+fn finish_rar5_restore(
+    partials: &[PathBuf],
+    data_slots: &mut [Rar5DataSlot],
     missing: &[usize],
-    crcs: Vec<u32>,
-) -> Vec<(PathBuf, u32)> {
+    restored_crcs: &[u32],
+    options: &RecoveryOptions,
+) -> RarResult<()> {
+    let finish = (|| -> RarResult<()> {
+        if options.verify_restored {
+            for (&i, &actual) in missing.iter().zip(restored_crcs) {
+                let slot = &data_slots[i];
+                if actual != slot.crc32 {
+                    return Err(RarError::DataCrcMismatch {
+                        member: slot.output_path.display().to_string(),
+                        expected: slot.crc32,
+                        actual,
+                    });
+                }
+            }
+        }
+        refuse_taken_backups(
+            missing
+                .iter()
+                .filter_map(|&i| rar5_set_aside(&data_slots[i])),
+            options,
+        )?;
+        for &i in missing {
+            rename_invalid_rar5_data_volume(&mut data_slots[i], options)?;
+        }
+        for &i in missing {
+            let path = &data_slots[i].output_path;
+            if name_taken(path) && !options.overwrite_existing {
+                return Err(refuse_existing_restored(path));
+            }
+        }
+        install_rar5_partials(partials, data_slots, missing, options)
+    })();
+    if finish.is_err() {
+        remove_rar5_partials(partials);
+    }
+    finish
+}
+
+/// The paths restored for the data volumes `missing`.
+fn restored_rar5_volumes(data_slots: &[Rar5DataSlot], missing: &[usize]) -> Vec<PathBuf> {
     missing
         .iter()
-        .zip(crcs)
-        .map(|(&i, crc)| (data_slots[i].output_path.clone(), crc))
+        .map(|&i| data_slots[i].output_path.clone())
         .collect()
 }
 
-/// The missing data volume numbers, and each restored volume's path with the
-/// CRC32 of what was written to it.
-type Rar5Restored = (Vec<usize>, Vec<(PathBuf, u32)>);
+/// The missing data volume numbers, and each restored volume's path.
+type Rar5Restored = (Vec<usize>, Vec<PathBuf>);
 
 /// The serial RAR5 path from known data-volume verdicts: refuse a set the
-/// recovery volumes cannot cover, rename bad volumes, refuse existing
-/// outputs, then decode into partial files beside the outputs and move them
-/// into place. An output name is never opened, so a link there is replaced,
-/// or refused, and not written through; a failed decode or install removes
-/// the partial files left. `None` when no data volume is missing.
+/// recovery volumes cannot cover, a taken `.bad` name and an existing output,
+/// then decode into partial files beside the outputs and act on them by
+/// [`finish_rar5_restore`]. The decode reads valid volumes only, so the
+/// invalid ones stay where they are until the rebuilt volumes have passed. An
+/// output name is never opened, so a link there is replaced, or refused, and
+/// not written through; a failed decode or install removes the partial files
+/// left. `None` when no data volume is missing.
 fn restore_rar5_checked(
     data_slots: &mut [Rar5DataSlot],
     recovery_slots: &[Rar5RecoverySlot],
@@ -1735,20 +1752,24 @@ fn restore_rar5_checked(
         });
     }
 
+    // What the finish would refuse is refused before the decode. An output
+    // name held by the invalid volume itself is about to be vacated.
     refuse_taken_backups(
         missing_volume_numbers
             .iter()
             .filter_map(|&i| rar5_set_aside(&data_slots[i])),
         options,
     )?;
-    for &missing_idx in &missing_volume_numbers {
-        rename_invalid_rar5_data_volume(&mut data_slots[missing_idx], options)?;
-    }
-
-    for &missing_idx in &missing_volume_numbers {
-        let path = &data_slots[missing_idx].output_path;
-        if name_taken(path) && !options.overwrite_existing {
-            return Err(refuse_existing_restored(path));
+    if !options.overwrite_existing {
+        for &missing_idx in &missing_volume_numbers {
+            let slot = &data_slots[missing_idx];
+            let vacated = match rar5_set_aside(slot) {
+                Some((path, output_path)) => set_aside_name(path, output_path)?.is_some(),
+                None => false,
+            };
+            if !vacated && name_taken(&slot.output_path) {
+                return Err(refuse_existing_restored(&slot.output_path));
+            }
         }
     }
 
@@ -1761,26 +1782,28 @@ fn restore_rar5_checked(
     })?;
 
     let (partial_paths, partials) = create_rar5_partials(data_slots, &missing_volume_numbers)?;
-    let finish = reconstruct_rar5(
+    let pass = match reconstruct_rar5(
         &coder,
         data_slots,
         recovery_slots,
         &missing_volume_numbers,
         partials,
         false,
-    )
-    .and_then(|pass| {
-        install_rar5_partials(&partial_paths, data_slots, &missing_volume_numbers, options)?;
-        Ok(pass)
-    });
-    let pass = match finish {
+    ) {
         Ok(pass) => pass,
         Err(error) => {
             remove_rar5_partials(&partial_paths);
             return Err(error);
         }
     };
-    let restored = restored_rar5_volumes(data_slots, &missing_volume_numbers, pass.restored_crcs);
+    finish_rar5_restore(
+        &partial_paths,
+        data_slots,
+        &missing_volume_numbers,
+        &pass.restored_crcs,
+        options,
+    )?;
+    let restored = restored_rar5_volumes(data_slots, &missing_volume_numbers);
     Ok(Some((missing_volume_numbers, restored)))
 }
 
@@ -4553,6 +4576,86 @@ mod tests {
             output_dir: Some(dir.to_path_buf()),
             overwrite_existing,
             verify_restored: true,
+        }
+    }
+
+    /// A rebuilt volume that fails its CRC32 costs nothing: no volume is
+    /// renamed to `.bad`, none is installed, and no partial file is left,
+    /// whether the decode checked the data volumes itself or they were
+    /// checked first. The volumes and `.rev` files are RARLAB's; only the
+    /// CRC32 read from the `.rev` table for one rebuilt volume is changed, in
+    /// memory, as no `.rev` whose own checksum holds disagrees with its set.
+    #[test]
+    fn rar5_restore_moves_nothing_when_a_rebuilt_volume_fails_its_crc() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rar5");
+        let names = (1..=10)
+            .map(|volume| format!("rar5_recovery_volumes.part{volume:02}.rar"))
+            .chain(["part01", "part02"].map(|rev| format!("rar5_recovery_volumes.{rev}.rev")))
+            .collect::<Vec<_>>();
+        if names.iter().any(|name| !fixtures.join(name).is_file()) {
+            eprintln!("skipping test: RAR5 recovery volume fixtures not present");
+            return;
+        }
+        // The folded path rebuilds a truncated volume, whose size is wrong;
+        // the checked one a volume of the right size with a flipped byte.
+        for (folded, overwrite) in [(true, false), (true, true), (false, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = names
+                .iter()
+                .map(|name| {
+                    let path = dir.path().join(name);
+                    std::fs::copy(fixtures.join(name), &path).unwrap();
+                    path
+                })
+                .collect::<Vec<_>>();
+            let mut damaged = std::fs::read(&paths[4]).unwrap();
+            if folded {
+                damaged.truncate(100);
+            } else {
+                damaged[500] ^= 0x5A;
+            }
+            std::fs::write(&paths[4], &damaged).unwrap();
+            let entries = || {
+                let mut entries = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+                    .collect::<Vec<_>>();
+                entries.sort();
+                entries
+            };
+            let before = entries();
+
+            let options = restore_into(dir.path(), overwrite);
+            let survey = |paths: &[PathBuf]| match survey_recovery_set(paths, &options).unwrap() {
+                RecoverySet::Rar5(set) => set,
+                RecoverySet::Rar3(_) => panic!("a RAR5 set"),
+            };
+            let mut set = survey(&paths);
+            let expected = set.data_slots[4].crc32;
+            set.data_slots[4].crc32 ^= 1;
+            match restore_rar5(set, &options) {
+                Err(RarError::DataCrcMismatch {
+                    expected: table,
+                    actual,
+                    ..
+                }) => {
+                    assert_eq!(table, expected ^ 1);
+                    assert_eq!(actual, expected, "the volume itself was rebuilt right");
+                }
+                other => panic!("folded {folded}: {other:?}"),
+            }
+            assert!(entries() == before, "folded {folded}: a file changed");
+
+            // With the table as RARLAB wrote it, the same set restores.
+            restore_rar5(survey(&paths), &options).unwrap();
+            assert_eq!(
+                std::fs::read(&paths[4]).unwrap(),
+                std::fs::read(fixtures.join(&names[4])).unwrap()
+            );
+            let bad = dir.path().join(format!("{}.bad", names[4]));
+            assert_eq!(std::fs::read(bad).unwrap(), damaged);
+            assert_eq!(stray_partials(dir.path(), &[]), Vec::<PathBuf>::new());
         }
     }
 
