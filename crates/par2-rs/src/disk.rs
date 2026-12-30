@@ -2,18 +2,26 @@
 
 use std::collections::HashMap;
 #[cfg(unix)]
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 #[cfg(not(windows))]
 use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex};
+
+// The 32-bit glibc forms of these fail on an inode or a length past 32 bits.
+#[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
+use libc::{fstat, fstatat, readdir, stat};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use libc::{fstat64 as fstat, fstatat64 as fstatat, readdir64 as readdir, stat64 as stat};
 
 use crate::par2_set::Par2FileSet;
 use crate::placement::PlacementPlan;
@@ -331,42 +339,31 @@ fn open_directory_at(parent: &File, component: &OsStr, create: bool) -> io::Resu
 }
 
 fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
-    open_confined_output(base_dir, destination, false)
+    open_confined_output(base_dir, &open_root(base_dir)?, destination, false)
 }
 
-/// Create `path`, which must not exist yet, for writing with owner-only
-/// permissions where the platform has them. Every component below
-/// `base_dir` is resolved as [`open_repair_output`] resolves it, without
-/// following a link, so a staging file lands only inside the working
-/// directory.
-pub(crate) fn create_new_within_base(base_dir: &Path, path: &Path) -> io::Result<File> {
-    open_confined_output(base_dir, path, true)
-}
+/// Lets a 32-bit Linux process open a file past 2 GiB, as the standard
+/// library's own opens do. Nothing elsewhere.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const LARGE_FILE: libc::c_int = libc::O_LARGEFILE;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const LARGE_FILE: libc::c_int = 0;
 
+/// Open `destination` for writing beneath the open `directory`, which is
+/// `base_dir`. Every PAR2-controlled component is opened relative to its
+/// parent without following a link; missing directories are created.
 #[cfg(unix)]
-fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
-    let relative = destination.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair destination is outside the working directory",
-        )
-    })?;
+fn open_confined_output(
+    base_dir: &Path,
+    directory: &RootHandle,
+    destination: &Path,
+    create_new: bool,
+) -> io::Result<File> {
+    let relative = relative_repair_path(base_dir, destination, "destination")?;
     let components = repair_path_components(relative)?;
-    let (filename, parent_components) = components.split_last().expect("checked non-empty");
-
-    // Following a symlink supplied as the base directory is intentional: the
-    // caller chooses that root. Every PAR2-controlled component below it is
-    // opened relative to the resulting descriptor without following links.
-    let mut directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(base_dir)?;
-    for component in parent_components {
-        directory = open_directory_at(&directory, component, true)?;
-    }
-
-    let filename = c_component(filename)?;
-    let mut flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let (parent, filename) = unix_repair_parent(directory, &components, true)?;
+    let mut flags =
+        libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC | libc::O_NOFOLLOW | LARGE_FILE;
     let mut mode = 0o666;
     if create_new {
         flags |= libc::O_EXCL;
@@ -376,7 +373,7 @@ fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -
     // and the returned descriptor is immediately adopted by `File`.
     let fd = unsafe {
         libc::openat(
-            directory.as_raw_fd(),
+            parent.as_raw_fd(),
             filename.as_ptr(),
             flags,
             mode as libc::c_uint,
@@ -441,7 +438,7 @@ fn open_confined_existing(base_dir: &Path, path: &Path) -> io::Result<Option<Fil
     }
     let filename = c_component(filename)?;
     // Non-blocking, so a FIFO fails at once instead of waiting for a reader.
-    let flags = libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let flags = libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | LARGE_FILE;
     // SAFETY: the directory descriptor and C string are valid for the call,
     // and the returned descriptor is immediately adopted by `File`.
     let fd = unsafe { libc::openat(directory.as_raw_fd(), filename.as_ptr(), flags) };
@@ -594,19 +591,6 @@ fn unix_repair_parent<'a>(
     Ok((parent, c_component(filename)?))
 }
 
-/// Rename `from` to `to`, both inside `base_dir`; see [`RepairRoot::rename`].
-/// Opens the directory for this one call: a caller with several to make holds
-/// a [`RepairRoot`] instead.
-pub(crate) fn rename_within_base(base_dir: &Path, from: &Path, to: &Path) -> io::Result<()> {
-    RepairRoot::open(base_dir)?.rename(from, to)
-}
-
-/// Remove the file or link at `path`, inside `base_dir`; see
-/// [`RepairRoot::remove_file`].
-pub(crate) fn remove_file_within_base(base_dir: &Path, path: &Path) -> io::Result<()> {
-    RepairRoot::open(base_dir)?.remove_file(path)
-}
-
 /// `path` relative to `base_dir`, or an error naming `what` when it is not
 /// inside it or steps outside it by its components.
 fn relative_repair_path<'a>(base_dir: &Path, path: &'a Path, what: &str) -> io::Result<&'a Path> {
@@ -620,6 +604,135 @@ fn relative_repair_path<'a>(base_dir: &Path, path: &'a Path, what: &str) -> io::
     Ok(relative)
 }
 
+/// The open handle on a repair's working directory. Targets without directory
+/// handles have none and resolve each path as it is used.
+#[cfg(unix)]
+type RootHandle = File;
+#[cfg(windows)]
+type RootHandle = cap_std::fs::Dir;
+#[cfg(not(any(unix, windows)))]
+type RootHandle = ();
+
+/// Open `base_dir` itself, following a link: the caller chooses that root.
+#[cfg(unix)]
+fn open_root(base_dir: &Path) -> io::Result<RootHandle> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(base_dir)
+}
+
+#[cfg(windows)]
+fn open_root(base_dir: &Path) -> io::Result<RootHandle> {
+    cap_std::fs::Dir::open_ambient_dir(base_dir, cap_std::ambient_authority())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_root(_base_dir: &Path) -> io::Result<RootHandle> {
+    Ok(())
+}
+
+/// The metadata of the entry, a link included, at `relative` under `directory`.
+#[cfg(unix)]
+fn stat_at(directory: &File, relative: &Path) -> io::Result<stat> {
+    let name = c_component(relative.as_os_str())?;
+    let mut found = std::mem::MaybeUninit::<stat>::uninit();
+    // SAFETY: the directory descriptor and C string are valid for the call,
+    // and `found` is writable storage of the type it fills in.
+    let result = unsafe {
+        fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            found.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful `fstatat` initialized the whole structure.
+    Ok(unsafe { found.assume_init() })
+}
+
+/// The metadata of an open file, in the form [`stat_at`] reads it.
+#[cfg(unix)]
+fn stat_file(file: &File) -> io::Result<stat> {
+    let mut found = std::mem::MaybeUninit::<stat>::uninit();
+    // SAFETY: the descriptor is open for the call, and `found` is writable
+    // storage of the type it fills in.
+    if unsafe { fstat(file.as_raw_fd(), found.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful `fstat` initialized the whole structure.
+    Ok(unsafe { found.assume_init() })
+}
+
+#[cfg(unix)]
+fn unlink_at(directory: &File, name: &CString, flags: libc::c_int) -> io::Result<()> {
+    // SAFETY: the directory descriptor and C string remain valid for the
+    // call. `unlinkat` removes the named entry without following it.
+    let result = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if result < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// The names in `directory`, without `.` and `..`.
+#[cfg(unix)]
+fn entry_names(directory: &File) -> io::Result<Vec<CString>> {
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: `fdopendir` returned this stream and nothing else
+            // closes it.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    // A second handle on the same directory: the stream takes it over, and
+    // `File::try_clone` does not exist on every Unix target.
+    let own = open_directory_at(directory, OsStr::new("."), false)?;
+    // SAFETY: the descriptor is an open directory; the stream owns it once
+    // the call succeeds, and `own` keeps it otherwise.
+    let stream = unsafe { libc::fdopendir(own.as_raw_fd()) };
+    if stream.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _ = own.into_raw_fd();
+    let stream = Stream(stream);
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: the stream is open. The entry is only used before the next
+        // `readdir` on it.
+        let entry = unsafe { readdir(stream.0) };
+        if entry.is_null() {
+            return Ok(names);
+        }
+        // SAFETY: `readdir` returned an entry whose name is NUL-terminated.
+        let name = unsafe { CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            names.push(name.to_owned());
+        }
+    }
+}
+
+/// Remove everything in `directory`, following no link. Best effort: what
+/// cannot be removed stays.
+#[cfg(unix)]
+fn remove_entries(directory: &File) {
+    for name in entry_names(directory).unwrap_or_default() {
+        if unlink_at(directory, &name, 0).is_ok() {
+            continue;
+        }
+        if let Ok(below) = open_directory_at(directory, OsStr::from_bytes(name.to_bytes()), false) {
+            remove_entries(&below);
+            let _ = unlink_at(directory, &name, libc::AT_REMOVEDIR);
+        }
+    }
+}
+
 /// The working directory of a repair, opened once.
 ///
 /// Every rename and removal is made relative to the open directory, so they
@@ -627,46 +740,63 @@ fn relative_repair_path<'a>(base_dir: &Path, path: &'a Path, what: &str) -> io::
 /// another one in between. A link supplied as the directory itself is
 /// followed, as the caller chooses that root; on Unix nothing below it is.
 /// Targets without directory handles resolve each path as it is used.
-pub(crate) struct RepairRoot<'a> {
-    base_dir: &'a Path,
-    #[cfg(unix)]
-    directory: File,
-    #[cfg(windows)]
-    directory: cap_std::fs::Dir,
+pub(crate) struct RepairRoot {
+    base_dir: PathBuf,
+    directory: RootHandle,
 }
 
-impl<'a> RepairRoot<'a> {
-    #[cfg(unix)]
-    pub(crate) fn open(base_dir: &'a Path) -> io::Result<Self> {
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open(base_dir)?;
+impl RepairRoot {
+    pub(crate) fn open(base_dir: &Path) -> io::Result<Self> {
         Ok(Self {
-            base_dir,
-            directory,
+            directory: open_root(base_dir)?,
+            base_dir: base_dir.to_path_buf(),
         })
     }
 
-    #[cfg(windows)]
-    pub(crate) fn open(base_dir: &'a Path) -> io::Result<Self> {
-        let directory = cap_std::fs::Dir::open_ambient_dir(base_dir, cap_std::ambient_authority())?;
-        Ok(Self {
-            base_dir,
-            directory,
-        })
+    /// [`Self::open`], creating the directory when it is missing. Only a
+    /// missing directory costs further calls.
+    pub(crate) fn open_or_create(base_dir: &Path) -> io::Result<Self> {
+        match Self::open(base_dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(base_dir)?;
+                Self::open(base_dir)
+            }
+            result => result,
+        }
     }
 
-    #[cfg(not(any(unix, windows)))]
-    pub(crate) fn open(base_dir: &'a Path) -> io::Result<Self> {
-        Ok(Self { base_dir })
+    /// Create `path`, which must not exist yet, for writing with owner-only
+    /// permissions where the platform has them. Every component below the
+    /// root is resolved as [`open_repair_output`] resolves it, without
+    /// following a link, so the file lands only inside the working directory.
+    pub(crate) fn create_new(&self, path: &Path) -> io::Result<File> {
+        open_confined_output(&self.base_dir, &self.directory, path, true)
+    }
+
+    /// Whether anything, a link included, is at `path`.
+    pub(crate) fn name_taken(&self, path: &Path) -> io::Result<bool> {
+        let relative = relative_repair_path(&self.base_dir, path, "backup")?;
+        #[cfg(unix)]
+        let found = stat_at(&self.directory, relative).map(drop);
+        #[cfg(windows)]
+        let found = self.directory.symlink_metadata(relative).map(drop);
+        #[cfg(not(any(unix, windows)))]
+        let found = {
+            let _ = relative;
+            fs::symlink_metadata(path).map(drop)
+        };
+        match found {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Rename `from` to `to`, creating the directories `to` lies in. Neither
     /// last component is followed when it is a link.
     pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let from_relative = relative_repair_path(self.base_dir, from, "rename source")?;
-        let to_relative = relative_repair_path(self.base_dir, to, "rename destination")?;
+        let from_relative = relative_repair_path(&self.base_dir, from, "rename source")?;
+        let to_relative = relative_repair_path(&self.base_dir, to, "rename destination")?;
         #[cfg(unix)]
         {
             rename_at(&self.directory, from_relative, &self.directory, to_relative)
@@ -691,20 +821,12 @@ impl<'a> RepairRoot<'a> {
 
     /// Remove the file at `path`, or the link itself when it is one.
     pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
-        let relative = relative_repair_path(self.base_dir, path, "removal target")?;
+        let relative = relative_repair_path(&self.base_dir, path, "removal target")?;
         #[cfg(unix)]
         {
             let components = repair_path_components(relative)?;
             let (parent, filename) = unix_repair_parent(&self.directory, &components, false)?;
-            // SAFETY: the directory descriptor and C string remain valid for
-            // the call. With no removal flags, `unlinkat` removes a file or
-            // symlink entry without following the final component.
-            let result = unsafe { libc::unlinkat(parent.as_raw_fd(), filename.as_ptr(), 0) };
-            if result < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
+            unlink_at(parent.file(), &filename, 0)
         }
         #[cfg(windows)]
         {
@@ -716,75 +838,397 @@ impl<'a> RepairRoot<'a> {
             fs::remove_file(path)
         }
     }
+}
 
-    /// The staging folder `path` inside this directory, on Unix opened once
-    /// beneath it without following a link.
-    pub(crate) fn staging<'s>(&'s self, path: &'s Path) -> io::Result<RepairStaging<'s>> {
-        #[cfg(unix)]
-        {
-            let relative = relative_repair_path(self.base_dir, path, "staging folder")?;
-            let components = repair_path_components(relative)?;
-            let (name, parents) = components.split_last().expect("checked non-empty");
-            let mut parent = RepairParent::Base(&self.directory);
-            for component in parents {
-                parent = RepairParent::Below(open_directory_at(parent.file(), component, false)?);
-            }
-            let directory = open_directory_at(parent.file(), name, false)?;
-            Ok(RepairStaging {
-                root: self,
-                directory,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            relative_repair_path(self.base_dir, path, "staging folder")?;
-            Ok(RepairStaging { root: self, path })
+/// How many nested folders of a [`RepairStaging`] stay open at once.
+///
+/// Staging works through files in set order, and files of one folder are
+/// mostly neighbours there, so few folders are in use together. The number
+/// matches [`READ_HANDLES`] and leaves most of a 256-descriptor limit, the
+/// default soft limit on macOS, to the files themselves.
+#[cfg(unix)]
+const STAGED_FOLDERS: usize = 32;
+
+/// The directory a staged file lies in: the staging folder itself, or one
+/// beneath it, which stays open for its user when the cache lets go of it.
+#[cfg(unix)]
+enum StagedFolder<'a> {
+    Staging(&'a File),
+    Below(Arc<File>),
+}
+
+#[cfg(unix)]
+impl StagedFolder<'_> {
+    fn file(&self) -> &File {
+        match self {
+            Self::Staging(directory) => directory,
+            Self::Below(directory) => directory,
         }
     }
 }
 
-/// The staging folder of a repair, whose files are installed into the
-/// [`RepairRoot`] it was opened under.
-pub(crate) struct RepairStaging<'a> {
-    root: &'a RepairRoot<'a>,
-    #[cfg(unix)]
-    directory: File,
-    #[cfg(not(unix))]
-    path: &'a Path,
+#[cfg(unix)]
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl RepairStaging<'_> {
+/// The staging folder of a repair, directly inside the [`RepairRoot`] its
+/// files are installed into, and removed with whatever is left in it when
+/// this is dropped.
+///
+/// Both directories are held open from the folder's creation to its removal.
+/// On Unix every staged file is created, opened, installed and removed
+/// relative to those handles, and a folder beneath the staging folder is
+/// resolved one component at a time without following a link, so a name that
+/// comes to stand for another
+/// folder redirects none of it. On Windows the open handle keeps the folder
+/// from being renamed or deleted, so its path stays its own. Targets without
+/// directory handles resolve each path as it is used.
+pub(crate) struct RepairStaging {
+    root: RepairRoot,
+    name: PathBuf,
+    #[cfg(any(test, not(unix)))]
+    path: PathBuf,
+    #[cfg(unix)]
+    directory: File,
+    /// Open folders beneath `directory`, the last used at the end.
+    #[cfg(unix)]
+    folders: Mutex<Vec<(PathBuf, Arc<File>)>>,
+    /// Closed before the folder is removed, which it would prevent.
+    #[cfg(windows)]
+    directory: Option<cap_std::fs::Dir>,
+}
+
+impl RepairStaging {
+    /// Make the folder `name` in `root`, owner-only on Unix like the create
+    /// path's transaction folder. An existing name is refused, not reused.
+    pub(crate) fn create(root: RepairRoot, name: &str) -> io::Result<Self> {
+        let name = Path::new(name);
+        #[cfg(unix)]
+        {
+            let entry = c_component(name.as_os_str())?;
+            // SAFETY: the directory descriptor and C string are valid for the
+            // call.
+            let made = unsafe {
+                libc::mkdirat(
+                    root.directory.as_raw_fd(),
+                    entry.as_ptr(),
+                    0o700 as libc::mode_t,
+                )
+            };
+            if made < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match open_directory_at(&root.directory, name.as_os_str(), false) {
+                Ok(directory) => Ok(Self::held(root, name, directory)),
+                Err(error) => {
+                    let _ = unlink_at(&root.directory, &entry, libc::AT_REMOVEDIR);
+                    Err(error)
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            root.directory.create_dir(name)?;
+            Self::open_beneath(root, name)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            fs::create_dir(root.base_dir.join(name))?;
+            Self::open_beneath(root, name)
+        }
+    }
+
+    /// Take over the existing folder `name` in `root`, refusing a link.
+    #[cfg(any(test, not(unix)))]
+    pub(crate) fn open_beneath(root: RepairRoot, name: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let directory = open_directory_at(&root.directory, name.as_os_str(), false)?;
+            Ok(Self::held(root, name, directory))
+        }
+        #[cfg(windows)]
+        {
+            if root.directory.symlink_metadata(name)?.is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "repair staging folder is a link",
+                ));
+            }
+            let directory = root.directory.open_dir(name)?;
+            Ok(Self {
+                path: root.base_dir.join(name),
+                name: name.to_path_buf(),
+                root,
+                directory: Some(directory),
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {
+                path: root.base_dir.join(name),
+                name: name.to_path_buf(),
+                root,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn held(root: RepairRoot, name: &Path, directory: File) -> Self {
+        Self {
+            #[cfg(test)]
+            path: root.base_dir.join(name),
+            name: name.to_path_buf(),
+            root,
+            directory,
+            folders: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Where the folder was made.
+    #[cfg(any(test, not(unix)))]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The working directory the staged files are installed into.
+    pub(crate) fn root(&self) -> &RepairRoot {
+        &self.root
+    }
+
+    /// Create the staged file `name`, which must not exist yet, for writing,
+    /// with the directories it lies in; `owner_only` drops every group and
+    /// other permission bit where the platform has them.
+    pub(crate) fn create_file(&self, name: &Path, owner_only: bool) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+            self.open_at(name, flags, if owner_only { 0o600 } else { 0o666 })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = owner_only;
+            let path = self.staged_path(name)?;
+            let create = || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+            };
+            match create() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    create()
+                }
+                result => result,
+            }
+        }
+    }
+
+    /// Open the existing staged file `name` for writing.
+    pub(crate) fn open_write(&self, name: &Path) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            self.open_at(name, libc::O_WRONLY, 0)
+        }
+        #[cfg(not(unix))]
+        {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(self.staged_path(name)?)
+        }
+    }
+
+    /// Open the existing staged file `name` for reading.
+    pub(crate) fn open_read(&self, name: &Path) -> io::Result<File> {
+        #[cfg(unix)]
+        {
+            self.open_at(name, libc::O_RDONLY, 0)
+        }
+        #[cfg(not(unix))]
+        {
+            File::open(self.staged_path(name)?)
+        }
+    }
+
+    /// The length of the staged file `name`, or `None` when there is none.
+    pub(crate) fn file_len(&self, name: &Path) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            let (folder, name) = self.folder(name, false).ok()?;
+            let name = Path::new(OsStr::from_bytes(name.to_bytes()));
+            let found = stat_at(folder.file(), name).ok()?;
+            u64::try_from(found.st_size).ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let metadata = fs::symlink_metadata(self.staged_path(name).ok()?).ok()?;
+            Some(metadata.len())
+        }
+    }
+
+    /// The open directory the staged file `name` lies in, and the file's own
+    /// name. Missing directories are made when `create` is set.
+    ///
+    /// Each component is opened relative to the one before it, from the
+    /// staging folder down, without following a link. The directory is then
+    /// kept for later files in it, see [`STAGED_FOLDERS`]; a file directly in
+    /// the staging folder needs none of that.
+    #[cfg(unix)]
+    fn folder(&self, name: &Path, create: bool) -> io::Result<(StagedFolder<'_>, CString)> {
+        let components = repair_path_components(name)?;
+        let (file_name, parents) = components.split_last().expect("checked non-empty");
+        let file_name = c_component(file_name)?;
+        let Some(folder) = name.parent().filter(|_| !parents.is_empty()) else {
+            return Ok((StagedFolder::Staging(&self.directory), file_name));
+        };
+        {
+            let mut held = lock(&self.folders);
+            if let Some(at) = held.iter().position(|(path, _)| path == folder) {
+                let entry = held.remove(at);
+                let directory = Arc::clone(&entry.1);
+                held.push(entry);
+                return Ok((StagedFolder::Below(directory), file_name));
+            }
+        }
+        let mut below: Option<File> = None;
+        for component in parents {
+            let parent = below.as_ref().unwrap_or(&self.directory);
+            below = Some(open_directory_at(parent, component, create)?);
+        }
+        let directory = Arc::new(below.expect("a folder has a component"));
+        let mut held = lock(&self.folders);
+        if !held.iter().any(|(path, _)| path == folder) {
+            if held.len() >= STAGED_FOLDERS {
+                held.remove(0);
+            }
+            held.push((folder.to_path_buf(), Arc::clone(&directory)));
+        }
+        Ok((StagedFolder::Below(directory), file_name))
+    }
+
+    /// Open the staged file `name` in its [`Self::folder`], without following
+    /// it when it is a link. `O_CREAT` makes the folder too.
+    #[cfg(unix)]
+    fn open_at(&self, name: &Path, flags: libc::c_int, mode: libc::c_uint) -> io::Result<File> {
+        let (folder, name) = self.folder(name, flags & libc::O_CREAT != 0)?;
+        let flags = flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | LARGE_FILE;
+        loop {
+            // SAFETY: the directory descriptor and C string are valid for the
+            // call, and the returned descriptor is immediately adopted by
+            // `File`.
+            let fd = unsafe { libc::openat(folder.file().as_raw_fd(), name.as_ptr(), flags, mode) };
+            if fd >= 0 {
+                // SAFETY: `openat` returned a new, owned descriptor.
+                return Ok(unsafe { File::from_raw_fd(fd) });
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn staged_path(&self, name: &Path) -> io::Result<PathBuf> {
+        repair_path_components(name)?;
+        Ok(self.path.join(name))
+    }
+
+    /// Make the staged file `name` ready for [`Self::install`], before
+    /// anything at its destination is moved: on Unix, refuse it when the
+    /// entry at that name is a link, has a second link or is not a regular
+    /// file, then give it the permission bits `mode`, if any, through the
+    /// handle that was checked.
+    ///
+    /// A process that may write to the owner-only staging folder can still
+    /// have its own file installed in two ways. An entry replaced by another
+    /// regular file with one link is not detected: inode numbers would tell
+    /// them apart, but some filesystems renumber a file while a repair runs.
+    /// And POSIX renames by name, not by descriptor, so an entry replaced
+    /// between this call and the install is not seen.
+    ///
+    /// Other targets check and set nothing here: `cap-std` does not expose a
+    /// file's link count on Windows, and the rest have none.
+    pub(crate) fn prepare_install(&self, name: &Path, mode: Option<u32>) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let Some(mode) = mode else {
+                let (folder, file_name) = self.folder(name, false)?;
+                let file_name = Path::new(OsStr::from_bytes(file_name.to_bytes()));
+                return check_staged_entry(name, &stat_at(folder.file(), file_name)?);
+            };
+            // Non-blocking, so a FIFO put in the file's place cannot hang the
+            // open.
+            let file = self.open_at(name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
+            check_staged_entry(name, &stat_file(&file)?)?;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, mode);
+            Ok(())
+        }
+    }
+
     /// Rename the staged file `name` to `to`, a path inside the root.
     pub(crate) fn install(&self, name: &Path, to: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
-            let to = relative_repair_path(self.root.base_dir, to, "rename destination")?;
-            rename_at(&self.directory, name, &self.root.directory, to)
+            let to = relative_repair_path(&self.root.base_dir, to, "rename destination")?;
+            let (folder, name) = self.folder(name, false)?;
+            rename_entry(folder.file(), &name, &self.root.directory, to)
         }
         #[cfg(not(unix))]
         {
-            self.root.rename(&self.path.join(name), to)
+            self.root.rename(&self.staged_path(name)?, to)
         }
     }
+}
 
-    /// Set the permission bits of the staged file `name` through a handle on
-    /// the file itself, opened without following a link.
-    #[cfg(unix)]
-    pub(crate) fn set_mode(&self, name: &Path, mode: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let components = repair_path_components(name)?;
-        let (parent, filename) = unix_repair_parent(&self.directory, &components, false)?;
-        // Non-blocking, so a FIFO put in the file's place cannot hang the open.
-        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
-        // SAFETY: the directory descriptor and C string are valid for the
-        // call, and the returned descriptor is immediately adopted by `File`.
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), filename.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+/// Refuse the staged file `name` unless `found`, the entry now at that name,
+/// is a regular file with no second link.
+#[cfg(unix)]
+fn check_staged_entry(name: &Path, found: &stat) -> io::Result<()> {
+    // The width of a mode differs between the two on some targets.
+    #[allow(clippy::unnecessary_cast)]
+    let regular = found.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFREG as u32;
+    // A filesystem that counts no links may report none.
+    if regular && found.st_nlink <= 1 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "staged repair file is not a regular file with one link: {}",
+            name.display()
+        ),
+    ))
+}
+
+impl Drop for RepairStaging {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            remove_entries(&self.directory);
+            if let Ok(name) = c_component(self.name.as_os_str()) {
+                let _ = unlink_at(&self.root.directory, &name, libc::AT_REMOVEDIR);
+            }
         }
-        // SAFETY: `openat` returned a new, owned descriptor.
-        let file = unsafe { File::from_raw_fd(fd) };
-        file.set_permissions(fs::Permissions::from_mode(mode))
+        #[cfg(windows)]
+        {
+            drop(self.directory.take());
+            let _ = self.root.directory.remove_dir_all(&self.name);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = fs::remove_dir_all(self.root.base_dir.join(&self.name));
+        }
     }
 }
 
@@ -794,8 +1238,14 @@ impl RepairStaging<'_> {
 #[cfg(unix)]
 fn rename_at(from_root: &File, from: &Path, to_root: &File, to: &Path) -> io::Result<()> {
     let from_components = repair_path_components(from)?;
-    let to_components = repair_path_components(to)?;
     let (from_parent, from_name) = unix_repair_parent(from_root, &from_components, false)?;
+    rename_entry(from_parent.file(), &from_name, to_root, to)
+}
+
+/// [`rename_at`] for the entry `from_name` of an open directory.
+#[cfg(unix)]
+fn rename_entry(from_parent: &File, from_name: &CStr, to_root: &File, to: &Path) -> io::Result<()> {
+    let to_components = repair_path_components(to)?;
     let (to_parent, to_name) = unix_repair_parent(to_root, &to_components, true)?;
 
     // SAFETY: both directory descriptors and C strings remain valid for the
@@ -817,21 +1267,21 @@ fn rename_at(from_root: &File, from: &Path, to_root: &File, to: &Path) -> io::Re
 }
 
 #[cfg(windows)]
-fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
-    use cap_std::ambient_authority;
+fn open_confined_output(
+    base_dir: &Path,
+    directory: &RootHandle,
+    destination: &Path,
+    create_new: bool,
+) -> io::Result<File> {
     use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 
-    let relative = destination.strip_prefix(base_dir).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "repair destination is outside the working directory",
-        )
-    })?;
+    let relative = relative_repair_path(base_dir, destination, "destination")?;
     let components = repair_path_components(relative)?;
     let (filename, parent_components) = components.split_last().expect("checked non-empty");
-    let mut directory = Dir::open_ambient_dir(base_dir, ambient_authority())?;
+    let mut below: Option<Dir> = None;
 
     for component in parent_components {
+        let directory = below.as_ref().unwrap_or(directory);
         match directory.symlink_metadata(component) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(io::Error::new(
@@ -859,9 +1309,10 @@ fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -
         }
         // cap-std resolves each component relative to the held directory
         // handle and refuses any link traversal that would escape the root.
-        directory = directory.open_dir(component)?;
+        below = Some(directory.open_dir(component)?);
     }
 
+    let directory = below.as_ref().unwrap_or(directory);
     match directory.symlink_metadata(filename) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(io::Error::new(
@@ -886,7 +1337,12 @@ fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_confined_output(base_dir: &Path, destination: &Path, create_new: bool) -> io::Result<File> {
+fn open_confined_output(
+    base_dir: &Path,
+    _directory: &RootHandle,
+    destination: &Path,
+    create_new: bool,
+) -> io::Result<File> {
     let relative = destination.strip_prefix(base_dir).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2027,7 +2483,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn rename_within_base_rejects_symlink_parent() {
+    fn repair_root_rejects_symlink_parent() {
         let dir = TempDir::new().unwrap();
         let outside = TempDir::new().unwrap();
         let source = dir.path().join("source.dat");
@@ -2036,8 +2492,13 @@ mod tests {
         std::fs::write(&outside_target, b"outside stays unchanged").unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("nested")).unwrap();
 
+        let root = RepairRoot::open(dir.path()).unwrap();
+        let through_link = dir.path().join("nested/victim.dat");
+        assert!(root.rename(&source, &through_link).is_err());
+        assert!(root.remove_file(&through_link).is_err());
         assert!(
-            rename_within_base(dir.path(), &source, &dir.path().join("nested/victim.dat")).is_err()
+            root.create_new(&dir.path().join("nested/new.dat")).is_err()
+                && !outside.path().join("new.dat").exists()
         );
         assert_eq!(std::fs::read(&source).unwrap(), b"repaired data");
         assert_eq!(
@@ -2052,24 +2513,32 @@ mod tests {
         let parent = TempDir::new().unwrap();
         let base = parent.path().join("job");
         let moved = parent.path().join("moved");
-        let staging = base.join("staging");
-        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir(&base).unwrap();
         std::fs::write(base.join("target.dat"), b"original").unwrap();
-        std::fs::write(staging.join("target.dat"), b"repaired").unwrap();
 
-        let root = RepairRoot::open(&base).unwrap();
-        let staged = root.staging(&staging).unwrap();
+        let staged = RepairStaging::create(RepairRoot::open(&base).unwrap(), "staging").unwrap();
         // The path now names another directory with entries of the same names.
         std::fs::rename(&base, &moved).unwrap();
+        let staging = base.join("staging");
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::write(base.join("target.dat"), b"unrelated").unwrap();
         std::fs::write(base.join("target.dat.1"), b"unrelated backup").unwrap();
         std::fs::write(staging.join("target.dat"), b"unrelated staged").unwrap();
 
+        let name = Path::new("target.dat");
+        staged
+            .create_file(name, true)
+            .unwrap()
+            .write_all(b"repaired")
+            .unwrap();
+        assert_eq!(staged.file_len(name), Some(8));
         let target = base.join("target.dat");
         let backup = base.join("target.dat.1");
+        let root = staged.root();
+        assert!(!root.name_taken(&backup).unwrap());
         root.rename(&target, &backup).unwrap();
-        staged.install(Path::new("target.dat"), &target).unwrap();
+        assert!(root.name_taken(&backup).unwrap());
+        staged.install(name, &target).unwrap();
         assert_eq!(
             std::fs::read(moved.join("target.dat")).unwrap(),
             b"repaired"
@@ -2080,6 +2549,8 @@ mod tests {
         );
         root.remove_file(&backup).unwrap();
         assert!(!moved.join("target.dat.1").exists());
+        drop(staged);
+        assert!(!moved.join("staging").exists());
 
         assert_eq!(std::fs::read(&target).unwrap(), b"unrelated");
         assert_eq!(std::fs::read(&backup).unwrap(), b"unrelated backup");
@@ -2089,9 +2560,77 @@ mod tests {
         );
     }
 
+    #[test]
+    fn staging_folder_is_new_and_removed_with_its_contents() {
+        let dir = TempDir::new().unwrap();
+        let base = dir.path().join("missing/job");
+        let staging =
+            RepairStaging::create(RepairRoot::open_or_create(&base).unwrap(), "staging").unwrap();
+        assert!(
+            RepairStaging::create(RepairRoot::open(&base).unwrap(), "staging").is_err(),
+            "an existing name is refused"
+        );
+        let nested = Path::new("a/b/staged.dat");
+        staging
+            .create_file(nested, false)
+            .unwrap()
+            .write_all(b"staged")
+            .unwrap();
+        staging.create_file(Path::new("a/other.dat"), true).unwrap();
+        assert!(staging.create_file(nested, false).is_err());
+        assert!(staging.create_file(Path::new("../out.dat"), false).is_err());
+        assert_eq!(staging.file_len(nested), Some(6));
+        assert_eq!(staging.file_len(Path::new("a/none.dat")), None);
+        let mut read = Vec::new();
+        staging
+            .open_read(nested)
+            .unwrap()
+            .read_to_end(&mut read)
+            .unwrap();
+        assert_eq!(read, b"staged");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode(staging.path().to_path_buf()) & 0o777, 0o700);
+            assert_eq!(mode(staging.path().join("a/other.dat")) & 0o777, 0o600);
+        }
+
+        drop(staging);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn staged_mode_never_follows_a_link() {
+    fn staging_acts_on_the_folder_it_made_and_follows_no_link() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("victim.dat");
+        std::fs::write(&victim, b"outside").unwrap();
+        let staging =
+            RepairStaging::create(RepairRoot::open(dir.path()).unwrap(), "staging").unwrap();
+        std::os::unix::fs::symlink(&victim, staging.path().join("link.dat")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), staging.path().join("folder")).unwrap();
+        let link = Path::new("link.dat");
+        assert!(staging.create_file(link, true).is_err());
+        assert!(staging.open_write(link).is_err());
+        assert!(staging.open_read(link).is_err());
+
+        let moved = dir.path().join("moved");
+        std::fs::rename(staging.path(), &moved).unwrap();
+        std::os::unix::fs::symlink(outside.path(), staging.path()).unwrap();
+        staging.create_file(Path::new("staged.dat"), true).unwrap();
+        assert!(moved.join("staged.dat").exists());
+
+        drop(staging);
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preparing_an_install_never_follows_a_link() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let dir = TempDir::new().unwrap();
@@ -2099,25 +2638,123 @@ mod tests {
         let victim = outside.path().join("victim.dat");
         std::fs::write(&victim, b"outside").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let staging = dir.path().join("staging");
-        std::fs::create_dir(&staging).unwrap();
-        std::fs::write(staging.join("staged.dat"), b"staged").unwrap();
-        std::os::unix::fs::symlink(&victim, staging.join("link.dat")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), staging.join("nested")).unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("swapped")).unwrap();
 
-        let root = RepairRoot::open(dir.path()).unwrap();
-        assert!(root.staging(&dir.path().join("swapped")).is_err());
-        let staged = root.staging(&staging).unwrap();
-        assert!(staged.set_mode(Path::new("link.dat"), 0o666).is_err());
-        assert!(
-            staged
-                .set_mode(Path::new("nested/victim.dat"), 0o666)
-                .is_err()
-        );
+        let root = || RepairRoot::open(dir.path()).unwrap();
+        assert!(RepairStaging::open_beneath(root(), Path::new("swapped")).is_err());
+        let staged = RepairStaging::create(root(), "staging").unwrap();
+        let folder = staged.path().to_path_buf();
+        staged.create_file(Path::new("staged.dat"), true).unwrap();
+        std::os::unix::fs::symlink(&victim, folder.join("link.dat")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), folder.join("nested")).unwrap();
+        for name in ["link.dat", "nested/victim.dat"] {
+            for wanted in [Some(0o666), None] {
+                assert!(
+                    staged.prepare_install(Path::new(name), wanted).is_err(),
+                    "{name}"
+                );
+            }
+        }
         assert_eq!(mode(&victim), 0o600);
-        staged.set_mode(Path::new("staged.dat"), 0o640).unwrap();
-        assert_eq!(mode(&staging.join("staged.dat")), 0o640);
+        staged
+            .prepare_install(Path::new("staged.dat"), Some(0o640))
+            .unwrap();
+        assert_eq!(mode(&folder.join("staged.dat")), 0o640);
+        staged
+            .prepare_install(Path::new("staged.dat"), None)
+            .unwrap();
+    }
+
+    /// While a folder stays open its files are reached through the handle;
+    /// once it has to be opened again, a link in its place is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_folder_swapped_for_a_link_is_never_followed() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let victim = outside.path().join("staged.dat");
+        std::fs::write(&victim, b"outside").unwrap();
+        let staging =
+            RepairStaging::create(RepairRoot::open(dir.path()).unwrap(), "staging").unwrap();
+        let target = dir.path().join("installed.dat");
+        for (index, name) in ["a/staged.dat", "a/b/staged.dat"].into_iter().enumerate() {
+            let name = Path::new(name);
+            staging
+                .create_file(name, true)
+                .unwrap()
+                .write_all(b"staged")
+                .unwrap();
+            let folder = staging.path().join(name.parent().unwrap());
+            let moved = staging.path().join(format!("moved{index}"));
+            std::fs::rename(&folder, &moved).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+
+            assert_eq!(staging.file_len(name), Some(6));
+            staging.prepare_install(name, None).unwrap();
+
+            lock(&staging.folders).clear();
+            assert!(staging.open_write(name).is_err());
+            assert!(staging.open_read(name).is_err());
+            assert!(staging.file_len(name).is_none());
+            assert!(
+                staging
+                    .create_file(&name.with_file_name("new.dat"), true)
+                    .is_err()
+            );
+            assert!(staging.prepare_install(name, None).is_err());
+            assert!(staging.prepare_install(name, Some(0o666)).is_err());
+            assert!(staging.install(name, &target).is_err());
+            assert!(!target.exists());
+
+            // Put the folder back for the next, deeper, name.
+            std::fs::remove_file(&folder).unwrap();
+            std::fs::rename(&moved, &folder).unwrap();
+        }
+        drop(staging);
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"outside");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn more_staged_folders_than_stay_open_still_install() {
+        let dir = TempDir::new().unwrap();
+        let staging =
+            RepairStaging::create(RepairRoot::open(dir.path()).unwrap(), "staging").unwrap();
+        let names = (0..STAGED_FOLDERS * 2 + 3)
+            .map(|index| PathBuf::from(format!("set/{index}/staged.dat")))
+            .collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for names in names.chunks(names.len().div_ceil(4)) {
+                let staging = &staging;
+                scope.spawn(move || {
+                    for name in names {
+                        staging.create_file(name, true).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(lock(&staging.folders).len(), STAGED_FOLDERS);
+        for name in &names {
+            staging
+                .open_write(name)
+                .unwrap()
+                .write_all(name.as_os_str().as_bytes())
+                .unwrap();
+        }
+        for name in &names {
+            staging.prepare_install(name, Some(0o640)).unwrap();
+            staging.install(name, &dir.path().join(name)).unwrap();
+        }
+        assert_eq!(lock(&staging.folders).len(), STAGED_FOLDERS);
+        drop(staging);
+        for name in &names {
+            assert_eq!(
+                std::fs::read(dir.path().join(name)).unwrap(),
+                name.as_os_str().as_bytes()
+            );
+        }
+        assert!(!dir.path().join("staging").exists());
     }
 
     #[cfg(unix)]

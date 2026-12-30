@@ -356,6 +356,12 @@ pub(crate) fn classify_matches(
 /// Returns the number of files successfully moved.
 pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32> {
     let mut moved = 0u32;
+    if plan.swaps.is_empty() && plan.renames.is_empty() {
+        return Ok(moved);
+    }
+    // Every rename acts on the directory opened here, whatever its path comes
+    // to name meanwhile.
+    let root = crate::disk::RepairRoot::open(dir)?;
 
     // Execute swaps first (most critical — these are mutual renames).
     for (entry_a, entry_b) in &plan.swaps {
@@ -364,16 +370,16 @@ pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32>
         let temp = dir.join(format!(".swap.{}.tmp", entry_a.current_name));
 
         // Atomic-ish three-step swap.
-        crate::disk::rename_within_base(dir, &path_a, &temp).map_err(|e| {
+        root.rename(&path_a, &temp).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("swap step 1 failed ({} → temp): {e}", entry_a.current_name),
             )
         })?;
 
-        if let Err(e) = crate::disk::rename_within_base(dir, &path_b, &path_a) {
+        if let Err(e) = root.rename(&path_b, &path_a) {
             // Rollback: restore A from temp.
-            let _ = crate::disk::rename_within_base(dir, &temp, &path_a);
+            let _ = root.rename(&temp, &path_a);
             return Err(io::Error::new(
                 e.kind(),
                 format!(
@@ -383,15 +389,15 @@ pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32>
             ));
         }
 
-        if let Err(e) = crate::disk::rename_within_base(dir, &temp, &path_b) {
+        if let Err(e) = root.rename(&temp, &path_b) {
             // Partial state: A has B's data, temp has A's data. Try to restore.
             warn!(
                 "swap step 3 failed (temp → {}): {e} — attempting recovery",
                 entry_b.current_name
             );
             // Best-effort: move A back to B, temp back to A.
-            let _ = crate::disk::rename_within_base(dir, &path_a, &path_b);
-            let _ = crate::disk::rename_within_base(dir, &temp, &path_a);
+            let _ = root.rename(&path_a, &path_b);
+            let _ = root.rename(&temp, &path_a);
             return Err(io::Error::new(
                 e.kind(),
                 format!("swap step 3 failed (temp → {}): {e}", entry_b.current_name),
@@ -421,7 +427,7 @@ pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32>
             continue;
         }
 
-        crate::disk::rename_within_base(dir, &src, &dst).map_err(|e| {
+        root.rename(&src, &dst).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!(

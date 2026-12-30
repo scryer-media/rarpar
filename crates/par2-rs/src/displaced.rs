@@ -19,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::disk::RepairRoot;
 use crate::error::{Par2Error, Result};
 use crate::evidence::FileStatFingerprint;
 use crate::par2_set::Par2FileSet;
@@ -151,9 +152,15 @@ impl DisplacedSlices {
     /// space is one file of the described length at a time. Returns the number
     /// of bytes copied.
     pub fn realign(&self) -> Result<u64> {
+        let Some(first) = self.files.first() else {
+            return Ok(0);
+        };
+        // One search has one working directory, so every file is staged in and
+        // renamed within the directory opened here.
+        let root = RepairRoot::open(&first.base)?;
         let mut copied = 0u64;
         for displaced in &self.files {
-            copied += realign_file(displaced, None)?;
+            copied += realign_file(&root, displaced, None)?;
         }
         Ok(copied)
     }
@@ -178,9 +185,14 @@ fn changed(path: &Path) -> Par2Error {
     )))
 }
 
+/// `root` is the open working directory the file is in.
 /// `stop_after_writes` stops the copy after that many writes, without
 /// cleaning up, as a killed process would; tests use it.
-fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> Result<u64> {
+fn realign_file(
+    root: &RepairRoot,
+    displaced: &DisplacedFile,
+    stop_after_writes: Option<usize>,
+) -> Result<u64> {
     let original = File::open(&displaced.path)?;
     let metadata = original.metadata()?;
     if FileStatFingerprint::from_metadata(&metadata) != displaced.fingerprint {
@@ -190,7 +202,7 @@ fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> 
     // Staging and replacement resolve every component below the working
     // directory without following a link, as ordinary repair output does: a
     // described name whose parent is a link out of the directory is refused.
-    let staged = crate::disk::create_new_within_base(&displaced.base, &staged_path)?;
+    let staged = root.create_new(&staged_path)?;
     let result = (|| -> Result<u64> {
         staged.set_len(displaced.length)?;
         let copied = copy_slices(displaced, &original, &staged, stop_after_writes)?;
@@ -201,7 +213,7 @@ fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> 
         }
         staged.set_permissions(metadata.permissions())?;
         drop(staged);
-        crate::disk::rename_within_base(&displaced.base, &staged_path, &displaced.path)?;
+        root.rename(&staged_path, &displaced.path)?;
         Ok(copied)
     })();
     match result {
@@ -209,7 +221,7 @@ fn realign_file(displaced: &DisplacedFile, stop_after_writes: Option<usize>) -> 
         // interrupted system call is an error like any other.
         Err(error) if stop_after_writes.is_some() => Err(error),
         Err(error) => {
-            let _ = crate::disk::remove_file_within_base(&displaced.base, &staged_path);
+            let _ = root.remove_file(&staged_path);
             Err(error)
         }
         ok => ok,
@@ -675,7 +687,14 @@ mod tests {
             let mut verified = verification(&fixture, &set);
             let missing_before = missing(&verified);
             let found = locate_displaced_slices(&set, &fixture.base, &verified, None).unwrap();
-            assert!(realign_file(&found.files[0], Some(stop)).is_err());
+            assert!(
+                realign_file(
+                    &RepairRoot::open(&fixture.base).unwrap(),
+                    &found.files[0],
+                    Some(stop)
+                )
+                .is_err()
+            );
             assert_eq!(fs::read(&path).unwrap(), damaged, "stop {stop}");
             // The leftover staging file is skipped, and nothing found is lost.
             let mut again = verification(&fixture, &set);

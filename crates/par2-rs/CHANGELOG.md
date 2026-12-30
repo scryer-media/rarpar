@@ -2,12 +2,19 @@
 
 ## 0.15.7
 
-- Installing repaired files opens the working directory and the staging
-  folder once each. Backup renames, installs, rollback and the backup purge
-  act on those handles, so they stay in the directories the install opened.
-- On Unix, a staged file is given its original's mode through a handle
-  opened without following a link. An install fails when the staged entry
-  has been replaced by a link.
+- A repair opens the working directory once, creates its staging folder
+  beneath that handle and holds both until it ends. Staged files are created,
+  written, read and installed relative to them, and backup renames, rollback,
+  the backup purge and the removal of the staging folder act on the same
+  handles. Renames of misnamed and displaced files open the working directory
+  once per operation.
+- On Unix, the folders of a nested staged name are resolved one component at
+  a time without following links.
+- On Unix, a staged file is installed only if it is a regular file with no
+  second link, and it is given its original's mode through a handle opened
+  without following a link.
+- Two files of a set that map to the same staged name fail the repair when
+  the second is staged.
 
 ## 0.15.6
 

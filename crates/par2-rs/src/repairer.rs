@@ -6,7 +6,7 @@
 //! and verify repaired output before installing it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use crate::DiskFileAccess;
 use crate::checksum::{self, Crc32Hasher, Md5State};
+use crate::disk::{RepairRoot, RepairStaging};
 use crate::error::{Par2Error, Result};
 use crate::evidence::FileStatFingerprint;
 use crate::md5_simd;
@@ -1471,6 +1472,7 @@ impl BlockLocation {
 struct BlockCopyRange {
     src: SourceLocation,
     src_offset: u64,
+    /// The staged file, by its name in the staging folder.
     dst: PathBuf,
     dst_offset: u64,
     len: u64,
@@ -1922,7 +1924,6 @@ impl Par2Repairer {
         ) {
             Ok(post) => post,
             Err(error) => {
-                let _ = fs::remove_dir_all(&repair.install_dir);
                 return Ok(RepairPassResult::PostRepairVerificationFailed {
                     error,
                     carry: carry_diagnostics,
@@ -1930,11 +1931,7 @@ impl Par2Repairer {
             }
         };
 
-        if let Err(error) = state.install_repaired_files(&repair, &self.options) {
-            let _ = fs::remove_dir_all(&repair.install_dir);
-            return Err(error);
-        }
-        let _ = fs::remove_dir_all(&repair.install_dir);
+        state.install_repaired_files(&repair, &self.options)?;
         if self.options.purge {
             purge_files_best_effort(&purge_paths);
         }
@@ -2341,7 +2338,7 @@ pub(crate) struct RepairState {
 }
 
 pub(crate) struct RepairInstall {
-    pub(crate) install_dir: PathBuf,
+    pub(crate) staging: RepairStaging,
     pub(crate) staged_file_ids: HashSet<FileId>,
     pub(crate) bytes_copied: u64,
     pub(crate) bytes_reconstructed: u64,
@@ -2374,7 +2371,7 @@ impl RepairInstall {
         }
         let repaired_access = RepairVerificationAccess::new(
             files,
-            &self.install_dir,
+            &self.staging,
             &self.staged_file_ids,
             source_access,
         );
@@ -2409,32 +2406,11 @@ impl RepairInstall {
     }
 }
 
-struct RepairStagingGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl RepairStagingGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RepairStagingGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
-struct RepairExecutionAccess {
+struct RepairExecutionAccess<'a> {
     slice_size: u64,
-    repair_paths: HashMap<FileId, PathBuf>,
+    staging: &'a RepairStaging,
+    /// The staged files, by their names in the staging folder.
+    staged_names: HashMap<FileId, PathBuf>,
     source_locations: HashMap<(FileId, u32), BlockLocation>,
     source_blocks: HashMap<(FileId, u32), SourceBlock>,
     source_files: HashMap<PathBuf, File>,
@@ -2462,9 +2438,9 @@ struct StreamSourceValidation {
     finalized: bool,
 }
 
-impl RepairExecutionAccess {
+impl<'a> RepairExecutionAccess<'a> {
     fn new(
-        install_dir: PathBuf,
+        staging: &'a RepairStaging,
         files: &[SourceFileEntry],
         blocks: &[SourceBlock],
         staged_file_ids: &HashSet<FileId>,
@@ -2476,10 +2452,10 @@ impl RepairExecutionAccess {
             source_snapshots,
             reconstruction_copy_targets,
         } = context;
-        let repair_paths: HashMap<FileId, PathBuf> = files
+        let staged_names: HashMap<FileId, PathBuf> = files
             .iter()
             .filter(|file| staged_file_ids.contains(&file.file_id))
-            .map(|file| (file.file_id, install_dir.join(&file.safe_name)))
+            .map(|file| (file.file_id, PathBuf::from(&file.safe_name)))
             .collect();
         let source_locations: HashMap<(FileId, u32), BlockLocation> = blocks
             .iter()
@@ -2508,19 +2484,15 @@ impl RepairExecutionAccess {
                     .map_err(|_| source_changed_io(&path))
             })
             .collect::<io::Result<HashMap<_, _>>>()?;
-        let staged_writers = repair_paths
+        let staged_writers = staged_names
             .iter()
-            .map(|(file_id, path)| {
-                OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .map(|file| (*file_id, file))
-            })
+            .map(|(file_id, name)| staging.open_write(name).map(|file| (*file_id, file)))
             .collect::<io::Result<HashMap<_, _>>>()?;
 
         Ok(Self {
             slice_size,
-            repair_paths,
+            staging,
+            staged_names,
             source_locations,
             source_blocks,
             source_files,
@@ -2643,8 +2615,8 @@ impl RepairExecutionAccess {
         Ok(())
     }
 
-    fn repair_path_for(&self, file_id: &FileId) -> io::Result<&Path> {
-        self.repair_paths
+    fn staged_name(&self, file_id: &FileId) -> io::Result<&Path> {
+        self.staged_names
             .get(file_id)
             .map(PathBuf::as_path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "repair target not staged"))
@@ -2691,7 +2663,7 @@ impl RepairExecutionAccess {
     }
 }
 
-impl crate::verify::FileAccess for RepairExecutionAccess {
+impl crate::verify::FileAccess for RepairExecutionAccess<'_> {
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         if offset.is_multiple_of(self.slice_size) {
             let local_slice = u32::try_from(offset / self.slice_size).ok();
@@ -2855,12 +2827,12 @@ impl crate::verify::FileAccess for RepairExecutionAccess {
             }
         }
 
-        let path = self.repair_path_for(file_id)?;
-        let mut file = File::open(path)?;
+        let name = self.staged_name(file_id)?;
+        let mut file = self.staging.open_read(name)?;
         let file_len = file.metadata()?.len();
         file.seek(SeekFrom::Start(offset))?;
         let read = crate::disk::read_filled(&mut file, dst)?;
-        crate::file_cache::drop_touched_file_cache(&file, path, file_len, offset, read as u64);
+        crate::file_cache::drop_touched_file_cache(&file, name, file_len, offset, read as u64);
         Ok(read)
     }
 
@@ -2876,33 +2848,29 @@ impl crate::verify::FileAccess for RepairExecutionAccess {
             return Ok(None);
         }
 
-        Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::open(
-            self.repair_path_for(file_id)?,
+        let name = self.staged_name(file_id)?;
+        Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::over(
+            self.staging.open_read(name)?,
+            name,
         )?)))
     }
 
     fn file_exists(&self, file_id: &FileId) -> bool {
-        self.repair_paths
-            .get(file_id)
-            .is_some_and(|path| path.exists())
+        self.file_length(file_id).is_some()
     }
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
-        self.repair_paths
-            .get(file_id)
-            .and_then(|path| fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
+        self.staging.file_len(self.staged_names.get(file_id)?)
     }
 
     fn read_file(&self, file_id: &FileId) -> io::Result<Vec<u8>> {
-        crate::file_cache::read_to_vec(self.repair_path_for(file_id)?)
+        let name = self.staged_name(file_id)?;
+        crate::file_cache::CacheAdvisedReader::over(self.staging.open_read(name)?, name)?
+            .read_to_vec()
     }
 
     fn write_file_range(&mut self, file_id: &FileId, offset: u64, data: &[u8]) -> io::Result<()> {
-        let path = self.repair_path_for(file_id)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        self.staged_name(file_id)?;
         let mut writers = self
             .staged_writers
             .lock()
@@ -3057,64 +3025,76 @@ pub(crate) fn read_exact_file_at(
     Ok(())
 }
 
-pub(crate) struct RepairVerificationAccess {
-    paths: HashMap<FileId, PathBuf>,
+/// Where post-repair verification reads a file from.
+enum VerifiedFile {
+    /// Its name in the staging folder.
+    Staged(PathBuf),
+    /// Its own path: the repair left it alone.
+    InPlace(PathBuf),
+}
+
+pub(crate) struct RepairVerificationAccess<'a> {
+    staging: &'a RepairStaging,
+    files: HashMap<FileId, VerifiedFile>,
     /// Handle serving files that were *not* staged for repair. Present only
     /// for access-backed states, where an unstaged file's bytes were never on
     /// disk and reading its `safe_path` would read whatever else lives there.
     unstaged_access: Option<Arc<dyn FileAccess + Send + Sync>>,
 }
 
-impl RepairVerificationAccess {
+impl<'a> RepairVerificationAccess<'a> {
     pub(crate) fn new(
         files: &[SourceFileEntry],
-        install_dir: &Path,
+        staging: &'a RepairStaging,
         staged_file_ids: &HashSet<FileId>,
         unstaged_access: Option<Arc<dyn FileAccess + Send + Sync>>,
     ) -> Self {
-        let paths = files
+        let files = files
             .iter()
             .filter(|file| unstaged_access.is_none() || staged_file_ids.contains(&file.file_id))
             .map(|file| {
-                let path = if staged_file_ids.contains(&file.file_id) {
-                    install_dir.join(&file.safe_name)
+                let from = if staged_file_ids.contains(&file.file_id) {
+                    VerifiedFile::Staged(PathBuf::from(&file.safe_name))
                 } else {
-                    file.safe_path.clone()
+                    VerifiedFile::InPlace(file.safe_path.clone())
                 };
-                (file.file_id, path)
+                (file.file_id, from)
             })
             .collect();
 
         Self {
-            paths,
+            staging,
+            files,
             unstaged_access,
         }
     }
 
-    fn path_for(&self, file_id: &FileId) -> io::Result<&Path> {
-        self.paths
-            .get(file_id)
-            .map(PathBuf::as_path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown file ID"))
+    /// Open a file for one read, with the name its cache advice is logged by.
+    fn open(&self, file_id: &FileId) -> io::Result<(File, &Path)> {
+        match self.files.get(file_id) {
+            Some(VerifiedFile::Staged(name)) => Ok((self.staging.open_read(name)?, name)),
+            Some(VerifiedFile::InPlace(path)) => Ok((File::open(path)?, path)),
+            None => Err(io::Error::new(io::ErrorKind::NotFound, "unknown file ID")),
+        }
     }
 
     /// The serving handle for a file that has no staged output. Only an
     /// access-backed verification has one; otherwise the file is on disk.
     fn unstaged(&self, file_id: &FileId) -> Option<&(dyn FileAccess + Send + Sync)> {
-        if self.paths.contains_key(file_id) {
+        if self.files.contains_key(file_id) {
             return None;
         }
         self.unstaged_access.as_deref()
     }
 }
 
-impl crate::verify::FileAccess for RepairVerificationAccess {
+impl crate::verify::FileAccess for RepairVerificationAccess<'_> {
     /// A staged file is opened for every read, so reads of it from several
     /// threads share nothing; an unstaged one answers through its access.
     fn positioned_reads(&self, file_id: &FileId) -> bool {
         match self.unstaged(file_id) {
             Some(access) => access.positioned_reads(file_id),
-            None => self.paths.contains_key(file_id),
+            None => self.files.contains_key(file_id),
         }
     }
 
@@ -3126,15 +3106,14 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         if !crate::read_strategy::ADVISES {
             return Ok(false);
         }
-        crate::read_strategy::advise_file(&File::open(self.path_for(file_id)?)?, offset, len)
+        crate::read_strategy::advise_file(&self.open(file_id)?.0, offset, len)
     }
 
     fn read_file_range(&self, file_id: &FileId, offset: u64, len: u64) -> io::Result<Vec<u8>> {
         if let Some(access) = self.unstaged(file_id) {
             return access.read_file_range(file_id, offset, len);
         }
-        let path = self.path_for(file_id)?;
-        let mut file = File::open(path)?;
+        let (mut file, path) = self.open(file_id)?;
         let file_len = file.metadata()?.len();
         let mut buf = vec![0u8; crate::disk::read_range_len(len)?];
         file.seek(SeekFrom::Start(offset))?;
@@ -3153,8 +3132,7 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         if let Some(access) = self.unstaged(file_id) {
             return access.read_file_range_into(file_id, offset, dst);
         }
-        let path = self.path_for(file_id)?;
-        let mut file = File::open(path)?;
+        let (mut file, path) = self.open(file_id)?;
         let file_len = file.metadata()?.len();
         file.seek(SeekFrom::Start(offset))?;
         let read = crate::disk::read_filled(&mut file, dst)?;
@@ -3169,8 +3147,9 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         if self.unstaged(file_id).is_some() {
             return Ok(None);
         }
-        Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::open(
-            self.path_for(file_id)?,
+        let (file, path) = self.open(file_id)?;
+        Ok(Some(Box::new(crate::file_cache::CacheAdvisedReader::over(
+            file, path,
         )?)))
     }
 
@@ -3197,24 +3176,29 @@ impl crate::verify::FileAccess for RepairVerificationAccess {
         if let Some(access) = self.unstaged(file_id) {
             return access.file_exists(file_id);
         }
-        self.paths.get(file_id).is_some_and(|path| path.exists())
+        match self.files.get(file_id) {
+            Some(VerifiedFile::Staged(name)) => self.staging.file_len(name).is_some(),
+            Some(VerifiedFile::InPlace(path)) => path.exists(),
+            None => false,
+        }
     }
 
     fn file_length(&self, file_id: &FileId) -> Option<u64> {
         if let Some(access) = self.unstaged(file_id) {
             return access.file_length(file_id);
         }
-        self.paths
-            .get(file_id)
-            .and_then(|path| fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
+        match self.files.get(file_id)? {
+            VerifiedFile::Staged(name) => self.staging.file_len(name),
+            VerifiedFile::InPlace(path) => fs::metadata(path).ok().map(|metadata| metadata.len()),
+        }
     }
 
     fn read_file(&self, file_id: &FileId) -> io::Result<Vec<u8>> {
         if let Some(access) = self.unstaged(file_id) {
             return access.read_file(file_id);
         }
-        crate::file_cache::read_to_vec(self.path_for(file_id)?)
+        let (file, path) = self.open(file_id)?;
+        crate::file_cache::CacheAdvisedReader::over(file, path)?.read_to_vec()
     }
 
     fn write_file_range(
@@ -4870,13 +4854,17 @@ impl RepairState {
         verification: &VerificationResult,
         validate_sources: bool,
     ) -> Result<RepairInstall> {
-        let install_dir = unique_repair_dir(&options.base_dir);
-        create_private_repair_dir(&install_dir)?;
-        let mut staging_guard = RepairStagingGuard::new(install_dir.clone());
+        // The working directory and the staging folder made in it stay open
+        // until the staging folder is removed: staged files are created,
+        // written, read back and installed through these handles. Dropping
+        // the staging on any path out removes the folder.
+        let staging = RepairStaging::create(
+            RepairRoot::open_or_create(&options.base_dir)?,
+            &unique_repair_dir_name(),
+        )?;
         // Files verification found absent install with the default mode;
         // every other staged file starts owner-only and takes its original's
         // permission bits at install.
-        #[cfg(unix)]
         let missing_file_ids: HashSet<FileId> = verification
             .files
             .iter()
@@ -4897,19 +4885,10 @@ impl RepairState {
             .iter()
             .filter(|file| staged_file_ids.contains(&file.file_id))
         {
-            let target = install_dir.join(&file.safe_name);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut open = OpenOptions::new();
-            open.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            if !missing_file_ids.contains(&file.file_id) {
-                use std::os::unix::fs::OpenOptionsExt;
-                open.mode(0o600);
-            }
-            let out = open.open(&target)?;
-            out.set_len(file.length)?;
+            let owner_only = !missing_file_ids.contains(&file.file_id);
+            staging
+                .create_file(Path::new(&file.safe_name), owner_only)?
+                .set_len(file.length)?;
         }
 
         let reconstruction_active = verification.total_missing_blocks > 0;
@@ -4925,7 +4904,7 @@ impl RepairState {
             let Some(location) = file.complete_location.as_ref() else {
                 continue;
             };
-            let target = install_dir.join(&file.safe_name);
+            let target = Path::new(&file.safe_name);
             if validate_sources {
                 copy_complete_file_validated(
                     file,
@@ -4933,14 +4912,16 @@ impl RepairState {
                     self.set.slice_size,
                     &location.source,
                     self.source_access.as_deref(),
-                    &target,
+                    &staging,
+                    target,
                 )?;
             } else {
                 copy_source_range(
                     &location.source,
                     self.source_access.as_deref(),
                     0,
-                    &target,
+                    &staging,
+                    target,
                     0,
                     file.length,
                 )?;
@@ -4965,7 +4946,7 @@ impl RepairState {
             let Some(file_idx) = self.file_index_by_id.get(&block.file_id).copied() else {
                 continue;
             };
-            let target = install_dir.join(&self.files[file_idx].safe_name);
+            let target = PathBuf::from(&self.files[file_idx].safe_name);
             let range = BlockCopyRange {
                 src: location.source.clone(),
                 src_offset: location.offset,
@@ -4989,6 +4970,7 @@ impl RepairState {
                     &range.src,
                     self.source_access.as_deref(),
                     range.src_offset,
+                    &staging,
                     &range.dst,
                     range.dst_offset,
                     range.len,
@@ -5004,6 +4986,7 @@ impl RepairState {
                     self.set.slice_size,
                     range,
                     self.source_access.as_deref(),
+                    &staging,
                 )?;
             }
             Ok(())
@@ -5015,7 +4998,7 @@ impl RepairState {
             let mut rebuilt: RebuiltCheck = Ok(Default::default());
             if verification.total_missing_blocks > 0 {
                 let mut access = RepairExecutionAccess::new(
-                    install_dir.clone(),
+                    &staging,
                     &self.files,
                     &self.blocks,
                     &staged_file_ids,
@@ -5075,7 +5058,7 @@ impl RepairState {
         };
 
         let repair = RepairInstall {
-            install_dir,
+            staging,
             staged_file_ids,
             bytes_copied,
             bytes_reconstructed,
@@ -5083,7 +5066,6 @@ impl RepairState {
             rebuilt_checked,
             rebuilt_failure,
         };
-        staging_guard.disarm();
         Ok(repair)
     }
 
@@ -5095,12 +5077,11 @@ impl RepairState {
         if repair.staged_file_ids.is_empty() {
             return Ok(());
         }
-        // One handle on the working directory for the whole install, and one
-        // on the staging folder beneath it: the renames, the rollback and the
-        // backup purge all act on the directories opened here, whatever their
-        // paths come to name meanwhile.
-        let root = crate::disk::RepairRoot::open(&options.base_dir)?;
-        let staging = root.staging(&repair.install_dir)?;
+        // The handles the staged files were written through: the renames, the
+        // rollback and the backup purge all act on those directories,
+        // whatever their paths come to name meanwhile.
+        let staging = &repair.staging;
+        let root = staging.root();
         let canonical_paths: HashSet<PathBuf> = self
             .files
             .iter()
@@ -5158,17 +5139,15 @@ impl RepairState {
                                 ),
                             )));
                         }
-                        #[cfg(unix)]
-                        match_original_permissions(&staging, staged, &target_metadata)?;
-                        let backup = unique_backup_path(dst)?;
+                        staging.prepare_install(staged, original_mode(&target_metadata))?;
+                        let backup = unique_backup_path(root, dst)?;
                         root.rename(dst, &backup)?;
                         crate::file_cache::drop_path_cache(&backup);
                         backups.push((dst.clone(), backup));
                     }
                     Ok(metadata) if metadata.file_type().is_file() => {
-                        #[cfg(unix)]
-                        match_original_permissions(&staging, staged, &metadata)?;
-                        let backup = unique_backup_path(dst)?;
+                        staging.prepare_install(staged, original_mode(&metadata))?;
+                        let backup = unique_backup_path(root, dst)?;
                         root.rename(dst, &backup)?;
                         crate::file_cache::drop_path_cache(&backup);
                         backups.push((dst.clone(), backup));
@@ -5182,7 +5161,9 @@ impl RepairState {
                             ),
                         )));
                     }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        staging.prepare_install(staged, None)?;
+                    }
                     Err(error) => return Err(error.into()),
                 }
                 staging.install(staged, dst)?;
@@ -5194,7 +5175,7 @@ impl RepairState {
         })();
 
         if install_result.is_err() {
-            rollback_installed_files(&root, &installed_targets, &backups);
+            rollback_installed_files(root, &installed_targets, &backups);
         } else {
             // The repaired targets are now accepted. Removing duplicate extra
             // sources is cleanup, not part of the rollback transaction: a
@@ -9647,15 +9628,13 @@ fn copy_block_range_validated(
     slice_size: u64,
     range: &BlockCopyRange,
     access: Option<&(dyn FileAccess + Send + Sync)>,
+    staging: &RepairStaging,
 ) -> io::Result<()> {
     if range.len != block.expected_len {
         return Err(source_location_changed_io(&range.src));
     }
     let mut input = SourceReader::open(&range.src, access, range.src_offset, range.len)?;
-    if let Some(parent) = range.dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut output = OpenOptions::new().write(true).open(&range.dst)?;
+    let mut output = staging.open_write(&range.dst)?;
     output.seek(SeekFrom::Start(range.dst_offset))?;
     let mut checksum = checksum::SliceChecksumState::new();
     let mut remaining = range.len;
@@ -9681,6 +9660,7 @@ fn copy_complete_file_validated(
     slice_size: u64,
     src: &SourceLocation,
     access: Option<&(dyn FileAccess + Send + Sync)>,
+    staging: &RepairStaging,
     dst: &Path,
 ) -> io::Result<()> {
     let mut input = SourceReader::open(src, access, 0, file.length)?;
@@ -9689,10 +9669,7 @@ fn copy_complete_file_validated(
     if input.source_len().is_some_and(|len| len != file.length) {
         return Err(source_location_changed_io(src));
     }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut output = OpenOptions::new().write(true).open(dst)?;
+    let mut output = staging.open_write(dst)?;
     let mut full_hash = Md5State::new();
     let mut copied = 0u64;
     let mut buf = vec![0u8; 256 * 1024];
@@ -9728,22 +9705,20 @@ fn copy_complete_file_validated(
     Ok(())
 }
 
-/// Copy a clean span from either source kind into a path-addressed target.
+/// Copy a clean span from either source kind into the staged file `dst`.
 /// Repair outputs are always real files; only the *read* side virtualizes.
 fn copy_source_range(
     src: &SourceLocation,
     access: Option<&(dyn FileAccess + Send + Sync)>,
     src_offset: u64,
+    staging: &RepairStaging,
     dst: &Path,
     dst_offset: u64,
     len: u64,
 ) -> io::Result<()> {
     let Some(path) = src.path() else {
         let mut input = SourceReader::open(src, access, src_offset, len)?;
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut output = OpenOptions::new().write(true).open(dst)?;
+        let mut output = staging.open_write(dst)?;
         output.seek(SeekFrom::Start(dst_offset))?;
         let mut remaining = len;
         let mut buf = vec![0u8; remaining.clamp(1, 256 * 1024) as usize];
@@ -9757,10 +9732,11 @@ fn copy_source_range(
         crate::file_cache::drop_file_cache(&output, dst, dst_offset, len);
         return Ok(());
     };
-    copy_range(path, src_offset, dst, dst_offset, len)
+    copy_range(staging, path, src_offset, dst, dst_offset, len)
 }
 
 fn copy_range(
+    staging: &RepairStaging,
     src: &Path,
     src_offset: u64,
     dst: &Path,
@@ -9771,10 +9747,7 @@ fn copy_range(
     let source_len = input.metadata()?.len();
     crate::file_cache::advise_range_sequential(&input, src, src_offset, len);
     input.seek(SeekFrom::Start(src_offset))?;
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut output = OpenOptions::new().write(true).open(dst)?;
+    let mut output = staging.open_write(dst)?;
     output.seek(SeekFrom::Start(dst_offset))?;
 
     #[cfg(target_os = "linux")]
@@ -9822,66 +9795,40 @@ fn push_block_copy_range(ranges: &mut Vec<BlockCopyRange>, next: BlockCopyRange)
     ranges.push(next);
 }
 
-/// Makes the repair staging folder, owner-only on Unix like the create
-/// path's transaction folder. Only a missing base folder costs a second
-/// call; an existing name is refused rather than reused.
-fn create_private_repair_dir(path: &Path) -> io::Result<()> {
-    let create = || {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(path)
-    };
-    match create() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            create()
-        }
-        result => result,
+/// The permission bits a repaired file takes over from the original it
+/// replaces, whose metadata the install already read. `None` where the
+/// platform has none.
+fn original_mode(original: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(original.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = original;
+        None
     }
 }
 
-/// Gives a staged file its original's permission bits before it is renamed
-/// over that original, so a repaired file keeps the mode it had. `original`
-/// is the metadata the install already read for the target. The staged file is
-/// opened beneath the install's handle on the staging folder without
-/// following a link, and the mode set through that handle, so a name swapped
-/// for a link fails the install rather than redirecting the change.
-#[cfg(unix)]
-fn match_original_permissions(
-    staging: &crate::disk::RepairStaging<'_>,
-    staged: &Path,
-    original: &fs::Metadata,
-) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    staging.set_mode(staged, original.permissions().mode() & 0o777)
-}
-
-fn unique_repair_dir(base_dir: &Path) -> PathBuf {
+fn unique_repair_dir_name() -> String {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    base_dir.join(format!(".weaver-par2-repair-{stamp}"))
+    format!(".weaver-par2-repair-{stamp}")
 }
 
-fn unique_backup_path(path: &Path) -> io::Result<PathBuf> {
+/// The first of `path.1`, `path.2`, ... with nothing at it, a link included.
+fn unique_backup_path(root: &RepairRoot, path: &Path) -> io::Result<PathBuf> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("target");
     for index in 1u32.. {
         let candidate = path.with_file_name(format!("{name}.{index}"));
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Err(error) => return Err(error),
+        if !root.name_taken(&candidate)? {
+            return Ok(candidate);
         }
     }
     Err(io::Error::new(
@@ -9891,7 +9838,7 @@ fn unique_backup_path(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn rollback_installed_files(
-    root: &crate::disk::RepairRoot<'_>,
+    root: &RepairRoot,
     installed_targets: &[PathBuf],
     backups: &[(PathBuf, PathBuf)],
 ) {
@@ -10095,16 +10042,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn armed_repair_staging_guard_removes_failed_output() {
-        let dir = tempdir().unwrap();
-        let staging = dir.path().join(".weaver-par2-repair-test");
-        fs::create_dir_all(&staging).unwrap();
-        fs::write(staging.join("partial.bin"), b"partial").unwrap();
-
-        drop(RepairStagingGuard::new(staging.clone()));
-
-        assert!(!staging.exists());
+    /// The staging folder `name` in `dir`, holding an empty `installed.bin`.
+    fn staging_with_target(dir: &Path, name: &str) -> RepairStaging {
+        let staging = RepairStaging::create(RepairRoot::open(dir).unwrap(), name).unwrap();
+        staging
+            .create_file(Path::new("installed.bin"), true)
+            .unwrap();
+        staging
     }
 
     fn rewrite_same_size_and_restore_mtime(path: &Path, replacement: &[u8]) {
@@ -10147,8 +10091,9 @@ mod tests {
         let block = validated_source_block(file_id, &source, expected);
         rewrite_same_size_and_restore_mtime(&source, b"evil");
         assert_eq!(stat_for_carry(&source), snapshot[&source]);
+        let staging = staging_with_target(dir.path(), "staging");
         let access = RepairExecutionAccess::new(
-            dir.path().join("staging"),
+            &staging,
             &[],
             &[block],
             &HashSet::new(),
@@ -10190,8 +10135,9 @@ mod tests {
                 kind: BlockLocationKind::Canonical,
             }),
         };
+        let staging = staging_with_target(dir.path(), "staging");
         let access = RepairExecutionAccess::new(
-            dir.path().join("staging"),
+            &staging,
             &[],
             &[block],
             &HashSet::new(),
@@ -10220,8 +10166,9 @@ mod tests {
         fs::write(&source, payload).unwrap();
         let file_id = FileId::from_bytes([0x46; 16]);
         let block = validated_source_block(file_id, &source, payload);
+        let staging = staging_with_target(dir.path(), "staging");
         let access = RepairExecutionAccess::new(
-            dir.path().join("staging"),
+            &staging,
             &[],
             &[block],
             &HashSet::new(),
@@ -10261,11 +10208,10 @@ mod tests {
     fn reconstruction_copy_uses_read_buffer_and_cached_positional_writer() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("source.bin");
-        let staging = dir.path().join("staging");
-        let target = staging.join("installed.bin");
+        let staging = staging_with_target(dir.path(), "staging");
+        let target = staging.path().join("installed.bin");
         let payload = b"copy-me!";
         fs::write(&source, payload).unwrap();
-        fs::create_dir_all(&staging).unwrap();
         fs::write(&target, vec![0u8; payload.len()]).unwrap();
 
         let file_id = FileId::from_bytes([0x45; 16]);
@@ -10289,7 +10235,7 @@ mod tests {
         let mut staged = HashSet::new();
         staged.insert(file_id);
         let access = RepairExecutionAccess::new(
-            staging,
+            &staging,
             &[file],
             &[block],
             &staged,
@@ -10300,7 +10246,7 @@ mod tests {
                     BlockCopyRange {
                         src: SourceLocation::Path(source),
                         src_offset: 0,
-                        dst: target,
+                        dst: PathBuf::from("installed.bin"),
                         dst_offset: 0,
                         len: payload.len() as u64,
                     },
@@ -10318,7 +10264,7 @@ mod tests {
         );
         assert_eq!(read, payload);
         assert_eq!(
-            fs::read(access.repair_path_for(&file_id).unwrap()).unwrap(),
+            fs::read(staging.path().join(access.staged_name(&file_id).unwrap())).unwrap(),
             payload
         );
         assert_eq!(access.staged_writers.lock().unwrap().len(), 1);
@@ -10349,11 +10295,8 @@ mod tests {
             non_canonical_complete_source_count: 0,
         };
         rewrite_same_size_and_restore_mtime(&source, b"changed!!!");
-        let staging = dir.path().join(".weaver-par2-repair-whole");
-        fs::create_dir_all(&staging).unwrap();
-        let destination = staging.join("installed.bin");
-        File::create(&destination).unwrap();
-        let guard = RepairStagingGuard::new(staging.clone());
+        let staging = staging_with_target(dir.path(), ".weaver-par2-repair-whole");
+        let staging_path = staging.path().to_path_buf();
 
         let error = copy_complete_file_validated(
             &file,
@@ -10361,12 +10304,13 @@ mod tests {
             expected.len() as u64,
             &SourceLocation::Path(source),
             None,
-            &destination,
+            &staging,
+            Path::new("installed.bin"),
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        drop(guard);
-        assert!(!staging.exists());
+        drop(staging);
+        assert!(!staging_path.exists());
         assert!(!file.safe_path.exists());
     }
 
@@ -10415,15 +10359,23 @@ mod tests {
             complete_location: None,
             non_canonical_complete_source_count: 0,
         };
-        let staging = dir.path().join(".weaver-par2-repair-virtual");
-        fs::create_dir_all(&staging).unwrap();
-        let destination = staging.join("installed.bin");
-        File::create(&destination).unwrap();
+        let staging = staging_with_target(dir.path(), ".weaver-par2-repair-virtual");
 
-        copy_complete_file_validated(&file, &blocks, 8, &source, Some(&memory), &destination)
-            .unwrap();
+        copy_complete_file_validated(
+            &file,
+            &blocks,
+            8,
+            &source,
+            Some(&memory),
+            &staging,
+            Path::new("installed.bin"),
+        )
+        .unwrap();
 
-        assert_eq!(fs::read(&destination).unwrap(), expected);
+        assert_eq!(
+            fs::read(staging.path().join("installed.bin")).unwrap(),
+            expected
+        );
         // Nothing was created at the file's own path: only the read side is
         // virtual, and the write side went where it was told.
         assert!(!file.safe_path.exists());
@@ -10449,21 +10401,23 @@ mod tests {
         };
         let mut memory = crate::verify::MemoryFileAccess::new();
         memory.add_file(file_id, b"wrong".to_vec());
-        let staging = dir.path().join(".weaver-par2-repair-virtual-block");
-        fs::create_dir_all(&staging).unwrap();
-        let destination = staging.join("installed.bin");
-        File::create(&destination).unwrap();
+        let staging = staging_with_target(dir.path(), ".weaver-par2-repair-virtual-block");
         let range = BlockCopyRange {
             src: SourceLocation::Access(file_id),
             src_offset: 0,
-            dst: destination,
+            dst: PathBuf::from("installed.bin"),
             dst_offset: 0,
             len: expected.len() as u64,
         };
 
-        let error =
-            copy_block_range_validated(&block, expected.len() as u64, &range, Some(&memory))
-                .unwrap_err();
+        let error = copy_block_range_validated(
+            &block,
+            expected.len() as u64,
+            &range,
+            Some(&memory),
+            &staging,
+        )
+        .unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("virtual source changed"));
@@ -10475,14 +10429,11 @@ mod tests {
     fn virtual_source_without_a_handle_is_refused_not_resolved() {
         let dir = tempdir().unwrap();
         let file_id = FileId::from_bytes([0x73; 16]);
-        let staging = dir.path().join(".weaver-par2-repair-no-handle");
-        fs::create_dir_all(&staging).unwrap();
-        let destination = staging.join("installed.bin");
-        File::create(&destination).unwrap();
+        let staging = staging_with_target(dir.path(), ".weaver-par2-repair-no-handle");
         let range = BlockCopyRange {
             src: SourceLocation::Access(file_id),
             src_offset: 0,
-            dst: destination,
+            dst: PathBuf::from("installed.bin"),
             dst_offset: 0,
             len: 4,
         };
@@ -10498,7 +10449,7 @@ mod tests {
             location: None,
         };
 
-        let error = copy_block_range_validated(&block, 4, &range, None).unwrap_err();
+        let error = copy_block_range_validated(&block, 4, &range, None, &staging).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("virtual source changed"));
@@ -10513,24 +10464,22 @@ mod tests {
         let file_id = FileId::from_bytes([0x43; 16]);
         let block = validated_source_block(file_id, &source, expected);
         rewrite_same_size_and_restore_mtime(&source, b"wrong");
-        let staging = dir.path().join(".weaver-par2-repair-block");
-        fs::create_dir_all(&staging).unwrap();
-        let destination = staging.join("installed.bin");
-        File::create(&destination).unwrap();
+        let staging = staging_with_target(dir.path(), ".weaver-par2-repair-block");
+        let staging_path = staging.path().to_path_buf();
         let range = BlockCopyRange {
             src: SourceLocation::Path(source),
             src_offset: 0,
-            dst: destination,
+            dst: PathBuf::from("installed.bin"),
             dst_offset: 0,
             len: expected.len() as u64,
         };
-        let guard = RepairStagingGuard::new(staging.clone());
 
         let error =
-            copy_block_range_validated(&block, expected.len() as u64, &range, None).unwrap_err();
+            copy_block_range_validated(&block, expected.len() as u64, &range, None, &staging)
+                .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        drop(guard);
-        assert!(!staging.exists());
+        drop(staging);
+        assert!(!staging_path.exists());
         assert!(!dir.path().join("installed.bin").exists());
     }
 
@@ -10972,16 +10921,17 @@ mod tests {
         let dir = tempdir().unwrap();
         let target = dir.path().join("target.bin");
         fs::write(&target, b"target").unwrap();
+        let root = RepairRoot::open(dir.path()).unwrap();
 
         assert_eq!(
-            unique_backup_path(&target).unwrap(),
+            unique_backup_path(&root, &target).unwrap(),
             dir.path().join("target.bin.1")
         );
         fs::write(dir.path().join("target.bin.1"), b"first backup").unwrap();
         fs::write(dir.path().join("target.bin.2"), b"second backup").unwrap();
 
         assert_eq!(
-            unique_backup_path(&target).unwrap(),
+            unique_backup_path(&root, &target).unwrap(),
             dir.path().join("target.bin.3")
         );
     }
@@ -11057,7 +11007,8 @@ mod tests {
     fn copy_range_preserves_small_range_from_large_source() {
         let dir = tempdir().unwrap();
         let src = dir.path().join("source.bin");
-        let dst = dir.path().join("dest.bin");
+        let staging = staging_with_target(dir.path(), "staging");
+        let dst = staging.path().join("installed.bin");
         let payload = b"small range from a sparse large source";
         let source_offset = 4096u64;
         let dest_offset = 128u64;
@@ -11068,11 +11019,19 @@ mod tests {
         source.write_all(payload).unwrap();
         drop(source);
 
-        let dest = File::create(&dst).unwrap();
+        let dest = fs::OpenOptions::new().write(true).open(&dst).unwrap();
         dest.set_len(1024).unwrap();
         drop(dest);
 
-        copy_range(&src, source_offset, &dst, dest_offset, payload.len() as u64).unwrap();
+        copy_range(
+            &staging,
+            &src,
+            source_offset,
+            Path::new("installed.bin"),
+            dest_offset,
+            payload.len() as u64,
+        )
+        .unwrap();
 
         let bytes = fs::read(&dst).unwrap();
         assert_eq!(
@@ -13964,7 +13923,7 @@ mod tests {
         });
 
         let repair = state.repair(&options, &verification).unwrap();
-        let access = DiskFileAccess::new(repair.install_dir.clone(), &state.set);
+        let access = DiskFileAccess::new(repair.staging.path().to_path_buf(), &state.set);
         let post = verify_all(&state.set, &access);
         assert_eq!(post.total_missing_blocks, 0);
 
@@ -14727,44 +14686,99 @@ mod tests {
     #[test]
     fn install_refuses_a_swapped_staging_entry_without_touching_its_target() {
         use std::os::unix::fs::PermissionsExt;
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Swap {
+            Folder,
+            Symlink,
+            HardLink,
+            OtherFile,
+            SecondLink,
+        }
         let data = b"target--target--".to_vec();
-        for swap_folder in [false, true] {
-            let dir = tempdir().unwrap();
-            let outside = tempdir().unwrap();
-            let victim = outside.path().join("target.bin");
+        for (swap, target_exists) in [
+            Swap::Folder,
+            Swap::Symlink,
+            Swap::HardLink,
+            Swap::OtherFile,
+            Swap::SecondLink,
+        ]
+        .into_iter()
+        .flat_map(|swap| [(swap, true), (swap, false)])
+        {
+            let case = format!("{swap:?}, target exists: {target_exists}");
+            // One temporary folder, so a hard link never crosses filesystems.
+            let parent = tempdir().unwrap();
+            let dir = parent.path().join("job");
+            let outside = parent.path().join("outside");
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir(&outside).unwrap();
+            let victim = outside.join("target.bin");
             fs::write(&victim, b"outside").unwrap();
             fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
             let set = synthetic_set(&[("target.bin", &data)], 8);
-            let extra = dir.path().join("target.extra");
-            let target = dir.path().join("target.bin");
+            let extra = dir.join("target.extra");
+            let target = dir.join("target.bin");
             fs::write(&extra, &data).unwrap();
-            fs::write(&target, b"damaged-target--").unwrap();
-            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            if target_exists {
+                fs::write(&target, b"damaged-target--").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            }
 
-            let mut state = RepairState::from_set(dir.path(), set).unwrap();
-            let mut options = Par2RepairerOptions::new(dir.path().to_path_buf(), Vec::new());
+            let mut state = RepairState::from_set(&dir, set).unwrap();
+            let mut options = Par2RepairerOptions::new(dir.clone(), Vec::new());
             options.extra_paths = vec![extra];
             state.scan(&options).unwrap();
             let verification = state.verification_result();
             let repair = state.repair(&options, &verification).unwrap();
-            let staged = repair.install_dir.join("target.bin");
-            if swap_folder {
-                fs::rename(&repair.install_dir, dir.path().join("moved")).unwrap();
-                std::os::unix::fs::symlink(outside.path(), &repair.install_dir).unwrap();
-            } else {
-                fs::remove_file(&staged).unwrap();
-                std::os::unix::fs::symlink(&victim, &staged).unwrap();
+            let staged = repair.staging.path().join("target.bin");
+            match swap {
+                Swap::Folder => {
+                    fs::rename(repair.staging.path(), dir.join("moved")).unwrap();
+                    std::os::unix::fs::symlink(&outside, repair.staging.path()).unwrap();
+                }
+                Swap::Symlink => {
+                    fs::remove_file(&staged).unwrap();
+                    std::os::unix::fs::symlink(&victim, &staged).unwrap();
+                }
+                Swap::HardLink => {
+                    fs::remove_file(&staged).unwrap();
+                    fs::hard_link(&victim, &staged).unwrap();
+                }
+                Swap::OtherFile => {
+                    // Not detected: only what the install may touch is checked.
+                    let other = outside.join("other.bin");
+                    fs::write(&other, b"other--other--!!").unwrap();
+                    fs::rename(&other, &staged).unwrap();
+                }
+                Swap::SecondLink => fs::hard_link(&staged, outside.join("kept.bin")).unwrap(),
             }
 
-            state
-                .install_repaired_files(&repair, &options)
-                .expect_err("a swapped staging entry must fail the install");
-            assert_eq!(fs::read(&victim).unwrap(), b"outside");
+            let installed = state.install_repaired_files(&repair, &options);
+            assert_eq!(fs::read(&victim).unwrap(), b"outside", "{case}");
             assert_eq!(
                 fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
-                0o600
+                0o600,
+                "{case}"
             );
-            assert_eq!(fs::read(&target).unwrap(), b"damaged-target--");
+            if swap == Swap::Folder {
+                // The install acts on the folder the repair staged into.
+                installed.unwrap();
+                assert_eq!(fs::read(&target).unwrap(), data, "{case}");
+                continue;
+            }
+            if swap == Swap::OtherFile {
+                let mut left = fs::read_dir(&outside).unwrap();
+                assert_eq!(left.next().unwrap().unwrap().path(), victim, "{case}");
+                assert!(left.next().is_none(), "{case}");
+                continue;
+            }
+            assert!(installed.is_err(), "{case}: a swapped entry was installed");
+            if target_exists {
+                assert_eq!(fs::read(&target).unwrap(), b"damaged-target--", "{case}");
+            } else {
+                assert!(!target.exists(), "{case}");
+            }
+            assert!(!dir.join("target.bin.1").exists(), "{case}: a backup");
         }
     }
 
