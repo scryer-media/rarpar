@@ -25,7 +25,8 @@ pub(crate) enum HeaderScan {
     ForDecode,
     /// The headers are reported, never decoded from. A volume still arriving
     /// is the expected input: the walk stops where the image ends, records a
-    /// [`ShortRead`], and returns what it reached.
+    /// [`ShortRead`], and returns what it reached. The image may also lack the
+    /// data between its headers, so the walk reads no byte it does not use.
     ForFacts,
     /// Strict physical walk ending immediately after this many file headers.
     /// Payload reads remain the decoder's responsibility, through a reader

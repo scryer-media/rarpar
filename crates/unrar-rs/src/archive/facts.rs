@@ -772,6 +772,10 @@ impl RarArchive {
     /// [`Self::parse_volume_facts`] fails on an image that ends inside a
     /// header, this returns the headers it reached and says where the image
     /// has to grow to. See [`RarVolumeFactsWalk::short_at`].
+    ///
+    /// The walk seeks over members' data and never reads ahead into it, so the
+    /// reader need not hold it. Besides headers it reads only a Quick Open
+    /// cache and RAR4 owner records.
     pub fn parse_volume_facts_walk(
         reader: impl std::io::Read + std::io::Seek + Send + 'static,
         password: Option<&str>,
