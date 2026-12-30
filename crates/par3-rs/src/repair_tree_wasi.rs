@@ -286,32 +286,92 @@ impl RepairTree {
         Ok(saved)
     }
 
-    pub(crate) fn paths_alias(&self, first: &str, second: &str) -> io::Result<bool> {
-        let (first_parent, mut first_name) = relative_parent(&self.base, Path::new(first), true)?;
-        let (second_parent, mut second_name) =
-            relative_parent(&self.base, Path::new(second), true)?;
-        let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!(".par3-alias-{sequence}");
-        first_name.push(&suffix);
-        second_name.push(&suffix);
-        // Probe the actual parent directories: directory-local case folding
-        // need not match a freshly created child of the repair root.
-        drop(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(first_parent.join(&first_name))?,
-        );
-        let result = match std::fs::symlink_metadata(second_parent.join(&second_name)) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        };
-        let cleanup = std::fs::remove_file(first_parent.join(&first_name));
-        match (result, cleanup) {
-            (Ok(aliases), Ok(())) => Ok(aliases),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    /// Whether the destination filesystem opens two of `files`, each a path and
+    /// whether the repair writes it, as one file that would be written.
+    ///
+    /// Each group of names that could be one is probed in the actual parent
+    /// directories, since directory-local case folding need not match a freshly
+    /// created child of the repair root. A name costs one probe however many it
+    /// shares its group with. `check` runs before each.
+    pub(crate) fn destinations_alias(
+        &self,
+        files: &[(&str, bool)],
+        mut check: impl FnMut() -> EngineResult<()>,
+    ) -> EngineResult<bool> {
+        check()?;
+        for group in crate::paths::alias_groups(files) {
+            if self.group_aliases(files, &group, &mut check)? {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    /// Every file to be written, the last name aside, leaves an empty probe
+    /// beside where it goes. A later name that finds one there is an alias of
+    /// an earlier one. No probe outlives the call.
+    fn group_aliases(
+        &self,
+        files: &[(&str, bool)],
+        group: &[usize],
+        check: &mut impl FnMut() -> EngineResult<()>,
+    ) -> EngineResult<bool> {
+        let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!(".par3-alias-{sequence:x}");
+        let mut created = Vec::new();
+        let mut probe = || -> EngineResult<bool> {
+            for (position, &index) in group.iter().enumerate() {
+                check()?;
+                let (path, written) = files[index];
+                let (parent, mut name) = relative_parent(&self.base, Path::new(path), true)?;
+                name.push(&suffix);
+                if written && position + 1 < group.len() {
+                    match OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(parent.join(&name))
+                    {
+                        Ok(file) => {
+                            drop(file);
+                            created.push(path);
+                        }
+                        Err(error)
+                            if position != 0 && error.kind() == io::ErrorKind::AlreadyExists =>
+                        {
+                            return Ok(true);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    match std::fs::symlink_metadata(parent.join(&name)) {
+                        Ok(_) => return Ok(true),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Ok(false)
+        };
+        let result = probe();
+        let mut cleanup = Ok(());
+        for path in created {
+            let removed = relative_parent(&self.base, Path::new(path), false).and_then(
+                |(parent, mut name)| {
+                    name.push(&suffix);
+                    std::fs::remove_file(parent.join(&name))
+                },
+            );
+            cleanup = cleanup.and(removed);
+        }
+        let aliases = result?;
+        cleanup?;
+        Ok(aliases)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths_alias(&self, first: &str, second: &str) -> io::Result<bool> {
+        self.group_aliases(&[(first, true), (second, true)], &[0, 1], &mut || Ok(()))
+            .map_err(EngineError::into_io)
     }
 }
 

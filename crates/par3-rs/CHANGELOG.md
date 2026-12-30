@@ -2,6 +2,21 @@
 
 ## 0.9.6
 
+- `SetLimits::max_expansion_bytes` (default 1 GiB) bounds what the public set
+  constructors expand per set; passing it returns
+  `Par3Error::ScanLimitExceeded`.
+- Repair probes names that differ only by case or normalization once per
+  name, not once per pair, and checks for cancellation between probes.
+- Repair walks only the windows of a block that an output needs, and the
+  layout index finds a span's contested ranges by bisection.
+- PAR-inside repair no longer writes a declared gap and refuses one that
+  exceeds the larger of 1 GiB and the protected bytes. Recovery packets of
+  an embedded set are counted where they are present.
+- Repair opens a parent folder without following a link.
+- Repaired files, and the outputs of PAR-inside insert, remove, repair and
+  self-repair, are staged owner-only and take the permission bits of the
+  file they replace.
+
 - `verify_set` does not open a file whose name the host would not read as
   plain components under the base directory (on Windows, a drive prefix such
   as `C:notes.txt`, any other name with `:`, or a name the running Windows

@@ -16,6 +16,7 @@
 //! decision depends only on the bytes of the path, never on the filesystem,
 //! so a set refused on one platform is refused identically on every other.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -408,9 +409,53 @@ pub(crate) fn case_folded(path: &str) -> String {
     path.to_lowercase()
 }
 
+/// The groups of `files`, each a path and whether a repair writes it, that some
+/// filesystem may open as one file: names alike under letter case, Unicode
+/// normalization or both. Only groups of two or more with a file to be written
+/// are returned, each once and with the written files first.
+pub(crate) fn alias_groups(files: &[(&str, bool)]) -> Vec<Vec<usize>> {
+    let mut groups = BTreeSet::new();
+    for key in [
+        case_folded,
+        crate::repair_tree::normalization_key,
+        crate::repair_tree::case_normalization_key,
+    ] {
+        let mut folded: HashMap<String, Vec<usize>> = HashMap::with_capacity(files.len());
+        for (index, (path, _)) in files.iter().enumerate() {
+            folded.entry(key(path)).or_default().push(index);
+        }
+        groups.extend(folded.into_values().filter_map(|mut group| {
+            group.sort_by_key(|&index| !files[index].1);
+            (group.len() > 1 && files[group[0]].1).then_some(group)
+        }));
+    }
+    groups.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alias_groups_hold_every_name_that_folds_together_once() {
+        let files = [
+            ("a/Readme", false),
+            ("b/File", true),
+            ("a/README", true),
+            ("b/FILE", true),
+            ("b/file", true),
+            ("c/done", false),
+            ("c/Done", false),
+            ("alone", true),
+            ("caf\u{e9}", true),
+            ("cafe\u{301}", false),
+        ];
+        assert_eq!(
+            alias_groups(&files),
+            [vec![1, 3, 4], vec![2, 0], vec![8, 9]],
+            "written files first, and no group that writes nothing"
+        );
+    }
 
     #[test]
     fn a_name_is_read_only_as_plain_components_under_the_base() {

@@ -146,6 +146,13 @@ impl EngineFile {
     pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }
+    /// Set the file's Unix permission bits through the open handle.
+    #[cfg(unix)]
+    pub(crate) fn set_mode(&self, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        self.file
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+    }
 
     /// Read at `offset` without a separate seek. Unix and Windows leave the
     /// shared file position alone, so concurrent readers need no lock; other

@@ -42,6 +42,16 @@ pub struct SelfRepairReport {
     pub restoration: crate::carrier::CarrierRestoration,
 }
 
+/// The unused gap a replacement may always leave.
+const MAX_GAP_SLACK: u64 = 1 << 30;
+
+/// Whether an archive with `protected` bytes outside its packet gap may be
+/// written with `slack` bytes of that gap unused. The gap's length is only
+/// declared, and it sets the length of the file written.
+fn slack_allowed(slack: u64, protected: u64) -> bool {
+    slack <= protected.max(MAX_GAP_SLACK)
+}
+
 impl SelfRepairPlan {
     /// Capture all authenticated packets in their original carrier order.
     /// The session supplies the authenticated File layout. Only a single-file,
@@ -66,8 +76,10 @@ impl SelfRepairPlan {
 
     /// Explicitly replace an unknown packet order within the authenticated gap.
     /// Preserve all available authenticated packets and add the requested recovery
-    /// indices. Unused unprotected capacity is zero-filled. The gap and protected
-    /// layout never move; requests which do not fit are refused before execution.
+    /// indices. Unused unprotected capacity reads as zeros and is not written.
+    /// The gap and protected layout never move; requests which do not fit are
+    /// refused before execution, and so is a gap that would leave more unused
+    /// than the larger of 1 GiB and the archive's protected bytes.
     /// This cannot recover missing essential metadata or claim byte-exact repair.
     pub fn replacement(
         session: &mut Par3RepairSession,
@@ -115,6 +127,14 @@ impl SelfRepairPlan {
                 "replacement exceeds authenticated packet gap",
             ));
         }
+        if !slack_allowed(
+            gap.end - gap.start - carrier.output_bytes(),
+            file.len - (gap.end - gap.start),
+        ) {
+            return Err(EngineError::resource_limit(
+                "embedded packet gap far exceeds its carrier",
+            ));
+        }
         Ok(Self {
             carrier,
             identity: layout.identity,
@@ -145,6 +165,10 @@ impl SelfRepairPlan {
     /// Restore to an absent destination, preserving the authenticated original
     /// packet bytes. The source remains read-only. An unknown original packet
     /// layout must be handled as an explicitly requested replacement carrier.
+    ///
+    /// On Unix the output is staged readable by its owner only and takes the
+    /// permission bits of the damaged archive when that is a local file; it
+    /// stays owner-only on a filesystem that refuses the change.
     pub fn execute(
         &self,
         session: &mut Par3RepairSession,
@@ -176,7 +200,14 @@ impl SelfRepairPlan {
             .memory
             .reserve_as(MemoryCategory::OutputStaging, size + 4096)?;
         let mut buffer = vec![0; size];
-        let staging = crate::session_repair::ScratchFile::new(destination, &options)?;
+        let mode = session
+            .bindings
+            .get(&layout.files[0].path)
+            .and_then(|&source| {
+                crate::session_repair::original_mode(session.access.as_ref(), source)
+            });
+        let staging =
+            crate::session_repair::ScratchFile::replacement(destination, &options, mode.is_some())?;
         let temporary = staging.path().to_owned();
         // Reserve a unique scratch name; installation remains exclusive if
         // another caller independently creates the derived carrier path.
@@ -246,19 +277,13 @@ impl SelfRepairPlan {
                 output.write_all(&buffer[..take])?;
                 remaining -= take as u64;
             }
-            // This is explicit unprotected carrier slack, never missing source
-            // data or codec padding. Protected extents retain their coordinates.
-            buffer.fill(0);
-            let mut remaining = self.gap.end - self.gap.start - self.carrier.output_bytes();
-            while remaining != 0 {
-                options.cancel.check()?;
-                let take = remaining.min(size as u64) as usize;
-                output.write_all(&buffer[..take])?;
-                remaining -= take as u64;
-            }
+            // What the carrier leaves of the gap is explicit unprotected
+            // slack. The archive was staged at its full length and nothing
+            // writes there, so it already reads as zeros.
             output.flush()?;
+            crate::session_repair::finish_mode(&output, mode);
             drop(output);
-            // Filling unprotected bytes changes the disk generation; verify the
+            // Writing the carrier changes the disk generation; verify the
             // installed candidate again against the protected layout and footer.
             let proof = crate::evidence::verify_source(
                 layout.clone(),
@@ -374,5 +399,84 @@ impl SourceAccess for Prefix<'_> {
     }
     fn mount_kind(&self, source: SourceId) -> crate::mount::MountKind {
         self.access.mount_kind(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unused_gap_is_bounded_by_the_archive() {
+        assert!(slack_allowed(0, 0));
+        assert!(slack_allowed(MAX_GAP_SLACK, 10));
+        assert!(!slack_allowed(MAX_GAP_SLACK + 1, 10));
+        assert!(slack_allowed(5 * MAX_GAP_SLACK, 5 * MAX_GAP_SLACK));
+        assert!(!slack_allowed(u64::MAX, 5 * MAX_GAP_SLACK));
+    }
+
+    /// The repaired archive is as private, or as readable, as the damaged one,
+    /// whatever the umask gives a new file. One from memory has no mode to
+    /// give and gets that of a new file.
+    #[cfg(unix)]
+    #[test]
+    fn self_repair_keeps_the_mode_of_the_archive() {
+        use crate::ingest::{PacketScanner, ScanEvent};
+        use crate::source::MemorySourceAccess;
+        use crate::test_reference::{TempTree, inside_zip};
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let pristine = inside_zip();
+        let options = crate::runtime::ExecutionOptions::default();
+        let mut clean = MemorySourceAccess::default();
+        clean.insert(SourceId(1), 1, pristine.clone().into());
+        let mut scanner = PacketScanner::new(
+            Arc::new(clean),
+            SourceId(1),
+            options.clone(),
+            crate::ScanLimits::default(),
+        )
+        .unwrap();
+        let mut packets = Vec::new();
+        while let ScanEvent::Packet(packet) = scanner.poll().unwrap() {
+            packets.push(packet);
+        }
+        // Protected archive data only; every packet stays as it was written.
+        let mut damaged = pristine.clone();
+        damaged[100] ^= 0x80;
+        for given in [Some(0o600), Some(0o640), Some(0o664), Some(0o4755), None] {
+            let tree = TempTree::new(&format!("self-repair-mode-{given:?}"));
+            tree.mkdir("scratch");
+            let access: Arc<dyn SourceAccess> = if let Some(bits) = given {
+                let source = tree.write("damaged.zip", &damaged);
+                std::fs::set_permissions(&source, std::fs::Permissions::from_mode(bits)).unwrap();
+                let mut access = DiskSourceAccess::with_options(options.clone());
+                access.insert(SourceId(2), source);
+                Arc::new(access)
+            } else {
+                let mut access = MemorySourceAccess::default();
+                access.insert(SourceId(2), 1, damaged.clone().into());
+                Arc::new(access)
+            };
+            let mut session =
+                Par3RepairSession::new(packets[0].input_set_id(), access, options.clone()).unwrap();
+            for packet in &packets {
+                session.merge(packet.clone()).unwrap();
+            }
+            let plan = SelfRepairPlan::capture(&mut session, &packets, ContainerLimits::default())
+                .unwrap();
+            let name = session.layout().unwrap().unwrap().files()[0].path.clone();
+            session.bind_file(&name, SourceId(2)).unwrap();
+            let output = tree.path().join("repaired.zip");
+            let report = plan
+                .execute(&mut session, &output, &tree.path().join("scratch"))
+                .unwrap();
+            assert_ne!(report.reconstructed_blocks, 0);
+            assert_eq!(std::fs::read(&output).unwrap(), pristine);
+            let expected =
+                given.map_or_else(|| mode(&tree.write("new-file", b"")), |bits| bits & 0o777);
+            assert_eq!(mode(&output), expected, "{given:?}");
+        }
     }
 }

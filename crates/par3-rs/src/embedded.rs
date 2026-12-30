@@ -347,10 +347,13 @@ pub fn insert_set(
     let result = (|| -> EngineResult<Vec<EmbeddedInserted>> {
         let mut writers = Vec::new();
         let mut copied = Vec::new();
+        let mut modes = Vec::new();
         for (index, output) in outputs.iter().enumerate() {
             let (split, _) = splits[index];
             let source = SourceId(index as u64);
-            let (mut file, cloned) = stage(disk.as_ref(), source, output, &execution, &mut staged)?;
+            let (mut file, cloned, mode) =
+                stage(disk.as_ref(), source, output, &execution, &mut staged)?;
+            modes.push(mode);
             // A clone already holds the body; its bytes are the inspected
             // revision's, which the snapshot check after the copy confirms.
             let mut hash = (!cloned).then(FingerprintHasher::new);
@@ -446,6 +449,7 @@ pub fn insert_set(
                 ));
             }
             file.flush()?;
+            crate::session_repair::finish_mode(&file, modes[index]);
             drop(file);
             reports.push(EmbeddedInserted {
                 path: outputs[index].clone(),
@@ -501,14 +505,16 @@ fn injected_install_failure(position: usize) -> io::Result<()> {
 }
 
 /// Stage `destination` as a clone of the source where the filesystem allows,
-/// otherwise as an empty file. Records the staging path in `staged`.
+/// otherwise as an empty file only its owner can open. Records the staging
+/// path in `staged`, and returns whether it is a clone and the mode to give
+/// it once it is complete; a clone already has it.
 pub(crate) fn stage(
     access: &dyn SourceAccess,
     source: SourceId,
     destination: &Path,
     options: &ExecutionOptions,
     staged: &mut Vec<PathBuf>,
-) -> EngineResult<(File, bool)> {
+) -> EngineResult<(File, bool, Option<u32>)> {
     #[cfg(target_os = "macos")]
     if let Some(original) = access.open_file(source)?
         && let Some(temporary) = crate::session_repair::clone_stage_path(destination, &*original.0)?
@@ -518,23 +524,29 @@ pub(crate) fn stage(
             .write(true)
             .open_budgeted(&temporary, options)?;
         options.diagnostics.note_clone();
-        return Ok((output, true));
+        return Ok((output, true, None));
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (access, source);
-    let (temporary, output) = crate::session_repair::stage_file(destination, options)?;
+    let mode = crate::session_repair::original_mode(access, source);
+    let (temporary, output) =
+        crate::session_repair::stage_replacement(destination, options, mode.is_some())?;
     staged.push(temporary);
-    Ok((output, false))
+    Ok((output, false, mode))
 }
 
 /// Install the verified `temporary` at the absent `destination` without
 /// replacing anything there. A hard link when both are on one filesystem;
 /// across filesystems, a copy staged beside `destination` and compared byte
-/// for byte with `temporary` before it is linked into place.
-fn install(temporary: &Path, destination: &Path, options: &ExecutionOptions) -> EngineResult<()> {
+/// for byte with `temporary` before it is linked into place. `mode` is the
+/// mode `temporary` was given, for the copy to take too.
+fn install(
+    temporary: &Path,
+    destination: &Path,
+    mode: Option<u32>,
+    options: &ExecutionOptions,
+) -> EngineResult<()> {
     match std::fs::hard_link(temporary, destination) {
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-            install_by_copy(temporary, destination, options)
+            install_by_copy(temporary, destination, mode, options)
         }
         result => Ok(result?),
     }
@@ -543,9 +555,11 @@ fn install(temporary: &Path, destination: &Path, options: &ExecutionOptions) -> 
 fn install_by_copy(
     temporary: &Path,
     destination: &Path,
+    mode: Option<u32>,
     options: &ExecutionOptions,
 ) -> EngineResult<()> {
-    let (staged, output) = crate::session_repair::stage_file(destination, options)?;
+    let (staged, output) =
+        crate::session_repair::stage_replacement(destination, options, mode.is_some())?;
     let result = (|| -> EngineResult<()> {
         use std::io::Read;
         let mut from = File::open(temporary, options)?;
@@ -565,6 +579,7 @@ fn install_by_copy(
             at += take as u64;
         }
         output.flush()?;
+        crate::session_repair::finish_mode(&output, mode);
         drop((from, output));
         let mut from = File::open(temporary, options)?;
         let mut copied = File::open(&staged, options)?;
@@ -1229,7 +1244,10 @@ fn open_set(
             .find(|c| c.source == source)
             .expect("bound");
         let start = host.gap.start + host.prefix + metadata_bytes;
-        let before: u64 = hosts[..position].iter().map(|host| host.recovery.end).sum();
+        let before = hosts[..position]
+            .iter()
+            .try_fold(0u64, |sum, host| sum.checked_add(host.recovery.end))
+            .ok_or(EngineError::Unsupported("recovery index out of range"))?;
         for packet in candidate.packets_of(id) {
             let Some(PayloadKind::Recovery { index, .. }) = packet.payload().map(|p| p.kind())
             else {
@@ -1352,12 +1370,9 @@ fn open_set(
             }
             offset += bytes.len() as u64;
         }
-        for index in host.recovery.clone() {
-            if recovery_at.contains(&(offset, index)) {
-                found += 1;
-            }
-            offset += recovery_len;
-        }
+        // Counted from the packets that are there, not over the slots: the
+        // gap's declared length sets how many slots there are.
+        found += packets_in_slots(&recovery_at, &host.recovery, offset, recovery_len);
         host.packets_found = found;
         let snapshot = access.snapshot(source)?;
         host.carrier_intact = found == host.packets_expected
@@ -1398,6 +1413,27 @@ fn open_set(
         metadata,
     })
 }
+
+/// How many of the recovery packets in `at`, as `(offset, index)`, sit at the
+/// slot of their index when `indices` fill consecutive slots of `packet`
+/// bytes from `start`.
+fn packets_in_slots(
+    at: &BTreeSet<(u64, u64)>,
+    indices: &Range<u64>,
+    start: u64,
+    packet: u64,
+) -> u64 {
+    at.iter()
+        .filter(|(offset, index)| {
+            indices.contains(index)
+                && (index - indices.start)
+                    .checked_mul(packet)
+                    .and_then(|into| start.checked_add(into))
+                    == Some(*offset)
+        })
+        .count() as u64
+}
+
 /// The length of one Recovery Data packet for `block_size`, refused when the
 /// Start packet records a block size too large for that length to exist.
 pub(crate) fn packet_len(block_size: u64) -> EngineResult<u64> {
@@ -1488,6 +1524,11 @@ impl EmbeddedSet {
 
     /// Rebuild every host that needs it to `destinations[k]` (absent). Hosts
     /// that are intact are left alone and get no output.
+    ///
+    /// On Unix a damaged host is rebuilt readable by its owner only and takes
+    /// the permission bits of the file it replaces; it stays owner-only on a
+    /// filesystem that refuses the change. A host that was missing gets the
+    /// permissions of any new file.
     pub fn repair(
         &mut self,
         destinations: &[PathBuf],
@@ -1516,11 +1557,26 @@ impl EmbeddedSet {
         let options = self.session.options.clone();
         let layout = self.session.layout()?.expect("layout");
         // Stage every file in layout order.
+        // A copy of a host that exists is never opened up to others while it
+        // is written; only one that is installed takes that host's mode.
         let mut scratch = Vec::new();
-        for host in 0..layout.files().len() {
-            scratch.push(crate::session_repair::ScratchFile::new(
-                &scratch_directory.join(format!("host-{host}")),
+        let mut modes = vec![None; layout.files().len()];
+        let mut private = vec![false; layout.files().len()];
+        for (index, host) in self.hosts.iter().enumerate() {
+            let Some(source) = host.source else { continue };
+            private[host.file] = if needed.binary_search(&index).is_ok() {
+                modes[host.file] =
+                    crate::session_repair::original_mode(self.session.access.as_ref(), source);
+                modes[host.file].is_some()
+            } else {
+                true
+            };
+        }
+        for (file, &private) in private.iter().enumerate() {
+            scratch.push(crate::session_repair::ScratchFile::replacement(
+                &scratch_directory.join(format!("host-{file}")),
                 &options,
+                private,
             )?);
         }
         let temporaries: Vec<PathBuf> = scratch.iter().map(|file| file.path().to_owned()).collect();
@@ -1618,6 +1674,7 @@ impl EmbeddedSet {
                     at += take as u64;
                 }
                 // Positional writes leave nothing buffered to flush.
+                crate::session_repair::finish_mode(&output, modes[host.file]);
                 drop(output);
                 let proof = crate::evidence::verify_source(
                     layout.clone(),
@@ -1647,7 +1704,14 @@ impl EmbeddedSet {
                 let file = self.hosts[index].file;
                 let done = injected_install_failure(position)
                     .map_err(EngineError::from)
-                    .and_then(|()| install(&temporaries[file], &destinations[index], &options));
+                    .and_then(|()| {
+                        install(
+                            &temporaries[file],
+                            &destinations[index],
+                            modes[file],
+                            &options,
+                        )
+                    });
                 if let Err(error) = done {
                     for path in installed {
                         let _ = std::fs::remove_file(path);
@@ -1715,8 +1779,15 @@ impl EmbeddedSet {
         let result = (|| -> EngineResult<()> {
             for (index, host) in self.hosts.iter().enumerate() {
                 let path = host.path.as_deref().expect("bound");
-                let (temporary, mut output) =
-                    crate::session_repair::stage_file(&destinations[index], &options)?;
+                let mode = crate::session_repair::original_mode(
+                    self.session.access.as_ref(),
+                    host.source.expect("bound"),
+                );
+                let (temporary, mut output) = crate::session_repair::stage_replacement(
+                    &destinations[index],
+                    &options,
+                    mode.is_some(),
+                )?;
                 staged.push(temporary.clone());
                 let mut hash = FingerprintHasher::new();
                 let mut out = BufWriter::with_capacity(size, &mut output);
@@ -1743,6 +1814,7 @@ impl EmbeddedSet {
                     ));
                 }
                 output.flush()?;
+                crate::session_repair::finish_mode(&output, mode);
             }
             // Every output is verified before any is linked into place, and
             // a failed link removes the ones linked before it.
@@ -1866,6 +1938,12 @@ mod tests {
         }
     }
 
+    // The mode [`insert_toy`] gives the hosts it writes, when a test sets one.
+    #[cfg(unix)]
+    thread_local! {
+        static HOST_MODE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
     /// Write toy hosts `names` into `dir/original`, insert one set over them
     /// (or one set per host when `independent`), and return the inserted
     /// files, written into `dir`.
@@ -1880,6 +1958,11 @@ mod tests {
             .map(|(index, name)| {
                 let path = originals.join(name);
                 std::fs::write(&path, host_bytes(seed + index as u8)).unwrap();
+                #[cfg(unix)]
+                if let Some(mode) = HOST_MODE.with(std::cell::Cell::get) {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                }
                 path
             })
             .collect();
@@ -2131,9 +2214,9 @@ mod tests {
             ..ExecutionOptions::default()
         };
         let destination = dir.join("host.rar");
-        install_by_copy(&temporary, &destination, &options).unwrap();
+        install_by_copy(&temporary, &destination, None, &options).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), contents);
-        assert!(install_by_copy(&temporary, &destination, &options).is_err());
+        assert!(install_by_copy(&temporary, &destination, None, &options).is_err());
         let mut names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -2368,6 +2451,140 @@ mod tests {
                 ),
                 "{name:?}"
             );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The count follows the packets present: a gap declaring more slots than
+    /// any file could hold costs nothing extra.
+    #[test]
+    fn recovery_packets_are_counted_at_their_own_slots() {
+        let at = BTreeSet::from([(100, 5), (150, 6), (160, 7), (250, 8), (200, 90)]);
+        // 5, 6 and 8 sit where their index belongs; 7 and 90 do not.
+        assert_eq!(packets_in_slots(&at, &(5..9), 100, 50), 3);
+        assert_eq!(packets_in_slots(&at, &(5..8), 100, 50), 2);
+        assert_eq!(packets_in_slots(&at, &(5..u64::MAX), 100, 50), 3);
+        assert_eq!(packets_in_slots(&at, &(0..u64::MAX), u64::MAX, 50), 0);
+    }
+
+    /// Inserting into, and stripping, a private host leaves it private, and
+    /// a readable one readable, whatever the umask gives a new file.
+    #[cfg(unix)]
+    #[test]
+    fn insertion_and_removal_keep_the_mode_of_the_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let name = ["heron.part1.bin"];
+        for expected in [0o600, 0o640, 0o664] {
+            for refuse in [false, true] {
+                let dir = scratch_dir(&format!("modes-{expected:o}-{refuse}"));
+                let original = dir.join("original").join(name[0]);
+                HOST_MODE.with(|host| host.set(Some(expected)));
+                crate::repair_tree::REFUSE_CLONES.with(|refused| refused.set(refuse));
+                let inserted = insert_toy(&dir, &name, 30, false);
+                crate::repair_tree::REFUSE_CLONES.with(|refused| refused.set(false));
+                HOST_MODE.with(|host| host.set(None));
+                assert_eq!(mode(&original), expected);
+                assert_eq!(mode(&inserted[0]), expected, "inserted, refuse {refuse}");
+                let mut set = open(&inserted, &ExecutionOptions::default(), &FRAMED)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let stripped = [dir.join("stripped.bin")];
+                let mut strip = strip_toy(&set);
+                set.remove(&stripped, &mut strip).unwrap();
+                assert_eq!(mode(&stripped[0]), expected, "stripped");
+                drop(set);
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
+    /// A rebuilt host is as private, or as readable, as the damaged file it
+    /// replaces; one that was missing gets the mode of a new file.
+    #[cfg(unix)]
+    #[test]
+    fn repair_keeps_the_mode_of_the_damaged_host() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let names = ["dunlin.part1.bin", "dunlin.part2.bin"];
+        for bits in [Some(0o600), Some(0o640), Some(0o664), Some(0o4755), None] {
+            let dir = scratch_dir(&format!("repair-modes-{bits:?}"));
+            let scratch = dir.join("scratch");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let originals = names.map(|name| dir.join(name));
+            for original in &originals {
+                std::fs::write(original, host_bytes(40)).unwrap();
+            }
+            let (hosts, mut toy) = describe(&originals);
+            let inserted = names.map(|name| dir.join("inserted").join(name));
+            std::fs::create_dir_all(dir.join("inserted")).unwrap();
+            // Enough recovery in either host to rebuild the other whole.
+            insert_set(
+                &hosts,
+                &inserted,
+                &[20, 20],
+                creation(40),
+                &scratch,
+                &mut toy,
+            )
+            .unwrap();
+            let pristine = std::fs::read(&inserted[0]).unwrap();
+            let present = if let Some(bits) = bits {
+                let mut bytes = pristine.clone();
+                bytes[100] ^= 0x5a;
+                std::fs::write(&inserted[0], &bytes).unwrap();
+                std::fs::set_permissions(&inserted[0], std::fs::Permissions::from_mode(bits))
+                    .unwrap();
+                &inserted[..]
+            } else {
+                std::fs::remove_file(&inserted[0]).unwrap();
+                &inserted[1..]
+            };
+            let mut set = open(present, &ExecutionOptions::default(), &FRAMED)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let out = dir.join("repaired");
+            std::fs::create_dir_all(&out).unwrap();
+            let destinations: Vec<PathBuf> = names.iter().map(|name| out.join(name)).collect();
+            set.repair(&destinations, &scratch, &FRAMED).unwrap();
+            assert_eq!(std::fs::read(&destinations[0]).unwrap(), pristine);
+            let expected = bits.map_or_else(
+                || {
+                    std::fs::write(dir.join("new-file"), b"").unwrap();
+                    mode(&dir.join("new-file"))
+                },
+                |bits| bits & 0o777,
+            );
+            assert_eq!(mode(&destinations[0]), expected, "{bits:?}");
+            drop(set);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The copy made across filesystems takes the mode it is given.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_installed_by_copy_takes_the_mode_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("install-mode");
+        let temporary = dir.join("rebuilt");
+        std::fs::write(&temporary, host_bytes(2)).unwrap();
+        for bits in [0o600, 0o664] {
+            let destination = dir.join(format!("host-{bits:o}.bin"));
+            install_by_copy(
+                &temporary,
+                &destination,
+                Some(bits),
+                &ExecutionOptions::default(),
+            )
+            .unwrap();
+            let mode = std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o7777, bits);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

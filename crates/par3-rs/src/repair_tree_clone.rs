@@ -1,5 +1,7 @@
-//! Whole-file clones for repair staging. A clone shares the original's
-//! extents; only the blocks a repair later writes are copied.
+//! Whole-file clones for repair staging, and the other calls the staging needs
+//! straight from the system: a no-replace rename, a directory open that follows
+//! no link, and a mode change by name. A clone shares the original's extents;
+//! only the blocks a repair later writes are copied.
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
@@ -203,6 +205,57 @@ pub(super) fn rename_noreplace(
             libc::RENAME_EXCL,
         )
     };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Open the directory `name` in `parent`, failing with `ELOOP` or `ENOTDIR`
+/// when a link or anything else is at the name. `name` is one component.
+pub(super) fn open_dir_nofollow(
+    parent: &impl AsFd,
+    name: &std::ffi::OsStr,
+) -> io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // A path-only handle, which a directory without read permission allows.
+    #[cfg(target_os = "linux")]
+    const ACCESS: libc::c_int = libc::O_PATH;
+    #[cfg(target_os = "macos")]
+    const ACCESS: libc::c_int = libc::O_RDONLY;
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: the directory descriptor is borrowed for the duration of the
+    // call, and `name` is a NUL-terminated string that outlives it. Without
+    // `O_CREAT` the call takes no mode.
+    let descriptor = unsafe {
+        libc::openat(
+            parent.as_fd().as_raw_fd(),
+            name.as_ptr(),
+            ACCESS | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned a new descriptor nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_fd(descriptor) })
+}
+
+/// Set the permission bits of the file `name` in `directory`, which the caller
+/// keeps private: the call follows a link at the name.
+pub(super) fn set_mode(directory: &impl AsFd, name: &std::ffi::OsStr, mode: u32) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // `mode_t` is 16 bits on macOS; the permission bits fit either way.
+    #[allow(clippy::unnecessary_cast, clippy::cast_possible_truncation)]
+    let mode = (mode & 0o777) as libc::mode_t;
+    // SAFETY: the directory descriptor is borrowed for the duration of the
+    // call, and `name` is a NUL-terminated string that outlives it.
+    let result = unsafe { libc::fchmodat(directory.as_fd().as_raw_fd(), name.as_ptr(), mode, 0) };
     if result == 0 {
         Ok(())
     } else {

@@ -93,19 +93,20 @@ impl BudgetedDir {
         Self::open(self.options.clone(), || self.dir.try_clone())
     }
 
-    fn open_dir(&self, path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::open(self.options.clone(), || self.dir.open_dir(path))
+    /// Open the directory `name` in this one, refusing a link there.
+    fn open_child(&self, name: &OsStr) -> io::Result<Self> {
+        Self::open(self.options.clone(), || open_dir_nofollow(&self.dir, name))
     }
 
-    /// Open `path` under a lease the caller already holds, so that a
+    /// [`Self::open_child`] under a lease the caller already holds, so that a
     /// directory is never created that the budget then refuses to open.
-    fn open_dir_leased(
+    fn open_child_leased(
         &self,
         lease: Option<crate::runtime::HandleLease>,
-        path: impl AsRef<Path>,
+        name: &OsStr,
     ) -> io::Result<Self> {
         Ok(Self {
-            dir: self.dir.open_dir(path)?,
+            dir: open_dir_nofollow(&self.dir, name)?,
             _lease: lease,
             options: self.options.clone(),
         })
@@ -123,7 +124,7 @@ impl BudgetedDir {
                 let mut builder = DirBuilder::new();
                 builder.mode(0o700);
                 self.dir.create_dir_with(name, &builder)?;
-                let stage = self.dir.open_dir(name)?;
+                let stage = open_dir_nofollow(&self.dir, name)?;
                 if stage.dir_metadata()?.permissions().mode() & 0o077 != 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -134,6 +135,50 @@ impl BudgetedDir {
             }
         })
     }
+}
+
+/// Open the directory `name`, one component, in `parent`. The open itself
+/// refuses a link, so one put there after the caller looked at the name is
+/// never followed.
+fn open_dir_nofollow(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        clone::open_dir_nofollow(parent, name)
+            .map(Dir::from_std_file)
+            .map_err(|error| match error.raw_os_error() {
+                Some(libc::ELOOP | libc::ENOTDIR) => replaced_parent(),
+                _ => error,
+            })
+    }
+    #[cfg(windows)]
+    {
+        let directory = windows::open_dir_nofollow(parent, name)?;
+        let metadata = directory.metadata()?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(replaced_parent());
+        }
+        Ok(Dir::from_std_file(directory))
+    }
+    // No way to ask for such an open here: what was opened must be the
+    // directory the name itself holds.
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        use cap_std::fs::MetadataExt;
+        let directory = parent.open_dir(name)?;
+        let opened = directory.dir_metadata()?;
+        let named = parent.symlink_metadata(name)?;
+        if !named.is_dir() || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+            return Err(replaced_parent());
+        }
+        Ok(directory)
+    }
+}
+
+fn replaced_parent() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "repair destination parent was replaced by a link or a file",
+    )
 }
 
 /// The device and inode of a file a repair patches in place.
@@ -252,7 +297,7 @@ impl RepairTree {
                         "repair destination parent is not a directory",
                     ));
                 }
-                Ok(_) => directory = ParentDir::Below(directory.open_dir(&component)?),
+                Ok(_) => directory = ParentDir::Below(directory.open_child(&component)?),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
             }
@@ -621,7 +666,9 @@ impl RepairTree {
     /// repair returns. The stage claims the name with a no-replace rename (see
     /// `rename_noreplace`), so a file another process creates there meanwhile
     /// fails the install instead of being replaced. Without `backup`, the
-    /// stage replaces the destination in one rename. If the stage cannot be
+    /// stage replaces the destination in one rename. The stage takes the
+    /// permission bits of the file it replaces while it is still in the
+    /// private staging directory. If the stage cannot be
     /// moved, the original goes back under its name, again without replacing
     /// a file there.
     pub(crate) fn install(
@@ -632,25 +679,37 @@ impl RepairTree {
     ) -> io::Result<Option<PathBuf>> {
         let (parent, filename) = self.destination_parent(&destination.relative, true)?;
         let mut saved = None;
-        match parent.symlink_metadata(&filename) {
+        let existing = match parent.symlink_metadata(&filename) {
             Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
                 return Err(io::Error::other(EngineError::InvalidState(
                     "destination is not a regular file",
                 )));
             }
-            Ok(_) if backup => {
-                let suffix = format!(".{}", move_to_backup(&parent, &filename)?);
-                let mut backup_name = filename.to_os_string();
-                backup_name.push(&suffix);
-                let mut display = destination.display.as_os_str().to_os_string();
-                display.push(&suffix);
-                saved = Some((backup_name, PathBuf::from(display)));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(metadata) => Some(metadata),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
+        };
+        // Before the original is touched, so a refusal leaves it in place.
+        #[cfg(unix)]
+        let mode = existing.as_ref().map(|metadata| {
+            use cap_std::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o777
+        });
+        #[cfg(not(unix))]
+        let mode = None;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            self.set_stage_mode(stage_name, mode)?;
         }
-        if let Err(error) = self.move_stage(stage_name, &parent, &filename, !backup) {
+        if existing.is_some() && backup {
+            let suffix = format!(".{}", move_to_backup(&parent, &filename)?);
+            let mut backup_name = filename.to_os_string();
+            backup_name.push(&suffix);
+            let mut display = destination.display.as_os_str().to_os_string();
+            display.push(&suffix);
+            saved = Some((backup_name, PathBuf::from(display)));
+        }
+        if let Err(error) = self.move_stage(stage_name, &parent, &filename, !backup, mode) {
             if let Some((backup_name, _)) = &saved {
                 rename_noreplace(&parent, backup_name, &parent, &filename)?;
             }
@@ -659,14 +718,39 @@ impl RepairTree {
         Ok(saved.map(|(_, display)| display))
     }
 
+    /// Give the stage `name` the permission bits `mode`. A filesystem that
+    /// keeps no modes refuses the change; the stage is then used as it is only
+    /// if it grants nothing `mode` does not.
+    #[cfg(unix)]
+    fn set_stage_mode(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+        use cap_std::fs::PermissionsExt;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let changed = clone::set_mode(&self.stage().dir, name, mode);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let changed = self
+            .stage()
+            .set_permissions(name, cap_std::fs::Permissions::from_mode(mode));
+        let Err(error) = changed else {
+            return Ok(());
+        };
+        let staged = self.stage().symlink_metadata(name)?.permissions().mode();
+        if staged & 0o777 & !mode != 0 {
+            return Err(error);
+        }
+        tracing::debug!(%error, "PAR3 output keeps its staging mode");
+        Ok(())
+    }
+
     // `replace` lets the stage rename over a file at the destination;
-    // without it the name is claimed with `rename_noreplace`.
+    // without it the name is claimed with `rename_noreplace`. `mode` is what
+    // the stage was given, for a copy made to install it.
     fn move_stage(
         &self,
         name: &OsStr,
         parent: &BudgetedDir,
         filename: &OsStr,
         replace: bool,
+        mode: Option<u32>,
     ) -> io::Result<()> {
         let moved = if replace {
             self.stage().rename(name, parent, filename)
@@ -675,7 +759,7 @@ impl RepairTree {
         };
         match moved {
             Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                self.copy_stage(name, parent, filename, replace)
+                self.copy_stage(name, parent, filename, replace, mode)
             }
             outcome => outcome,
         }
@@ -691,6 +775,7 @@ impl RepairTree {
         parent: &BudgetedDir,
         filename: &OsStr,
         replace: bool,
+        mode: Option<u32>,
     ) -> io::Result<()> {
         use std::io::{Read, Write};
         let local = PrivateInstall::new(parent, filename)?;
@@ -722,6 +807,17 @@ impl RepairTree {
         }
         drop(source);
         output.flush()?;
+        #[cfg(unix)]
+        if let Some(mode) = mode
+            && let Err(error) = output.set_mode(mode)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if output.metadata()?.permissions().mode() & 0o777 & !mode != 0 {
+                return Err(error);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         drop(output);
         // The local copy now owns the rebuilt bytes. Remove the
         // original before installation so a cleanup error cannot hide an
@@ -734,31 +830,91 @@ impl RepairTree {
         }
     }
 
-    pub(crate) fn paths_alias(&self, first: &str, second: &str) -> io::Result<bool> {
-        let (first_parent, mut first_name) = self.destination_parent(Path::new(first), true)?;
-        let (second_parent, mut second_name) = self.destination_parent(Path::new(second), true)?;
+    /// Whether the destination filesystem opens two of `files`, each a path and
+    /// whether the repair writes it, as one file that would be written.
+    ///
+    /// Each group of names that could be one is probed in the actual parent
+    /// directories, since directory-local case folding need not match a freshly
+    /// created child of the repair root. A name costs one probe however many it
+    /// shares its group with. `check` runs before each.
+    pub(crate) fn destinations_alias(
+        &self,
+        files: &[(&str, bool)],
+        mut check: impl FnMut() -> EngineResult<()>,
+    ) -> EngineResult<bool> {
+        check()?;
+        for group in crate::paths::alias_groups(files) {
+            if self.group_aliases(files, &group, &mut check)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Every file to be written, the last name aside, leaves an empty probe
+    /// beside where it goes. A later name that finds one there is an alias of
+    /// an earlier one. No probe outlives the call.
+    fn group_aliases(
+        &self,
+        files: &[(&str, bool)],
+        group: &[usize],
+        check: &mut impl FnMut() -> EngineResult<()>,
+    ) -> EngineResult<bool> {
         let sequence = STAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!(".par3-alias-{sequence}");
-        first_name.push(&suffix);
-        second_name.push(&suffix);
-        // Probe the actual parent directories: directory-local case folding
-        // need not match a freshly created child of the repair root.
-        let mut open = OpenOptions::new();
-        open.write(true).create_new(true);
-        {
-            let _lease = first_parent.acquire()?;
-            drop(first_parent.open_with(&first_name, &open)?);
-        }
-        let result = match second_parent.symlink_metadata(&second_name) {
-            Ok(_) => Ok(true),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
+        let suffix = format!(".par3-{:x}-{sequence:x}", std::process::id());
+        let mut created = Vec::new();
+        let mut probe = || -> EngineResult<bool> {
+            for (position, &index) in group.iter().enumerate() {
+                check()?;
+                let (path, written) = files[index];
+                let (parent, mut name) = self.destination_parent(Path::new(path), true)?;
+                name.push(&suffix);
+                if written && position + 1 < group.len() {
+                    let mut open = OpenOptions::new();
+                    open.write(true).create_new(true);
+                    let _lease = parent.acquire()?;
+                    match parent.open_with(&name, &open) {
+                        Ok(file) => {
+                            drop(file);
+                            created.push(path);
+                        }
+                        Err(error)
+                            if position != 0 && error.kind() == io::ErrorKind::AlreadyExists =>
+                        {
+                            return Ok(true);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    match parent.symlink_metadata(&name) {
+                        Ok(_) => return Ok(true),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Ok(false)
         };
-        let cleanup = first_parent.remove_file(&first_name);
-        match (result, cleanup) {
-            (Ok(aliases), Ok(())) => Ok(aliases),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        let result = probe();
+        let mut cleanup = Ok(());
+        for path in created {
+            let removed =
+                self.destination_parent(Path::new(path), false)
+                    .and_then(|(parent, mut name)| {
+                        name.push(&suffix);
+                        parent.remove_file(&name)
+                    });
+            cleanup = cleanup.and(removed);
         }
+        let aliases = result?;
+        cleanup?;
+        Ok(aliases)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths_alias(&self, first: &str, second: &str) -> io::Result<bool> {
+        self.group_aliases(&[(first, true), (second, true)], &[0, 1], &mut || Ok(()))
+            .map_err(EngineError::into_io)
     }
 
     // A stale ambient spelling must never be returned as a cleanup target.
@@ -972,7 +1128,7 @@ fn relative_parent<'a>(
             }
             Err(error) => return Err(error),
         }
-        directory = ParentDir::Below(directory.open_dir_leased(lease, component)?);
+        directory = ParentDir::Below(directory.open_child_leased(lease, component)?);
     }
     Ok((directory, filename.clone()))
 }
@@ -1136,6 +1292,80 @@ mod tests {
         assert!(!root.path().join("old-parent/file.bin").exists());
     }
 
+    /// The open refuses a link by itself, with no earlier look at the name.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_is_never_opened_as_a_parent() {
+        use std::os::unix::fs::symlink;
+
+        let root = TestRoot::new("nofollow-open");
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        std::fs::write(root.path().join("file"), b"x").unwrap();
+        // Inside the root, where following it would not leave the tree.
+        symlink("real", root.path().join("linked")).unwrap();
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let opened = open_dir_nofollow(&dir, OsStr::new("real")).unwrap();
+        opened.create("inside").unwrap();
+        assert!(root.path().join("real/inside").is_file());
+        for name in ["linked", "file"] {
+            let error = open_dir_nofollow(&dir, OsStr::new(name)).expect_err(name);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}: {error}");
+        }
+        let error = open_dir_nofollow(&dir, OsStr::new("absent")).expect_err("absent");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// A repaired file is as private, or as shared, as the one it replaces;
+    /// one that was missing gets what any new file gets.
+    #[cfg(unix)]
+    #[test]
+    fn installation_keeps_the_mode_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestRoot::new("install-mode");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        let tree = RepairTree::new(root.path(), ["file.bin", "copied.bin", "new.bin"]).unwrap();
+        for (index, (expected, backup)) in
+            [(0o600, false), (0o600, true), (0o664, false), (0o755, true)]
+                .into_iter()
+                .enumerate()
+        {
+            for copied in [false, true] {
+                let name = format!("{index}-{copied}.bin");
+                let target = root.path().join(&name);
+                std::fs::write(&target, b"damaged").unwrap();
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(expected))
+                    .unwrap();
+                let destination = tree.unresolved_destination(&name).unwrap();
+                let (stage, _, mut output) = tree.create_stage_file(index).unwrap();
+                output.write_all(b"repaired").unwrap();
+                drop(output);
+                if copied {
+                    let (parent, filename) = tree
+                        .destination_parent(&destination.relative, true)
+                        .unwrap();
+                    tree.copy_stage(&stage, &parent, &filename, true, Some(expected))
+                        .unwrap();
+                } else {
+                    let saved = tree.install(&stage, &destination, backup).unwrap();
+                    assert_eq!(saved.is_some(), backup);
+                    if let Some(saved) = saved {
+                        assert_eq!(mode(&saved), expected, "the backup keeps its own");
+                    }
+                }
+                assert_eq!(std::fs::read(&target).unwrap(), b"repaired");
+                assert_eq!(mode(&target), expected, "copied {copied}");
+            }
+        }
+        let plain = root.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        let destination = tree.unresolved_destination("new.bin").unwrap();
+        let (stage, _, output) = tree.create_stage_file(9).unwrap();
+        drop(output);
+        tree.install(&stage, &destination, false).unwrap();
+        assert_eq!(mode(&root.path().join("new.bin")), mode(&plain));
+    }
+
     #[cfg(unix)]
     #[test]
     fn directories_are_created_without_following_links() {
@@ -1295,7 +1525,7 @@ mod tests {
             .unwrap();
         std::fs::write(&destination.display, b"theirs").unwrap();
         let error = tree
-            .copy_stage(&name, &parent, &filename, false)
+            .copy_stage(&name, &parent, &filename, false, None)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&destination.display).unwrap(), b"theirs");
@@ -1318,7 +1548,8 @@ mod tests {
         let (parent, filename) = tree
             .destination_parent(&destination.relative, true)
             .unwrap();
-        tree.copy_stage(&name, &parent, &filename, true).unwrap();
+        tree.copy_stage(&name, &parent, &filename, true, None)
+            .unwrap();
         assert_eq!(std::fs::read(&destination.display).unwrap(), bytes);
         assert!(!path.exists());
         assert_eq!(parent.entries().unwrap().count(), 1);
@@ -1343,7 +1574,10 @@ mod tests {
         let (parent, filename) = tree
             .destination_parent(&destination.relative, true)
             .unwrap();
-        assert!(tree.copy_stage(&name, &parent, &filename, true).is_err());
+        assert!(
+            tree.copy_stage(&name, &parent, &filename, true, None)
+                .is_err()
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"safe");
         assert_eq!(parent.entries().unwrap().count(), 0);
         assert_eq!(options.handles.used(), 3);

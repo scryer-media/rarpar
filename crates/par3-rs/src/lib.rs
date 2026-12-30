@@ -194,6 +194,9 @@
 //! - **ZIP64 insertion:** the pinned reference requires ZIP size/offset sentinel
 //!   fields too; member count alone is insufficient. Corpus recipes normalize
 //!   those original ZIP fields before official insertion.
+//! - **PAR-inside repair:** [`inside::SelfRepairPlan`] refuses an archive whose
+//!   packet gap would leave more unused than the larger of 1 GiB and the
+//!   archive's protected bytes.
 //!
 //! Because the InputSetID cannot be recomputed, this crate never validates it —
 //! it is only ever compared for equality.
@@ -239,8 +242,9 @@
 //! limits; use [`ingest::PacketScanner`] when that allocation must be bounded.
 //!
 //! Unsafe Rust is confined to OS calls: the native Windows filesystem-security
-//! and file-identity wrapper, the macOS and Linux file-clone calls and the
-//! Linux in-kernel copy staging makes, the mount-type probe, and read-ahead
+//! and file-identity wrapper, the macOS and Linux calls staging makes (file
+//! clones, no-replace renames, directory opens that follow no link, mode
+//! changes, and the Linux in-kernel copy), the mount-type probe, and read-ahead
 //! advice (`posix_fadvise` on Linux, `F_RDADVISE` on macOS). Each sits behind
 //! a scoped `allow` under a crate-wide `deny(unsafe_code)`.
 //! Shared arithmetic uses CPU-specific kernels.

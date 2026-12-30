@@ -291,10 +291,13 @@ par3cmdline:
   same code that the reference does not implement, and is refused.
 - **ZIP64 embedding:** needs the ZIP size and offset sentinel fields set.
 
-Two differences of its own:
+Three differences of its own:
 
 - **Streaming-engine data volumes** store whole blocks rather than trimming
   each tail block. Index and recovery volumes are unaffected.
+- **PAR-inside repair** (`SelfRepairPlan`) refuses an archive whose packet gap
+  would leave more unused than the larger of 1 GiB and the archive's
+  protected bytes.
 - **File names** are checked more strictly than either. A name is refused if
   any part is empty, `.` or `..`, or over 255 bytes; if it contains `\`,
   `:`, `?`, `*`, `"`, `<`, `>`, `|` or a control byte; if it is a Windows
