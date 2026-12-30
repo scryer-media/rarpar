@@ -680,6 +680,8 @@ impl Source {
         } else {
             libc::S_IFREG
         };
+        // The stat field types differ between targets.
+        #[allow(clippy::unnecessary_cast)]
         let meta = MemberMeta {
             len: stat.st_size as u64,
             modified: system_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32),

@@ -150,6 +150,8 @@ mod anchored {
         }
 
         /// What is at `name`, a link itself rather than its target.
+        // The stat field types differ between targets.
+        #[allow(clippy::unnecessary_cast)]
         pub fn lstat(&self, name: &str) -> io::Result<Existing> {
             let stat = self.stat_name(name)?;
             Ok(Existing {
