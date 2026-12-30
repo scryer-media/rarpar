@@ -4,6 +4,7 @@
 
 - Dependency floors: `aws-lc-rs` 1.20, `ppmd-turbo` 0.2.5 and, on Windows,
   `windows-sys` 0.101.
+- Requires reedsolomon-rs 0.6.3.
 
 ## 0.17.2
 

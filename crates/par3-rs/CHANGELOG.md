@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.8
+
+- Requires reedsolomon-rs 0.6.3.
+
 ## 0.9.7
 
 - The carrier spool a PAR-inside repair writes in its scratch folder is
