@@ -7,6 +7,11 @@
   volume fails its CRC. With `overwrite_existing`, a symbolic link at an
   output name is replaced instead of written through, and a failed decode
   leaves no truncated output.
+- On Windows, a member name component gets its leading `_` when the running
+  Windows version would open it as a device, asked of the system instead of
+  read from a list. That covers `COM¹` and, before Windows 11, names with an
+  extension such as `aux.txt`. Hard-link and file-copy targets are rewritten
+  the same way as member names.
 - With `verify_restored`, a rebuilt RAR5 volume is compared with its recorded
   CRC before anything is renamed or installed. A mismatch returns
   `DataCrcMismatch` and leaves every volume where it was.
