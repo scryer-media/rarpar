@@ -15,7 +15,7 @@
 - Repair opens a parent folder without following a link.
 - Repaired files, and the outputs of PAR-inside insert, remove, repair and
   self-repair, are staged owner-only and take the permission bits of the
-  file they replace.
+  file they replace. The carrier spool is owner-only too.
 
 - `verify_set` does not open a file whose name the host would not read as
   plain components under the base directory (on Windows, a drive prefix such
