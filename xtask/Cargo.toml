@@ -26,4 +26,4 @@ sha2 = { workspace = true }
 # system TLS library and no openssl) with the bundled Mozilla roots. `gzip` is
 # off deliberately — every corpus read is content-addressed bytes, so transfers
 # stay identity-coded and a proxy cannot re-encode them out from under a digest.
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }

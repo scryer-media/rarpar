@@ -21,9 +21,9 @@ metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
 wgpu = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
-pollster = { version = "1.0.1", default-features = false, optional = true }
+pollster = { version = "1.0.3", default-features = false, optional = true }
 rayon = { workspace = true, default-features = false }
-wgpu = { version = "30.0.1", optional = true }
+wgpu = { version = "31.0.1", optional = true }
 
 # W^X executable memory for the x86-64 XOR-JIT GF(2^16) multiply tier.
 [target.'cfg(target_arch = "x86_64")'.dependencies]
@@ -58,7 +58,7 @@ name = "kernel_ceiling"
 harness = false
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-objc2 = { version = "0.6.4", default-features = false, features = ["std"], optional = true }
+objc2 = { version = "0.6.5", default-features = false, features = ["std"], optional = true }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSRange", "NSString"], optional = true }
 objc2-metal = { version = "0.3.2", optional = true, default-features = false, features = [
     "MTLAllocation",
