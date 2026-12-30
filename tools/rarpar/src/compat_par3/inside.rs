@@ -91,13 +91,13 @@ pub(super) fn assess(file: &FileLayout, unresolved: &[Range<u64>], size: u64) ->
     }
 }
 
-/// par3cmdline's temporary name for the repaired file.
-fn temporary_name(id: InputSetId) -> String {
+/// The start of the name of the private folder a repair stages in.
+fn staging_prefix(id: InputSetId) -> String {
     let mut name = String::from("par3_");
     for byte in id.as_bytes() {
         name.push_str(&format!("{byte:02X}"));
     }
-    name.push_str("_0.tmp");
+    name.push('_');
     name
 }
 
@@ -121,25 +121,21 @@ pub(super) fn self_repair(
     else {
         return Err(EngineError::InvalidState("no unprotected chunk"));
     };
-    let temporary = base.join(temporary_name(id));
-    // par3cmdline creates this name afresh, replacing whatever held it.
-    match std::fs::remove_file(&temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
+    // par3cmdline stages at `par3_<set id>_0.tmp` and replaces whatever holds
+    // that name. Here the rebuilt file is staged in a new private folder with
+    // a random name beside the archive, so no existing file is touched; the
+    // folder is removed however the repair ends.
+    let staging = tempfile::Builder::new()
+        .prefix(&staging_prefix(id))
+        .suffix(".tmp")
+        .tempdir_in(base)?;
+    let temporary = staging.path().join("0.tmp");
     let plan = SelfRepairPlan::replacement(session, matrix, &[], ContainerLimits::default())?;
     plan.execute(session, &temporary, base)?;
 
-    let copied = match refill(path, &temporary, &gap, found) {
-        Ok(copied) => copied,
-        Err(error) => {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-    };
+    let copied = refill(path, &temporary, &gap, found)?;
     if !copied {
         // par3cmdline's rebuilt file would not match the File packet.
-        std::fs::remove_file(&temporary)?;
         return Ok(false);
     }
 
