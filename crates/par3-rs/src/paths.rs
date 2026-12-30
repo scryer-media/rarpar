@@ -17,6 +17,7 @@
 //! so a set refused on one platform is refused identically on every other.
 
 use std::fmt;
+use std::path::{Component, Path, PathBuf};
 
 /// Longest relative path the engine accepts, in bytes, separators included.
 ///
@@ -313,6 +314,39 @@ pub fn validate_component(component: &str) -> Result<(), PathViolation> {
     check_component(component, component)
 }
 
+/// Where the set's file `relative` is read from under `base`, or `None` when
+/// this host would not take every `/`-separated component as one plain name.
+///
+/// This is the read-side counterpart of [`validate_relative_path`], and looser
+/// on purpose: a set may carry a name the engine would never write and still be
+/// readable. Only a component that could make the joined path leave `base` is
+/// refused, so the answer depends on the host. `C:notes.txt` is an ordinary
+/// name on Unix and a path on another drive on Windows. Links under `base` are
+/// not looked at.
+pub(crate) fn resolve_for_reading(base: &Path, relative: &str) -> Option<PathBuf> {
+    let mut resolved = base.to_path_buf();
+    for component in relative.split('/') {
+        if !is_plain_component(component) {
+            return None;
+        }
+        resolved.push(component);
+    }
+    Some(resolved)
+}
+
+/// Whether the host reads `component` as exactly one ordinary name: no drive
+/// prefix, root, `.` or `..`, no separator, and on Windows no colon, which
+/// opens an alternate data stream.
+fn is_plain_component(component: &str) -> bool {
+    if cfg!(windows) && component.contains(':') {
+        return false;
+    }
+    let mut parsed = Path::new(component).components();
+    // The comparison catches what parsing drops, such as a trailing separator.
+    matches!(parsed.next(), Some(Component::Normal(name)) if name == component)
+        && parsed.next().is_none()
+}
+
 /// The key two paths share when a case-insensitive filesystem cannot tell them
 /// apart.
 ///
@@ -335,6 +369,59 @@ pub(crate) fn case_folded(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_read_only_as_plain_components_under_the_base() {
+        let base = Path::new("base");
+        for name in ["a.bin", "...", "con.txt", "sub/dir/a.bin"] {
+            assert_eq!(
+                resolve_for_reading(base, name),
+                Some(base.join(name)),
+                "{name:?}"
+            );
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "/",
+            "/etc/passwd",
+            "sub/../a.bin",
+            "sub/./a.bin",
+            "sub//a.bin",
+            "sub/",
+        ] {
+            assert_eq!(resolve_for_reading(base, name), None, "{name:?}");
+        }
+        for component in ["a/", "a/b", "a/."] {
+            assert!(!is_plain_component(component), "{component:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_or_stream_name_is_not_read_on_windows() {
+        let base = Path::new("base");
+        for name in [
+            "C:private.bin",
+            "C:",
+            "a:b",
+            "stream.bin:b",
+            "sub/C:a",
+            "a\\b",
+        ] {
+            assert_eq!(resolve_for_reading(base, name), None, "{name:?}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_colon_is_an_ordinary_character_off_windows() {
+        let base = Path::new("base");
+        for name in ["C:private.bin", "a:b"] {
+            assert_eq!(resolve_for_reading(base, name), Some(base.join(name)));
+        }
+    }
 
     fn rule(path: &str) -> PathRule {
         validate_relative_path(path)

@@ -245,7 +245,8 @@
 //! a scoped `allow` under a crate-wide `deny(unsafe_code)`.
 //! Shared arithmetic uses CPU-specific kernels.
 //! Set construction bounds directory expansion and rejects cycles. Parsed path
-//! components reject traversal names and separators. These are lexical checks,
+//! components reject traversal names and separators, and a name the host would
+//! not read as a plain component is never opened. These are lexical checks,
 //! not a filesystem sandbox: callers must control destination links and changes
 //! to the tree during verification or repair.
 

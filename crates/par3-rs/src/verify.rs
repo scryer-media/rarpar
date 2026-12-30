@@ -16,7 +16,7 @@
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::error::Result;
 use crate::hash::{FingerprintHasher, TAIL_HASH_LEN, fingerprint, rolling_hash};
@@ -72,7 +72,8 @@ pub enum FileVerdict {
         /// packet and occupies no block, so it never appears here.
         damaged_tail_blocks: Vec<u64>,
     },
-    /// The file is present, but the set does not describe enough to check it.
+    /// The file could not be checked: the set does not describe enough of it,
+    /// or this host cannot read its name as a path inside the base directory.
     Unverifiable {
         /// Why the check could not be made.
         reason: &'static str,
@@ -320,21 +321,24 @@ pub(crate) fn verify_file_handle(
 
 /// Check every file in a set against a base directory.
 ///
-/// Paths are built by joining `base` with each path component in turn. Packet
-/// names were refused at parse time if a component was empty, `.`, `..`, or
-/// contained a separator. Filesystem links retain their normal host behavior,
+/// Paths are built by joining `base` with each path component in turn. Every
+/// component has to be one plain name on this host. A file with one that is not
+/// (on Windows, a drive prefix such as `C:notes.txt` or any other colon) is
+/// not opened and is reported as [`FileVerdict::Unverifiable`]; the set's other
+/// files are still checked. Filesystem links retain their normal host behavior,
 /// including links to files outside `base`.
 ///
 /// A set whose Root packet claims an absolute path is still resolved relative to
-/// `base`; this crate never reads from a location a packet chose.
+/// `base`.
 pub fn verify_set(set: &Par3Set, base: &Path) -> Result<VerifyReport> {
     let mut files = Vec::with_capacity(set.files().len());
     for file in set.files() {
-        let mut path = PathBuf::from(base);
-        for component in file.path().split('/') {
-            path.push(component);
-        }
-        let verdict = verify_file_at_path(set, file, &path)?;
+        let verdict = match crate::paths::resolve_for_reading(base, file.path()) {
+            Some(path) => verify_file_at_path(set, file, &path)?,
+            None => FileVerdict::Unverifiable {
+                reason: "its name is not a path inside the base directory on this system",
+            },
+        };
         files.push(FileReport {
             path: file.path().to_owned(),
             verdict,

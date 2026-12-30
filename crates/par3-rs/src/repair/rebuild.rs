@@ -62,7 +62,7 @@ pub(super) fn solve_lost_blocks(
         {
             continue;
         }
-        let path = resolve(base, file.path());
+        let path = resolve(base, file.path())?;
         let mut handle = open(&path)?;
         for region in regions {
             if is_lost(lost, region.block_index) {
@@ -136,9 +136,12 @@ pub(super) fn write_files(
             continue;
         }
         let file = &set.files()[index];
-        let target = tree
-            .unresolved_destination(file.path())
-            .map_err(|source| io_error(&resolve(base, file.path()), source))?;
+        let target = tree.unresolved_destination(file.path()).map_err(|source| {
+            match resolve(base, file.path()) {
+                Ok(path) => io_error(&path, source),
+                Err(error) => error,
+            }
+        })?;
         tree.check_existing_destination(&target)
             .map_err(|source| io_error(&target.display, source))?;
         let (stage_name, temporary, output) = tree

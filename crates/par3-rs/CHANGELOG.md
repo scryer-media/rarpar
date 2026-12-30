@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.6
+
+- `verify_set` does not open a file whose name the host would not read as
+  plain components under the base directory (on Windows, a drive prefix such
+  as `C:notes.txt` or any other name with `:`). It reports the file as
+  `FileVerdict::Unverifiable` and still checks the others. `repair_set`
+  returns `Par3Error::UnrepairableSet` for such a set.
+
 ## 0.9.5
 
 - Use `crc-turbo` 2.0 for PAR3 and embedded archive checksums.

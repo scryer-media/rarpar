@@ -301,7 +301,9 @@ Two differences of its own:
   device name such as `CON`, `NUL` or `COM1`, with or without an extension;
   if it ends in a space or a dot; if the path is over 4096 bytes; or if it is
   absolute. Creating and repairing both refuse such a name, on every
-  platform. A set that already contains one still reads and verifies.
+  platform. A set that already contains one still reads and verifies, except
+  that a file whose name the host would resolve outside the base directory
+  (on Windows, any name with `:`) is reported as unverifiable and not opened.
 
 The [interoperability record](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/INTEROPERABILITY.md)
 has the tests against par3cmdline.

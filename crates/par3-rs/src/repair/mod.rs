@@ -524,14 +524,12 @@ fn geometry_for(set: &Par3Set, rows: &[u64]) -> Result<Geometry> {
 
 /// Where one of the set's files lives under `base`.
 ///
-/// Names were refused at parse time if they were empty, `.`, `..`, or held a
-/// separator, so joining them component by component cannot leave `base`.
-fn resolve(base: &Path, path: &str) -> PathBuf {
-    let mut resolved = PathBuf::from(base);
-    for component in path.split('/') {
-        resolved.push(component);
-    }
-    resolved
+/// Refused when a component is not one plain name on this host, by the check
+/// [`verify_set`] makes, so a planned repair does not meet the refusal here.
+fn resolve(base: &Path, path: &str) -> Result<PathBuf> {
+    crate::paths::resolve_for_reading(base, path).ok_or_else(|| Par3Error::UnrepairableSet {
+        reason: format!("{path} is not a path inside the base directory on this system"),
+    })
 }
 
 #[cfg(test)]
@@ -564,7 +562,11 @@ mod tests {
 
     #[test]
     fn a_path_inside_the_set_resolves_under_the_base_directory() {
-        let resolved = resolve(Path::new("/tmp/base"), "sub/dir/file.bin");
+        let resolved = resolve(Path::new("/tmp/base"), "sub/dir/file.bin").expect("plain names");
         assert_eq!(resolved, Path::new("/tmp/base/sub/dir/file.bin"));
+        assert!(matches!(
+            resolve(Path::new("/tmp/base"), "sub/../../file.bin"),
+            Err(Par3Error::UnrepairableSet { .. })
+        ));
     }
 }
