@@ -2049,7 +2049,7 @@ impl LzDecoder {
 
             self.decode_block(
                 &mut reader,
-                unpacked_size,
+                self.decode_limit(),
                 &mut output_size,
                 erase(&mut current_writer),
             )?;
@@ -2267,7 +2267,7 @@ impl LzDecoder {
 
                 let decode_result = self.decode_block(
                     &mut reader,
-                    unpacked_size,
+                    self.decode_limit(),
                     &mut output_size,
                     erase(&mut current_writer),
                 );
@@ -2418,7 +2418,7 @@ impl LzDecoder {
 
             self.decode_block(
                 &mut reader,
-                unpacked_size,
+                self.decode_limit(),
                 &mut output_size,
                 erase(&mut current_writer),
             )?;

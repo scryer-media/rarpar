@@ -6311,6 +6311,76 @@ pub(super) mod tests {
         assert_chunk_counts(&stream, &[starts[1]], size, &[0, size]);
     }
 
+    /// A filter queued in the first block reaches past the declared size and
+    /// past that block's end. The per-volume drivers go on into the next block
+    /// as the whole-member decoder does, and hand their writers the same bytes.
+    #[test]
+    fn chunked_volumes_decode_past_the_declared_size_like_the_whole_member() {
+        let mut layout = vec![
+            FramedBlock::new(Some(9), 40),
+            FramedBlock::new(None, 20),
+            FramedBlock::new(None, 20),
+        ];
+        layout[0].filter = Some(4096);
+        let (stream, starts, _, _) = framed_stream(&layout);
+        let declared = 10;
+
+        let mut whole = Vec::new();
+        let whole_result = LzDecoder::new(128 * 1024, 1)
+            .decompress_to_writer(&stream, declared, &mut whole)
+            .map_err(|error| error.to_string());
+
+        for boundaries in [vec![], vec![starts[1]]] {
+            let transitions: Vec<_> = boundaries
+                .iter()
+                .enumerate()
+                .map(|(index, &offset)| crate::decompress::VolumeTransition {
+                    volume_index: index + 1,
+                    compressed_offset: offset as u64,
+                })
+                .collect();
+            for driver in ["slice", "reader", "serial reader"] {
+                let writes = std::cell::RefCell::new(Vec::new());
+                let factory = |volume| {
+                    Ok(VolumeWriter {
+                        volume,
+                        writes: &writes,
+                    })
+                };
+                let mut decoder = LzDecoder::new(128 * 1024, 1);
+                let chunks = if driver == "slice" {
+                    decoder.decompress_to_writer_chunked(
+                        &stream,
+                        declared,
+                        0,
+                        &transitions,
+                        factory,
+                    )
+                } else {
+                    let _serial =
+                        (driver == "serial reader").then(|| crate::DecodeMode::Serial.enter());
+                    decoder.decompress_reader_to_writer_chunked(
+                        &stream[..],
+                        declared,
+                        0,
+                        Arc::new(Mutex::new(transitions.clone())),
+                        factory,
+                    )
+                };
+                let written: Vec<u8> = writes
+                    .into_inner()
+                    .into_iter()
+                    .flat_map(|(_, bytes)| bytes)
+                    .collect();
+                let result = chunks
+                    .map(|chunks| chunks.iter().map(|(_, bytes)| bytes).sum::<u64>())
+                    .map_err(|error| error.to_string());
+                assert_eq!(result, whole_result, "{driver}, {boundaries:?}");
+                assert_eq!(written, whole, "{driver}, {boundaries:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_filtered_block_past_the_declared_size_is_counted() {
         let stream = filtered_block_stream(4096);

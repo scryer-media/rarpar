@@ -24,6 +24,10 @@
   bytes handed to the writer. It can exceed the declared size when a
   filtered block carries the member past it; the bytes written are
   unchanged.
+- The RAR5 per-volume decoders decode up to the reach of a queued filter
+  block, as the whole-member decoder does. A member whose filter block
+  reached past both its declared size and the end of its compressed block
+  no longer stops the decode from advancing.
 - RAR4 filter blocks queued after the output has passed the member's declared
   size are dropped.
 - Restoring RAR5 volumes refuses a recovery matrix above 256 MiB with
