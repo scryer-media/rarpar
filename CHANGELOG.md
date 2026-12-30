@@ -3,6 +3,14 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.11.4
+
+- The par3cmdline-style self-repair stages the rebuilt file in a new private
+  folder named `par3_<set id>_<random>.tmp` beside the archive and no longer
+  removes an existing `par3_<set id>_0.tmp`.
+- A crafted multi-volume RAR5 member can no longer stall extraction
+  (unrar-rs 0.17.1).
+
 ## rarpar 0.11.3
 
 - Fix: `auto` with several sets and `--output` extracts a set whose name
@@ -54,9 +62,7 @@ documented in each crate's own changelog so those notes ship with the crate.
 - `par` commands refuse a PAR2 set whose slice size pads a file far past its
   length (exit 4) (par2-rs 0.15.7).
 - The par3cmdline-style self-repair bounds the hashing of damaged packets
-  and no longer zero-fills a declared gap. It stages the rebuilt file in a
-  new private folder named `par3_<set id>_<random>.tmp` beside the archive
-  and no longer removes an existing `par3_<set id>_0.tmp`.
+  and no longer zero-fills a declared gap.
 - `rar restore` with `--overwrite` replaces a symbolic link found at the name
   of a volume it rebuilds instead of writing through it. A rebuilt volume
   that fails its checksum is not installed and no volume is renamed

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.7
+
+- The carrier spool a PAR-inside repair writes in its scratch folder is
+  created owner-only.
+
 ## 0.9.6
 
 - `SetLimits::max_expansion_bytes` (default 1 GiB) bounds what the public set
@@ -15,7 +20,7 @@
 - Repair opens a parent folder without following a link.
 - Repaired files, and the outputs of PAR-inside insert, remove, repair and
   self-repair, are staged owner-only and take the permission bits of the
-  file they replace. The carrier spool is owner-only too.
+  file they replace.
 
 - `verify_set` does not open a file whose name the host would not read as
   plain components under the base directory (on Windows, a drive prefix such
