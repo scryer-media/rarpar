@@ -19,6 +19,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroize;
 
 use crate::error::{RarError, RarResult};
+use crate::limits::MetadataBudget;
 use crate::short_read::{HeaderScan, ShortRead, absorb_short_header, absorb_short_read};
 use crate::vint;
 use common::{HeaderType, RawHeader};
@@ -66,6 +67,21 @@ pub struct ParsedFile {
     pub hash: Option<crate::types::FileHash>,
     pub redirection: Option<Redirection>,
     pub owner: Option<crate::types::UnixOwnerInfo>,
+}
+
+impl ParsedFile {
+    /// The memory this record takes, with what it keeps outside itself.
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.header.heap_bytes()
+            + self.redirection.as_ref().map_or(0, |redirection| {
+                redirection.target.len() + redirection.target_raw.as_ref().map_or(0, Vec::len)
+            })
+            + self
+                .owner
+                .as_ref()
+                .map_or(0, crate::types::UnixOwnerInfo::heap_bytes)
+    }
 }
 
 /// A service header enriched with extra record data.
@@ -155,9 +171,11 @@ pub struct ParsedHeaders {
     /// rejected, so `quick_open_offset.is_some()` says only that a locator
     /// exists, never that these headers came from it.
     pub headers_from_quick_open: bool,
+    /// What `files` and `services` were charged against.
+    pub(crate) metadata: MetadataBudget,
 }
 
-fn empty_parsed_headers() -> ParsedHeaders {
+fn empty_parsed_headers(metadata: MetadataBudget) -> ParsedHeaders {
     ParsedHeaders {
         main: None,
         files: Vec::new(),
@@ -166,6 +184,7 @@ fn empty_parsed_headers() -> ParsedHeaders {
         end: None,
         is_encrypted: false,
         headers_from_quick_open: false,
+        metadata,
     }
 }
 
@@ -269,7 +288,14 @@ pub fn parse_all_headers_with_kdf_cache_and_options<R: Read + Seek>(
     kdf_cache: &crate::crypto::KdfCache,
     options: HeaderParseOptions,
 ) -> RarResult<ParsedHeaders> {
-    parse_headers_with_scan(reader, password, kdf_cache, options, HeaderScan::ForDecode)
+    parse_headers_with_scan(
+        reader,
+        password,
+        kdf_cache,
+        options,
+        HeaderScan::ForDecode,
+        MetadataBudget::default(),
+    )
 }
 
 pub(crate) fn parse_headers_with_scan<R: Read + Seek>(
@@ -278,9 +304,10 @@ pub(crate) fn parse_headers_with_scan<R: Read + Seek>(
     kdf_cache: &crate::crypto::KdfCache,
     options: HeaderParseOptions,
     scan: HeaderScan,
+    metadata: MetadataBudget,
 ) -> RarResult<ParsedHeaders> {
-    match walk_all_headers(reader, password, kdf_cache, options, scan, &mut None)? {
-        HeaderWalk::Parsed(parsed) => Ok(parsed),
+    match walk_all_headers(reader, password, kdf_cache, options, scan, metadata)? {
+        HeaderWalk::Parsed(parsed) => Ok(*parsed),
         HeaderWalk::HeaderEncrypted(_) => Err(RarError::EncryptedArchive),
     }
 }
@@ -294,8 +321,9 @@ pub(crate) fn resume_headers_with_scan<R: Read + Seek>(
     scan: HeaderScan,
     main: Option<main_archive::MainArchiveHeader>,
     encryption: Option<encryption::EncryptionHeader>,
+    metadata: MetadataBudget,
 ) -> RarResult<ParsedHeaders> {
-    let mut result = empty_parsed_headers();
+    let mut result = empty_parsed_headers(metadata);
     result.main = main;
     result.encryption = encryption;
     if let Some(enc) = &result.encryption {
@@ -317,7 +345,7 @@ pub(crate) fn resume_headers_with_scan<R: Read + Seek>(
             reader, password, kdf_cache, options, scan, &mut None, result, &mut 0,
         )
     })? {
-        HeaderWalk::Parsed(parsed) => Ok(parsed),
+        HeaderWalk::Parsed(parsed) => Ok(*parsed),
         HeaderWalk::HeaderEncrypted(_) => Err(RarError::EncryptedArchive),
     }
 }
@@ -352,7 +380,8 @@ pub(crate) fn resume_headers_with_scan<R: Read + Seek>(
 /// from the signature checks it on reading that record.
 ///
 /// `stop` is left where [`walk_headers_from`] leaves it. The result's
-/// `files` and `services` are only those at or after `at`.
+/// `files` and `services` are only those at or after `at`. `metadata` is what
+/// the earlier walk was charged, and the result's adds this one's to it.
 ///
 /// [`RarVolumeFactsWalk::short_at`]: crate::RarVolumeFactsWalk::short_at
 #[allow(clippy::too_many_arguments)]
@@ -365,9 +394,10 @@ pub(crate) fn resume_headers_for_facts<R: Read + Seek>(
     at: u64,
     main: Option<main_archive::MainArchiveHeader>,
     encryption: Option<encryption::EncryptionHeader>,
+    metadata: MetadataBudget,
     stop: &mut u64,
 ) -> RarResult<ParsedHeaders> {
-    let mut result = empty_parsed_headers();
+    let mut result = empty_parsed_headers(metadata);
     result.main = main;
     result.encryption = encryption;
     *stop = at;
@@ -388,19 +418,27 @@ pub(crate) fn resume_headers_for_facts<R: Read + Seek>(
         parsed?;
         return Ok(result);
     }
+    let has_quick_open = result
+        .main
+        .as_ref()
+        .is_some_and(|main| main.quick_open_offset.is_some());
+    // The cache is asked here, so the walk does not ask it again.
+    let walk_options = HeaderParseOptions {
+        allow_quick_open: options.allow_quick_open && !has_quick_open,
+    };
     let walk = window::walk(reader, HeaderScan::ForFacts, |reader| {
         if options.allow_quick_open
             && let Some(quick_open) =
                 try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
         {
-            return Ok(HeaderWalk::Parsed(quick_open));
+            return Ok(HeaderWalk::Parsed(Box::new(quick_open)));
         }
         reader.seek(SeekFrom::Start(at)).map_err(RarError::from)?;
         walk_headers_from(
             reader,
             password,
             kdf_cache,
-            options,
+            walk_options,
             HeaderScan::ForFacts,
             short,
             result,
@@ -408,7 +446,7 @@ pub(crate) fn resume_headers_for_facts<R: Read + Seek>(
         )
     })?;
     match walk {
-        HeaderWalk::Parsed(parsed) => Ok(parsed),
+        HeaderWalk::Parsed(parsed) => Ok(*parsed),
         HeaderWalk::HeaderEncrypted(_) => Err(RarError::EncryptedArchive),
     }
 }
@@ -452,7 +490,7 @@ pub fn parse_header_encryption<R: Read + Seek>(
             allow_quick_open: false,
         },
         HeaderScan::ForDecode,
-        &mut None,
+        MetadataBudget::default(),
     )?;
     Ok(match walk {
         HeaderWalk::HeaderEncrypted(encryption) => Some(encryption),
@@ -468,7 +506,7 @@ pub fn parse_header_encryption<R: Read + Seek>(
 /// caller is allowed to see when it stops at an encryption header it has no
 /// password for.
 enum HeaderWalk {
-    Parsed(ParsedHeaders),
+    Parsed(Box<ParsedHeaders>),
     /// A type-4 archive encryption record was reached with no password. Every
     /// header past it is ciphertext; this record is not.
     HeaderEncrypted(encryption::EncryptionHeader),
@@ -480,7 +518,7 @@ fn walk_all_headers<R: Read + Seek>(
     kdf_cache: &crate::crypto::KdfCache,
     options: HeaderParseOptions,
     scan: HeaderScan,
-    short: &mut Option<ShortRead>,
+    metadata: MetadataBudget,
 ) -> RarResult<HeaderWalk> {
     window::walk(reader, scan, |reader| {
         walk_headers_from(
@@ -489,8 +527,8 @@ fn walk_all_headers<R: Read + Seek>(
             kdf_cache,
             options,
             scan,
-            short,
-            empty_parsed_headers(),
+            &mut None,
+            empty_parsed_headers(metadata),
             &mut 0,
         )
     })
@@ -503,6 +541,10 @@ fn walk_all_headers<R: Read + Seek>(
 /// answer came from. Every header `result` gained lies wholly before it, so a
 /// walk begun there again over the same bytes adds exactly what this one
 /// would have added past it.
+///
+/// The Quick Open cache is asked at most once, at the first main header that
+/// locates one: a rejected cache is not read again however many main headers
+/// follow.
 #[allow(clippy::too_many_arguments)]
 fn walk_headers_from<R: Read + Seek>(
     reader: &mut HeaderWindow<'_, R>,
@@ -514,6 +556,7 @@ fn walk_headers_from<R: Read + Seek>(
     mut result: ParsedHeaders,
     stop: &mut u64,
 ) -> RarResult<HeaderWalk> {
+    let mut ask_quick_open = options.allow_quick_open;
     // Parse plaintext headers until we hit an encryption header or end.
     loop {
         let header_start = reader.stream_position().map_err(RarError::from)?;
@@ -534,13 +577,13 @@ fn walk_headers_from<R: Read + Seek>(
                 // The stream ran out at a header boundary with no
                 // end-of-archive record.
                 *short = Some(ShortRead::at_boundary(floor));
-                return Ok(HeaderWalk::Parsed(result));
+                return Ok(HeaderWalk::Parsed(Box::new(result)));
             }
             None => {
                 // A facts walk over an image that ends inside this header:
                 // `short` now says where, and what a strict parse raises.
                 debug!("stream ended inside the header at offset {header_start}");
-                return Ok(HeaderWalk::Parsed(result));
+                return Ok(HeaderWalk::Parsed(Box::new(result)));
             }
         };
 
@@ -584,19 +627,25 @@ fn walk_headers_from<R: Read + Seek>(
                     parse_encrypted_headers(reader, &key, &mut result, scan, short, stop);
                 key.zeroize();
                 encrypted_result?;
-                return Ok(HeaderWalk::Parsed(result));
+                return Ok(HeaderWalk::Parsed(Box::new(result)));
             }
             HeaderType::EndArchive => {
                 let end = end_archive::parse(&raw)?;
                 debug!("end of archive: more_volumes={}", end.more_volumes);
                 result.end = Some(end);
-                return Ok(HeaderWalk::Parsed(result));
+                return Ok(HeaderWalk::Parsed(Box::new(result)));
             }
             HeaderType::MainArchive => {
                 dispatch_header(&raw, data_offset, &mut result)?;
                 // The QuickOpen cache can disagree with the physical headers,
                 // so a caller that opted out gets the physical walk only.
-                if options.allow_quick_open
+                let ask = ask_quick_open
+                    && result
+                        .main
+                        .as_ref()
+                        .is_some_and(|main| main.quick_open_offset.is_some());
+                ask_quick_open &= !ask;
+                if ask
                     && let Some(quick_open) =
                         try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
                 {
@@ -608,14 +657,14 @@ fn walk_headers_from<R: Read + Seek>(
                         quick_open.headers_from_quick_open,
                         "headers answered from the QuickOpen cache must be flagged as such"
                     );
-                    return Ok(HeaderWalk::Parsed(quick_open));
+                    return Ok(HeaderWalk::Parsed(Box::new(quick_open)));
                 }
                 common::skip_data_area(reader, &raw)?;
             }
             _ => {
                 dispatch_header(&raw, data_offset, &mut result)?;
                 if scan.reached_file_limit(result.files.len()) {
-                    return Ok(HeaderWalk::Parsed(result));
+                    return Ok(HeaderWalk::Parsed(Box::new(result)));
                 }
                 common::skip_data_area(reader, &raw)?;
             }
@@ -822,18 +871,23 @@ fn dispatch_header(raw: &RawHeader, data_offset: u64, result: &mut ParsedHeaders
                 "file: name={:?} size={:?} method={:?} encrypted={}",
                 file_hdr.name, file_hdr.unpacked_size, file_hdr.compression.method, is_encrypted
             );
-            result.files.push(ParsedFile {
+            let file = ParsedFile {
                 header: file_hdr,
                 is_encrypted,
                 file_encryption,
                 hash,
                 redirection,
                 owner,
-            });
+            };
+            result.metadata.charge(file.retained_bytes())?;
+            result.files.push(file);
         }
         HeaderType::Service => {
             let svc = parse_service_from_raw(raw, data_offset)?;
             debug!("service: name={:?}", svc.header.service_name());
+            result
+                .metadata
+                .charge(std::mem::size_of::<ParsedService>() + svc.header.inner.heap_bytes())?;
             result.services.push(svc);
         }
         HeaderType::Unknown(type_val) => {
@@ -863,9 +917,14 @@ fn try_parse_quick_open_headers<R: Read + Seek>(
         return Ok(None);
     };
 
+    // The cache is read into a result of its own, with its own charge, which
+    // is dropped when the cache is refused.
+    let mut cached = empty_parsed_headers(parsed.metadata.emptied());
+    cached.main = Some(main.clone());
+
     let restore_pos = reader.stream_position().map_err(RarError::from)?;
     let attempt =
-        parse_quick_open_headers_at(reader, quick_open_offset, main.clone(), password, kdf_cache);
+        parse_quick_open_headers_at(reader, quick_open_offset, cached, password, kdf_cache);
     reader.narrow();
     reader
         .seek(SeekFrom::Start(restore_pos))
@@ -886,7 +945,7 @@ fn try_parse_quick_open_headers<R: Read + Seek>(
 fn parse_quick_open_headers_at<R: Read + Seek>(
     reader: &mut HeaderWindow<'_, R>,
     quick_open_offset: u64,
-    main: main_archive::MainArchiveHeader,
+    cached: ParsedHeaders,
     password: Option<&str>,
     kdf_cache: &crate::crypto::KdfCache,
 ) -> RarResult<Option<ParsedHeaders>> {
@@ -922,7 +981,7 @@ fn parse_quick_open_headers_at<R: Read + Seek>(
             &qopen_service,
             password,
             quick_open_offset,
-            main,
+            cached,
             kdf_cache,
         );
     }
@@ -938,7 +997,7 @@ fn parse_quick_open_headers_at<R: Read + Seek>(
         unpacked_size,
         qopen_raw.offset,
         quick_open_offset,
-        main,
+        cached,
     )
 }
 
@@ -948,7 +1007,7 @@ fn parse_encrypted_quick_open_records<R: Read>(
     qopen_service: &ParsedService,
     password: Option<&str>,
     quick_open_offset: u64,
-    main: main_archive::MainArchiveHeader,
+    cached: ParsedHeaders,
     kdf_cache: &crate::crypto::KdfCache,
 ) -> RarResult<Option<ParsedHeaders>> {
     let Some(password) = password else {
@@ -991,22 +1050,22 @@ fn parse_encrypted_quick_open_records<R: Read>(
         unpacked_size,
         qopen_raw.offset,
         quick_open_offset,
-        main,
+        cached,
     )
 }
 
+/// Read the cache's records into `result`, which holds the physical main
+/// header and nothing else.
 fn parse_quick_open_records<R: Read>(
     reader: &mut R,
     remaining: u64,
     qopen_header_offset: u64,
     quick_open_offset: u64,
-    main: main_archive::MainArchiveHeader,
+    mut result: ParsedHeaders,
 ) -> RarResult<Option<ParsedHeaders>> {
     let mut remaining = remaining;
-    let mut result = empty_parsed_headers();
-    result.main = Some(main);
     // Every header this function appends is a cached copy, so the provenance
-    // is fixed here at construction rather than at the return: the value is
+    // is fixed here before the first one rather than at the return: the value is
     // then true of the result at every point it exists, encrypted `QO` block
     // included (that path decrypts into this same builder).
     result.headers_from_quick_open = true;
@@ -1956,6 +2015,70 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_quick_open_cache_is_not_replaced_by_a_later_main_header() {
+        let first_cache = 512u64;
+        let second_cache = 1024u64;
+        let first_main_at = RAR5_SIGNATURE.len() as u64;
+        let first_main = build_test_main_with_qopen_locator(first_cache - first_main_at);
+        let second_main_at = first_main_at + first_main.len() as u64;
+        let second_main = build_test_main_with_qopen_locator(second_cache - second_main_at);
+
+        let cached_file = build_test_file_header("silver.horizon.nfo", 4, 4);
+        let endless = build_test_qopen_record(first_cache, 160, &cached_file);
+        let mut complete = build_test_qopen_record(second_cache, 160, &cached_file);
+        complete.extend(build_test_qopen_record(
+            second_cache,
+            300,
+            &build_test_end_header(),
+        ));
+
+        let mut archive = RAR5_SIGNATURE.to_vec();
+        archive.extend_from_slice(&first_main);
+        archive.extend_from_slice(&second_main);
+        archive.extend_from_slice(&build_test_file_header("silver.horizon.mkv", 0, 0));
+        archive.extend_from_slice(&build_test_end_header());
+        for (at, payload) in [(first_cache, endless), (second_cache, complete)] {
+            assert!(archive.len() as u64 <= at);
+            archive.resize(at as usize, 0);
+            archive.extend_from_slice(&build_test_qopen_service(&payload));
+            archive.extend_from_slice(&payload);
+        }
+
+        let mut cursor = std::io::Cursor::new(archive);
+        cursor.set_position(first_main_at);
+        let parsed = parse_all_headers(&mut cursor, None).unwrap();
+        assert!(!parsed.headers_from_quick_open);
+        assert_eq!(parsed_file_names(&parsed), ["silver.horizon.mkv"]);
+    }
+
+    #[test]
+    fn header_walk_stops_at_the_metadata_budget() {
+        let archive = build_test_plain_archive();
+        let parse = |max| {
+            let mut cursor = std::io::Cursor::new(&archive);
+            cursor.set_position(RAR5_SIGNATURE.len() as u64);
+            parse_headers_with_scan(
+                &mut cursor,
+                None,
+                &crate::crypto::KdfCache::new(),
+                HeaderParseOptions::default(),
+                HeaderScan::ForDecode,
+                MetadataBudget::new(max),
+            )
+        };
+        let used = parse(u64::MAX).unwrap().metadata.used();
+        assert!(used >= 2 * 150, "both copies of the long name are charged");
+        assert_eq!(parse(used).unwrap().files.len(), 3);
+        assert!(matches!(
+            parse(used - 1),
+            Err(RarError::ResourceLimit {
+                kind: crate::error::LimitKind::HeaderMetadata,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn quick_open_cache_without_an_end_record_is_rejected_and_reports_physical_provenance() {
         let (archive, physical_data_offset) = build_test_archive_with_end_less_quick_open_cache();
 
@@ -2273,6 +2396,7 @@ mod tests {
             end: None,
             is_encrypted: true,
             headers_from_quick_open: false,
+            metadata: MetadataBudget::default(),
         };
 
         let scan = HeaderScan::ForDecode;
@@ -2309,6 +2433,7 @@ mod tests {
                         start as u64,
                         None,
                         None,
+                        MetadataBudget::default(),
                         &mut stop,
                     );
                     format!("{strict:?} to {end}; {facts:?} {short:?} at {stop}")

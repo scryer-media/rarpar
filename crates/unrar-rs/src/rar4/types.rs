@@ -273,8 +273,8 @@ pub struct Rar4FileHeader {
     pub method: Rar4Method,
     pub dict_size: u64,
     pub name: String,
-    /// Raw RAR4 header name bytes, capped and zero-filled before Unicode/OEM
-    /// conversion.
+    /// Raw RAR4 header name bytes, capped, before Unicode/OEM conversion: the
+    /// bytes the header holds, which can be fewer than it declares.
     pub name_raw: Option<Vec<u8>>,
     pub is_directory: bool,
     pub is_unix_symlink: bool,
@@ -297,6 +297,31 @@ pub struct Rar4FileHeader {
     pub service_subdata: Option<Vec<u8>>,
     /// Unix owner metadata supplied by a following `UOW` service record.
     pub owner: Option<crate::types::UnixOwnerInfo>,
+}
+
+impl Rar4FileHeader {
+    /// The memory this header takes, with what it keeps outside itself.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.name.len()
+            + self.name_raw.as_ref().map_or(0, Vec::len)
+            + self.service_subdata.as_ref().map_or(0, Vec::len)
+    }
+}
+
+impl Rar4OldServiceHeader {
+    /// The memory this header takes, with what it keeps outside itself.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let names = match &self.data {
+            Rar4OldServiceData::Stream {
+                stream_name,
+                stream_name_raw,
+                ..
+            } => stream_name.len() + stream_name_raw.len(),
+            _ => 0,
+        };
+        std::mem::size_of::<Self>() + names
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

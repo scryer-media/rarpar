@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::error::{RarError, RarResult};
+use crate::error::{LimitKind, RarError, RarResult};
 use crate::probe::probe_volume;
 use crate::types::ArchiveFormat;
 use reedsolomon_rs::decode_apply::apply_decode_matrix_gf8;
@@ -48,6 +48,11 @@ pub use stream::{
 const REV5_SIGN: &[u8; 8] = b"Rar!\x1aRev";
 const REV5_PREFIX_LEN: usize = 16;
 const MAX_RAR5_VOLUMES: usize = 65_535;
+/// The most memory a RAR5 volume restore's decoder matrices may take: enough
+/// for 8,192 of 8,192 data volumes missing. The volume counts come from the
+/// `.rev` headers, and a set of the most volumes they can state would
+/// otherwise ask for over 4 GiB.
+const MAX_RAR5_MATRIX_BYTES: u64 = 256 * 1024 * 1024;
 const RAR3_TOTAL_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 /// A RAR3 recovery set holds at most 255 data plus recovery volumes, one
 /// GF(2^8) symbol each, so one column always fits an array this size.
@@ -299,6 +304,10 @@ impl RestorePlan {
 /// the set's volumes, and a second file for a volume another file already
 /// fills, are errors naming the paths, so a restore never renames or writes
 /// a file that is not the set's.
+///
+/// A RAR5 set that misses so many of so many data volumes that its decoder
+/// matrices would take more than 256 MiB is refused with
+/// [`RarError::ResourceLimit`] before any file is touched.
 pub fn restore_volumes_from_paths(
     paths: &[PathBuf],
     options: &RecoveryOptions,
@@ -1542,6 +1551,27 @@ enum Rar5Folded {
     Unavailable,
 }
 
+/// The matrix memory a decoder for `missing` of `data_count` data volumes
+/// asks for, when it is above [`MAX_RAR5_MATRIX_BYTES`].
+fn rar5_matrix_excess(data_count: usize, missing: usize) -> Option<u64> {
+    let bytes = Rar5RsCoder::decoder_memory_bytes(data_count, missing).unwrap_or(u64::MAX);
+    (bytes > MAX_RAR5_MATRIX_BYTES).then_some(bytes)
+}
+
+/// Refuse a set whose decoder matrices are above [`MAX_RAR5_MATRIX_BYTES`],
+/// before they are allocated and before anything is renamed or created.
+fn check_rar5_matrix(data_count: usize, missing: usize) -> RarResult<()> {
+    match rar5_matrix_excess(data_count, missing) {
+        Some(bytes) => Err(RarError::resource_limit(
+            LimitKind::RecoveryMatrix,
+            bytes,
+            MAX_RAR5_MATRIX_BYTES,
+            None,
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Restore on the assumption that every data volume of the right size is
 /// intact, checking that assumption with the CRC32s the decode computes as
 /// it reads them.
@@ -1559,6 +1589,7 @@ fn restore_rar5_folded(
     options: &RecoveryOptions,
 ) -> RarResult<Rar5Folded> {
     let data_count = data_slots.len();
+    check_rar5_matrix(data_count, size_ok.iter().filter(|&&ok| !ok).count())?;
     let mut valid_flags = size_ok.to_vec();
     valid_flags.extend(recovery_slots.iter().map(|slot| slot.valid));
     let Some(coder) = Rar5RsCoder::new_decoder(data_count, rec_count, &valid_flags) else {
@@ -1751,6 +1782,8 @@ fn restore_rar5_checked(
             ),
         });
     }
+
+    check_rar5_matrix(data_count, missing_volume_numbers.len())?;
 
     // What the finish would refuse is refused before the decode. An output
     // name held by the invalid volume itself is about to be vacated.
@@ -3985,6 +4018,24 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn rar5_matrix_limit_admits_large_sets_and_refuses_the_largest() {
+        for (data_count, missing) in [(1, 1), (400, 40), (5_000, 5_000), (8_192, 8_192)] {
+            check_rar5_matrix(data_count, missing).unwrap();
+            assert_eq!(rar5_matrix_excess(data_count, missing), None);
+        }
+        assert!(matches!(
+            check_rar5_matrix(32_767, 32_767),
+            Err(RarError::ResourceLimit {
+                kind: LimitKind::RecoveryMatrix,
+                requested: 4_294_705_156,
+                max: MAX_RAR5_MATRIX_BYTES,
+                ..
+            })
+        ));
+        assert_eq!(rar5_matrix_excess(8_193, 8_192), Some(268_468_224));
     }
 
     fn rar4_archive_with_recovery_flag() -> Vec<u8> {

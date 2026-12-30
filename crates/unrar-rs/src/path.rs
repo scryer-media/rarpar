@@ -315,7 +315,9 @@ pub(crate) fn is_safe_symlink_target_for_archive_member(
 /// output, and is refused, as RAR refuses it. On Unix the same string is a
 /// relative path (`C:..` is a file name) and is accepted, as RAR accepts it.
 /// Hard links and file copies resolve beneath the root and accept it on
-/// every host.
+/// every host. Windows also takes a backslash in the target for a separator,
+/// whichever kind of link the archive recorded; elsewhere it is an ordinary
+/// character of a name.
 fn is_safe_symlink_target_for_archive_member_on_host(
     format: ArchiveFormat,
     member_path: &str,
@@ -330,14 +332,14 @@ fn is_safe_symlink_target_for_archive_member_on_host(
         target,
         allow_drive_relative,
         false,
-        false,
+        windows_host,
         false,
     ) && is_safe_link_target_inner(
         raw_member_path,
         target,
         allow_drive_relative,
         raw_member_backslash_is_separator,
-        false,
+        windows_host,
         false,
     )
 }
@@ -985,12 +987,32 @@ mod tests {
 
     #[test]
     fn unix_symlink_target_backslash_dotdot_is_literal_like_rar_behavior() {
-        assert!(is_safe_symlink_target_for_archive_member(
+        assert!(is_safe_symlink_target_for_archive_member_on_host(
             ArchiveFormat::Rar5,
             "link",
             "link",
-            "..\\not-parent"
+            "..\\not-parent",
+            false
         ));
+    }
+
+    #[test]
+    fn symlink_target_backslash_is_a_separator_on_windows() {
+        let safe = |target, windows_host| {
+            is_safe_symlink_target_for_archive_member_on_host(
+                ArchiveFormat::Rar5,
+                "dir/link",
+                "dir/link",
+                target,
+                windows_host,
+            )
+        };
+        for target in ["..\\..\\x", "sub\\..\\../..\\x", "\\abs", "\\\\host\\share"] {
+            assert!(!safe(target, true), "expected {target:?} to be refused");
+        }
+        assert!(safe("..\\..\\x", false));
+        assert!(safe("..\\sibling", true));
+        assert!(safe("sub\\file", true));
     }
 
     #[cfg(not(windows))]

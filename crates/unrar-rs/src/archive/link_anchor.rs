@@ -667,16 +667,24 @@ mod unix {
         /// [`Self::remove_final_symlink`] fails the open (`ELOOP`) instead of
         /// truncating the file it points to.
         pub(in crate::archive) fn open_file(&self) -> std::io::Result<std::fs::File> {
+            self.open_for_writing(libc::O_TRUNC)
+        }
+
+        /// Replaces whatever file has the output's name with a new, empty
+        /// one, so that a file it shares with another name is not written.
+        /// The create is exclusive: a name planted after the removal fails.
+        pub(in crate::archive) fn replace_file(&self) -> std::io::Result<std::fs::File> {
+            self.remove_link_output()?;
+            self.open_for_writing(libc::O_EXCL)
+        }
+
+        fn open_for_writing(&self, flag: libc::c_int) -> std::io::Result<std::fs::File> {
             // SAFETY: `name` is NUL-terminated and `dir` is open.
             let fd = unsafe {
                 libc::openat(
                     self.dir.as_raw_fd(),
                     self.name.as_ptr(),
-                    libc::O_WRONLY
-                        | libc::O_CREAT
-                        | libc::O_TRUNC
-                        | libc::O_NOFOLLOW
-                        | libc::O_CLOEXEC,
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC | flag,
                     0o666 as libc::c_uint,
                 )
             };
@@ -723,7 +731,7 @@ mod unix {
             Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
         }
 
-        /// Clears the output name for a link: a directory there refuses,
+        /// Clears the output name for a new entry: a directory there refuses,
         /// anything else is removed.
         pub(in crate::archive) fn remove_link_output(&self) -> std::io::Result<()> {
             match self.final_type()? {
@@ -731,7 +739,7 @@ mod unix {
                 Some(libc::S_IFDIR) => Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
                     format!(
-                        "link output path {} is an existing directory",
+                        "output path {} is an existing directory",
                         self.out_path.display()
                     ),
                 )),
@@ -1306,8 +1314,9 @@ mod windows {
             Ok(file)
         }
 
-        /// Hard-links the target at `out_path` and sets `attributes` on the
-        /// new link through a handle verified to be the checked file.
+        /// Hard-links the target at `out_path` and, when `attributes` are
+        /// given, sets them on the new link through a handle verified to be
+        /// the checked file.
         ///
         /// Residual race: `out_path`'s own parent directories are not
         /// pinned here (they were prepared by the member-path checks just
@@ -1316,7 +1325,7 @@ mod windows {
         pub(in crate::archive) fn hard_link_to(
             &self,
             out_path: &Path,
-            attributes: u32,
+            attributes: Option<u32>,
         ) -> Result<(), AnchorError> {
             std::fs::hard_link(&self.path, out_path)?;
             if let Err(error) = self.restore_attributes(out_path, attributes) {
@@ -1326,10 +1335,18 @@ mod windows {
             Ok(())
         }
 
-        fn restore_attributes(&self, out_path: &Path, attributes: u32) -> Result<(), AnchorError> {
+        fn restore_attributes(
+            &self,
+            out_path: &Path,
+            attributes: Option<u32>,
+        ) -> Result<(), AnchorError> {
+            let access = match attributes {
+                Some(_) => FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                None => FILE_READ_ATTRIBUTES,
+            };
             let link = open(
                 out_path,
-                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 false,
             )?;
@@ -1337,6 +1354,9 @@ mod windows {
             if is_reparse(&metadata) || identity(&link)? != identity(&self.file)? {
                 return Err(AnchorError::Unsafe);
             }
+            let Some(attributes) = attributes else {
+                return Ok(());
+            };
             let info = FILE_BASIC_INFO {
                 CreationTime: 0,
                 LastAccessTime: 0,

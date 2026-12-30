@@ -35,7 +35,14 @@ impl RarArchive {
         kdf_cache: Arc<crate::crypto::KdfCache>,
         scan: crate::short_read::HeaderScan,
     ) -> RarResult<Self> {
-        Self::open_boxed_at_prefix(reader, password, kdf_cache, scan, None)
+        Self::open_boxed_at_prefix(
+            reader,
+            password,
+            kdf_cache,
+            scan,
+            None,
+            MetadataBudget::default(),
+        )
     }
 
     pub(super) fn open_boxed_at_prefix(
@@ -44,6 +51,7 @@ impl RarArchive {
         kdf_cache: Arc<crate::crypto::KdfCache>,
         scan: crate::short_read::HeaderScan,
         resume: Option<PrefixCursor>,
+        budget: MetadataBudget,
     ) -> RarResult<Self> {
         let format = if let Some(cursor) = &resume {
             reader
@@ -67,11 +75,11 @@ impl RarArchive {
                     detail: "physical header prefixes are supported only for RAR4 and RAR5".into(),
                 });
             }
-            return Self::open_rar14(reader, password, kdf_cache);
+            return Self::open_rar14(reader, password, kdf_cache, budget);
         }
         if format == ArchiveFormat::Rar4 {
             if scan == crate::short_read::HeaderScan::ForDecode {
-                return Self::open_rar4(reader, password, kdf_cache);
+                return Self::open_rar4(reader, password, kdf_cache, budget);
             }
             let previous_header = resume.as_ref().and_then(|cursor| match &cursor.metadata {
                 PrefixMetadata::Rar4(header) => Some(header.clone()),
@@ -84,6 +92,7 @@ impl RarArchive {
                 scan,
                 &mut None,
                 previous_header,
+                budget,
             )?;
             let cursor = Self::next_prefix_cursor(
                 &mut reader,
@@ -115,6 +124,7 @@ impl RarArchive {
                 scan,
                 main.clone(),
                 encryption.clone(),
+                budget,
             )?
         } else {
             header::parse_headers_with_scan(
@@ -125,6 +135,7 @@ impl RarArchive {
                     allow_quick_open: !prefix,
                 },
                 scan,
+                budget,
             )?
         };
 
@@ -278,6 +289,8 @@ impl RarArchive {
             volumes.push(None);
         }
         volumes[volume_number] = Some(VolumeData { reader });
+        let mut header_metadata = HeaderMetadata::default();
+        header_metadata.add(volume_number, parsed.metadata.used());
 
         Ok(RarArchive {
             format,
@@ -310,6 +323,8 @@ impl RarArchive {
             kdf_cache,
             prefix_cursor,
             held_segments: None,
+            header_metadata,
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         })
     }
@@ -365,9 +380,17 @@ impl RarArchive {
         mut reader: Box<dyn ReadSeek>,
         password: Option<&str>,
         kdf_cache: Arc<crate::crypto::KdfCache>,
+        budget: MetadataBudget,
     ) -> RarResult<Self> {
-        let parsed =
-            crate::rar4::parse_rar4_headers_with_kdf_cache(&mut reader, password, &kdf_cache)?;
+        let parsed = crate::rar4::resume_rar4_headers(
+            &mut reader,
+            password,
+            &kdf_cache,
+            crate::short_read::HeaderScan::ForDecode,
+            &mut None,
+            None,
+            budget,
+        )?;
         Self::open_rar4_parsed(reader, password, kdf_cache, ArchiveFormat::Rar4, parsed)
     }
 
@@ -376,8 +399,9 @@ impl RarArchive {
         mut reader: Box<dyn ReadSeek>,
         password: Option<&str>,
         kdf_cache: Arc<crate::crypto::KdfCache>,
+        budget: MetadataBudget,
     ) -> RarResult<Self> {
-        let parsed = crate::rar4::parse_rar14_headers(&mut reader)?;
+        let parsed = crate::rar4::parse_rar14_headers_within(&mut reader, budget)?;
         Self::open_rar4_parsed(reader, password, kdf_cache, ArchiveFormat::Rar14, parsed)
     }
 
@@ -468,8 +492,11 @@ impl RarArchive {
             kdf_cache,
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         };
+        archive.header_metadata.add(0, parsed.metadata.used());
         archive.hydrate_rar4_uowner_payloads();
         Ok(archive)
     }
@@ -515,6 +542,8 @@ impl RarArchive {
             kdf_cache,
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         }
     }

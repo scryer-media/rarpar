@@ -74,6 +74,15 @@ impl<'a> RawCursor<'a> {
         value
     }
 
+    /// The next `len` bytes, or as many of them as the header holds.
+    fn take_present(&mut self, len: usize) -> &'a [u8] {
+        let available = self.data.get(self.pos..).unwrap_or(&[]);
+        let taken = &available[..available.len().min(len)];
+        self.pos += taken.len();
+        taken
+    }
+
+    /// The next `len` bytes, zero-filled past the end of the header.
     fn get_bytes(&mut self, len: usize) -> Vec<u8> {
         let mut bytes = vec![0; len];
         let available = self.data.get(self.pos..).unwrap_or(&[]);
@@ -532,7 +541,8 @@ pub fn parse_file_header(raw: &RawRar4Header) -> RarResult<Rar4FileHeader> {
 
     // Read filename.
     let mut cursor = RawCursor::new(data, pos);
-    let name_bytes = cursor.get_bytes(name_len);
+    // A header can declare a longer name than it holds; keep what is there.
+    let name_bytes = cursor.take_present(name_len).to_vec();
     pos = cursor.pos;
 
     // Decode filename. If UNICODE flag, the name is encoded with RAR4's unicode
@@ -1415,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_file_header_truncated_name_is_zero_padded_like_rar_behavior() {
+    fn test_parse_file_header_truncated_name_keeps_the_bytes_present() {
         let mut extra = Vec::new();
         extra.extend_from_slice(&0u32.to_le_bytes()); // packed size
         extra.extend_from_slice(&0u32.to_le_bytes()); // unpacked size
@@ -1434,6 +1444,7 @@ mod tests {
         let fh = parse_file_header(&raw).unwrap();
 
         assert_eq!(fh.name, "abc");
+        assert_eq!(fh.name_raw.as_deref(), Some(&b"abc"[..]));
     }
 
     #[test]

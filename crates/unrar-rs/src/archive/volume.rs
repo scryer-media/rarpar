@@ -55,10 +55,13 @@ impl RarArchive {
         }
 
         // Parse headers (RAR5).
-        let parsed = header::parse_all_headers_with_kdf_cache(
+        let parsed = header::parse_headers_with_scan(
             &mut reader,
             self.password.as_deref(),
             &self.kdf_cache,
+            header::HeaderParseOptions::default(),
+            crate::short_read::HeaderScan::ForDecode,
+            self.header_metadata.remaining(&self.limits),
         )?;
 
         let vol_num = match parsed.main.as_ref().and_then(|m| m.volume_number) {
@@ -68,6 +71,7 @@ impl RarArchive {
         self.ensure_volume_header_encryption_matches(vol_num, parsed.is_encrypted)?;
 
         // Register this volume.
+        self.header_metadata.add(vol_num, parsed.metadata.used());
         self.volume_set.add_volume(vol_num);
 
         let more_volumes = parsed.end.as_ref().is_some_and(|e| e.more_volumes);
@@ -182,6 +186,7 @@ impl RarArchive {
             Arc::clone(&self.kdf_cache),
             crate::short_read::HeaderScan::ThroughFile(additional),
             resume,
+            self.header_metadata.remaining(&self.limits),
         )?;
         if prefix.format != self.format || prefix.is_solid != self.is_solid {
             return Err(RarError::CorruptArchive {
@@ -245,6 +250,8 @@ impl RarArchive {
             }
         }
         self.catalog_changed();
+        self.header_metadata
+            .add(index, prefix.header_metadata.total);
         self.volume_set.add_volume(index);
         self.prefix_cursor = Some(cursor);
         Ok(count)
@@ -263,6 +270,7 @@ impl RarArchive {
 
     fn remove_volume_segments(&mut self, index: usize) {
         self.held_segments = None;
+        self.header_metadata.remove(index);
         for member in &mut self.members {
             member
                 .segments
@@ -287,10 +295,14 @@ impl RarArchive {
         index: usize,
         mut reader: Box<dyn ReadSeek>,
     ) -> RarResult<()> {
-        let parsed = crate::rar4::parse_rar4_headers_with_kdf_cache(
+        let parsed = crate::rar4::resume_rar4_headers(
             &mut reader,
             self.password.as_deref(),
             &self.kdf_cache,
+            crate::short_read::HeaderScan::ForDecode,
+            &mut None,
+            None,
+            self.header_metadata.remaining(&self.limits),
         )?;
         self.add_volume_rar4_parsed(index, reader, parsed)
     }
@@ -301,7 +313,10 @@ impl RarArchive {
         index: usize,
         mut reader: Box<dyn ReadSeek>,
     ) -> RarResult<()> {
-        let parsed = crate::rar4::parse_rar14_headers(&mut reader)?;
+        let parsed = crate::rar4::parse_rar14_headers_within(
+            &mut reader,
+            self.header_metadata.remaining(&self.limits),
+        )?;
         self.add_volume_rar4_parsed(index, reader, parsed)
     }
 
@@ -317,6 +332,7 @@ impl RarArchive {
             None => index,
         };
         self.ensure_volume_header_encryption_matches(vol_num, parsed.archive_header.is_encrypted)?;
+        self.header_metadata.add(vol_num, parsed.metadata.used());
         self.volume_set.add_volume(vol_num);
 
         let more_volumes = parsed.end.as_ref().is_some_and(|e| e.more_volumes);
@@ -1106,6 +1122,8 @@ mod tests {
             kdf_cache: std::sync::Arc::new(crate::crypto::KdfCache::new()),
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         }
     }

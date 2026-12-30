@@ -1022,6 +1022,7 @@ impl RarArchive {
                     state.at,
                     state.main.clone(),
                     state.encryption.clone(),
+                    state.metadata,
                     &mut stop,
                 ) {
                     Ok(parsed) => parsed,
@@ -1074,6 +1075,7 @@ impl RarArchive {
                 );
                 state.main = parsed.main;
                 state.encryption = parsed.encryption;
+                state.metadata = parsed.metadata;
                 state.at = stop;
                 (
                     Ok(FactsWalkOutcome::new(short, facts)),
@@ -1411,6 +1413,8 @@ struct Rar5Resume {
     encryption: Option<crate::header::encryption::EncryptionHeader>,
     members: Vec<RarVolumeMemberFacts>,
     services: Vec<RarVolumeServiceFacts>,
+    /// What the headers of `members` and `services` were charged.
+    metadata: crate::limits::MetadataBudget,
 }
 
 impl Rar5Resume {
@@ -1421,6 +1425,7 @@ impl Rar5Resume {
             encryption: None,
             members: Vec::new(),
             services: Vec::new(),
+            metadata: crate::limits::MetadataBudget::default(),
         }
     }
 }

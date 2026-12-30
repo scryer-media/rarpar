@@ -1,6 +1,7 @@
 //! Hard-link targets that pass through a symlink are refused, and a regular
 //! member never writes through a symlink at its output path, as UnRAR 7.30
-//! beta 2 guards both.
+//! beta 2 guards both. A hard link to a regular file that was there before is
+//! made, and leaves that file's mode alone.
 //!
 //! The archive is libarchive's `test_read_format_rar5_hardlink.rar`: member
 //! 0 is `file.txt`, member 1 is `hardlink.txt`, a hard link whose target is
@@ -154,27 +155,38 @@ fn whole_archive_hardlink_still_shares_the_extracted_inode() {
     assert_eq!(file.nlink(), 2);
 }
 
-/// Extraction that keeps an existing `file.txt` (as `unrar x -o-` does)
-/// still links `hardlink.txt` to it when it is a real file.
+/// A `file.txt` that was there before and was not extracted (as with
+/// `unrar x -o-`) is linked to and keeps its bytes and mode. A later member
+/// at the link's name then replaces the link and leaves the file alone.
 #[test]
 fn hardlink_to_a_kept_existing_regular_file_still_links() {
     let Some(fixture) = fixture() else { return };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("file.txt"), b"kept").unwrap();
+    let kept = root.join("file.txt");
+    std::fs::write(&kept, b"kept").unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let mut archive = open(&fixture);
+    let link = root.join("hardlink.txt");
     archive
         .by_index(HARDLINK_INDEX)
         .unwrap()
-        .unpack_to(root.join("hardlink.txt"))
+        .unpack_to(&link)
         .unwrap();
-    assert_eq!(std::fs::read(root.join("hardlink.txt")).unwrap(), b"kept");
-    assert_eq!(
-        std::fs::metadata(root.join("hardlink.txt")).unwrap().ino(),
-        std::fs::metadata(root.join("file.txt")).unwrap().ino()
-    );
+    let metadata = std::fs::metadata(&kept).unwrap();
+    assert_eq!(std::fs::read(&link).unwrap(), b"kept");
+    assert_eq!(std::fs::metadata(&link).unwrap().ino(), metadata.ino());
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(metadata.nlink(), 2);
+
+    archive.by_index(0).unwrap().unpack_to(&link).unwrap();
+    assert_ne!(std::fs::read(&link).unwrap(), b"kept");
+    let metadata = std::fs::metadata(&kept).unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
+    assert_eq!(metadata.mode() & 0o7777, 0o600);
+    assert_eq!(metadata.nlink(), 1);
 }
 
 /// A symlink already sitting at a regular member's output path is replaced

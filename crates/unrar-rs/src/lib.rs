@@ -239,7 +239,10 @@
 //! [`sanitize_path`] is applied to member names so a hostile archive cannot
 //! traverse out of its destination directory, and [`Limits`] bounds what a
 //! header may declare — a crafted dictionary size cannot make extraction
-//! allocate without bound.
+//! allocate without bound — and how much memory an archive's headers may take
+//! together. A link member may not lead outside the destination, and a member
+//! written where the same [`RarArchive`] made a hard link never writes into the
+//! file the link shares.
 //!
 //! # Supported formats
 //!

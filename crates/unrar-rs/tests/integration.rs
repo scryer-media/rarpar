@@ -4172,6 +4172,49 @@ fn test_extract_member_to_file_converts_symlink_parent_before_link_safety_like_u
 }
 
 #[test]
+fn test_header_metadata_limit_covers_the_open_and_added_volumes() {
+    let archive_bytes = build_stored_archive_with_extra("member.txt", b"bytes", &[]);
+    let limits = |max_header_metadata| {
+        let mut limits = unrar_rs::Limits::default();
+        limits.max_header_metadata = max_header_metadata;
+        limits
+    };
+    let refused = |result: Result<(), unrar_rs::RarError>| {
+        matches!(
+            result,
+            Err(unrar_rs::RarError::ResourceLimit {
+                kind: unrar_rs::LimitKind::HeaderMetadata,
+                ..
+            })
+        )
+    };
+    let open = |max| {
+        unrar_rs::RarArchive::open_with_limits(
+            Cursor::new(archive_bytes.clone()),
+            None,
+            limits(max),
+        )
+    };
+
+    assert!(refused(open(16).map(drop)));
+    let mut archive = open(1 << 20).unwrap();
+    assert_eq!(archive.len(), 1);
+
+    // The first volume used some of the total, so nothing is left here.
+    archive.set_limits(limits(16));
+    assert!(refused(
+        archive.add_volume(1, Box::new(Cursor::new(archive_bytes.clone())))
+    ));
+    // Reading a volume again replaces its charge instead of adding to it.
+    archive.set_limits(limits(4096));
+    for _ in 0..100 {
+        archive
+            .refresh_volume(0, Box::new(Cursor::new(archive_bytes.clone())))
+            .unwrap();
+    }
+}
+
+#[test]
 fn test_extract_member_to_file_creates_rar5_hardlink() {
     let extra = redirection_extra(4, "original.txt");
     let archive_bytes = build_stored_archive_with_extra("hardlink", b"", &extra);
@@ -4218,6 +4261,7 @@ fn test_extract_member_to_file_applies_rar5_hardlink_attributes() {
     let mut archive_bytes = Vec::new();
     archive_bytes.extend_from_slice(&RAR5_SIG);
     archive_bytes.extend_from_slice(&build_main_archive_header(0, None));
+    append_stored_member_with_extra(&mut archive_bytes, "original.txt", b"linked bytes", &[]);
     archive_bytes.extend_from_slice(&build_file_header_ex_with_file_flags_and_attributes(
         "hardlink", 0, 0, 0, None, 0, 0, 0o600, &extra,
     ));
@@ -4228,13 +4272,15 @@ fn test_extract_member_to_file_applies_rar5_hardlink_attributes() {
     let temp_dir = tempfile::tempdir().unwrap();
     let original = temp_dir.path().join("original.txt");
     let out_path = temp_dir.path().join("hardlink");
-    std::fs::write(&original, b"linked bytes").unwrap();
+    archive
+        .extract_member_to_file(0, &unrar_rs::ExtractOptions::default(), None, &original)
+        .unwrap();
     let mut original_permissions = std::fs::metadata(&original).unwrap().permissions();
     original_permissions.set_mode(0o644);
     std::fs::set_permissions(&original, original_permissions).unwrap();
 
     let written = archive
-        .extract_member_to_file(0, &unrar_rs::ExtractOptions::default(), None, &out_path)
+        .extract_member_to_file(1, &unrar_rs::ExtractOptions::default(), None, &out_path)
         .unwrap();
 
     assert_eq!(written, 0);

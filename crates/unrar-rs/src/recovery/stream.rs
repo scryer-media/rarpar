@@ -190,6 +190,10 @@ pub enum VolumeRestoreError {
     /// set is RAR5 when a `.rev` starts with the RAR5 signature or, when no
     /// `.rev` shows that signature or a RAR 3.10 footer, a data volume does.
     NoRecoveryVolumes,
+    /// The matrices that would rebuild a RAR5 set's missing data volumes take
+    /// more memory than a restore may use: `bytes`, four per data volume for
+    /// each missing one, against `max`.
+    MatrixTooLarge { bytes: u64, max: u64 },
 }
 
 impl std::fmt::Display for VolumeRestoreError {
@@ -207,6 +211,10 @@ impl std::fmt::Display for VolumeRestoreError {
             Self::NoRecoveryVolumes => {
                 f.write_str("the set has no recovery volume with a readable header")
             }
+            Self::MatrixTooLarge { bytes, max } => write!(
+                f,
+                "the recovery decoder needs {bytes} bytes of matrices, above the {max} limit"
+            ),
         }
     }
 }
@@ -428,6 +436,9 @@ pub fn assess_volume_set(
 /// - [`NoRecoveryVolumes`](VolumeRestoreError::NoRecoveryVolumes): no
 ///   recovery volume is present, or no RAR5 `.rev` header reads, the set
 ///   being RAR5 by a `.rev` or, failing that, by a data volume.
+/// - [`MatrixTooLarge`](VolumeRestoreError::MatrixTooLarge): a RAR5 set
+///   misses so many of so many data volumes that its decoder matrices would
+///   take more than 256 MiB.
 // The sink's type is written out, not aliased, so the docs show what it takes.
 #[allow(clippy::type_complexity)]
 pub fn restore_volume_set(
@@ -1862,6 +1873,12 @@ impl Plan {
         };
         match &survey.format {
             SetFormat::Rar5 { table, payload } => {
+                if let Some(bytes) = super::rar5_matrix_excess(data_count, missing.len()) {
+                    return Err(VolumeRestoreError::MatrixTooLarge {
+                        bytes,
+                        max: super::MAX_RAR5_MATRIX_BYTES,
+                    });
+                }
                 let mut valid = vec![true; data_count + rec_count];
                 for &index in missing {
                     valid[index] = false;
