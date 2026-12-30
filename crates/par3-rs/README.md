@@ -303,7 +303,9 @@ Two differences of its own:
   absolute. Creating and repairing both refuse such a name, on every
   platform. A set that already contains one still reads and verifies, except
   that on Windows a file is reported as unverifiable and not opened if its
-  name contains `:`, is a device name, or ends in a space or a dot.
+  name contains `:`, ends in a space or a dot, or is one the running Windows
+  version opens as a device: `NUL` on every version, `aux.txt` only before
+  Windows 11.
 
 The [interoperability record](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/INTEROPERABILITY.md)
 has the tests against par3cmdline.

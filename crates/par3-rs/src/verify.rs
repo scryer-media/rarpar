@@ -324,9 +324,10 @@ pub(crate) fn verify_file_handle(
 ///
 /// Paths are built by joining `base` with each path component in turn. Every
 /// component has to be one plain name on this host. A file with one that is not
-/// (on Windows, a name with a colon such as `C:notes.txt`, a device name such as
-/// `NUL`, or a name ending in a space or a dot) is not opened and is reported as
-/// [`FileVerdict::Unverifiable`]; the set's other files are still checked.
+/// (on Windows, a name with a colon such as `C:notes.txt`, a name the running
+/// version opens as a device such as `NUL`, or a name ending in a space or a dot)
+/// is not opened and is reported as [`FileVerdict::Unverifiable`]; the set's other
+/// files are still checked.
 /// Filesystem links retain their normal host behavior, including links to files
 /// outside `base`.
 ///

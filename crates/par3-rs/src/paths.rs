@@ -327,8 +327,10 @@ pub fn validate_component(component: &str) -> Result<(), PathViolation> {
 /// readable. Only a component this host would open as something other than the
 /// entry of that name is refused, so the answer depends on the host.
 /// `C:notes.txt`, `NUL` and `notes.` are ordinary names on Unix. On Windows
-/// they are a path on another drive, a device, and the file `notes`. Links
-/// under `base` are not looked at.
+/// they are a path on another drive, a device, and the file `notes`. The
+/// running Windows version decides which names are devices: `aux.txt` is one
+/// before Windows 11 and an ordinary file from there on. Links under `base`
+/// are not looked at.
 pub(crate) fn resolve_for_reading(base: &Path, relative: &str) -> Option<PathBuf> {
     let mut resolved = base.to_path_buf();
     for component in relative.split('/') {
@@ -341,10 +343,10 @@ pub(crate) fn resolve_for_reading(base: &Path, relative: &str) -> Option<PathBuf
 }
 
 /// Whether the host reads `component` as exactly one ordinary name: no drive
-/// prefix, root, `.` or `..`, no separator, and on Windows none of the names
-/// [`is_windows_alias`] lists.
+/// prefix, root, `.` or `..`, no separator, and on Windows no
+/// [`is_windows_alias`].
 fn is_plain_component(component: &str) -> bool {
-    if cfg!(windows) && is_windows_alias(component) {
+    if cfg!(windows) && is_windows_alias(component, &is_read_as_itself) {
         return false;
     }
     let mut parsed = Path::new(component).components();
@@ -354,10 +356,37 @@ fn is_plain_component(component: &str) -> bool {
 }
 
 /// Whether Windows opens `component` as something other than a file of that
-/// name: a colon makes it a drive prefix or an alternate data stream, a
-/// reserved name is a device, and trailing spaces and dots are dropped.
-fn is_windows_alias(component: &str) -> bool {
-    component.contains(':') || is_reserved_device(component) || ends_in_space_or_dot(component)
+/// name: a colon makes it a drive prefix or an alternate data stream, and
+/// `read_as_itself` answers for device names and for the trailing spaces and
+/// dots Windows drops.
+fn is_windows_alias(component: &str, read_as_itself: &dyn Fn(&str) -> bool) -> bool {
+    component.contains(':') || !read_as_itself(component)
+}
+
+/// Whether Windows reads `component` as a file of exactly that name, by asking
+/// it to resolve two paths. Which names are devices differs between Windows
+/// versions, so there is no list here.
+///
+/// - The component inside a folder has to come back unchanged. A trailing dot
+///   or space is dropped, and a device name can come back as `\\.\NAME`.
+/// - The component alone must not come back as a `\\.\` device path. A version
+///   may keep a device name for the bare name only, and a name that is a device
+///   anywhere is not an ordinary file name.
+///
+/// The paths are only parsed: neither the drive nor the folder has to exist.
+#[cfg(windows)]
+fn is_read_as_itself(component: &str) -> bool {
+    let inside = format!(r"C:\x\{component}");
+    std::path::absolute(&inside)
+        .is_ok_and(|resolved| resolved.as_os_str() == std::ffi::OsStr::new(&inside))
+        && std::path::absolute(component)
+            .is_ok_and(|resolved| !resolved.to_string_lossy().starts_with(r"\\.\"))
+}
+
+/// Other hosts open every name as written.
+#[cfg(not(windows))]
+fn is_read_as_itself(_component: &str) -> bool {
+    true
 }
 
 /// The key two paths share when a case-insensitive filesystem cannot tell them
@@ -411,26 +440,79 @@ mod tests {
         }
     }
 
+    /// What the system reads as itself before Windows 11: no device name, with
+    /// or without an extension, and nothing ending in a dot or a space.
+    fn before_windows_11(component: &str) -> bool {
+        let stem = component.split('.').next().unwrap_or(component);
+        on_windows_11(component) && !is_device(stem.trim_end_matches(' '))
+    }
+
+    /// The same on Windows 11, where a device name with an extension is an
+    /// ordinary file.
+    fn on_windows_11(component: &str) -> bool {
+        !component.ends_with(['.', ' ']) && !is_device(component)
+    }
+
+    fn is_device(name: &str) -> bool {
+        let upper = name.to_uppercase();
+        ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
+            || ["COM", "LPT"].iter().any(|port| {
+                upper.strip_prefix(port).is_some_and(|number| {
+                    let mut digits = number.chars();
+                    matches!(
+                        digits.next(),
+                        Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+                    ) && digits.next().is_none()
+                })
+            })
+    }
+
     #[test]
     fn names_windows_opens_as_something_else_are_recognised_on_every_host() {
-        for component in [
-            "C:private.bin",
-            "stream.bin:b",
-            "con",
-            "NUL",
-            "nul.txt",
-            "aux .txt",
-            "COM1",
-            "com9.tar.gz",
-            "LPT\u{b9}",
-            "notes.",
-            "notes ",
-            "...",
+        for (component, before_11, on_11) in [
+            ("C:private.bin", true, true),
+            ("stream.bin:b", true, true),
+            ("con", true, true),
+            ("NUL", true, true),
+            ("COM1", true, true),
+            ("COM\u{b9}", true, true),
+            ("notes.", true, true),
+            ("notes ", true, true),
+            ("...", true, true),
+            ("aux.txt", true, false),
+            ("aux .txt", true, false),
+            ("nul.tar.gz", true, false),
+            ("a.bin", false, false),
+            (".hidden", false, false),
+            (" a", false, false),
+            ("console.txt", false, false),
+            ("com", false, false),
+            ("com10", false, false),
+            ("nul_", false, false),
         ] {
-            assert!(is_windows_alias(component), "{component:?}");
+            assert_eq!(
+                is_windows_alias(component, &before_windows_11),
+                before_11,
+                "{component:?} before Windows 11"
+            );
+            assert_eq!(
+                is_windows_alias(component, &on_windows_11),
+                on_11,
+                "{component:?} on Windows 11"
+            );
         }
-        for component in ["a.bin", ".hidden", " a", "console", "com", "com10", "nul_"] {
-            assert!(!is_windows_alias(component), "{component:?}");
+    }
+
+    /// Only what holds on every Windows version. `aux.txt` is left out because
+    /// it is the device before Windows 11 and an ordinary file from there on.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_says_which_names_it_reads_as_themselves() {
+        for name in ["NUL", "COM1", "notes.", "notes "] {
+            assert!(!is_read_as_itself(name), "{name:?}");
+        }
+        for name in ["console.txt", "COM10", "a.b"] {
+            assert!(is_read_as_itself(name), "{name:?}");
         }
     }
 
@@ -445,10 +527,8 @@ mod tests {
             "stream.bin:b",
             "sub/C:a",
             "a\\b",
-            "con.txt",
             "sub/NUL",
             "COM1/a.bin",
-            "LPT\u{b9}",
             "a.bin.",
             "a.bin ",
             "sub./a.bin",
