@@ -4143,7 +4143,7 @@ fn literal_run_room(flush_at: u64, written: u64, flushed: u64, dict_size: usize)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     // These tests drive the pre-0.9.0 buffered entry point on purpose: it is
     // still part of the crate's surface until 0.10.0, and holding the decoder
     // to it here is what proves the wrappers stay honest.
@@ -6043,6 +6043,14 @@ mod tests {
         (stream, starts, expected, ends)
     }
 
+    /// A member of one block, for a decoder of version 1: a filter over its
+    /// first `length` bytes, then those bytes and an eight-byte match.
+    pub(crate) fn filtered_block_stream(length: usize) -> Vec<u8> {
+        let mut block = FramedBlock::new(Some(9), length);
+        block.filter = Some(length as u32);
+        framed_stream(&[block]).0
+    }
+
     /// Everything one [`LzDecoder::process_buffered_blocks`] call shows its
     /// caller. The tables are left out after an error, which ends the member.
     #[derive(Debug, PartialEq)]
@@ -6243,6 +6251,83 @@ mod tests {
             writes.into_inner(),
             overlaps,
         )
+    }
+
+    /// Runs `stream` through every chunked driver and checks that each reports,
+    /// per volume, the bytes that volume's writer was handed.
+    fn assert_chunk_counts(stream: &[u8], boundaries: &[usize], size: u64, wanted: &[u64]) {
+        let transitions: Vec<_> = boundaries
+            .iter()
+            .enumerate()
+            .map(|(index, &offset)| crate::decompress::VolumeTransition {
+                volume_index: index + 1,
+                compressed_offset: offset as u64,
+            })
+            .collect();
+        for driver in ["slice", "reader", "serial reader"] {
+            let writes = std::cell::RefCell::new(Vec::new());
+            let factory = |volume| {
+                Ok(VolumeWriter {
+                    volume,
+                    writes: &writes,
+                })
+            };
+            let mut decoder = LzDecoder::new(128 * 1024, 1);
+            let chunks = if driver == "slice" {
+                decoder.decompress_to_writer_chunked(stream, size, 0, &transitions, factory)
+            } else {
+                let _serial =
+                    (driver == "serial reader").then(|| crate::DecodeMode::Serial.enter());
+                decoder.decompress_reader_to_writer_chunked(
+                    stream,
+                    size,
+                    0,
+                    Arc::new(Mutex::new(transitions.clone())),
+                    factory,
+                )
+            }
+            .unwrap();
+            let mut written = vec![0u64; boundaries.len() + 1];
+            for (volume, bytes) in writes.into_inner() {
+                written[volume] += bytes.len() as u64;
+            }
+            assert_eq!(written, wanted, "{driver}");
+            let wanted: Vec<_> = wanted.iter().copied().enumerate().collect();
+            assert_eq!(chunks, wanted, "{driver}");
+        }
+    }
+
+    #[test]
+    fn chunk_counts_are_the_bytes_each_writer_was_handed() {
+        // One filtered block carries the member past its declared byte.
+        assert_chunk_counts(&filtered_block_stream(4096), &[], 1, &[4096]);
+
+        // A filtered block that starts in one volume and ends in the next is
+        // written whole in the second.
+        let mut layout = reuse_layout(&[10], 40);
+        layout[0].filter = Some(300);
+        let (stream, starts, expected, _) = framed_stream(&layout);
+        let size = expected.len() as u64;
+        assert_chunk_counts(&stream, &[starts[1]], size, &[0, size]);
+    }
+
+    #[test]
+    fn a_filtered_block_past_the_declared_size_is_counted() {
+        let stream = filtered_block_stream(4096);
+        for serial in [false, true] {
+            let _serial = serial.then(|| crate::DecodeMode::Serial.enter());
+            let mut decoder = LzDecoder::new(128 * 1024, 1);
+            let mut out = Vec::new();
+            let count = decoder.decompress_to_writer(&stream, 1, &mut out).unwrap();
+            assert_eq!((count, out.len()), (4096, 4096), "slice, serial {serial}");
+
+            let mut decoder = LzDecoder::new(128 * 1024, 1);
+            let mut out = Vec::new();
+            let count = decoder
+                .decompress_reader_to_writer(&stream[..], 1, &mut out)
+                .unwrap();
+            assert_eq!((count, out.len()), (4096, 4096), "reader, serial {serial}");
+        }
     }
 
     #[test]

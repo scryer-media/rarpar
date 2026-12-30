@@ -25,6 +25,8 @@ pub(super) mod block_reader;
 pub mod filter;
 pub mod huffman;
 mod parallel;
+#[cfg(test)]
+pub(crate) use parallel::tests::filtered_block_stream;
 pub(super) mod phase_diagnostics;
 pub(super) mod staged_input;
 pub mod window;
@@ -2005,7 +2007,9 @@ impl LzDecoder {
     /// writer is flushed and a new one is obtained from `writer_factory`.
     ///
     /// Returns a list of `(volume_index, bytes_written)` for each chunk. The first
-    /// chunk starts at `first_volume_index`.
+    /// chunk starts at `first_volume_index`. The counts are the bytes each
+    /// writer was handed: a filtered block goes whole to the writer in place
+    /// when it completes.
     pub fn decompress_to_writer_chunked<F, W>(
         &mut self,
         input: &[u8],
@@ -2032,7 +2036,8 @@ impl LzDecoder {
         let mut chunks: Vec<(usize, u64)> = Vec::new();
         let mut current_vol = first_volume_index;
         let mut current_writer = writer_factory(current_vol)?;
-        let mut chunk_bytes: u64 = 0;
+        // `current_file_emitted` when the current chunk began.
+        let mut chunk_start: u64 = 0;
 
         while output_size < self.decode_limit() {
             if self.block_bits_remaining <= 0 {
@@ -2042,14 +2047,12 @@ impl LzDecoder {
                 self.read_block_header(&mut reader)?;
             }
 
-            let prev_output = output_size;
             self.decode_block(
                 &mut reader,
                 unpacked_size,
                 &mut output_size,
                 erase(&mut current_writer),
             )?;
-            let decoded_this_round = output_size - prev_output;
 
             // Check if we crossed a volume boundary in compressed space.
             let byte_pos = reader.byte_position() as u64;
@@ -2058,24 +2061,21 @@ impl LzDecoder {
             {
                 // Flush current writer and record chunk.
                 self.flush_filters_and_write(erase(&mut current_writer))?;
-                chunk_bytes += decoded_this_round;
-                chunks.push((current_vol, chunk_bytes));
+                chunks.push((current_vol, self.current_file_emitted - chunk_start));
 
                 // Switch to new volume's writer.
                 current_vol = boundaries[boundary_idx].volume_index;
                 boundary_idx += 1;
                 current_writer = writer_factory(current_vol)?;
-                chunk_bytes = 0;
-            } else {
-                // No trailing flush: writes happen at the write border inside
-                // `decode_block`. Volume switches above still flush first, so
-                // chunk attribution is unchanged.
-                chunk_bytes += decoded_this_round;
+                chunk_start = self.current_file_emitted;
             }
+            // Otherwise no trailing flush: writes happen at the write border
+            // inside `decode_block`.
         }
 
         // Final flush.
         self.flush_filters_and_write(erase(&mut current_writer))?;
+        let chunk_bytes = self.current_file_emitted - chunk_start;
         if chunk_bytes > 0 || chunks.is_empty() {
             chunks.push((current_vol, chunk_bytes));
         }
@@ -2172,7 +2172,8 @@ impl LzDecoder {
         let mut chunks: Vec<(usize, u64)> = Vec::new();
         let mut current_vol = first_volume_index;
         let mut current_writer = writer_factory(current_vol)?;
-        let mut chunk_bytes: u64 = 0;
+        // `current_file_emitted` when the current chunk began.
+        let mut chunk_start: u64 = 0;
         let mut boundary_idx = 0usize;
 
         let mut output_size = 0u64;
@@ -2231,11 +2232,11 @@ impl LzDecoder {
                 && abs_cursor >= b.compressed_offset
             {
                 self.flush_filters_and_write(erase(&mut current_writer))?;
-                chunks.push((current_vol, chunk_bytes));
+                chunks.push((current_vol, self.current_file_emitted - chunk_start));
                 current_vol = b.volume_index;
                 boundary_idx += 1;
                 current_writer = writer_factory(current_vol)?;
-                chunk_bytes = 0;
+                chunk_start = self.current_file_emitted;
                 continue;
             }
 
@@ -2264,7 +2265,6 @@ impl LzDecoder {
                     reader.skip_bits(staged_bit_offset as u32)?;
                 }
 
-                let prev_output = output_size;
                 let decode_result = self.decode_block(
                     &mut reader,
                     unpacked_size,
@@ -2273,7 +2273,6 @@ impl LzDecoder {
                 );
                 let consumed_bits = (reader.position() - staged_bit_offset) as i64;
                 self.block_bits_remaining = full_remaining - consumed_bits;
-                chunk_bytes += output_size - prev_output;
 
                 match decode_result {
                     Ok(()) => {
@@ -2324,7 +2323,6 @@ impl LzDecoder {
                 })
                 .unwrap_or(header_limit);
             if span > 0 {
-                let prev_output = output_size;
                 // Every block this call takes starts before the boundary, so
                 // all of its output belongs to the current volume, however far
                 // ahead of the apply the workers decode.
@@ -2337,7 +2335,6 @@ impl LzDecoder {
                     erase(&mut current_writer),
                 )?;
                 if consumed > 0 {
-                    chunk_bytes += output_size - prev_output;
                     Self::consume_staged_prefix(staged, &mut staged_base, consumed)?;
                     staged_bit_offset = 0;
                     continue;
@@ -2380,6 +2377,7 @@ impl LzDecoder {
         }
 
         self.flush_filters_and_write(erase(&mut current_writer))?;
+        let chunk_bytes = self.current_file_emitted - chunk_start;
         if chunk_bytes > 0 || chunks.is_empty() {
             chunks.push((current_vol, chunk_bytes));
         }
@@ -2407,7 +2405,8 @@ impl LzDecoder {
         let mut chunks: Vec<(usize, u64)> = Vec::new();
         let mut current_vol = first_volume_index;
         let mut current_writer = writer_factory(current_vol)?;
-        let mut chunk_bytes: u64 = 0;
+        // `current_file_emitted` when the current chunk began.
+        let mut chunk_start: u64 = 0;
 
         while output_size < self.decode_limit() {
             if self.block_bits_remaining <= 0 {
@@ -2417,14 +2416,12 @@ impl LzDecoder {
                 self.read_block_header(&mut reader)?;
             }
 
-            let prev_output = output_size;
             self.decode_block(
                 &mut reader,
                 unpacked_size,
                 &mut output_size,
                 erase(&mut current_writer),
             )?;
-            let decoded_this_round = output_size - prev_output;
 
             let byte_pos = reader.byte_position() as u64;
             let boundary = {
@@ -2438,22 +2435,20 @@ impl LzDecoder {
                 && byte_pos >= boundary.compressed_offset
             {
                 self.flush_filters_and_write(erase(&mut current_writer))?;
-                chunk_bytes += decoded_this_round;
-                chunks.push((current_vol, chunk_bytes));
+                chunks.push((current_vol, self.current_file_emitted - chunk_start));
 
                 current_vol = boundary.volume_index;
                 boundary_idx += 1;
                 current_writer = writer_factory(current_vol)?;
-                chunk_bytes = 0;
-            } else {
-                // Writes happen at the write border inside `decode_block`; the
-                // volume switch above keeps its flush so chunk attribution and
-                // the in-flight-block-finishes-first rule are unchanged.
-                chunk_bytes += decoded_this_round;
+                chunk_start = self.current_file_emitted;
             }
+            // Otherwise writes happen at the write border inside
+            // `decode_block`; the volume switch above keeps its flush so the
+            // in-flight-block-finishes-first rule is unchanged.
         }
 
         self.flush_filters_and_write(erase(&mut current_writer))?;
+        let chunk_bytes = self.current_file_emitted - chunk_start;
         if chunk_bytes > 0 || chunks.is_empty() {
             chunks.push((current_vol, chunk_bytes));
         }
@@ -2530,7 +2525,8 @@ impl LzDecoder {
                 // No clamp: the oracle hands the whole block to `UnpWrite` and
                 // adds all of it to `WrittenFileSize` (unpack50.cpp:355-360),
                 // so a filtered block is emitted in full even when it carries
-                // the member past its declared size.
+                // the member past its declared size. The count returned to the
+                // caller includes such a block.
                 writer
                     .write_all(&self.filter_output)
                     .map_err(RarError::from)?;

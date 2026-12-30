@@ -6249,8 +6249,8 @@ impl RarArchive {
     /// verification each one owes and nothing else. Callers that also want a
     /// file on disk wrap this with the output-metadata work.
     ///
-    /// Returns what the member contributed: bytes written for every route
-    /// except non-solid RAR5 LZ, which reports the declared unpacked size.
+    /// Returns the bytes handed to `writer`. That can exceed the declared
+    /// unpacked size: a filtered block that crosses it is written whole.
     pub(super) fn extract_member_attached_to_writer<W: Write + ?Sized>(
         &mut self,
         index: usize,
@@ -6491,7 +6491,7 @@ impl RarArchive {
                 rar5_crypto.as_ref().map(|crypto| &crypto.hash_key),
             )?;
 
-            return Ok(unpacked_size);
+            return Ok(written);
         }
 
         if archive_format.is_rar4_family()
@@ -11348,6 +11348,68 @@ mod tests {
             reader: Box::new(Cursor::new(data.to_vec())),
         })];
         archive
+    }
+
+    /// A filtered block that crosses the declared size is written whole, and
+    /// every way to extract the member reports all of it.
+    #[test]
+    fn a_filtered_block_past_the_declared_size_is_counted() {
+        const BLOCK: usize = 4096;
+        let stream = crate::decompress::lz::filtered_block_stream(BLOCK);
+        let size = stream.len() as u64;
+        let archive = |solid: bool| {
+            let mut archive = archive_with_single_volume(&stream);
+            let mut header = test_rar5_service("m", 1, size).file_header;
+            header.attributes = FileAttributes(0o644);
+            header.compression = CompressionInfo {
+                format: ArchiveFormat::Rar5,
+                version: 1,
+                solid: false,
+                method: CompressionMethod::Normal,
+                dict_size: 128 * 1024,
+            };
+            archive.is_solid = solid;
+            archive.limits.max_unpacked_size = 1;
+            archive.members.push(MemberEntry {
+                file_header: header,
+                is_encrypted: false,
+                file_encryption: None,
+                rar4_salt: None,
+                hash: None,
+                redirection: None,
+                owner: None,
+                segments: vec![DataSegment::new(0, 0, size)],
+            });
+            archive
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        for solid in [false, true] {
+            let mut out = Vec::new();
+            let count = archive(solid)
+                .by_index(0)
+                .unwrap()
+                .copy_to(&mut out)
+                .unwrap();
+            assert_eq!(out.len(), BLOCK, "solid {solid}");
+            assert_eq!(count, BLOCK as u64, "solid {solid}");
+
+            let path = temp.path().join("m");
+            let count = archive(solid)
+                .by_index(0)
+                .unwrap()
+                .unpack_to(&path)
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), out, "solid {solid}");
+            assert_eq!(count, BLOCK as u64, "solid {solid}");
+        }
+
+        let chunks = archive(true)
+            .extract_member_solid_chunked_core(0, &ExtractOptions::default(), |_| {
+                Ok(std::io::sink())
+            })
+            .unwrap();
+        assert_eq!(chunks, [(0, BLOCK as u64)]);
     }
 
     #[test]

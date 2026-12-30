@@ -20,6 +20,10 @@
   hard link's target, replaces the name instead of truncating the shared
   file. A hard-link member no longer changes the mode of a file the
   extraction did not write.
+- The byte count a RAR5 extraction returns, whole or per volume, is the
+  bytes handed to the writer. It can exceed the declared size when a
+  filtered block carries the member past it; the bytes written are
+  unchanged.
 - RAR4 filter blocks queued after the output has passed the member's declared
   size are dropped.
 - Restoring RAR5 volumes refuses a recovery matrix above 256 MiB with
