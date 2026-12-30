@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+- The pooled and tiled FFT row transforms, sums and derivatives return `TransformError::Geometry` when a row's `AsMut` view is not as long as the width checked through its `AsRef` view.
+
 ## 0.6.1
 
 - On 32-bit x86, the GF(2^8) and GF(2^16) SSSE3, AVX2 and GFNI kernels, the split-layout folded and shuffle kernels, and the FFT XOR kernels run when the CPU reports them. AVX-512 tiers and the XOR JIT remain x86-64 only.

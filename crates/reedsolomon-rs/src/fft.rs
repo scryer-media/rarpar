@@ -678,6 +678,7 @@ impl TransformField {
             let flags = sweep_flags(n, zero, &schedule);
             return self.transform_tiles_alone(
                 rows,
+                width,
                 &schedule,
                 flags.as_deref(),
                 &walk,
@@ -916,9 +917,11 @@ impl TransformField {
 
     /// [`Self::transform_tiles`] on the calling thread alone, tile after
     /// tile.
+    #[allow(clippy::too_many_arguments)]
     fn transform_tiles_alone<S: Lane, R: AsMut<[S]>, T: AsMut<[S]>>(
         &self,
         rows: &mut [R],
+        width: usize,
         schedule: &Schedule,
         flags: Option<&[Vec<bool>]>,
         walk: &Walk,
@@ -926,8 +929,8 @@ impl TransformField {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<(), TransformError> {
         let units = self.units(rows.len(), walk.window, schedule);
-        let shared = SharedRows::of(rows);
-        let sum = sum.map(|sum| SharedRows::of(sum));
+        let shared = SharedRows::of(rows, width)?;
+        let sum = sum.map(|sum| SharedRows::of(sum, width)).transpose()?;
         let after = flags.and_then(<[Vec<bool>]>::last);
         let last = walk.passes.len() - 1;
         for (index, (sweeps, pass)) in walk.passes.iter().enumerate() {
@@ -953,8 +956,8 @@ impl TransformField {
         Ok(())
     }
 
-    /// A pooled transform of a bank beyond a tile: the workers share the
-    /// tiles of each pass of `walk`, each running the pass's sweeps over its
+    /// A pooled transform of a bank beyond a tile, its rows `width` wide:
+    /// the workers share the tiles of each pass of `walk`, each running the pass's sweeps over its
     /// tile in place; see [`Walk`] and [`tile_tasks`]. A pass ends on every
     /// worker before the next begins. With `sum`, each tile of the last
     /// pass is then added into the same columns of the same rows of `sum`,
@@ -963,6 +966,7 @@ impl TransformField {
     fn transform_tiles<S: Lane, R: AsMut<[S]>, T: AsMut<[S]>>(
         &self,
         rows: &mut [R],
+        width: usize,
         schedule: &Schedule,
         flags: Option<&[Vec<bool>]>,
         walk: &Walk,
@@ -971,8 +975,8 @@ impl TransformField {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), TransformError> {
         let units = self.units(rows.len(), walk.window, schedule);
-        let shared = SharedRows::of(rows);
-        let sum = sum.map(|sum| SharedRows::of(sum));
+        let shared = SharedRows::of(rows, width)?;
+        let sum = sum.map(|sum| SharedRows::of(sum, width)).transpose()?;
         let after = flags.and_then(<[Vec<bool>]>::last);
         let last = walk.passes.len() - 1;
         for (index, (sweeps, pass)) in walk.passes.iter().enumerate() {
@@ -1263,8 +1267,8 @@ impl TransformField {
         let idle: Vec<bool> = (0..n)
             .map(|row| first[row >> low] == first[(row >> low) + 1])
             .collect();
-        let shared = SharedRows::of(rows);
-        let results = SharedRows::of(out);
+        let shared = SharedRows::of(rows, width)?;
+        let results = SharedRows::of(out, width)?;
         fn windows<S>(rows: &mut [S], window: usize) -> Vec<&mut [S]> {
             rows.chunks_exact_mut(window).collect()
         }
@@ -1726,6 +1730,7 @@ impl TransformField {
             let flags = sweep_flags(n, zero, &schedule);
             return self.transform_tiles(
                 rows,
+                width,
                 &schedule,
                 flags.as_deref(),
                 &walk,
@@ -2054,10 +2059,10 @@ impl TransformField {
             .then(|| Self::derivative_pass::<S>(n, width, threads))
             .flatten()
         {
-            return Self::derivative_tiled(rows, pass, pool, cancelled);
+            return Self::derivative_tiled(rows, width, pass, pool, cancelled);
         }
         // One pointer per row, the same size as the row handles themselves.
-        let shared = SharedRows::of(rows);
+        let shared = SharedRows::of(rows, width)?;
         pool.install(|| {
             (0..width.div_ceil(share))
                 .into_par_iter()
@@ -2122,18 +2127,19 @@ impl TransformField {
         Pass::narrow::<S>(n, width, TRANSFORM_TILE_BYTES / 2, threads)
     }
 
-    /// A pooled derivative of validated `rows`, tiled in `pass`: the workers
-    /// share its tiles, each differentiating its tile into scratch of its
+    /// A pooled derivative of validated `rows`, `width` wide, tiled in
+    /// `pass`: the workers share its tiles, each differentiating its tile into scratch of its
     /// own, as long, and copying the result back over the tile; see
     /// [`tile_tasks`].
     fn derivative_tiled<S: Lane, R: AsMut<[S]>>(
         rows: &mut [R],
+        width: usize,
         pass: Pass,
         pool: &rayon::ThreadPool,
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> Result<(), TransformError> {
         let n = rows.len();
-        let shared = SharedRows::of(rows);
+        let shared = SharedRows::of(rows, width)?;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = |views: &mut [&mut [S]],
                     spare: &mut [S],
@@ -3067,8 +3073,9 @@ fn sweeps_between(from: u32, to: u32, inverse: bool, radix4: bool) -> impl Itera
     })
 }
 
-/// Equally wide rows, taken mutably for the duration of a tiled walk or a
-/// pooled derivative whose tasks each touch only their own range of columns.
+/// Rows all as wide as the second field, taken mutably for the duration of a
+/// tiled walk or a pooled derivative whose tasks each touch only their own
+/// range of columns.
 struct SharedRows<S>(Vec<*mut S>, usize);
 
 // SAFETY: the pointers come from an exclusive borrow of the rows held for as
@@ -3078,15 +3085,22 @@ unsafe impl<S: Send + Sync> Sync for SharedRows<S> {}
 
 impl<S> SharedRows<S> {
     /// The rows, which the caller leaves alone while this lives: one pointer
-    /// per row, the same size as the row handles themselves.
-    fn of<R: AsMut<[S]>>(rows: &mut [R]) -> Self {
-        let width = rows.first_mut().map_or(0, |row| row.as_mut().len());
-        Self(
-            rows.iter_mut()
-                .map(|row| row.as_mut().as_mut_ptr())
-                .collect(),
-            width,
-        )
+    /// per row, the same size as the row handles themselves. Each row's
+    /// mutable view is taken once, and its pointer kept only when that view
+    /// itself is `width` symbols long: a row type's shared and mutable views
+    /// need not agree, and a width checked through the one says nothing of
+    /// the other. `Geometry` when any row is not.
+    fn of<R: AsMut<[S]>>(rows: &mut [R], width: usize) -> Result<Self, TransformError> {
+        let pointers = rows
+            .iter_mut()
+            .map(|row| {
+                let row = row.as_mut();
+                (row.len() == width)
+                    .then_some(row.as_mut_ptr())
+                    .ok_or(TransformError::Geometry)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self(pointers, width))
     }
 
     /// Columns `columns` of row `row`.
@@ -4342,6 +4356,7 @@ mod tests {
                                 field
                                     .transform_tiles(
                                         &mut rows,
+                                        width,
                                         &schedule,
                                         flags.as_deref(),
                                         &walk,
@@ -4358,6 +4373,7 @@ mod tests {
                                 field
                                     .transform_tiles_alone(
                                         &mut rows.rows_mut(),
+                                        width,
                                         &schedule,
                                         flags.as_deref(),
                                         &walk,
@@ -4381,6 +4397,7 @@ mod tests {
                                     field
                                         .transform_tiles(
                                             &mut rows,
+                                            width,
                                             &schedule,
                                             flags.as_deref(),
                                             &walk,
@@ -4447,7 +4464,8 @@ mod tests {
                 );
                 if let Some(pass) = TransformField::derivative_pass::<u16>(count, width, threads) {
                     let mut rows = original.clone();
-                    TransformField::derivative_tiled(&mut rows, pass, &pool, &never).unwrap();
+                    TransformField::derivative_tiled(&mut rows, width, pass, &pool, &never)
+                        .unwrap();
                     assert_eq!(
                         rows, expected,
                         "tiled derivative, GF(2^{bits}) {count}x{width}"
@@ -4471,13 +4489,169 @@ mod tests {
                         pass.window
                     );
                     let mut rows = bytes.clone();
-                    TransformField::derivative_tiled(&mut rows, pass, &pool, &never).unwrap();
+                    TransformField::derivative_tiled(&mut rows, width, pass, &pool, &never)
+                        .unwrap();
                     assert_eq!(
                         widen(&rows),
                         expected,
                         "tiled byte derivative, {count}x{width}"
                     );
                 }
+            }
+        }
+    }
+
+    /// A row whose shared view is wider than its mutable one, as a safe type
+    /// may be.
+    struct Uneven {
+        shared: Vec<u8>,
+        mutable: Vec<u8>,
+    }
+
+    impl Uneven {
+        /// `count` rows `width` wide, the last with a mutable view cut to
+        /// `short` symbols.
+        fn rows(count: usize, width: usize, short: usize) -> Vec<Self> {
+            (0..count)
+                .map(|row| Self {
+                    shared: vec![1; width],
+                    mutable: vec![1; if row + 1 == count { short } else { width }],
+                })
+                .collect()
+        }
+
+        fn untouched(rows: &[Self]) -> bool {
+            rows.iter().all(|row| row.mutable.iter().all(|&v| v == 1))
+        }
+    }
+
+    impl AsRef<[u8]> for Uneven {
+        fn as_ref(&self) -> &[u8] {
+            &self.shared
+        }
+    }
+
+    impl AsMut<[u8]> for Uneven {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.mutable
+        }
+    }
+
+    /// Every path that takes rows by pointer refuses one whose mutable view
+    /// is narrower than the shared view its width was checked through, rows,
+    /// sums and outputs alike, before it writes any of them.
+    #[test]
+    fn rows_with_a_narrower_mutable_view_are_refused() {
+        use crate::gf_simd::LinearBackend;
+        let never = || false;
+        let refused = |result: Result<(), TransformError>, what: &str| {
+            assert!(matches!(result, Err(TransformError::Geometry)), "{what}");
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let field = TransformField::new(8).unwrap();
+        let backend = LinearBackend::Auto;
+
+        // The pooled derivative, split by columns and, where it tiles, tiled.
+        for (count, width) in [(2usize, 32_768usize), (16, 70_000)] {
+            let mut rows = Uneven::rows(count, width, 64);
+            refused(
+                field.differentiate_u8_rows(&mut rows, Some(&pool), &never),
+                "pooled derivative",
+            );
+            assert!(Uneven::untouched(&rows));
+        }
+        let (count, width) = (16usize, 70_000usize);
+        let pass = TransformField::derivative_pass::<u8>(count, width, 2).unwrap();
+        let mut rows = Uneven::rows(count, width, 64);
+        refused(
+            TransformField::derivative_tiled(&mut rows, width, pass, &pool, &never),
+            "tiled derivative",
+        );
+        assert!(Uneven::untouched(&rows));
+
+        // The tiled transforms, a narrow row and then a narrow sum row:
+        // through the entry points where the target tiles, and directly.
+        let schedule = Schedule {
+            origin: 0,
+            inverse: false,
+            backend,
+            radix4: true,
+        };
+        for (row, sum) in [(64, width), (width, 64)] {
+            let fresh = || {
+                (
+                    Uneven::rows(count, width, row),
+                    Uneven::rows(count, width, sum),
+                )
+            };
+            if COLUMN_TILES {
+                for pool in [None, Some(&pool)] {
+                    if row != width {
+                        let (mut rows, _) = fresh();
+                        refused(
+                            field.transform_u8_rows(
+                                &mut rows, None, 0, false, backend, pool, &never,
+                            ),
+                            "tiled transform",
+                        );
+                        assert!(Uneven::untouched(&rows));
+                    }
+                    let (mut rows, mut sum) = fresh();
+                    refused(
+                        field.transform_u8_rows_adding(
+                            &mut rows, None, 0, false, backend, pool, &mut sum, &never,
+                        ),
+                        "tiled transform with a sum",
+                    );
+                    assert!(Uneven::untouched(&rows) && Uneven::untouched(&sum));
+                }
+            }
+            let (mut rows, mut sum) = fresh();
+            let walk = Walk::of(count, width, 1, &schedule, 1).unwrap();
+            refused(
+                field.transform_tiles_alone(
+                    &mut rows,
+                    width,
+                    &schedule,
+                    None,
+                    &walk,
+                    Some(&mut sum),
+                    &never,
+                ),
+                "tiles alone",
+            );
+            let walk = Walk::of(count, width, 1, &schedule, 2).unwrap();
+            refused(
+                field.transform_tiles(
+                    &mut rows,
+                    width,
+                    &schedule,
+                    None,
+                    &walk,
+                    &pool,
+                    Some(&mut sum),
+                    &never,
+                ),
+                "pooled tiles",
+            );
+            assert!(Uneven::untouched(&rows) && Uneven::untouched(&sum));
+        }
+
+        // The split derivative, a narrow row and then a narrow output.
+        for (row, out) in [(64, 4096), (4096, 64)] {
+            for pool in [None, Some(&pool)] {
+                let mut rows = Uneven::rows(16, 4096, row);
+                let mut out = Uneven::rows(2, 4096, out);
+                refused(
+                    field
+                        .derivative_u8_at(&mut rows, None, &[3, 9], &mut out, backend, pool, &never)
+                        .map(|_| ()),
+                    "split derivative",
+                );
+                assert!(Uneven::untouched(&rows) && Uneven::untouched(&out));
             }
         }
     }
