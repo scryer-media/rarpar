@@ -143,9 +143,15 @@ mod anchored {
             Ok(stat)
         }
 
+        /// The system's record of what is at `name`, a link itself rather
+        /// than its target.
+        pub fn stat_name(&self, name: &str) -> io::Result<libc::stat> {
+            self.stat(&c_name(name.as_bytes())?)
+        }
+
         /// What is at `name`, a link itself rather than its target.
         pub fn lstat(&self, name: &str) -> io::Result<Existing> {
-            let stat = self.stat(&c_name(name.as_bytes())?)?;
+            let stat = self.stat_name(name)?;
             Ok(Existing {
                 len: stat.st_size as u64,
                 is_dir: stat.st_mode & libc::S_IFMT == libc::S_IFDIR,

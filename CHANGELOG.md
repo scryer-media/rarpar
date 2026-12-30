@@ -18,11 +18,25 @@ documented in each crate's own changelog so those notes ship with the crate.
 - On Unix, `par3 archive` reads each member from a handle on the base folder,
   one path component at a time, following no symbolic link. A folder or
   member replaced by a link after the inputs were checked fails the run, as
-  does a member that is no longer a regular file.
+  does a member that is no longer a regular file or directory. Each member's
+  times and mode are read the same way.
+- On Windows, the `par3` commands refuse a set that records a member name
+  Windows does not take as plain file names: one with a colon or another
+  character Windows forbids, a device name such as `NUL` or `com1.txt`, or a
+  trailing dot or space. The refusal is `unsafe PAR3 member path: <name>`
+  (exit 3; exit 7 from the par3cmdline-style commands).
+- `cleanup` keeps the carrier files of a PAR3 set that records an unsafe
+  member name.
+- On Windows, `auto` with several sets and `--output` names a set's folder
+  with a leading `_` when its label is a device name, and with `_` in place
+  of trailing dots.
 - `rar restore` with `--overwrite` replaces a symbolic link found at the name
-  of a volume it rebuilds instead of writing through it (unrar-rs 0.16.17).
-- `par repair` installs repaired files through one handle on the working
-  directory and one on its staging folder (par2-rs 0.15.7).
+  of a volume it rebuilds instead of writing through it. A rebuilt volume
+  that fails its checksum is not installed and no volume is renamed
+  (unrar-rs 0.16.17).
+- `par repair` creates, writes and installs its staged files through one
+  handle on the working directory and one on its staging folder
+  (par2-rs 0.15.7).
 
 ## rarpar 0.11.2
 

@@ -7,6 +7,7 @@ use par3_rs::creation::{
 };
 use par3_rs::ingest::{IncrementalSet, PacketScanner, ScanEvent};
 use par3_rs::layout::{BlockLayout, ExtentKind};
+use par3_rs::paths::{PathRule, validate_component};
 use par3_rs::placement::{PlacementOptions, search_extent};
 use par3_rs::runtime::{EngineError, ExecutionOptions, MemoryBudget};
 use par3_rs::session::{Par3RepairSession, RepairStatus};
@@ -292,14 +293,46 @@ pub(crate) fn reject_symlinks(path: &Path) -> Result<(), RarparError> {
     Ok(())
 }
 
+/// Whether a name a PAR3 set records is only plain components, so that joined
+/// onto a directory it names something below it.
+///
+/// On Windows every component must also pass the engine's own table: a colon
+/// there opens an alternate data stream or another drive, a device name such
+/// as `NUL` or `com1.txt` opens the device, and a trailing dot or space is
+/// dropped, naming another file.
+pub(crate) fn is_plain_member_name(name: &str, windows: bool) -> bool {
+    !name.is_empty()
+        && !name.contains('\\')
+        && Path::new(name).components().all(|component| {
+            let Component::Normal(part) = component else {
+                return false;
+            };
+            !windows || part.to_str().is_some_and(is_windows_component)
+        })
+}
+
+/// Whether [`validate_component`] accepts `part`, but for its length limit,
+/// which counts bytes where Windows counts UTF-16 units: a long name is
+/// judged with each character outside Latin-1 (which holds the superscript
+/// digits of the device table) as one byte, so that a file Windows can hold
+/// is still verified.
+fn is_windows_component(part: &str) -> bool {
+    match validate_component(part) {
+        Ok(()) => true,
+        Err(violation) if violation.rule == PathRule::ComponentTooLong => {
+            let narrowed: String = part
+                .chars()
+                .map(|c| if c > '\u{ff}' { '_' } else { c })
+                .collect();
+            validate_component(&narrowed).is_ok()
+        }
+        Err(_) => false,
+    }
+}
+
 fn protected_path(root: &Path, name: &str) -> Result<PathBuf, RarparError> {
     let path = Path::new(name);
-    if name.is_empty()
-        || name.contains('\\')
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
+    if !is_plain_member_name(name, cfg!(windows)) {
         return Err(RarparError::Unsafe(format!(
             "unsafe PAR3 member path: {name}"
         )));
@@ -1316,6 +1349,83 @@ mod tests {
         /// The paths [`is_carrier_candidate`] read a magic from, on this thread.
         pub(super) static SNIFFED: std::cell::RefCell<Vec<PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn member_names_that_are_not_plain_on_windows() {
+        for name in [
+            "notes.txt:hidden",
+            "C:notes.txt",
+            "folder/notes.txt::$DATA",
+            "NUL",
+            "con",
+            "folder/Aux.txt",
+            "PRN.tar.gz",
+            "com1",
+            "COM9.log",
+            "lpt1.txt/notes.txt",
+            "LPT9",
+            "notes.",
+            "notes ",
+            "folder./notes.txt",
+        ] {
+            assert!(!is_plain_member_name(name, true), "{name}");
+            // `Path` itself sees the drive in `C:notes.txt` on Windows.
+            if cfg!(not(windows)) {
+                assert!(is_plain_member_name(name, false), "{name}");
+            }
+        }
+        for name in ["", "/notes.txt", "../notes.txt", "a/../b", "a\\b", "."] {
+            assert!(!is_plain_member_name(name, true), "{name}");
+            assert!(!is_plain_member_name(name, false), "{name}");
+        }
+        for name in [
+            "notes.txt",
+            "folder/.hidden",
+            "console.txt",
+            "COM10",
+            "a..b",
+        ] {
+            assert!(is_plain_member_name(name, true), "{name}");
+            assert!(is_plain_member_name(name, false), "{name}");
+        }
+        // 200 characters are 600 bytes, and a name Windows can hold.
+        let long = "\u{672c}".repeat(200);
+        assert!(is_plain_member_name(&long, true));
+        assert!(!is_plain_member_name(&format!("{long}:hidden"), true));
+        assert!(!is_plain_member_name(&format!("NUL.{long}"), true));
+        assert!(!is_plain_member_name(&format!("{long}."), true));
+    }
+
+    #[test]
+    fn protected_path_applies_the_hosts_own_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert_eq!(
+            protected_path(&root, "folder/notes.txt").unwrap(),
+            root.join("folder").join("notes.txt")
+        );
+        #[cfg(windows)]
+        for name in [
+            "notes.txt:hidden",
+            "C:notes.txt",
+            "nul.txt",
+            "notes.",
+            "notes ",
+        ] {
+            let error = protected_path(&root, name).unwrap_err();
+            assert!(matches!(error, RarparError::Unsafe(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unsafe PAR3 member path: {name}")),
+                "{error}"
+            );
+        }
+        #[cfg(not(windows))]
+        for name in ["notes.txt:hidden", "nul.txt", "notes."] {
+            assert_eq!(protected_path(&root, name).unwrap(), root.join(name));
+        }
     }
 
     /// The placement wrapper passes on what the read strategies need: without

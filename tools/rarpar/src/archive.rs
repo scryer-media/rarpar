@@ -27,6 +27,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use par3_rs::hash::QUICK_HASH_LEN;
 use par3_rs::packet::{CreatorPacket, GaloisField};
@@ -34,7 +35,7 @@ use rarpar::cli::{ArchiveFilter, ArchiveFormat, Cli, Par3ArchiveArgs, SidecarFor
 use serde_json::{Value, json};
 use sevenz_turbo::encoder_options::{EncoderOptions, Lzma2Options};
 use sevenz_turbo::{
-    ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, SourceReader,
+    ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, NtTime, SourceReader,
 };
 
 #[cfg(unix)]
@@ -586,14 +587,14 @@ impl Read for Input {
     }
 }
 
-/// The `--base-path` tree the members' files are read from.
+/// The `--base-path` tree the members' files and metadata are read from.
 struct Source {
     base: PathBuf,
     /// The base folder, opened once and held for the run.
     #[cfg(unix)]
     root: Dir,
-    /// The folder of the last member opened, below the base, so that
-    /// members in one folder walk down to it once.
+    /// The folder of the last member opened or looked up, below the base, so
+    /// that members in one folder walk down to it once.
     #[cfg(unix)]
     recent: Mutex<Option<(PathBuf, Dir)>>,
 }
@@ -621,8 +622,7 @@ impl Source {
     /// or any folder between it and the base swapped for a link fails the run
     /// instead of pulling a file from elsewhere into the archive. What the
     /// base's own path leads to after the handle was opened does not matter.
-    /// Only the content is read this way; a member's times and mode are still
-    /// looked up by path.
+    /// [`Source::metadata`] looks a member's times and mode up the same way.
     ///
     /// Elsewhere the file is opened by its path, and a link put at any
     /// component since the check is followed. Windows keeps that plain open
@@ -642,8 +642,80 @@ impl Source {
         Ok(file)
     }
 
+    /// What the archive records about a member besides its content, in one
+    /// lookup that does not open the member.
+    ///
+    /// On Unix it is reached as [`Source::open`] reaches the content: from the
+    /// base folder's own handle, following no symlink at any component, the
+    /// last included. Elsewhere it is looked up by path, and a link put at any
+    /// component since `collect` checked is followed.
+    ///
+    /// On every platform a member must still be the regular file or the
+    /// directory it was when it was collected.
+    fn metadata(&self, member: &Member) -> io::Result<MemberMeta> {
+        let shown = member.path.display();
+        let (meta, same) = self
+            .metadata_unchecked(member)
+            .map_err(|error| io::Error::new(error.kind(), format!("{shown}: {error}")))?;
+        if !same {
+            let kind = if member.directory {
+                "directory"
+            } else {
+                "regular file"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{shown} is no longer a {kind}"),
+            ));
+        }
+        Ok(meta)
+    }
+
+    /// The metadata, and whether it is of what `member` was collected as.
+    #[cfg(unix)]
+    fn metadata_unchecked(&self, member: &Member) -> io::Result<(MemberMeta, bool)> {
+        let stat = self.in_folder(&member.path, |dir, name| dir.stat_name(name))?;
+        let expected = if member.directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        };
+        let meta = MemberMeta {
+            len: stat.st_size as u64,
+            modified: system_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32),
+            mode: stat.st_mode as u32,
+        };
+        Ok((meta, stat.st_mode & libc::S_IFMT == expected))
+    }
+
+    #[cfg(not(unix))]
+    fn metadata_unchecked(&self, member: &Member) -> io::Result<(MemberMeta, bool)> {
+        let found = std::fs::metadata(&member.path)?;
+        let same = if member.directory {
+            found.is_dir()
+        } else {
+            found.is_file()
+        };
+        let meta = MemberMeta {
+            len: found.len(),
+            modified: found.modified().ok(),
+        };
+        Ok((meta, same))
+    }
+
     #[cfg(unix)]
     fn open_unchecked(&self, path: &Path) -> io::Result<File> {
+        self.in_folder(path, |dir, name| dir.open_existing(name))
+    }
+
+    /// Runs `act` on the folder `path` is directly in and its name there,
+    /// walking down from the base folder's handle without following a link.
+    #[cfg(unix)]
+    fn in_folder<T>(
+        &self,
+        path: &Path,
+        act: impl FnOnce(&Dir, &str) -> io::Result<T>,
+    ) -> io::Result<T> {
         let invalid = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -675,10 +747,7 @@ impl Source {
             }
             *recent = dir.map(|dir| (folder.to_owned(), dir));
         }
-        recent
-            .as_ref()
-            .map_or(&self.root, |(_, dir)| dir)
-            .open_existing(&name)
+        act(recent.as_ref().map_or(&self.root, |(_, dir)| dir), &name)
     }
 
     #[cfg(not(unix))]
@@ -686,6 +755,28 @@ impl Source {
         debug_assert!(path.starts_with(&self.base));
         File::open(path)
     }
+}
+
+/// What [`Source::metadata`] found.
+struct MemberMeta {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// The whole `st_mode`, file type included.
+    #[cfg(unix)]
+    mode: u32,
+}
+
+/// `secs` and `nanos` since the Unix epoch, `secs` negative before it.
+#[cfg(unix)]
+fn system_time(secs: i64, nanos: u32) -> Option<SystemTime> {
+    use std::time::Duration;
+    let whole = Duration::from_secs(secs.unsigned_abs());
+    let base = if secs < 0 {
+        UNIX_EPOCH.checked_sub(whole)
+    } else {
+        UNIX_EPOCH.checked_add(whole)
+    };
+    base?.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
 /// One archive member.
@@ -1455,6 +1546,41 @@ fn exact_lane(
     Ok(lane)
 }
 
+/// A member's 7z entry: what `ArchiveEntry::from_path` makes of the same
+/// metadata, less the access and creation times.
+///
+/// As 7-Zip stores by default: the modification time only. Reading a file
+/// moves its access time, so storing that would make the same inputs give a
+/// different archive every time.
+fn archive_entry(member: &Member, meta: &MemberMeta) -> ArchiveEntry {
+    let mut entry = if member.directory {
+        ArchiveEntry::new_directory(&member.name)
+    } else {
+        ArchiveEntry::new_file(&member.name)
+    };
+    if !member.directory {
+        entry.size = meta.len;
+        #[cfg(unix)]
+        {
+            // The mode in the high half, as p7zip marks it, beside the
+            // Windows attributes it stands in for.
+            const UNIX_EXTENSION: u32 = 0x8000;
+            const ARCHIVE: u32 = 0x20;
+            const READ_ONLY: u32 = 0x01;
+            entry.windows_attributes = (meta.mode << 16) | UNIX_EXTENSION | ARCHIVE;
+            if meta.mode & 0o222 == 0 {
+                entry.windows_attributes |= READ_ONLY;
+            }
+            entry.has_windows_attributes = true;
+        }
+    }
+    if let Some(date) = meta.modified.and_then(|time| NtTime::try_from(time).ok()) {
+        entry.last_modified_date = date;
+        entry.has_last_modified_date = u64::from(date) > 0;
+    }
+    entry
+}
+
 fn write_archive(
     tee: Tee,
     source: &Arc<Source>,
@@ -1465,16 +1591,6 @@ fn write_archive(
 ) -> Result<Tee, RarparError> {
     let mut writer = ArchiveWriter::new(tee).map_err(archive_error)?;
     writer.set_content_methods(methods);
-    let entry = |member: &Member| {
-        let mut entry = ArchiveEntry::from_path(&member.path, member.name.clone());
-        entry.name = member.name.clone();
-        // As 7-Zip stores by default: the modification time only. Reading
-        // a file moves its access time, so storing that would make the
-        // same inputs give a different archive every time.
-        entry.has_access_date = false;
-        entry.has_creation_date = false;
-        entry
-    };
     let input = |member: &Member| Input {
         source: source.clone(),
         path: member.path.clone(),
@@ -1486,16 +1602,15 @@ fn write_archive(
     let mut solid_entries = Vec::new();
     let mut solid_readers = Vec::new();
     for member in members {
+        let entry = archive_entry(member, &source.metadata(member)?);
         if member.directory || member.size == 0 {
-            result = writer
-                .push_archive_entry::<Input>(entry(member), None)
-                .map(|_| ());
+            result = writer.push_archive_entry::<Input>(entry, None).map(|_| ());
         } else if no_solid {
             result = writer
-                .push_archive_entry(entry(member), Some(input(member)))
+                .push_archive_entry(entry, Some(input(member)))
                 .map(|_| ());
         } else {
-            solid_entries.push(entry(member));
+            solid_entries.push(entry);
             solid_readers.push(SourceReader::new(input(member)));
         }
         if result.is_err() {
@@ -1532,16 +1647,13 @@ fn write_zip(
     // central directory are the ones its options were built from.
     let metas = members
         .iter()
-        .map(|member| std::fs::metadata(&member.path))
+        .map(|member| source.metadata(member))
         .collect::<io::Result<Vec<_>>>()?;
     #[cfg(unix)]
-    let special = {
-        use std::os::unix::fs::PermissionsExt;
-        metas
-            .iter()
-            .map(|meta| ((meta.permissions().mode() >> 8) & 0o16) as u8)
-            .collect()
-    };
+    let special = metas
+        .iter()
+        .map(|meta| ((meta.mode >> 8) & 0o16) as u8)
+        .collect();
     #[cfg(not(unix))]
     let special = vec![0; metas.len()];
     let active = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -1549,7 +1661,7 @@ fn write_zip(
     let mut buffer = vec![0u8; 256 << 10];
     for (member, meta) in members.iter().zip(&metas) {
         let mut options = SimpleFileOptions::default()
-            .last_modified_time(dos_time(meta))
+            .last_modified_time(dos_time(meta.modified))
             .large_file(member.size >= ZIP64_MEMBER);
         options = if level == 0 || member.directory {
             options.compression_method(CompressionMethod::Stored)
@@ -1560,8 +1672,7 @@ fn write_zip(
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            options = options.unix_permissions(meta.permissions().mode() & 0o7777);
+            options = options.unix_permissions(meta.mode & 0o7777);
         }
         if member.directory {
             writer
@@ -1687,12 +1798,10 @@ fn patch_special_bits(tail: &mut [u8], bits: &[u8]) -> Option<()> {
 
 /// A file's modification time as a ZIP stores it: local time, clamped to the
 /// years the format holds.
-fn dos_time(meta: &std::fs::Metadata) -> zip::DateTime {
-    let secs = meta
-        .modified()
-        .ok()
+fn dos_time(modified: Option<SystemTime>) -> zip::DateTime {
+    let secs = modified
         .and_then(|time| {
-            time.duration_since(std::time::UNIX_EPOCH)
+            time.duration_since(UNIX_EPOCH)
                 .map(|since| since.as_secs() as i64)
                 .ok()
         })
@@ -1725,6 +1834,8 @@ fn archive_error(error: sevenz_turbo::Error) -> RarparError {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn input_at(source: &Arc<Source>, path: &Path) -> Input {
@@ -1810,6 +1921,138 @@ mod tests {
                 .read_to_end(&mut read)
                 .unwrap_err();
             assert!(read.is_empty(), "{swapped}");
+        }
+    }
+
+    /// A folder above a member swapped for a link to an outside folder that
+    /// holds a file and a folder of the same names, with another mode and
+    /// time: the lookup fails instead of reporting the outside ones.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_is_not_read_through_a_folder_swapped_for_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        for swapped in ["shelf", "shelf/box"] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            for (root, mode, secs) in [
+                (base.as_path(), 0o640, 1_600_000_000),
+                (outside.path(), 0o600, 1_700_000_000),
+            ] {
+                std::fs::create_dir_all(root.join("shelf/box/inner")).unwrap();
+                let path = root.join("shelf/box/member.bin");
+                let file = File::create(&path).unwrap();
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                    .unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let source = Source::new(&base).unwrap();
+            let inputs = ["shelf/box/member.bin", "shelf/box/inner"].map(PathBuf::from);
+            let members = collect(&base, &inputs, 10).unwrap();
+            let meta = source.metadata(&members[0]).unwrap();
+            assert_eq!(meta.mode & 0o7777, 0o640);
+            assert_eq!(meta.modified, system_time(1_600_000_000, 0));
+
+            std::fs::rename(base.join(swapped), base.join("moved")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join(swapped), base.join(swapped)).unwrap();
+            let by_path = std::fs::metadata(&members[0].path).unwrap();
+            assert_eq!(by_path.permissions().mode() & 0o7777, 0o600);
+
+            // A new source, as the first still holds the folder it walked to.
+            let source = Source::new(&base).unwrap();
+            for member in &members {
+                assert!(source.metadata(member).is_err(), "{swapped}");
+            }
+        }
+    }
+
+    /// A member replaced by something of another type, a link included, is
+    /// refused by name.
+    #[test]
+    fn metadata_of_a_member_that_changed_type_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::write(base.join("file"), b"checked").unwrap();
+        std::fs::create_dir(base.join("folder")).unwrap();
+        let members = collect(&base, &["file", "folder"].map(PathBuf::from), 10).unwrap();
+        let source = Source::new(&base).unwrap();
+        let refused = |member: &Member, kind: &str| {
+            let error = source.metadata(member).err().expect("refused");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                format!("{} is no longer a {kind}", member.path.display())
+            );
+        };
+        std::fs::remove_file(base.join("file")).unwrap();
+        std::fs::remove_dir(base.join("folder")).unwrap();
+        std::fs::create_dir(base.join("file")).unwrap();
+        std::fs::write(base.join("folder"), b"file").unwrap();
+        refused(&members[0], "regular file");
+        refused(&members[1], "directory");
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::write(outside.path().join("file"), b"outside").unwrap();
+            std::fs::remove_dir(base.join("file")).unwrap();
+            std::fs::remove_file(base.join("folder")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("file"), base.join("file")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), base.join("folder")).unwrap();
+            refused(&members[0], "regular file");
+            refused(&members[1], "directory");
+        }
+    }
+
+    /// On a tree nothing touched, an entry holds what
+    /// `ArchiveEntry::from_path` gives, less the two times never stored.
+    #[test]
+    fn entries_match_the_writers_own_path_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("folder/inner")).unwrap();
+        let times = [
+            // Before 1970, with a fraction, and whole.
+            ("old.bin", UNIX_EPOCH - Duration::from_millis(86_400_250)),
+            ("empty.bin", UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
+            (
+                "folder/run.sh",
+                UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_700),
+            ),
+            ("folder/fixed.txt", UNIX_EPOCH + Duration::from_secs(1)),
+        ];
+        for (index, (name, time)) in times.iter().enumerate() {
+            let file = File::create(base.join(name)).unwrap();
+            if *name != "empty.bin" {
+                (&file).write_all(&vec![7; 100 + index]).unwrap();
+            }
+            file.set_modified(*time).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (name, mode) in [
+                ("folder/run.sh", 0o4755),
+                ("folder/fixed.txt", 0o444),
+                ("folder/inner", 0o1750),
+            ] {
+                std::fs::set_permissions(base.join(name), std::fs::Permissions::from_mode(mode))
+                    .unwrap();
+            }
+        }
+        let inputs = ["old.bin", "empty.bin", "folder"].map(PathBuf::from);
+        let members = collect(&base, &inputs, 10).unwrap();
+        assert_eq!(members.len(), 6);
+        let source = Source::new(&base).unwrap();
+        for member in &members {
+            let made = archive_entry(member, &source.metadata(member).unwrap());
+            let mut expected = ArchiveEntry::from_path(&member.path, member.name.clone());
+            assert!(expected.has_last_modified_date, "{}", member.name);
+            expected.has_access_date = false;
+            expected.access_date = NtTime::default();
+            expected.has_creation_date = false;
+            expected.creation_date = NtTime::default();
+            // Every field, as the entry prints them all.
+            assert_eq!(format!("{made:?}"), format!("{expected:?}"));
         }
     }
 

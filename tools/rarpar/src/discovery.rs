@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use par2_rs::FileStatFingerprint;
+use par3_rs::paths::{PathRule, validate_component};
 use serde::Serialize;
 
 use crate::cleanup::{CleanupManifest, CleanupResult};
@@ -1667,8 +1668,17 @@ fn common_base_dir(paths: &[PathBuf]) -> PathBuf {
 
 /// `label` as the name of one directory inside another: never empty, and
 /// never only dots, so it cannot name the directory itself or its parent.
+/// The folder a set labelled `label` is extracted to under `--output`: one
+/// plain name on this host.
 fn safe_label(label: &str) -> String {
-    let converted = label
+    safe_label_for(label, cfg!(windows))
+}
+
+/// [`safe_label`] for a Windows host or another. Windows drops trailing dots
+/// and opens a device for a name such as `nul` or `com1.backup`, so there
+/// the dots become `_` and a device name gets a leading `_`.
+fn safe_label_for(label: &str, windows: bool) -> String {
+    let mut converted = label
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
@@ -1679,10 +1689,20 @@ fn safe_label(label: &str) -> String {
         })
         .collect::<String>();
     if converted.chars().all(|ch| ch == '.') {
-        "rarpar-set".to_string()
-    } else {
-        converted
+        return "rarpar-set".to_string();
     }
+    if windows {
+        let kept = converted.trim_end_matches('.').len();
+        let dots = converted.len() - kept;
+        converted.truncate(kept);
+        converted.extend(std::iter::repeat_n('_', dots));
+        if validate_component(&converted)
+            .is_err_and(|violation| violation.rule == PathRule::ReservedDevice)
+        {
+            converted.insert(0, '_');
+        }
+    }
+    converted
 }
 
 pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
@@ -1740,6 +1760,38 @@ mod tests {
             ("../a b", ".._a_b"),
         ] {
             assert_eq!(safe_label(label), directory, "{label:?}");
+        }
+    }
+
+    /// The names Windows would not take as the folder named are changed
+    /// there and only there.
+    #[test]
+    fn a_label_names_the_folder_windows_makes() {
+        for (label, elsewhere, windows) in [
+            ("nul", "nul", "_nul"),
+            ("CON", "CON", "_CON"),
+            ("Prn", "Prn", "_Prn"),
+            ("aux.tar.gz", "aux.tar.gz", "_aux.tar.gz"),
+            ("Com1.backup", "Com1.backup", "_Com1.backup"),
+            ("COM0", "COM0", "_COM0"),
+            ("lpt9", "lpt9", "_lpt9"),
+            // The superscript digit is already replaced on every host.
+            ("COM\u{b9}", "COM_", "COM_"),
+            ("lpt\u{b3}.old", "lpt_.old", "lpt_.old"),
+            ("nul.", "nul.", "nul_"),
+            ("nul.txt.", "nul.txt.", "_nul.txt_"),
+            ("movie.", "movie.", "movie_"),
+            ("movie...", "movie...", "movie___"),
+            ("movie ", "movie_", "movie_"),
+            ("..a", "..a", "..a"),
+            ("..", "rarpar-set", "rarpar-set"),
+            ("movie.2024-x_1", "movie.2024-x_1", "movie.2024-x_1"),
+            ("console", "console", "console"),
+            ("com10", "com10", "com10"),
+            ("nul_", "nul_", "nul_"),
+        ] {
+            assert_eq!(safe_label_for(label, false), elsewhere, "{label:?}");
+            assert_eq!(safe_label_for(label, true), windows, "{label:?}");
         }
     }
 

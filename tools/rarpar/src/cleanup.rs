@@ -47,11 +47,12 @@ pub fn add_par3_carriers(
         set.metadata_complete
             && !set.protected_files.is_empty()
             && set.protected_files.iter().all(|name| {
-                working_dir
-                    .unwrap_or(&set.base_dir)
-                    .join(name)
-                    .canonicalize()
-                    .is_ok_and(|path| volumes.contains(&path))
+                crate::par3::is_plain_member_name(name, cfg!(windows))
+                    && working_dir
+                        .unwrap_or(&set.base_dir)
+                        .join(name)
+                        .canonicalize()
+                        .is_ok_and(|path| volumes.contains(&path))
             })
     };
     for set in sets.iter().filter(|set| consumed(set)) {
