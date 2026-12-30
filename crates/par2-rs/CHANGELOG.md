@@ -13,6 +13,10 @@
 - On Unix, a staged file is installed only if it is a regular file with no
   second link, and it is given its original's mode through a handle opened
   without following a link.
+- On Windows, a PAR2 file name's component is percent-encoded where the
+  running Windows version would open it as something else: a final dot or
+  space (`notes.` to `notes%2E`), and the first character of a device name
+  (`NUL` to `%4EUL`). Other hosts are unchanged.
 - Two files of a set that map to the same staged name fail the repair when
   the second is staged.
 
