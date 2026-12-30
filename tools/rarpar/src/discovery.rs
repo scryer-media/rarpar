@@ -1481,6 +1481,8 @@ fn rar_group_key(file: &DiscoveredFile, info: &RarVolumeInfo) -> String {
     format!("{}:{}", parent_key(&file.path), label)
 }
 
+/// Whether the file at `path` is named for the set `label`: the label alone,
+/// or followed by a `.` and more. `show2.par2` is not named for `show`.
 fn label_related(label: &str, path: Option<&Path>) -> bool {
     let Some(path) = path else {
         return false;
@@ -1489,7 +1491,10 @@ fn label_related(label: &str, path: Option<&Path>) -> bool {
         return false;
     };
     let stem = set_hint(path).unwrap_or_else(|| name.to_string());
-    stem == label || name.starts_with(label)
+    stem == label
+        || name
+            .strip_prefix(label)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// Read at most `len` bytes from the start of `path` for a format check.
@@ -1743,6 +1748,22 @@ mod tests {
         names
             .iter()
             .all(|name| fixture_is_hydrated(&rar4_fixture(name)))
+    }
+
+    #[test]
+    fn a_related_name_continues_the_label_at_a_dot() {
+        for name in [
+            "show",
+            "show.par2",
+            "show.vol00+01.par2",
+            "show.part1.rar",
+            "show.extras.par2",
+        ] {
+            assert!(label_related("show", Some(Path::new(name))), "{name}");
+        }
+        for name in ["show2.par2", "show-extras.par2", "showcase.vol00+01.par2"] {
+            assert!(!label_related("show", Some(Path::new(name))), "{name}");
+        }
     }
 
     #[test]

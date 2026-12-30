@@ -300,6 +300,7 @@ Usage: 7z <command> [<switches>...] <archive_name> [<file_names>...] [@listfile]
   -r[-|0] : Recurse subdirectories for name search
   -scrc[CRC32] : set hash function for x, e, h commands
   -sdel : delete files after extraction
+  -smemx{Size}[b|k|m|g|t] : set limit of memory for decoding one block (default 4g)
   -slt : show technical information for l (List) command
   -so : write data to stdout
   -spd : disable wildcard matching for file names
@@ -616,6 +617,13 @@ fn parse_options(parsed: &Parsed, session: &mut Session) -> Result<Options, Line
             };
         }
     }
+    let memory_limit = match parsed.get("smemx").strings.first().map(String::as_str) {
+        None | Some("") => None,
+        Some(text) => Some(
+            byte_size(text)
+                .ok_or_else(|| LineError::new("Unsupported switch postfix -smemx", text))?,
+        ),
+    };
     if parsed.has("p") {
         session.password = Some(parsed.get("p").strings[0].clone());
     }
@@ -643,12 +651,31 @@ fn parse_options(parsed: &Parsed, session: &mut Session) -> Result<Options, Line
             out_dir,
             overwrite,
             threads,
+            memory_limit,
         },
         hash,
         technical: parsed.has("slt"),
         headers: !parsed.has("ba"),
         delete_after: parsed.has("sdel"),
     })
+}
+
+/// A size as 7-Zip's switches write one: a number of bytes, or of the unit
+/// its last letter names.
+fn byte_size(text: &str) -> Option<u64> {
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let shift = match text[digits.len()..].to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" => 10,
+        "m" => 20,
+        "g" => 30,
+        "t" => 40,
+        _ => return None,
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
 fn stream_target(parsed: &Parsed, key: &str, default: u8) -> u8 {
@@ -1166,6 +1193,7 @@ fn run_extract(session: &mut Session, options: Options, archives: Vec<(String, u
             setup.out_dir = String::new();
         }
         let selected = extract::selection(&opened.archive.files, &options.censor);
+        let physical_size = opened.physical_size;
         match extract::extract(session, &setup, &mut stats, opened, selected) {
             Ending::Done { errors: 0, written } => {
                 ok += 1;
@@ -1173,12 +1201,14 @@ fn run_extract(session: &mut Session, options: Options, archives: Vec<(String, u
                 // An archive is deleted only when something was written from
                 // it: not when the filters selected nothing, nor when the
                 // overwrite policy skipped every destination.
+                // Only the volumes the archive reaches into go: a numbered
+                // file past its end was never part of it.
                 // A volume that cannot be deleted is an error of this archive:
                 // it is named with the system's reason, and the archive is no
                 // longer counted as OK, so the command does not exit 0.
                 if delete_after && !setup.test && written > 0 {
                     let mut failed = 0u64;
-                    for volume in &set.paths {
+                    for volume in set.spanned(physical_size) {
                         match fs::remove_file(volume) {
                             Err(error) if error.kind() != io::ErrorKind::NotFound => {
                                 failed += 1;

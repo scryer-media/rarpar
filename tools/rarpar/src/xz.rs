@@ -344,29 +344,34 @@ fn compress(cli: &Cli, input: &Path, args: &XzCompressArgs) -> Result<Value, Rar
         .transpose()?;
     // The archive stays staged until its set is staged too, so a set that
     // cannot be written replaces nothing, as `par3 archive` does.
-    let (written, staged) = stage_output(output.as_deref(), ".rarpar-xz-", |sink| {
-        let sink: Box<dyn Write + '_> = match set.as_mut() {
-            Some(sidecar) => Box::new(SidecarWriter {
+    let (written, staged) = stage_output(
+        output.as_deref(),
+        input_meta.as_ref(),
+        ".rarpar-xz-",
+        |sink| {
+            let sink: Box<dyn Write + '_> = match set.as_mut() {
+                Some(sidecar) => Box::new(SidecarWriter {
+                    inner: sink,
+                    sidecar,
+                }),
+                None => Box::new(sink),
+            };
+            let mut counter = CountingWriter {
                 inner: sink,
-                sidecar,
-            }),
-            None => Box::new(sink),
-        };
-        let mut counter = CountingWriter {
-            inner: sink,
-            count: 0,
-        };
-        let mut writer = XzWriter::new(&mut counter, &props)
-            .map_err(|error| codec_error(io::Error::other(error)))?;
-        writer
-            .set_check(check_type(args.check))
-            .map_err(|error| codec_error(io::Error::other(error)))?;
-        writer.set_block_size(block_size);
-        writer.set_threads(threads as usize);
-        io::copy(&mut source, &mut writer).map_err(codec_error)?;
-        writer.finish().map_err(codec_error)?;
-        Ok(counter.count)
-    })?;
+                count: 0,
+            };
+            let mut writer = XzWriter::new(&mut counter, &props)
+                .map_err(|error| codec_error(io::Error::other(error)))?;
+            writer
+                .set_check(check_type(args.check))
+                .map_err(|error| codec_error(io::Error::other(error)))?;
+            writer.set_block_size(block_size);
+            writer.set_threads(threads as usize);
+            io::copy(&mut source, &mut writer).map_err(codec_error)?;
+            writer.finish().map_err(codec_error)?;
+            Ok(counter.count)
+        },
+    )?;
     let consumed = consumed.get();
     report["input_bytes"] = json!(consumed);
     report["output_bytes"] = json!(written);

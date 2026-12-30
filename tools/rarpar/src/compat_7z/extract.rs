@@ -8,7 +8,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crc_turbo::{CrcAlgorithm, Digest};
-use sevenz_turbo::{ArchiveEntry, ArchiveReader, BlockErrorKind, Error as SevenZError, Password};
+use sevenz_turbo::{
+    ArchiveEntry, ArchiveLimits, ArchiveReader, Block, BlockDecoder, BlockErrorKind,
+    Error as SevenZError, Password,
+};
 
 use super::censor::{Censor, split_path};
 use super::format::{
@@ -20,6 +23,11 @@ use super::{Session, errno_text, filetime_of};
 /// The longest symlink target buffered; anything longer is refused while it
 /// streams, never accumulated.
 const MAX_LINK_TARGET: usize = 4096;
+
+/// The decoder memory one block may ask for when `-smemx` does not say: every
+/// dictionary 7-Zip offers fits, and a chain of coders that each declare one
+/// does not.
+const DEFAULT_MEMORY_LIMIT: u64 = 4 << 30;
 
 /// Why a member's folders could not be made safely.
 #[derive(Debug)]
@@ -288,10 +296,10 @@ mod anchored {
 /// with `CREATE_NEW` and `FILE_FLAG_OPEN_REPARSE_POINT`, so a link planted at
 /// its name is refused rather than written through, and the new handle is
 /// checked to be a plain file. The output folder itself is the caller's
-/// choice, so a link there is followed. Metadata set after the walk, once
-/// the handles are closed, still finds its member by path, but changes it
-/// through one handle opened on that name with `FILE_FLAG_OPEN_REPARSE_POINT`
-/// (`set_metadata`); the folders above it are no longer held then.
+/// choice, so a link there is followed. A file's metadata is set through the
+/// handle it was written with; a folder's is set through a handle opened on
+/// its name with `FILE_FLAG_OPEN_REPARSE_POINT` (`set_metadata`), after a
+/// fresh walk that holds it and the folders above it.
 #[cfg(not(unix))]
 mod anchored {
     use std::fs::{self, File, OpenOptions};
@@ -508,6 +516,8 @@ pub(super) struct Setup {
     pub out_dir: String,
     pub overwrite: Overwrite,
     pub threads: u32,
+    /// `-smemx`: the decoder memory one block may use, in bytes.
+    pub memory_limit: Option<u64>,
 }
 
 /// `-scrc`: the sums 7-Zip prints after extracting.
@@ -711,17 +721,17 @@ fn correct_parts(name: &str, is_dir: bool) -> Vec<String> {
 }
 
 fn correct_parts_for(name: &str, is_dir: bool, windows: bool) -> Vec<String> {
-    let mut parts = split_path(name);
-    let mut index = 0;
-    while index < parts.len() {
-        let part = &mut parts[index];
+    let split = split_path(name);
+    let last = split.len().saturating_sub(1);
+    let mut parts = Vec::with_capacity(split.len());
+    for (index, mut part) in split.into_iter().enumerate() {
         if part == "." || part == ".." {
             part.clear();
         } else if windows {
-            *part = part
+            part = part
                 .chars()
                 .map(|c| {
-                    if matches!(c, ':' | '*' | '?' | '<' | '>' | '|' | '"' | '/')
+                    if matches!(c, ':' | '*' | '?' | '<' | '>' | '|' | '\u{22}' | '/')
                         || (c as u32) < 0x20
                     {
                         '_'
@@ -734,18 +744,17 @@ fn correct_parts_for(name: &str, is_dir: bool, windows: bool) -> Vec<String> {
             let tail = part.len() - trimmed;
             part.truncate(trimmed);
             part.push_str(&"_".repeat(tail));
-            if windows_device_name(part) {
+            if windows_device_name(&part) {
                 part.insert(0, '_');
             }
         }
-        if parts[index].is_empty() {
-            if is_dir || index != parts.len() - 1 {
-                parts.remove(index);
+        if part.is_empty() {
+            if is_dir || index != last {
                 continue;
             }
-            parts[index] = "_".to_owned();
+            part.push('_');
         }
-        index += 1;
+        parts.push(part);
     }
     if !is_dir && parts.is_empty() {
         parts.push("_".to_owned());
@@ -775,22 +784,29 @@ fn auto_rename(dir: &Dir, file: &str) -> Option<String> {
 }
 
 /// Whether a link target stays inside the output folder.
+///
+/// A `..` after a named part is refused. The system resolves such a `..` from
+/// wherever the name leads, so a name that is a link, now or once a later
+/// member makes it one, would climb from the link's target instead of from
+/// the parts counted here. Leading `..`s climb from the link's own folder,
+/// which was reached without following a link.
 #[cfg(unix)]
 fn link_is_safe(item_parts: &[String], target: &str) -> bool {
     if target.starts_with('/') {
         return false;
     }
-    let mut depth = item_parts.len() as isize - 1;
+    let mut above = item_parts.len().saturating_sub(1);
+    let mut named = false;
     for part in target.split('/') {
         match part {
             "" | "." => {}
             ".." => {
-                depth -= 1;
-                if depth < 0 {
+                if named || above == 0 {
                     return false;
                 }
+                above -= 1;
             }
-            _ => depth += 1,
+            _ => named = true,
         }
     }
     true
@@ -804,10 +820,12 @@ const CANNOT_SET_TIME: &str = "Cannot set file time";
 const CANNOT_SET_ATTRIBUTE: &str = "Cannot set file attribute";
 
 /// The folder walk's failure as the system error it stands for.
-#[cfg(unix)]
 fn folder_io(error: FolderError) -> io::Error {
     match error {
+        #[cfg(unix)]
         FolderError::Link => io::Error::from_raw_os_error(libc::ELOOP),
+        #[cfg(not(unix))]
+        FolderError::Link => io::Error::other("a folder on the way is a link"),
         FolderError::Io(error) => error,
     }
 }
@@ -905,6 +923,16 @@ fn set_metadata(path: &Path, item: &Item) -> Result<(), MetadataError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err((CANNOT_SET_ATTRIBUTE, error)),
     };
+    apply_metadata(&file, item)
+}
+
+/// Sets a member's time and read-only attribute through an open handle on
+/// its output. Every step is tried; the first that fails is returned.
+#[cfg(windows)]
+fn apply_metadata(file: &File, item: &Item) -> Result<(), MetadataError> {
+    let readonly = item
+        .attrib
+        .is_some_and(|attrib| attrib & ATTRIB_READONLY != 0);
     let mut first = None;
     if let Some(ticks) = item.mtime {
         let time = filetime_of(ticks);
@@ -986,8 +1014,52 @@ fn is_checksum_failure(error: &io::Error) -> bool {
         .is_some_and(|inner| matches!(inner, SevenZError::ChecksumVerificationFailed))
 }
 
-/// The text 7-Zip prints for a member its block could not deliver.
+/// Whether a block was refused because its decoders ask for more memory than
+/// its limit.
+fn is_memory_refusal(error: &SevenZError) -> bool {
+    match error {
+        SevenZError::BlockDecode { cause, .. } => is_memory_refusal(cause),
+        error => error.limit_hit() == Some(sevenz_turbo::Limit::MemoryBytes),
+    }
+}
+
+/// The limits a block is decoded under. Without `-smemx`, a block whose coders
+/// declare no more than [`DEFAULT_MEMORY_LIMIT`] between them needs no other
+/// bound and decodes under the library's defaults, whose fast paths a finite
+/// limit turns off; the rest are judged by the library, which counts a
+/// dictionary only up to the data it covers.
+fn block_limits(block: &Block, memory_limit: Option<u64>) -> ArchiveLimits {
+    limits_for(
+        block
+            .coders
+            .iter()
+            .map(|coder| sevenz_turbo::coder_memory_estimate(coder).ok()),
+        memory_limit,
+    )
+}
+
+/// [`block_limits`] from each coder's declared bytes, `None` for a coder of
+/// unknown need.
+fn limits_for(
+    mut declared: impl Iterator<Item = Option<u64>>,
+    memory_limit: Option<u64>,
+) -> ArchiveLimits {
+    if let Some(limit) = memory_limit {
+        return ArchiveLimits::memory(limit);
+    }
+    let total = declared.try_fold(0u64, |total, bytes| Some(total.saturating_add(bytes?)));
+    match total {
+        Some(total) if total <= DEFAULT_MEMORY_LIMIT => ArchiveLimits::default(),
+        _ => ArchiveLimits::memory(DEFAULT_MEMORY_LIMIT),
+    }
+}
+
+/// The text 7-Zip prints for a member its block could not deliver, or this
+/// facade's own for a block over the memory limit.
 fn decode_message(error: &SevenZError, encrypted: bool) -> &'static str {
+    if is_memory_refusal(error) {
+        return "Decoding needs more memory than the limit (-smemx raises it)";
+    }
     let (kind, ended_early) = match error {
         SevenZError::BlockDecode { kind, .. } => (
             Some(*kind),
@@ -1048,8 +1120,12 @@ impl Extractor<'_> {
             .folder(&place.folders, false)
             .map_err(|error| (CANNOT_SET_ATTRIBUTE, folder_io(error)))
             .and_then(|(dir, _)| set_metadata_at(&dir, &place.name, item));
+        // The folders stay held while the name is opened below them.
         #[cfg(not(unix))]
-        let result = set_metadata(Path::new(&place.path), item);
+        let result = self
+            .folder(&place.folders, false)
+            .map_err(|error| (CANNOT_SET_ATTRIBUTE, folder_io(error)))
+            .and_then(|_held| set_metadata(Path::new(&place.path), item));
         self.metadata_result(result, &place.path);
     }
 
@@ -1128,7 +1204,11 @@ impl Extractor<'_> {
                 return;
             }
         }
-        self.dirs.push((parts, path, item.clone()));
+        // A name of dots alone is the output folder itself, which is the
+        // caller's: its time and mode are not the archive's to set.
+        if !parts.is_empty() {
+            self.dirs.push((parts, path, item.clone()));
+        }
     }
 
     /// The overwrite decision for an existing output in `dir`; `None` skips
@@ -1443,11 +1523,19 @@ impl Extractor<'_> {
             Some(file) if !item.symlink => apply_metadata(file, &item),
             _ => set_metadata_at(&dir, &place.name, &item),
         };
-        #[cfg(not(unix))]
+        // `dir` holds the folders on the way until this is done.
+        #[cfg(windows)]
+        let result = match &file {
+            Some(file) => apply_metadata(file, &item),
+            None => set_metadata(Path::new(&place.path), &item),
+        };
+        #[cfg(not(any(unix, windows)))]
         let result = {
-            drop((file, dir));
+            drop(file);
             set_metadata(Path::new(&place.path), &item)
         };
+        #[cfg(not(unix))]
+        drop(dir);
         self.metadata_result(result, &place.path);
         Ok(())
     }
@@ -1556,10 +1644,7 @@ fn parallel_test(
     };
     // Limit simultaneous decoder allocations. A larger single decoder still
     // works through the ordinary serial path.
-    let limits = sevenz_turbo::ArchiveLimits {
-        memory_limit_bytes: 256 << 20,
-        ..Default::default()
-    };
+    let limits = ArchiveLimits::memory(setup.memory_limit.unwrap_or(u64::MAX).min(256 << 20));
     let source = std::sync::Arc::new(source);
     let Ok(mut reader) = ArchiveReader::from_archive_with_limits(
         opened.archive.clone(),
@@ -1600,7 +1685,9 @@ pub(super) fn extract(
         };
     }
     let Opened {
-        archive, reader, ..
+        archive,
+        mut reader,
+        ..
     } = opened;
     let items: Vec<Item> = archive.files.iter().map(Item::from_entry).collect();
     let count = items.len();
@@ -1640,13 +1727,7 @@ pub(super) fn extract(
         buffer: vec![0u8; 1 << 20],
     };
     let mut password = extractor.session.password.clone();
-    let mut reader = ArchiveReader::from_archive(
-        archive.clone(),
-        reader,
-        Password::from(password.as_deref().unwrap_or("")),
-    );
-    reader.set_thread_count(setup.threads);
-    reader.set_verify_checksums(false);
+    let mut key = Password::from(password.as_deref().unwrap_or(""));
 
     let ending = 'blocks: {
         for (block, files) in block_files.iter().enumerate() {
@@ -1665,51 +1746,50 @@ pub(super) fn extract(
             if encrypted[block] && password.is_none() {
                 match extractor.session.ask_password() {
                     Some(text) => {
-                        password = Some(text.clone());
-                        let source = reader.into_source();
-                        reader = ArchiveReader::from_archive(
-                            archive.clone(),
-                            source,
-                            Password::from(text.as_str()),
-                        );
-                        reader.set_thread_count(setup.threads);
-                        reader.set_verify_checksums(false);
+                        key = Password::from(text.as_str());
+                        password = Some(text);
                     }
                     None => break 'blocks Some(Stop::Abort),
                 }
             }
             let mut position = 0usize;
-            let result = match reader.block_decoder(block) {
-                Ok(decoder) => decoder.for_each_entries(&mut |entry, data| {
-                    if !entry.has_stream {
-                        return Ok(true);
+            let decoder = BlockDecoder::with_limits(
+                setup.threads,
+                block,
+                &archive,
+                &key,
+                &mut reader,
+                block_limits(&archive.blocks[block], setup.memory_limit),
+            )
+            .with_verify_checksums(false);
+            let result = decoder.for_each_entries(&mut |entry, data| {
+                if !entry.has_stream {
+                    return Ok(true);
+                }
+                let Some(&index) = files.get(position) else {
+                    return Ok(true);
+                };
+                position += 1;
+                let outcome = extractor.flush_until(index).and_then(|()| {
+                    if extractor.selected[index] {
+                        extractor.file(index, Some(data))
+                    } else {
+                        // 7-Zip counts the members it decodes past in a
+                        // solid block, though it writes none of them.
+                        extractor.stats.files += 1;
+                        extractor.stats.size += extractor.items[index].size;
+                        extractor.drain(data)
                     }
-                    let Some(&index) = files.get(position) else {
-                        return Ok(true);
-                    };
-                    position += 1;
-                    let outcome = extractor.flush_until(index).and_then(|()| {
-                        if extractor.selected[index] {
-                            extractor.file(index, Some(data))
-                        } else {
-                            // 7-Zip counts the members it decodes past in a
-                            // solid block, though it writes none of them.
-                            extractor.stats.files += 1;
-                            extractor.stats.size += extractor.items[index].size;
-                            extractor.drain(data)
-                        }
-                    });
-                    match outcome {
-                        Ok(()) => Ok(index != last),
-                        Err(Stop::Read(error)) => Err(SevenZError::from(error)),
-                        Err(stop) => {
-                            extractor.stop = Some(stop);
-                            Err(SevenZError::from(io::Error::other("stopped")))
-                        }
+                });
+                match outcome {
+                    Ok(()) => Ok(index != last),
+                    Err(Stop::Read(error)) => Err(SevenZError::from(error)),
+                    Err(stop) => {
+                        extractor.stop = Some(stop);
+                        Err(SevenZError::from(io::Error::other("stopped")))
                     }
-                }),
-                Err(error) => Err(error),
-            };
+                }
+            });
             if let Some(stop) = extractor.stop.take() {
                 break 'blocks Some(stop);
             }
@@ -1731,10 +1811,10 @@ pub(super) fn extract(
             .map_err(|error| (CANNOT_SET_ATTRIBUTE, folder_io(error)))
             .and_then(|(dir, _)| apply_metadata(&dir.0, item));
         #[cfg(not(unix))]
-        let result = {
-            let _ = parts;
-            set_metadata(path, item)
-        };
+        let result = extractor
+            .folder(parts, false)
+            .map_err(|error| (CANNOT_SET_ATTRIBUTE, folder_io(error)))
+            .and_then(|_held| set_metadata(path, item));
         extractor.metadata_result(result, &path.display().to_string());
     }
     // Folder metadata is set before the count is taken, so a folder whose
@@ -1939,5 +2019,48 @@ mod tests {
             &["deep".to_owned(), "pivot".to_owned()],
             "../sibling"
         ));
+    }
+
+    /// A `..` that follows a name may climb from wherever that name leads, so
+    /// it is refused even where the parts alone stay inside.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_target_never_climbs_after_a_name() {
+        let parts = ["deep".to_owned(), "pivot".to_owned()];
+        for target in ["a/..", "a/../b", "../a/../b", "./a/./../b"] {
+            assert!(!link_is_safe(&parts, target), "{target}");
+        }
+        for target in ["a/b", "../a/b", "./..//a", ".."] {
+            assert!(link_is_safe(&parts, target), "{target}");
+        }
+        assert!(!link_is_safe(&parts, "../.."));
+    }
+
+    #[test]
+    fn empty_and_dot_parts_are_dropped_in_one_pass() {
+        assert_eq!(
+            correct_parts_for("a//./b/../c", false, false),
+            ["a", "b", "c"]
+        );
+        assert_eq!(correct_parts_for("a/..", false, false), ["a", "_"]);
+        assert_eq!(correct_parts_for("..", false, false), ["_"]);
+        assert_eq!(correct_parts_for("a/./", true, false), ["a"]);
+        assert!(correct_parts_for("./..", true, false).is_empty());
+        // Quadratic work on a name this long would not finish.
+        let long = "./".repeat(1 << 20) + "end";
+        assert_eq!(correct_parts_for(&long, false, false), ["end"]);
+    }
+
+    #[test]
+    fn a_block_is_bounded_by_what_its_coders_declare() {
+        let limit = |declared: &[Option<u64>], given| {
+            limits_for(declared.iter().copied(), given).memory_limit_bytes
+        };
+        let dictionary = Some(1536 << 20);
+        assert_eq!(limit(&[dictionary], None), u64::MAX);
+        assert_eq!(limit(&[dictionary; 4], None), DEFAULT_MEMORY_LIMIT);
+        assert_eq!(limit(&[Some(u64::MAX); 2], None), DEFAULT_MEMORY_LIMIT);
+        assert_eq!(limit(&[dictionary, None], None), DEFAULT_MEMORY_LIMIT);
+        assert_eq!(limit(&[dictionary], Some(7)), 7);
     }
 }

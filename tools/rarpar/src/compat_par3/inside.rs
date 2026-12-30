@@ -15,7 +15,7 @@ use par3_rs::inside::{ContainerLimits, SelfRepairPlan};
 use par3_rs::layout::{ExtentKind, FileLayout};
 use par3_rs::runtime::EngineError;
 use par3_rs::session::Par3RepairSession;
-use par3_rs::{Fingerprint, InputSetId};
+use par3_rs::{Fingerprint, InputSetId, ScanLimits};
 
 const MAGIC: &[u8; 8] = b"PAR3\0PKT";
 const HEADER: usize = 48;
@@ -130,32 +130,18 @@ pub(super) fn self_repair(
     let plan = SelfRepairPlan::replacement(session, matrix, &[], ContainerLimits::default())?;
     plan.execute(session, &temporary, base)?;
 
-    let mut options = OpenOptions::new();
-    options.write(true);
-    // The rebuilt file is a regular file this repair just installed at the
-    // name; a symlink there now (another process writing to the folder)
-    // fails the open instead of taking the packet bytes and zeros.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
-    let mut output = options.open(&temporary)?;
-    output.seek(SeekFrom::Start(gap.start))?;
-    let copied = copy_complete_packets(path, &mut output, gap.end - gap.start, found)?;
-    if copied > gap.end - gap.start {
+    let copied = match refill(path, &temporary, &gap, found) {
+        Ok(copied) => copied,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+    };
+    if !copied {
         // par3cmdline's rebuilt file would not match the File packet.
-        drop(output);
         std::fs::remove_file(&temporary)?;
         return Ok(false);
     }
-    let mut zeros = vec![0u8; 64 << 10];
-    let mut left = gap.end - gap.start - copied;
-    while left > 0 {
-        let take = left.min(zeros.len() as u64) as usize;
-        output.write_all(&zeros[..take])?;
-        left -= take as u64;
-    }
-    zeros.clear();
-    output.sync_all()?;
-    drop(output);
 
     // As par3cmdline does on this platform: the damaged file becomes `.1`,
     // replacing any earlier backup of that name.
@@ -172,6 +158,57 @@ pub(super) fn self_repair(
     Ok(true)
 }
 
+/// Replace the packets the engine wrote into the `gap` of the rebuilt file at
+/// `temporary` with the complete packets of the damaged file at `path`, then
+/// zeros. Returns whether they fit the gap.
+fn refill(
+    path: &Path,
+    temporary: &Path,
+    gap: &Range<u64>,
+    found: &[Range<u64>],
+) -> io::Result<bool> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    // The rebuilt file is a regular file this repair just installed at the
+    // name; a symlink there now (another process writing to the folder)
+    // fails the open instead of taking the packet bytes and zeros.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let mut output = options.open(temporary)?;
+    let written = packets_end(&mut output, gap)?;
+    output.seek(SeekFrom::Start(gap.start))?;
+    let copied = copy_complete_packets(path, &mut output, gap.end - gap.start, found)?;
+    if copied > gap.end - gap.start {
+        return Ok(false);
+    }
+    // Past the engine's packets the gap was never written and reads as zeros.
+    let zeros = vec![0u8; 64 << 10];
+    let mut left = written.saturating_sub(gap.start + copied);
+    while left > 0 {
+        let take = left.min(zeros.len() as u64) as usize;
+        output.write_all(&zeros[..take])?;
+        left -= take as u64;
+    }
+    output.sync_all()?;
+    Ok(true)
+}
+
+/// Where the run of packets that starts `gap` ends, by their headers alone.
+fn packets_end(file: &mut File, gap: &Range<u64>) -> io::Result<u64> {
+    let mut at = gap.start;
+    let mut header = [0u8; HEADER];
+    while gap.end - at >= HEADER as u64 {
+        file.seek(SeekFrom::Start(at))?;
+        file.read_exact(&mut header)?;
+        let length = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        if &header[..8] != MAGIC || length < HEADER as u64 || length > gap.end - at {
+            break;
+        }
+        at += length;
+    }
+    Ok(at)
+}
+
 /// Copy every complete packet found in `source` to `output`, in file order,
 /// until `limit` bytes have been copied, as par3cmdline's `copy_inside_data`
 /// does: it reads a window the size of the packet region rounded up to 4 KiB,
@@ -181,7 +218,10 @@ pub(super) fn self_repair(
 /// The window is followed exactly but never held in memory: the region can be
 /// far larger than the archive, and its size comes from untrusted metadata.
 /// Bytes are read through a bounded cache, and a packet is hashed and then
-/// copied in bounded pieces.
+/// copied in bounded pieces. Candidates whose fingerprint does not match cost
+/// at most [`ScanLimits::DEFAULT_MAX_FAILED_HASH_PASSES`] times the file's
+/// length of hashing, as when the packets are first loaded; past that the
+/// repair fails.
 fn copy_complete_packets(
     source: &Path,
     output: &mut File,
@@ -196,6 +236,7 @@ fn copy_complete_packets(
     let file_len = input.len;
     let mut file_offset = 0u64;
     let mut total = 0u64;
+    let mut failed = 0u64;
     while total < limit {
         // Skip found slices that overlap the next packet header position.
         let mut index = 0;
@@ -245,6 +286,12 @@ fn copy_complete_packets(
                 Ok(())
             })?;
             if hash.finalize()[..] != stored[..] {
+                failed = failed.saturating_add(length);
+                if failed > file_len.saturating_mul(ScanLimits::DEFAULT_MAX_FAILED_HASH_PASSES) {
+                    return Err(io::Error::other(
+                        "damaged packets exceed the packet hashing work limit",
+                    ));
+                }
                 offset += 8;
                 continue;
             }

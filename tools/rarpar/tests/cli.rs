@@ -5787,3 +5787,42 @@ fn rar_extract_overwrite_never_links_through_a_destination_symlink() {
     );
     assert_outside_secret_untouched(&secret);
 }
+
+/// `rar extract` makes a folder member as it makes files: a symlink at its
+/// name is replaced by a folder, never followed, and the folder gets its
+/// archived time after the members inside it are written.
+#[cfg(unix)]
+#[test]
+fn rar_extract_makes_folders_without_following_links() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = fixture(&[
+        "crates",
+        "unrar-rs",
+        "tests",
+        "fixtures",
+        "rar5",
+        "rar5_dirs.rar",
+    ]);
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let outside = temp.path().join("outside");
+    let out_dir = temp.path().join("out");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(&out_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, out_dir.join("subdir")).unwrap();
+    let output = run(&[
+        OsStr::new("--overwrite"),
+        OsStr::new("rar"),
+        OsStr::new("extract"),
+        archive.as_os_str(),
+        out_dir.as_os_str(),
+    ]);
+    assert_success(&output, "rar extract over a planted link");
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    for name in ["subdir", "subdir/nested"] {
+        let folder = std::fs::symlink_metadata(out_dir.join(name)).unwrap();
+        assert!(folder.is_dir(), "{name}");
+        assert!(folder.modified().unwrap() < started, "{name}");
+    }
+    assert!(out_dir.join("subdir/a.txt").is_file());
+    assert!(out_dir.join("subdir/nested/b.txt").is_file());
+}

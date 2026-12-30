@@ -213,7 +213,15 @@ pub struct Staged {
 
 impl Staged {
     /// Stages `destination` as a hidden file whose name starts with `prefix`.
-    pub fn create(destination: &Path, prefix: &str) -> Result<Self, RarparError> {
+    ///
+    /// Bytes made from a file (`input`) are readable by their owner only until
+    /// [`Staged::install`] gives them that file's permissions. Without one, as
+    /// from a pipe, the output is an ordinary new file from the start.
+    pub fn create(
+        destination: &Path,
+        input: Option<&Metadata>,
+        prefix: &str,
+    ) -> Result<Self, RarparError> {
         let directory = match destination.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
@@ -221,9 +229,12 @@ impl Staged {
         std::fs::create_dir_all(&directory)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(prefix);
-        // The output is an ordinary file, not a private temporary.
         #[cfg(unix)]
-        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(
+            if input.is_some() { 0o600 } else { 0o666 },
+        ));
+        #[cfg(not(unix))]
+        let _ = input;
         Ok(Self {
             file: builder.tempfile_in(&directory)?,
             destination: destination.to_path_buf(),
@@ -290,7 +301,7 @@ pub fn write_output<T>(
     prefix: &str,
     write: impl FnOnce(&mut dyn Write) -> Result<T, RarparError>,
 ) -> Result<T, RarparError> {
-    let (value, staged) = stage_output(output, prefix, write)?;
+    let (value, staged) = stage_output(output, input, prefix, write)?;
     if let Some(staged) = staged {
         staged.install(cli, input)?;
     }
@@ -298,9 +309,11 @@ pub fn write_output<T>(
 }
 
 /// [`write_output`] without the install: a file output comes back staged,
-/// for the caller to install once whatever must accompany it is ready.
+/// for the caller to install, with the same `input`, once whatever must
+/// accompany it is ready.
 pub fn stage_output<T>(
     output: Option<&Path>,
+    input: Option<&Metadata>,
     prefix: &str,
     write: impl FnOnce(&mut dyn Write) -> Result<T, RarparError>,
 ) -> Result<(T, Option<Staged>), RarparError> {
@@ -313,7 +326,7 @@ pub fn stage_output<T>(
             Ok((value, None))
         }
         Some(path) => {
-            let staged = Staged::create(path, prefix)?;
+            let staged = Staged::create(path, input, prefix)?;
             let value = {
                 let mut sink = BufWriter::with_capacity(IO_BUFFER, staged.file());
                 let value = write(&mut sink)?;
@@ -331,5 +344,27 @@ pub fn report_writer(data_on_stdout: bool) -> Box<dyn Write> {
         Box::new(io::stderr().lock())
     } else {
         Box::new(io::stdout().lock())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn output_made_from_a_file_is_staged_owner_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"private").unwrap();
+        let input = std::fs::metadata(&source).unwrap();
+        let mode = |input: Option<&Metadata>| {
+            let staged = Staged::create(&dir.path().join("out"), input, ".stage-").unwrap();
+            staged.file().metadata().unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode(Some(&input)), 0o600);
+        // A new file takes the umask's mode; so does output without a source.
+        assert_eq!(mode(None), input.permissions().mode() & 0o777);
     }
 }
