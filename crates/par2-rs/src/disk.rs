@@ -338,8 +338,33 @@ fn open_directory_at(parent: &File, component: &OsStr, create: bool) -> io::Resu
     }
 }
 
+/// Open `destination` for an in-place repair write, creating it when it is
+/// missing. On Unix a file with a second hard link is refused: the write
+/// would change it under its other name too.
 fn open_repair_output(base_dir: &Path, destination: &Path) -> io::Result<File> {
-    open_confined_output(base_dir, &open_root(base_dir)?, destination, false)
+    let file = open_confined_output(base_dir, &open_root(base_dir)?, destination, false)?;
+    #[cfg(unix)]
+    refuse_shared_file(
+        std::os::unix::fs::MetadataExt::nlink(&file.metadata()?),
+        destination,
+    )?;
+    Ok(file)
+}
+
+/// Refuse to change a file that has more than one name. A filesystem that
+/// counts no links may report none.
+#[cfg(unix)]
+fn refuse_shared_file(links: u64, path: &Path) -> io::Result<()> {
+    if links <= 1 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "repair destination has {links} hard links and cannot be changed in place: {}",
+            path.display()
+        ),
+    ))
 }
 
 /// Lets a 32-bit Linux process open a file past 2 GiB, as the standard
@@ -395,7 +420,8 @@ fn open_confined_output(
 /// the file that is checked and truncated is one handle inside the working
 /// directory. Nothing is created. A path that does not exist, or whose last
 /// component is not a regular file, is left alone and reported as `false`; a
-/// parent directory that is a link is an error.
+/// parent directory that is a link is an error. So is, on Unix, a longer file
+/// with a second hard link, which would be truncated under its other name too.
 pub fn truncate_within_base(base_dir: &Path, path: &Path, length: u64) -> io::Result<bool> {
     let Some(file) = open_confined_existing(base_dir, path)? else {
         return Ok(false);
@@ -404,6 +430,8 @@ pub fn truncate_within_base(base_dir: &Path, path: &Path, length: u64) -> io::Re
     if !metadata.is_file() || metadata.len() <= length {
         return Ok(false);
     }
+    #[cfg(unix)]
+    refuse_shared_file(std::os::unix::fs::MetadataExt::nlink(&metadata), path)?;
     file.set_len(length)?;
     Ok(true)
 }
@@ -2397,6 +2425,49 @@ mod tests {
         assert!(!truncate_within_base(dir.path(), &dir.path().join("sub"), 0).unwrap());
         // A path outside the base is refused.
         assert!(truncate_within_base(&dir.path().join("sub"), &path.join("../../x"), 0).is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_slice_the_file_ends_before_is_damaged_without_hashing_its_length() {
+        let dir = TempDir::new().unwrap();
+        let (mut par2_set, file_id) = setup_par2_set(b"x", 1024, "short.dat");
+        std::fs::write(dir.path().join("short.dat"), b"x").unwrap();
+        par2_set.slice_size = 1 << 60;
+        par2_set.files.get_mut(&file_id).unwrap().length = 1 << 60;
+        let access = DiskFileAccess::new(dir.path().to_path_buf(), &par2_set);
+        assert_eq!(
+            crate::verify::verify_slices(&par2_set, &file_id, &access),
+            Some(vec![false])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_place_writes_refuse_a_file_with_a_second_hard_link() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new_in(dir.path()).unwrap();
+        let shared = outside.path().join("library.dat");
+        std::fs::write(&shared, b"library copy").unwrap();
+        let (par2_set, file_id) = setup_par2_set(b"original", 1024, "job.dat");
+        let job = dir.path().join("job.dat");
+        std::fs::hard_link(&shared, &job).unwrap();
+
+        let base = dir.path().to_path_buf();
+        let mut access = DiskFileAccess::new(base.clone(), &par2_set);
+        let mut placed = PlacementFileAccess::new(base, &par2_set, HashMap::new());
+        for error in [
+            access.write_file_range(&file_id, 0, b"xx").unwrap_err(),
+            placed.write_file_range(&file_id, 0, b"xx").unwrap_err(),
+            truncate_within_base(dir.path(), &job, 3).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(std::fs::read(&shared).unwrap(), b"library copy");
+
+        std::fs::remove_file(&shared).unwrap();
+        access.write_file_range(&file_id, 0, b"xx").unwrap();
+        assert!(truncate_within_base(dir.path(), &job, 3).unwrap());
     }
 
     #[cfg(unix)]

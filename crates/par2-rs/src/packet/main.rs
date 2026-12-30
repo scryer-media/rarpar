@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::error::{Par2Error, Result};
 use crate::types::{FileId, MAX_FILES_PER_SET, RecoverySetId};
 
@@ -19,6 +21,9 @@ pub struct MainPacket {
 
 impl MainPacket {
     /// Parse a Main packet from its body bytes (everything after the 64-byte header).
+    ///
+    /// A file ID listed twice, in either list or across both, is refused:
+    /// each entry adds the file's whole slice table to the set's layout.
     pub fn parse(body: &[u8], recovery_set_id: RecoverySetId) -> Result<Self> {
         // Minimum body: 8 (slice_size) + 4 (count) = 12
         if body.len() < 12 {
@@ -78,6 +83,17 @@ impl MainPacket {
             let offset = i * 16;
             let id: [u8; 16] = file_id_area[offset..offset + 16].try_into().unwrap();
             non_recovery_file_ids.push(FileId::from_bytes(id));
+        }
+
+        let mut seen = HashSet::with_capacity(total_ids);
+        if let Some(repeated) = recovery_file_ids
+            .iter()
+            .chain(&non_recovery_file_ids)
+            .find(|id| !seen.insert(**id))
+        {
+            return Err(Par2Error::InvalidMainPacket {
+                reason: format!("file ID {repeated} is listed more than once"),
+            });
         }
 
         Ok(MainPacket {
@@ -142,6 +158,20 @@ mod tests {
         let pkt = MainPacket::parse(&body, RecoverySetId::from_bytes([0; 16])).unwrap();
         assert_eq!(pkt.recovery_file_ids.len(), 0);
         assert_eq!(pkt.non_recovery_file_ids.len(), 0);
+    }
+
+    #[test]
+    fn reject_a_repeated_file_id() {
+        let (a, b) = ([0x01u8; 16], [0x02u8; 16]);
+        for (recovery, other) in [
+            (&[a, b, a][..], &[][..]),
+            (&[a][..], &[b, b][..]),
+            (&[a, b][..], &[a][..]),
+        ] {
+            let body = make_main_body(1024, recovery, other);
+            let err = MainPacket::parse(&body, RecoverySetId::from_bytes([0; 16])).unwrap_err();
+            assert!(matches!(err, Par2Error::InvalidMainPacket { .. }));
+        }
     }
 
     #[test]

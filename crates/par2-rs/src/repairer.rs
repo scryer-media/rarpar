@@ -3308,6 +3308,9 @@ impl RepairState {
         source_access: Option<Arc<dyn FileAccess + Send + Sync>>,
     ) -> Result<Self> {
         crate::par2_set::checked_slice_len(set.slice_size)?;
+        for desc in set.files.values() {
+            crate::par2_set::check_slice_padding(set.slice_size, desc)?;
+        }
         let mut discarded_recovery_blocks = 0;
         let slice_size = set.slice_size;
         set.recovery_slices.retain(|_, recovery| {
@@ -8619,7 +8622,7 @@ impl ShortWindowTargets {
         short_len: usize,
     ) -> Self {
         let pad_len = table.slice_size.saturating_sub(short_len as u64);
-        let zero_crc = crc32_zeros(pad_len);
+        let zero_crc = checksum::crc32_zeros(pad_len);
         let uncombine = checksum::Crc32UncombineOp::new(pad_len);
         let mut entries: Vec<(u32, usize)> = table
             .short_blocks
@@ -9872,16 +9875,7 @@ where
 }
 
 pub(crate) fn padded_crc(data: &[u8], pad_to: u64) -> u32 {
-    let mut hasher = Crc32Hasher::new();
-    hasher.update(data);
-    update_crc_zeros(&mut hasher, pad_to.saturating_sub(data.len() as u64));
-    hasher.finalize()
-}
-
-fn crc32_zeros(len: u64) -> u32 {
-    let mut hasher = Crc32Hasher::new();
-    update_crc_zeros(&mut hasher, len);
-    hasher.finalize()
+    checksum::crc32_padded(data, pad_to)
 }
 
 /// MD5 of one short block, zero-padded to `pad_to`.
@@ -15452,7 +15446,7 @@ mod tests {
             let padded = padded_crc(&data, slice_size);
             let uncombine = checksum::Crc32UncombineOp::new(pad_len);
             assert_eq!(
-                uncombine.uncombine(padded, crc32_zeros(pad_len)),
+                uncombine.uncombine(padded, checksum::crc32_zeros(pad_len)),
                 checksum::crc32(&data),
                 "slice {slice_size} short {short_len}"
             );

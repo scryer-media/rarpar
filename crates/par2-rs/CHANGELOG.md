@@ -2,6 +2,18 @@
 
 ## 0.15.7
 
+- A set is refused with `Par2Error::ResourceLimitExceeded` when a file's last
+  slice needs more zero padding than the larger of 1 GiB and the file's
+  length. The CRC of long zero padding is combined arithmetically, and a
+  slice the file ends before is reported damaged without hashing its
+  declared length.
+- A main packet that repeats a file ID is refused with
+  `Par2Error::InvalidMainPacket`.
+- On Unix, an in-place repair refuses to write to or truncate a file that has
+  a second hard link.
+- Swapping two misplaced files reserves its temporary name with an exclusive
+  create, so an existing file of that name is kept.
+
 - A repair opens the working directory once, creates its staging folder
   beneath that handle and holds both until it ends. Staged files are created,
   written, read and installed relative to them, and backup renames, rollback,

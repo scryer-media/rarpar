@@ -1721,6 +1721,11 @@ fn verify_slices_batched_md5(
             read_lens.push(read_len);
             crc32s.push(checksum::crc32_padded(&buffer[..read_len], slice_size));
         }
+        if !read_complete.contains(&true) {
+            // Past the end of the file: every lane stays damaged, unhashed.
+            index += lanes;
+            continue;
+        }
 
         let inputs = buffers
             .iter()
@@ -1768,6 +1773,11 @@ fn verify_slices_batched_md5_from_reader(
             read_complete.push(read_len == expected_data_len);
             read_lens.push(read_len);
             crc32s.push(checksum::crc32_padded(&buffer[..read_len], slice_size));
+        }
+        if !read_complete.contains(&true) {
+            // Past the end of the file: every lane stays damaged, unhashed.
+            index += lanes;
+            continue;
         }
 
         let inputs = buffers
@@ -1861,7 +1871,10 @@ fn checksum_file_slice_padded(
         consumed += read_len as u64;
     }
 
-    let (crc32, md5) = state.finalize(Some(slice_size));
+    // A slice the file ends before is damaged whatever its padded checksum, so
+    // the missing bytes are not hashed as zeros.
+    let pad_to = (consumed == expected_data_len).then_some(slice_size);
+    let (crc32, md5) = state.finalize(pad_to);
     Ok((SliceChecksum { crc32, md5 }, consumed))
 }
 
