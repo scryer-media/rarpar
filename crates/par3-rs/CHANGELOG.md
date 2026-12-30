@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.7
+
+- The carrier spool a PAR-inside repair writes in its scratch folder is
+  created owner-only.
+
 ## 0.9.6
 
 - `SetLimits::max_expansion_bytes` (default 1 GiB) bounds what the public set

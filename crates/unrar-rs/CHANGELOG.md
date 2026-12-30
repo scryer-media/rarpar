@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.17.1
+
+- The byte count a RAR5 extraction returns, whole or per volume, is the
+  bytes handed to the writer. It can exceed the declared size when a
+  filtered block carries the member past it; the bytes written are
+  unchanged.
+- The RAR5 per-volume decoders decode up to the reach of a queued filter
+  block, as the whole-member decoder does. A member whose filter block
+  reached past both its declared size and the end of its compressed block
+  no longer stops the decode from advancing.
+
 ## 0.17.0
 
 - `Limits::max_header_metadata` (default 1 GiB,

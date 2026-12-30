@@ -156,7 +156,9 @@ impl<'a> Entry<'a> {
     /// provider as they are needed; otherwise the archive's attached volumes
     /// are used.
     ///
-    /// Returns the number of bytes written.
+    /// Returns the number of bytes written. A corrupt or hostile compressed
+    /// member can write more than its declared size: a filtered block that
+    /// crosses that size is written whole, and counted.
     pub fn copy_to<W: Write + ?Sized>(self, writer: &mut W) -> RarResult<u64> {
         let _decode = self.archive.execution.enter();
         self.check_solid_poison()?;
@@ -253,7 +255,8 @@ impl<'a> Entry<'a> {
     /// created. So is a symlink at a name that an earlier symlink's target
     /// climbs out of.
     ///
-    /// Returns the number of bytes written.
+    /// Returns the number of bytes written, counted as
+    /// [`copy_to`](Entry::copy_to) counts them.
     pub fn unpack_to<P: AsRef<Path>>(self, path: P) -> RarResult<u64> {
         let _decode = self.archive.execution.enter();
         self.check_solid_poison()?;

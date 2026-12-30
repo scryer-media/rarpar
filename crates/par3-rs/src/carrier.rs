@@ -506,9 +506,12 @@ impl CarrierPlan {
                 .checked_mul(256)
                 .ok_or(EngineError::resource_limit("carrier equations"))?,
         )?;
-        let scratch_file = crate::session_repair::ScratchFile::new(
+        // The spool holds recovery data derived from the hosts, so it is
+        // owner-only like the outputs staged beside it.
+        let scratch_file = crate::session_repair::ScratchFile::replacement(
             &scratch_directory.join("carrier-spool"),
             &session.options,
+            true,
         )?;
         let mut scratch = OpenOptions::new()
             .read(true)
