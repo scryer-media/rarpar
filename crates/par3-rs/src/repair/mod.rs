@@ -528,7 +528,7 @@ fn geometry_for(set: &Par3Set, rows: &[u64]) -> Result<Geometry> {
 /// [`verify_set`] makes, so a planned repair does not meet the refusal here.
 fn resolve(base: &Path, path: &str) -> Result<PathBuf> {
     crate::paths::resolve_for_reading(base, path).ok_or_else(|| Par3Error::UnrepairableSet {
-        reason: format!("{path} is not a path inside the base directory on this system"),
+        reason: format!("{path} is not a plain path under the base directory on this system"),
     })
 }
 

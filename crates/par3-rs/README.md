@@ -302,8 +302,8 @@ Two differences of its own:
   if it ends in a space or a dot; if the path is over 4096 bytes; or if it is
   absolute. Creating and repairing both refuse such a name, on every
   platform. A set that already contains one still reads and verifies, except
-  that a file whose name the host would resolve outside the base directory
-  (on Windows, any name with `:`) is reported as unverifiable and not opened.
+  that on Windows a file is reported as unverifiable and not opened if its
+  name contains `:`, is a device name, or ends in a space or a dot.
 
 The [interoperability record](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/INTEROPERABILITY.md)
 has the tests against par3cmdline.

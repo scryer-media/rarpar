@@ -237,6 +237,11 @@ fn is_reserved_device(component: &str) -> bool {
         .any(|device| stem.eq_ignore_ascii_case(device))
 }
 
+/// Whether `component` ends in a space or a dot, which Windows drops.
+fn ends_in_space_or_dot(component: &str) -> bool {
+    component.ends_with(' ') || component.ends_with('.')
+}
+
 /// Check one component of a relative path against the rule table.
 ///
 /// The caller supplies the whole path only so a refusal can name it.
@@ -260,7 +265,7 @@ fn check_component(path: &str, component: &str) -> Result<(), PathViolation> {
         PathRule::Control
     } else if is_reserved_device(component) {
         PathRule::ReservedDevice
-    } else if component.ends_with(' ') || component.ends_with('.') {
+    } else if ends_in_space_or_dot(component) {
         PathRule::TrailingSpaceOrDot
     } else {
         return Ok(());
@@ -319,10 +324,11 @@ pub fn validate_component(component: &str) -> Result<(), PathViolation> {
 ///
 /// This is the read-side counterpart of [`validate_relative_path`], and looser
 /// on purpose: a set may carry a name the engine would never write and still be
-/// readable. Only a component that could make the joined path leave `base` is
-/// refused, so the answer depends on the host. `C:notes.txt` is an ordinary
-/// name on Unix and a path on another drive on Windows. Links under `base` are
-/// not looked at.
+/// readable. Only a component this host would open as something other than the
+/// entry of that name is refused, so the answer depends on the host.
+/// `C:notes.txt`, `NUL` and `notes.` are ordinary names on Unix. On Windows
+/// they are a path on another drive, a device, and the file `notes`. Links
+/// under `base` are not looked at.
 pub(crate) fn resolve_for_reading(base: &Path, relative: &str) -> Option<PathBuf> {
     let mut resolved = base.to_path_buf();
     for component in relative.split('/') {
@@ -335,16 +341,23 @@ pub(crate) fn resolve_for_reading(base: &Path, relative: &str) -> Option<PathBuf
 }
 
 /// Whether the host reads `component` as exactly one ordinary name: no drive
-/// prefix, root, `.` or `..`, no separator, and on Windows no colon, which
-/// opens an alternate data stream.
+/// prefix, root, `.` or `..`, no separator, and on Windows none of the names
+/// [`is_windows_alias`] lists.
 fn is_plain_component(component: &str) -> bool {
-    if cfg!(windows) && component.contains(':') {
+    if cfg!(windows) && is_windows_alias(component) {
         return false;
     }
     let mut parsed = Path::new(component).components();
     // The comparison catches what parsing drops, such as a trailing separator.
     matches!(parsed.next(), Some(Component::Normal(name)) if name == component)
         && parsed.next().is_none()
+}
+
+/// Whether Windows opens `component` as something other than a file of that
+/// name: a colon makes it a drive prefix or an alternate data stream, a
+/// reserved name is a device, and trailing spaces and dots are dropped.
+fn is_windows_alias(component: &str) -> bool {
+    component.contains(':') || is_reserved_device(component) || ends_in_space_or_dot(component)
 }
 
 /// The key two paths share when a case-insensitive filesystem cannot tell them
@@ -373,7 +386,7 @@ mod tests {
     #[test]
     fn a_name_is_read_only_as_plain_components_under_the_base() {
         let base = Path::new("base");
-        for name in ["a.bin", "...", "con.txt", "sub/dir/a.bin"] {
+        for name in ["a.bin", ".hidden", "sub/dir/a.bin"] {
             assert_eq!(
                 resolve_for_reading(base, name),
                 Some(base.join(name)),
@@ -398,9 +411,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn names_windows_opens_as_something_else_are_recognised_on_every_host() {
+        for component in [
+            "C:private.bin",
+            "stream.bin:b",
+            "con",
+            "NUL",
+            "nul.txt",
+            "aux .txt",
+            "COM1",
+            "com9.tar.gz",
+            "LPT\u{b9}",
+            "notes.",
+            "notes ",
+            "...",
+        ] {
+            assert!(is_windows_alias(component), "{component:?}");
+        }
+        for component in ["a.bin", ".hidden", " a", "console", "com", "com10", "nul_"] {
+            assert!(!is_windows_alias(component), "{component:?}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn a_drive_or_stream_name_is_not_read_on_windows() {
+    fn a_drive_stream_device_or_alias_name_is_not_read_on_windows() {
         let base = Path::new("base");
         for name in [
             "C:private.bin",
@@ -409,6 +445,14 @@ mod tests {
             "stream.bin:b",
             "sub/C:a",
             "a\\b",
+            "con.txt",
+            "sub/NUL",
+            "COM1/a.bin",
+            "LPT\u{b9}",
+            "a.bin.",
+            "a.bin ",
+            "sub./a.bin",
+            "...",
         ] {
             assert_eq!(resolve_for_reading(base, name), None, "{name:?}");
         }
@@ -416,9 +460,17 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn a_colon_is_an_ordinary_character_off_windows() {
+    fn names_only_windows_reads_otherwise_are_ordinary_elsewhere() {
         let base = Path::new("base");
-        for name in ["C:private.bin", "a:b"] {
+        for name in [
+            "C:private.bin",
+            "a:b",
+            "con.txt",
+            "sub/NUL",
+            "a.",
+            "a ",
+            "...",
+        ] {
             assert_eq!(resolve_for_reading(base, name), Some(base.join(name)));
         }
     }

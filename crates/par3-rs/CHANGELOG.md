@@ -4,7 +4,8 @@
 
 - `verify_set` does not open a file whose name the host would not read as
   plain components under the base directory (on Windows, a drive prefix such
-  as `C:notes.txt` or any other name with `:`). It reports the file as
+  as `C:notes.txt`, any other name with `:`, a reserved device name, or a
+  name ending in a dot or a space). It reports the file as
   `FileVerdict::Unverifiable` and still checks the others. `repair_set`
   returns `Par3Error::UnrepairableSet` for such a set.
 
