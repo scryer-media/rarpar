@@ -23,6 +23,11 @@ impl Rar5RsCoder {
     /// `valid_flags` is ordered as all data volumes followed by all recovery
     /// volumes. Missing data rows are reconstructed with the first available
     /// recovery rows.
+    ///
+    /// `None` when the geometry or the flags do not describe a solvable set,
+    /// or when the matrices cannot be allocated.
+    /// [`decoder_memory_bytes`](Self::decoder_memory_bytes) tells a caller
+    /// beforehand what they take.
     pub fn new_decoder(data_count: usize, rec_count: usize, valid_flags: &[bool]) -> Option<Self> {
         if data_count == 0
             || rec_count == 0
@@ -57,6 +62,17 @@ impl Rar5RsCoder {
             matrix,
             missing_data_count,
         })
+    }
+
+    /// The most memory [`new_decoder`](Self::new_decoder) holds in matrices
+    /// while it solves for `missing_data_count` of `data_count` data volumes:
+    /// two of `missing_data_count` rows by `data_count` columns. `None` when
+    /// that does not fit a `u64`.
+    pub fn decoder_memory_bytes(data_count: usize, missing_data_count: usize) -> Option<u64> {
+        const CELL: u64 = 2 * std::mem::size_of::<u16>() as u64;
+        (data_count as u64)
+            .checked_mul(missing_data_count as u64)?
+            .checked_mul(CELL)
     }
 
     /// Build the encoder RAR writes recovery volumes and RAR5 recovery
@@ -163,12 +179,22 @@ impl Rar5RsCoder {
     }
 }
 
+/// A zeroed matrix of `rows` by `cols`, or `None` when it cannot be
+/// allocated.
+fn try_zeroed_matrix(rows: usize, cols: usize) -> Option<Vec<u16>> {
+    let cells = rows.checked_mul(cols)?;
+    let mut matrix = Vec::new();
+    matrix.try_reserve_exact(cells).ok()?;
+    matrix.resize(cells, 0);
+    Some(matrix)
+}
+
 fn make_decoder_matrix(
     data_count: usize,
     valid_flags: &[bool],
     missing_data_count: usize,
 ) -> Option<Vec<u16>> {
-    let mut matrix = vec![0u16; missing_data_count * data_count];
+    let mut matrix = try_zeroed_matrix(missing_data_count, data_count)?;
     let mut recovery_row = data_count;
     let mut dest = 0usize;
 
@@ -201,7 +227,7 @@ fn invert_decoder_matrix(
     missing_data_count: usize,
     matrix: &mut [u16],
 ) -> Option<()> {
-    let mut inverse = vec![0u16; missing_data_count * data_count];
+    let mut inverse = try_zeroed_matrix(missing_data_count, data_count)?;
     let mut key_full_row = 0usize;
     for key_reduced_row in 0..missing_data_count {
         while key_full_row < data_count && valid_flags[key_full_row] {
@@ -442,6 +468,26 @@ mod tests {
     fn decoder_rejects_insufficient_recovery() {
         let valid = [false, false, true, true, false];
         assert!(Rar5RsCoder::new_decoder(3, 2, &valid).is_none());
+    }
+
+    #[test]
+    fn decoder_memory_covers_both_matrices() {
+        assert_eq!(Rar5RsCoder::decoder_memory_bytes(300, 10), Some(12_000));
+        assert_eq!(
+            Rar5RsCoder::decoder_memory_bytes(32_767, 32_767),
+            Some(4 * 32_767 * 32_767)
+        );
+        assert_eq!(
+            Rar5RsCoder::decoder_memory_bytes(usize::MAX, usize::MAX),
+            None
+        );
+    }
+
+    #[test]
+    fn a_matrix_that_cannot_be_allocated_is_none() {
+        assert_eq!(try_zeroed_matrix(2, 3), Some(vec![0; 6]));
+        assert_eq!(try_zeroed_matrix(usize::MAX, 2), None);
+        assert_eq!(try_zeroed_matrix(usize::MAX / 2, 1), None);
     }
 
     /// A geometry whose counts overflow their sum is refused like one past

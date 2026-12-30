@@ -2,6 +2,12 @@
 
 ## 0.6.2
 
+- `Rar5RsCoder::decoder_memory_bytes` reports what a decoder for a given
+  number of missing volumes allocates, and the decoder matrices are
+  allocated fallibly.
+- The folded-group and AArch64 interleaved entry points check their length
+  products for overflow.
+
 - The pooled and tiled FFT row transforms, sums and derivatives return `TransformError::Geometry` when a row's `AsMut` view is not as long as the width checked through its `AsRef` view.
 
 ## 0.6.1
