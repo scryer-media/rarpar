@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.17.2
+
+- A volume facts walk (`RarArchive::parse_volume_facts` and its variants,
+  `RarVolumeFactsCursor`, `parse_volume_header_encryption` and
+  `header::parse_header_encryption`) no longer reads ahead of the headers
+  into members' data, as before 0.16.15. A reader that holds a
+  volume's headers without its data areas is no longer asked for the data.
+  Opening an archive still reads headers through the 8 KiB window.
+
 ## 0.17.1
 
 - The byte count a RAR5 extraction returns, whole or per volume, is the
