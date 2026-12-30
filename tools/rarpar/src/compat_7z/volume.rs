@@ -113,6 +113,24 @@ pub(super) struct VolumeSet {
     pub siblings: Vec<File>,
 }
 
+impl VolumeSet {
+    /// The volumes that hold any of the archive's own `physical_size` bytes:
+    /// the first, and each that starts before the archive ends. A later
+    /// volume belongs to something else that shares the name.
+    pub fn spanned(&self, physical_size: u64) -> &[PathBuf] {
+        let mut end = 0u64;
+        let mut count = 0;
+        for size in &self.sizes {
+            if count != 0 && end >= physical_size {
+                break;
+            }
+            end = end.saturating_add(*size);
+            count += 1;
+        }
+        &self.paths[..count]
+    }
+}
+
 /// Opens a sibling volume the archive's name implies, never through a link:
 /// only the first volume is named by the user, so a link planted at a later
 /// number would let anyone who can write the folder splice another file into
@@ -374,6 +392,19 @@ mod tests {
         let mut joined = Vec::new();
         reader.read_to_end(&mut joined).unwrap();
         assert_eq!(joined, b"firstsecond!");
+    }
+
+    #[test]
+    fn a_set_spans_only_the_volumes_that_hold_the_archive() {
+        let set = VolumeSet {
+            paths: ["a.001", "a.002", "a.003"].map(PathBuf::from).to_vec(),
+            sizes: vec![10, 10, 10],
+            split_name: None,
+            siblings: Vec::new(),
+        };
+        for (size, count) in [(0, 1), (10, 1), (11, 2), (20, 2), (21, 3), (30, 3)] {
+            assert_eq!(set.spanned(size).len(), count, "{size}");
+        }
     }
 
     /// A sibling that is not a regular file (a folder, a FIFO) ends the set

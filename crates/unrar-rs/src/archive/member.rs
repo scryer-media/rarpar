@@ -2545,7 +2545,7 @@ impl RarArchive {
                 target: target.to_string(),
             });
         }
-        if Self::link_target_has_parent_traversal(target, false)
+        if Self::link_target_has_parent_traversal(target, cfg!(windows))
             && Self::source_path_has_existing_link_or_non_dir(member_name, out_path)?
         {
             return Err(RarError::UnsafeLinkTarget {
@@ -2685,9 +2685,13 @@ impl RarArchive {
         }
     }
 
+    /// Opens `out_path` empty for writing. With `replace` the name gets a new
+    /// file instead of truncating the one there, which a hard link made
+    /// earlier gives another name.
     fn create_regular_output_file_at_member_path(
         member_name: &str,
         out_path: &std::path::Path,
+        replace: bool,
     ) -> RarResult<std::fs::File> {
         let parent = Self::prepare_output_parent_for_member(member_name, out_path)?;
         // On Unix a symlink at the output name is removed and the file is
@@ -2696,6 +2700,9 @@ impl RarArchive {
         // truncating the file it points to.
         #[cfg(unix)]
         {
+            if replace {
+                return parent.replace_file().map_err(RarError::from);
+            }
             parent.remove_final_symlink()?;
             parent.open_file().map_err(RarError::from)
         }
@@ -2703,6 +2710,14 @@ impl RarArchive {
         {
             // Held until the file is open.
             let _parent = parent;
+            if replace {
+                Self::remove_existing_link_output(out_path)?;
+                return std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(out_path)
+                    .map_err(RarError::from);
+            }
             Self::remove_existing_regular_output_symlink(out_path)?;
             Self::clear_windows_readonly_before_overwrite(out_path)?;
             Self::open_regular_output_file(out_path)
@@ -2721,8 +2736,13 @@ impl RarArchive {
     fn create_regular_output_file_for_member(
         member_name: &str,
         out_path: &std::path::Path,
+        outputs: &super::outputs::WrittenOutputs,
     ) -> RarResult<(std::fs::File, std::path::PathBuf)> {
-        match Self::create_regular_output_file_at_member_path(member_name, out_path) {
+        match Self::create_regular_output_file_at_member_path(
+            member_name,
+            out_path,
+            outputs.is_shared(out_path),
+        ) {
             Ok(file) => Ok((file, out_path.to_path_buf())),
             Err(original_err) => {
                 if let Some((fallback_member_name, fallback_path)) =
@@ -2736,6 +2756,7 @@ impl RarArchive {
                     let file = Self::create_regular_output_file_at_member_path(
                         &fallback_member_name,
                         &fallback_path,
+                        outputs.is_shared(&fallback_path),
                     )?;
                     Ok((file, fallback_path))
                 } else {
@@ -4065,11 +4086,16 @@ impl RarArchive {
         Ok(())
     }
 
+    /// Makes `out_path` a hard link to `target`. `target_was_extracted` says
+    /// whether this archive wrote the file at that path. Both names share one
+    /// file, so any other file is linked as it is and keeps its mode and
+    /// attributes; one this archive wrote takes the link member's.
     fn create_hardlink_output(
         fh: &FileHeader,
         member_name: &str,
         raw_member_name: &str,
         target: &str,
+        target_was_extracted: bool,
         out_path: &std::path::Path,
     ) -> RarResult<u64> {
         Self::ensure_output_parent_dir_for_member(member_name, out_path)?;
@@ -4093,12 +4119,20 @@ impl RarArchive {
                 let out = super::link_anchor::OutputDir::open(&root, member_name, out_path)
                     .map_err(anchor_error)?;
                 anchored
-                    .hard_link_into(&out, Self::unix_output_mode(fh))
+                    .hard_link_into(
+                        &out,
+                        target_was_extracted
+                            .then(|| Self::unix_output_mode(fh))
+                            .flatten(),
+                    )
                     .map_err(anchor_error)?;
             }
             #[cfg(windows)]
             anchored
-                .hard_link_to(out_path, Self::windows_output_attributes(fh))
+                .hard_link_to(
+                    out_path,
+                    target_was_extracted.then(|| Self::windows_output_attributes(fh)),
+                )
                 .map_err(anchor_error)?;
             Ok(0)
         }
@@ -4108,8 +4142,10 @@ impl RarArchive {
             Self::remove_existing_link_output(out_path)?;
             let target_path = Self::redirection_target_path(member_name, target, out_path);
             std::fs::hard_link(&target_path, out_path).map_err(RarError::from)?;
-            Self::apply_unix_permissions(fh, out_path)?;
-            Self::apply_windows_attributes(fh, out_path)?;
+            if target_was_extracted {
+                Self::apply_unix_permissions(fh, out_path)?;
+                Self::apply_windows_attributes(fh, out_path)?;
+            }
             Ok(0)
         }
     }
@@ -4334,6 +4370,7 @@ impl RarArchive {
         let temp_path = Self::unique_filecopy_temp_path(out_path, index);
         let extract_result =
             self.extract_member_to_file_core(source_index, options, None, &temp_path);
+        self.outputs.forget_file(&temp_path);
         if let Err(error) = extract_result {
             let _ = Self::remove_output_file(&temp_path);
             return Err(error);
@@ -4373,7 +4410,8 @@ impl RarArchive {
             };
             return match redir.redir_type {
                 header::RedirectionType::UnixSymlink | header::RedirectionType::WindowsSymlink => {
-                    Self::create_symlink_output(
+                    let climbed = self.check_symlink_target(fh, &target, out_path)?;
+                    let written = Self::create_symlink_output(
                         fh,
                         owner,
                         options,
@@ -4384,8 +4422,10 @@ impl RarArchive {
                         &redir.target,
                         redir.target_is_directory,
                         out_path,
-                    )
-                    .map(Some)
+                    )?;
+                    self.outputs.record_replaced(&member_name, out_path);
+                    self.outputs.record_link(out_path, climbed);
+                    Ok(Some(written))
                 }
                 // Every junction is refused before anything is created, on
                 // every host. A junction is absolute in practice, and a
@@ -4397,11 +4437,25 @@ impl RarArchive {
                     target: redir.target.clone(),
                 }),
                 header::RedirectionType::Hardlink => {
-                    Self::create_hardlink_output(fh, &member_name, &fh.name, &target, out_path)
-                        .map(Some)
+                    let target_path =
+                        Self::redirection_target_path(&member_name, &target, out_path);
+                    let target_was_extracted = self.outputs.wrote_file(&target_path);
+                    self.outputs.record_shared(out_path, &target_path);
+                    let written = Self::create_hardlink_output(
+                        fh,
+                        &member_name,
+                        &fh.name,
+                        &target,
+                        target_was_extracted,
+                        out_path,
+                    )?;
+                    self.outputs.record_replaced(&member_name, out_path);
+                    self.outputs
+                        .record_hard_link(out_path, target_was_extracted);
+                    Ok(Some(written))
                 }
-                header::RedirectionType::FileCopy => self
-                    .create_filecopy_output(
+                header::RedirectionType::FileCopy => {
+                    let written = self.create_filecopy_output(
                         index,
                         options,
                         fh,
@@ -4410,8 +4464,11 @@ impl RarArchive {
                         &fh.name,
                         &target,
                         out_path,
-                    )
-                    .map(Some),
+                    )?;
+                    self.outputs.record_replaced(&member_name, out_path);
+                    self.outputs.record_file(out_path);
+                    Ok(Some(written))
+                }
                 header::RedirectionType::Unknown(_) => Err(RarError::UnsupportedLinkType {
                     member: fh.name.clone(),
                     link_type,
@@ -4424,7 +4481,8 @@ impl RarArchive {
             && (fh.attributes.0 & 0xF000) == 0xA000;
         if rar3_unix_symlink {
             let target = self.link_target_from_rar3_payload(index, options, fh)?;
-            return Self::create_rar3_unix_symlink_output(
+            let climbed = self.check_symlink_target(fh, &target.safety_target, out_path)?;
+            let written = Self::create_rar3_unix_symlink_output(
                 fh,
                 owner,
                 options,
@@ -4432,11 +4490,32 @@ impl RarArchive {
                 &fh.name,
                 &target,
                 out_path,
-            )
-            .map(Some);
+            )?;
+            self.outputs.record_replaced(&member_name, out_path);
+            self.outputs.record_link(out_path, climbed);
+            return Ok(Some(written));
         }
 
         Ok(None)
+    }
+
+    /// Refuses a symlink that would step outside the output through another
+    /// symlink this archive created (see [`WrittenOutputs::climbed_by`]), and
+    /// otherwise returns what to record once it is created.
+    ///
+    /// [`WrittenOutputs::climbed_by`]: super::outputs::WrittenOutputs::climbed_by
+    fn check_symlink_target(
+        &self,
+        fh: &FileHeader,
+        target: &str,
+        out_path: &std::path::Path,
+    ) -> RarResult<Vec<u64>> {
+        self.outputs
+            .climbed_by(out_path, target, cfg!(windows))
+            .ok_or_else(|| RarError::UnsafeLinkTarget {
+                member: fh.name.clone(),
+                target: target.to_string(),
+            })
     }
 
     fn unsupported_non_file_link_type(
@@ -6093,6 +6172,8 @@ impl RarArchive {
                     Self::apply_output_metadata(&fh, owner.as_ref(), options, &resolved_out_path)?
                 }
             }
+            self.outputs
+                .record_replaced(&member_name, &resolved_out_path);
             if let (Some(p), Some(mi)) = (progress, mi.as_ref()) {
                 p.on_member_progress(mi, 0);
                 p.on_member_complete(mi, &Ok(()));
@@ -6117,7 +6198,10 @@ impl RarArchive {
 
         // Create output file with buffered writer.
         let (file, resolved_out_path) =
-            Self::create_regular_output_file_for_member(&member_name, out_path)?;
+            Self::create_regular_output_file_for_member(&member_name, out_path, &self.outputs)?;
+        self.outputs
+            .record_replaced(&member_name, &resolved_out_path);
+        self.outputs.record_file(&resolved_out_path);
         if let Some(bytes) = self.stored_preallocation_bound(index, &fh) {
             Self::preallocate_stored_output_file(&file, bytes);
         }
@@ -9335,6 +9419,7 @@ impl<'a> ChainedSegmentReader<'a> {
                     allow_quick_open: false,
                 },
                 scan,
+                crate::limits::MetadataBudget::default(),
             )
             .map_err(RarError::into_io)?;
             // The first file header continuing a file, whatever its name, as
@@ -10081,9 +10166,12 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("parent")).unwrap();
 
         let out_path = root.join("parent/file.bin");
-        let (mut file, resolved) =
-            RarArchive::create_regular_output_file_for_member("parent/file.bin", &out_path)
-                .unwrap();
+        let (mut file, resolved) = RarArchive::create_regular_output_file_for_member(
+            "parent/file.bin",
+            &out_path,
+            &Default::default(),
+        )
+        .unwrap();
         file.write_all(b"inside").unwrap();
         drop(file);
         assert_eq!(resolved, out_path);
@@ -10098,9 +10186,12 @@ mod tests {
         // A symlink at the output name itself is replaced, not written through.
         std::fs::remove_file(&out_path).unwrap();
         std::os::unix::fs::symlink(outside.join("file.bin"), &out_path).unwrap();
-        let (mut file, _) =
-            RarArchive::create_regular_output_file_for_member("parent/file.bin", &out_path)
-                .unwrap();
+        let (mut file, _) = RarArchive::create_regular_output_file_for_member(
+            "parent/file.bin",
+            &out_path,
+            &Default::default(),
+        )
+        .unwrap();
         file.write_all(b"again").unwrap();
         drop(file);
         assert!(
@@ -10454,8 +10545,12 @@ mod tests {
         let fallback = temp.path().join("bad_file.bin");
         std::fs::create_dir(&original).unwrap();
 
-        let (mut file, resolved) =
-            RarArchive::create_regular_output_file_for_member("bad?file.bin", &original).unwrap();
+        let (mut file, resolved) = RarArchive::create_regular_output_file_for_member(
+            "bad?file.bin",
+            &original,
+            &Default::default(),
+        )
+        .unwrap();
         file.write_all(b"fallback bytes").unwrap();
         drop(file);
 
@@ -10594,7 +10689,13 @@ mod tests {
                 header::RedirectionType::Hardlink,
                 "\\??\\C:\\target"
             ),
-            "??/C:/target"
+            // On Windows the target is rewritten as member names are, so that
+            // it names the file the member was extracted to.
+            if cfg!(windows) {
+                "__/C_/target"
+            } else {
+                "??/C:/target"
+            }
         );
     }
 
@@ -10615,8 +10716,15 @@ mod tests {
         fh.attributes = FileAttributes(0o777);
         fh.host_os = HostOs::Unix;
 
-        RarArchive::create_hardlink_output(&fh, "copy.bin", "copy.bin", "source.bin", &out_path)
-            .unwrap();
+        RarArchive::create_hardlink_output(
+            &fh,
+            "copy.bin",
+            "copy.bin",
+            "source.bin",
+            true,
+            &out_path,
+        )
+        .unwrap();
 
         assert_eq!(std::fs::read(&out_path).unwrap(), b"linked bytes");
         assert_eq!(
@@ -10700,9 +10808,10 @@ mod tests {
         let fh = unix_mode_header(0o100777);
         for target in ["dir/file.bin", "chain/file.bin", "alias/file.bin"] {
             let out_path = tree.root.join("link.bin");
-            let err =
-                RarArchive::create_hardlink_output(&fh, "link.bin", "link.bin", target, &out_path)
-                    .unwrap_err();
+            let err = RarArchive::create_hardlink_output(
+                &fh, "link.bin", "link.bin", target, true, &out_path,
+            )
+            .unwrap_err();
             assert!(
                 matches!(&err, RarError::UnsafeLinkTarget { member, target: t }
                     if member == "link.bin" && t == target),
@@ -10724,6 +10833,7 @@ mod tests {
             "link.bin",
             "link.bin",
             "dir/file.bin",
+            true,
             &out_path,
         )
         .unwrap_err();
@@ -10744,6 +10854,7 @@ mod tests {
             "sub/link.bin",
             "sub/link.bin",
             "real/file.bin",
+            true,
             &out_path,
         )
         .unwrap();
@@ -10768,6 +10879,7 @@ mod tests {
             "sub/link.bin",
             "sub/link.bin",
             "sub/../real/file.bin",
+            true,
             &out_path,
         )
         .unwrap();
@@ -10950,9 +11062,10 @@ mod tests {
         }
         for target in cases {
             let out_path = root.join("link.bin");
-            let err =
-                RarArchive::create_hardlink_output(&fh, "link.bin", "link.bin", target, &out_path)
-                    .unwrap_err();
+            let err = RarArchive::create_hardlink_output(
+                &fh, "link.bin", "link.bin", target, true, &out_path,
+            )
+            .unwrap_err();
             assert!(
                 matches!(err, RarError::UnsafeLinkTarget { .. }),
                 "{target}: {err:?}"
@@ -10978,8 +11091,15 @@ mod tests {
         fh.attributes = FileAttributes(0x20);
         fh.compression.format = ArchiveFormat::Rar5;
         let out_path = root.join("link.bin");
-        RarArchive::create_hardlink_output(&fh, "link.bin", "link.bin", "real/file.bin", &out_path)
-            .unwrap();
+        RarArchive::create_hardlink_output(
+            &fh,
+            "link.bin",
+            "link.bin",
+            "real/file.bin",
+            true,
+            &out_path,
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&out_path).unwrap(), b"inside bytes");
         std::fs::write(&out_path, b"changed").unwrap();
         assert_eq!(
@@ -11173,6 +11293,8 @@ mod tests {
             kdf_cache: Arc::new(crate::crypto::KdfCache::default()),
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         }
     }

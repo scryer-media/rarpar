@@ -157,6 +157,16 @@ pub struct UnixOwnerInfo {
     pub gid: Option<u64>,
 }
 
+impl UnixOwnerInfo {
+    /// The bytes this record keeps outside itself.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.user_name.as_ref().map_or(0, String::len)
+            + self.group_name.as_ref().map_or(0, String::len)
+            + self.user_name_raw.as_ref().map_or(0, Vec::len)
+            + self.group_name_raw.as_ref().map_or(0, Vec::len)
+    }
+}
+
 #[cfg(unix)]
 impl UnixOwnerInfo {
     pub(crate) fn user_name_bytes(&self) -> Option<&[u8]> {

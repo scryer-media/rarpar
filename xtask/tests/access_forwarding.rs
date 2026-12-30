@@ -147,8 +147,8 @@ fn test_module_start(text: &str) -> Option<usize> {
     None
 }
 
-/// Text with comments, string literals and brace character literals blanked,
-/// so that braces count blocks.
+/// Text with comments, string literals and brace or quote character literals
+/// blanked, so that braces count blocks.
 fn code_only(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -159,7 +159,10 @@ fn code_only(text: &str) -> String {
             let end = rest.find('\n').unwrap_or(rest.len());
             out.extend(std::iter::repeat_n(' ', end));
             at += end;
-        } else if rest.starts_with("'{'") || rest.starts_with("'}'") {
+        } else if ["'{'", "'}'", "'\"'"]
+            .iter()
+            .any(|literal| rest.starts_with(literal))
+        {
             out.push_str("   ");
             at += 3;
         } else if bytes[at] == b'"' {

@@ -4172,6 +4172,49 @@ fn test_extract_member_to_file_converts_symlink_parent_before_link_safety_like_u
 }
 
 #[test]
+fn test_header_metadata_limit_covers_the_open_and_added_volumes() {
+    let archive_bytes = build_stored_archive_with_extra("member.txt", b"bytes", &[]);
+    let limits = |max_header_metadata| {
+        let mut limits = unrar_rs::Limits::default();
+        limits.max_header_metadata = max_header_metadata;
+        limits
+    };
+    let refused = |result: Result<(), unrar_rs::RarError>| {
+        matches!(
+            result,
+            Err(unrar_rs::RarError::ResourceLimit {
+                kind: unrar_rs::LimitKind::HeaderMetadata,
+                ..
+            })
+        )
+    };
+    let open = |max| {
+        unrar_rs::RarArchive::open_with_limits(
+            Cursor::new(archive_bytes.clone()),
+            None,
+            limits(max),
+        )
+    };
+
+    assert!(refused(open(16).map(drop)));
+    let mut archive = open(1 << 20).unwrap();
+    assert_eq!(archive.len(), 1);
+
+    // The first volume used some of the total, so nothing is left here.
+    archive.set_limits(limits(16));
+    assert!(refused(
+        archive.add_volume(1, Box::new(Cursor::new(archive_bytes.clone())))
+    ));
+    // Reading a volume again replaces its charge instead of adding to it.
+    archive.set_limits(limits(4096));
+    for _ in 0..100 {
+        archive
+            .refresh_volume(0, Box::new(Cursor::new(archive_bytes.clone())))
+            .unwrap();
+    }
+}
+
+#[test]
 fn test_extract_member_to_file_creates_rar5_hardlink() {
     let extra = redirection_extra(4, "original.txt");
     let archive_bytes = build_stored_archive_with_extra("hardlink", b"", &extra);
@@ -4218,6 +4261,7 @@ fn test_extract_member_to_file_applies_rar5_hardlink_attributes() {
     let mut archive_bytes = Vec::new();
     archive_bytes.extend_from_slice(&RAR5_SIG);
     archive_bytes.extend_from_slice(&build_main_archive_header(0, None));
+    append_stored_member_with_extra(&mut archive_bytes, "original.txt", b"linked bytes", &[]);
     archive_bytes.extend_from_slice(&build_file_header_ex_with_file_flags_and_attributes(
         "hardlink", 0, 0, 0, None, 0, 0, 0o600, &extra,
     ));
@@ -4228,13 +4272,15 @@ fn test_extract_member_to_file_applies_rar5_hardlink_attributes() {
     let temp_dir = tempfile::tempdir().unwrap();
     let original = temp_dir.path().join("original.txt");
     let out_path = temp_dir.path().join("hardlink");
-    std::fs::write(&original, b"linked bytes").unwrap();
+    archive
+        .extract_member_to_file(0, &unrar_rs::ExtractOptions::default(), None, &original)
+        .unwrap();
     let mut original_permissions = std::fs::metadata(&original).unwrap().permissions();
     original_permissions.set_mode(0o644);
     std::fs::set_permissions(&original, original_permissions).unwrap();
 
     let written = archive
-        .extract_member_to_file(0, &unrar_rs::ExtractOptions::default(), None, &out_path)
+        .extract_member_to_file(1, &unrar_rs::ExtractOptions::default(), None, &out_path)
         .unwrap();
 
     assert_eq!(written, 0);
@@ -6824,6 +6870,56 @@ fn test_rar5_restore_redoes_when_a_same_size_volume_fails_its_crc() {
     let backup = dir.path().join("rar5_recovery_volumes.part03.rar.bad");
     assert!(std::fs::read(backup).unwrap() == damaged_bytes);
     assert_eq!(stray_files(&dir), Vec::<String>::new());
+}
+
+/// A link at a missing volume's name, in a restore that falls back to the
+/// checked path and may replace what is there: the link itself is replaced by
+/// the rebuilt volume, and the file it names outside the set keeps its bytes.
+/// Without `overwrite_existing` the link is refused and left.
+#[cfg(unix)]
+#[test]
+fn test_rar5_checked_restore_does_not_write_through_a_symlinked_output() {
+    for overwrite_existing in [true, false] {
+        let (dir, paths) = rar5_recovery_set_without(&[1]);
+        corrupt_in_place(&rar5_volume(&dir, 3));
+        let elsewhere = tempfile::tempdir().unwrap();
+        let victim = elsewhere.path().join("victim.bin");
+        std::fs::write(&victim, b"keep these bytes").unwrap();
+        let output = rar5_volume(&dir, 1);
+        std::os::unix::fs::symlink(&victim, &output).unwrap();
+        let options = unrar_rs::RecoveryOptions {
+            overwrite_existing,
+            ..rar5_restore_options(&dir)
+        };
+
+        let result = unrar_rs::restore_volumes_from_paths(&paths, &options);
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep these bytes");
+        assert_eq!(stray_files(&dir), Vec::<String>::new());
+        let file_type = std::fs::symlink_metadata(&output).unwrap().file_type();
+        if !overwrite_existing {
+            let error = result.expect_err("a taken output name is refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("refusing to overwrite existing restored volume"),
+                "{error}"
+            );
+            assert!(file_type.is_symlink());
+            continue;
+        }
+        let report = result.unwrap();
+        assert_eq!(report.missing_volume_numbers, vec![0, 2]);
+        assert!(file_type.is_file());
+        for volume in [1, 3] {
+            let name = format!("rar5_recovery_volumes.part{volume:02}.rar");
+            assert!(
+                std::fs::read(rar5_volume(&dir, volume)).unwrap()
+                    == std::fs::read(fixture("rar5", &name)).unwrap(),
+                "{name} differs from RARLAB's volume"
+            );
+        }
+    }
 }
 
 /// A missing volume plus two damaged same-size ones is more than two

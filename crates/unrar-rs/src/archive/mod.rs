@@ -10,6 +10,7 @@ mod facts;
 mod legacy;
 mod link_anchor;
 mod member;
+mod outputs;
 mod parse;
 mod store_copy;
 mod volume;
@@ -33,7 +34,7 @@ use crate::error::{RarError, RarResult};
 use crate::extract::ExtractOptions;
 use crate::header;
 use crate::header::file::FileHeader;
-use crate::limits::Limits;
+use crate::limits::{Limits, MetadataBudget};
 use crate::progress::ProgressHandler;
 use crate::signature;
 use crate::types::{
@@ -281,6 +282,29 @@ enum PrefixMetadata {
     },
 }
 
+/// The header memory each volume of an archive was charged for.
+#[derive(Default)]
+struct HeaderMetadata {
+    by_volume: std::collections::HashMap<usize, u64>,
+    total: u64,
+}
+
+impl HeaderMetadata {
+    /// What is left of `limits` for the headers of one more volume.
+    fn remaining(&self, limits: &Limits) -> MetadataBudget {
+        MetadataBudget::new(limits.max_header_metadata.saturating_sub(self.total))
+    }
+
+    fn add(&mut self, volume: usize, bytes: u64) {
+        *self.by_volume.entry(volume).or_default() += bytes;
+        self.total += bytes;
+    }
+
+    fn remove(&mut self, volume: usize) {
+        self.total -= self.by_volume.remove(&volume).unwrap_or(0);
+    }
+}
+
 #[derive(Clone)]
 struct PrefixCursor {
     volume: usize,
@@ -363,6 +387,10 @@ pub struct RarArchive {
     /// what `holds_member_segment` looks up. `None` until first asked, and
     /// again after a change that removes or rewrites a member's segments.
     held_segments: Option<std::collections::HashSet<(usize, u64)>>,
+    /// Header memory charged against `Limits::max_header_metadata`.
+    header_metadata: HeaderMetadata,
+    /// The files and symlinks this archive has written, for judging links.
+    outputs: outputs::WrittenOutputs,
     /// Name and service-parent lookups, built on first use and dropped by
     /// every change to `members` or `services`.
     catalog: chains::CatalogIndex,
@@ -379,6 +407,28 @@ impl RarArchive {
     /// Open and parse a RAR archive from a reader.
     pub fn open(reader: impl Read + Seek + Send + 'static) -> RarResult<Self> {
         Self::open_with_shared_kdf_cache(reader, Arc::new(crate::crypto::KdfCache::new()))
+    }
+
+    /// Open and parse a RAR archive under `limits`, which then stay set as
+    /// [`set_limits`](Self::set_limits) would set them.
+    ///
+    /// This is the way to hold the first volume's headers to another
+    /// [`Limits::max_header_metadata`] than the default.
+    pub fn open_with_limits(
+        reader: impl Read + Seek + Send + 'static,
+        password: Option<&str>,
+        limits: Limits,
+    ) -> RarResult<Self> {
+        let mut archive = Self::open_boxed_at_prefix(
+            Box::new(reader),
+            password,
+            Arc::new(crate::crypto::KdfCache::new()),
+            crate::short_read::HeaderScan::ForDecode,
+            None,
+            MetadataBudget::new(limits.max_header_metadata),
+        )?;
+        archive.limits = limits;
+        Ok(archive)
     }
 
     /// Read a physical RAR4/RAR5 header prefix without reading past the last
@@ -1236,6 +1286,8 @@ mod tests {
             kdf_cache: Arc::new(crate::crypto::KdfCache::new()),
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: chains::CatalogIndex::default(),
         }
     }

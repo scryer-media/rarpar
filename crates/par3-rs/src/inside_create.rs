@@ -155,7 +155,7 @@ impl InsertionPlan {
         let mut buffer = vec![0; size];
         let mut staging = None;
         let result = (|| -> EngineResult<()> {
-            let (mut output, cloned) = self.stage_output(destination, &mut staging)?;
+            let (mut output, cloned, mode) = self.stage_output(destination, &mut staging)?;
             // Every protected byte this writes is hashed; a clone already holds
             // the archive, so only a copy feeds the whole fingerprint.
             let mut hash = (!cloned).then(crate::FingerprintHasher::new);
@@ -219,6 +219,7 @@ impl InsertionPlan {
                 ));
             }
             output.flush()?;
+            crate::session_repair::finish_mode(&output, mode);
             drop(output);
             let temporary = staging
                 .as_ref()
@@ -237,12 +238,14 @@ impl InsertionPlan {
 
     /// Create the staged output, recorded in `staging` as soon as it exists:
     /// a clone of the source where that works, positioned after the archive,
-    /// and otherwise an empty file. Returns whether it is a clone.
+    /// and otherwise an empty file only its owner can open. Returns whether it
+    /// is a clone, and the mode to give it once it is complete: the archive's,
+    /// unless the clone already has it.
     fn stage_output(
         &self,
         destination: &Path,
         staging: &mut Option<PathBuf>,
-    ) -> EngineResult<(File, bool)> {
+    ) -> EngineResult<(File, bool, Option<u32>)> {
         let options = &self.options.execution;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         let original = self.original();
@@ -259,7 +262,7 @@ impl InsertionPlan {
                 Ok(mut output) => {
                     io::Seek::seek(&mut output, io::SeekFrom::Start(self.layout.snapshot().len))?;
                     options.diagnostics.note_clone();
-                    return Ok((output, true));
+                    return Ok((output, true, None));
                 }
                 // A clone that kept something denying its owner writes is
                 // removed, and the output is staged by copying.
@@ -271,7 +274,9 @@ impl InsertionPlan {
                 Err(error) => return Err(error),
             }
         }
-        let (temporary, output) = crate::session_repair::stage_file(destination, options)?;
+        let mode = crate::session_repair::original_mode(self.access.as_ref(), self.layout.source());
+        let (temporary, output) =
+            crate::session_repair::stage_replacement(destination, options, mode.is_some())?;
         *staging = Some(temporary);
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut output = output;
@@ -292,7 +297,7 @@ impl InsertionPlan {
                 Ok(()) => {
                     io::Seek::seek(&mut output, io::SeekFrom::Start(self.layout.snapshot().len))?;
                     options.diagnostics.note_clone();
-                    return Ok((output, true));
+                    return Ok((output, true, mode));
                 }
                 // A refused clone leaves the file empty, exactly as staged.
                 Err(error) if clone::unsupported(&error) => {
@@ -301,7 +306,7 @@ impl InsertionPlan {
                 Err(error) => return Err(error.into()),
             }
         }
-        Ok((output, false))
+        Ok((output, false, mode))
     }
 
     /// The source's open file when it is the file the plan inspected, so the

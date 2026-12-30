@@ -746,7 +746,7 @@ fn par_verify_from_a_pipe_refuses_a_slice_size_it_cannot_hold() {
     let (first, _) = par2_set(root);
     let index = std::fs::read(root.join("set.par2")).unwrap();
     std::fs::create_dir(root.join("forged")).unwrap();
-    // A slice of 2^62 bytes: the allocation for one slice would abort.
+    // A slice of 2^62 bytes is nearly all padding: the set itself is refused.
     std::fs::write(
         root.join("forged/set.par2"),
         forge_slice_size(&index, 1 << 62),
@@ -759,13 +759,16 @@ fn par_verify_from_a_pipe_refuses_a_slice_size_it_cannot_hold() {
     );
     assert_eq!(
         forged.status.code(),
-        Some(1),
+        Some(4),
         "stderr={}",
         String::from_utf8_lossy(&forged.stderr)
     );
     let message = String::from_utf8_lossy(&forged.stderr);
-    assert!(message.contains("slice"), "{message}");
-    assert!(message.contains("--par3-memory-mib"), "{message}");
+    assert!(
+        message.contains("slice size 4611686018427387904"),
+        "{message}"
+    );
+    assert!(message.contains("zero bytes"), "{message}");
 
     // A slice the budget can hold still verifies; one just past it does not.
     let budget = through_pipes(
@@ -801,6 +804,8 @@ fn par_verify_from_a_pipe_refuses_a_slice_size_it_cannot_hold() {
         first,
     );
     assert_eq!(over.status.code(), Some(1));
+    let message = String::from_utf8_lossy(&over.stderr);
+    assert!(message.contains("--par3-memory-mib"), "{message}");
 }
 
 #[test]

@@ -514,11 +514,48 @@ pub fn crc32(data: &[u8]) -> u32 {
     crc_turbo::crc32_iso_hdlc(data)
 }
 
+/// Zeros that [`crc32_zeros`] runs through the hasher; more are combined.
+const ZERO_CRC_UNIT: u64 = 1 << 20;
+
+/// CRC32 of `len` zero bytes. Past [`ZERO_CRC_UNIT`] the cost grows with the
+/// logarithm of `len`, so a declared length never sets the work.
+pub(crate) fn crc32_zeros(len: u64) -> u32 {
+    let fed = |mut remaining: u64| {
+        let mut hasher = Crc32Hasher::new();
+        while remaining > 0 {
+            let chunk = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
+            hasher.update(&ZERO_PAD_CHUNK[..chunk]);
+            remaining -= chunk as u64;
+        }
+        hasher.finalize()
+    };
+    let units = len / ZERO_CRC_UNIT;
+    let rest = fed(len % ZERO_CRC_UNIT);
+    if units == 0 {
+        return rest;
+    }
+    let unit = fed(ZERO_CRC_UNIT);
+    let mut crc = unit;
+    let mut done = 1u64;
+    for bit in (0..units.ilog2()).rev() {
+        crc = crc32_combine(crc, crc, done * ZERO_CRC_UNIT);
+        done *= 2;
+        if units >> bit & 1 != 0 {
+            crc = crc32_combine(crc, unit, ZERO_CRC_UNIT);
+            done += 1;
+        }
+    }
+    crc32_combine(crc, rest, len % ZERO_CRC_UNIT)
+}
+
 /// Compute CRC32 of a byte slice, zero-padding to `pad_to` bytes.
 pub(crate) fn crc32_padded(data: &[u8], pad_to: u64) -> u32 {
+    let mut remaining = pad_to.saturating_sub(data.len() as u64);
+    if remaining > ZERO_CRC_UNIT {
+        return crc32_combine(crc32(data), crc32_zeros(remaining), remaining);
+    }
     let mut hasher = Crc32Hasher::new();
     hasher.update(data);
-    let mut remaining = pad_to.saturating_sub(data.len() as u64);
     while remaining > 0 {
         let chunk = remaining.min(ZERO_PAD_CHUNK.len() as u64) as usize;
         hasher.update(&ZERO_PAD_CHUNK[..chunk]);
@@ -1462,6 +1499,31 @@ mod tests {
         }
 
         assert!(cases >= 28, "expected >= 28 padding cases, ran {cases}");
+    }
+
+    #[test]
+    fn combined_zero_padding_matches_the_padded_bytes() {
+        let data = b"a short last slice";
+        for zeros in [
+            0,
+            1,
+            ZERO_CRC_UNIT - 1,
+            ZERO_CRC_UNIT,
+            ZERO_CRC_UNIT + 1,
+            2 * ZERO_CRC_UNIT,
+            5 * ZERO_CRC_UNIT + 12_345,
+        ] {
+            let mut padded = data.to_vec();
+            padded.resize(data.len() + zeros as usize, 0);
+            assert_eq!(crc32_zeros(zeros), crc32(&padded[data.len()..]), "{zeros}");
+            assert_eq!(
+                crc32_padded(data, padded.len() as u64),
+                crc32(&padded),
+                "{zeros}"
+            );
+        }
+        // A length no loop could cover still returns.
+        crc32_zeros(u64::MAX);
     }
 
     fn next_pseudorandom(seed: &mut u64) -> u64 {

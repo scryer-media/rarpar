@@ -130,7 +130,7 @@ pub(crate) fn decode_name(bytes: &[u8], packet: &'static str) -> Result<String> 
     Ok(name.to_owned())
 }
 
-/// Refuse names that would let a set escape the directory it is verified in.
+/// Refuse names that are not a single path component on any host.
 ///
 /// This is deliberately narrower than [`crate::paths`], which is the engine's
 /// name-safety table for paths it is about to *write*. The question here is
@@ -139,7 +139,10 @@ pub(crate) fn decode_name(bytes: &[u8], packet: &'static str) -> Result<String> 
 /// trailing-dot file is still a set whose other files can be verified and
 /// repaired, and refusing it here would turn one bad name into an unreadable
 /// set. The write-side table refuses that name when, and only when, the engine
-/// would otherwise create it.
+/// would otherwise create it. A name only some hosts read as other than a plain
+/// component, such as `C:notes.txt` or `NUL`, is accepted here and refused per
+/// file when it is joined to a directory, by
+/// [`crate::paths::resolve_for_reading`].
 pub(crate) fn check_name(name: &str) -> Result<()> {
     let reason = if name.is_empty() {
         Some("empty")

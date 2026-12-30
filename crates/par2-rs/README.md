@@ -102,7 +102,11 @@ full-file digest is a BLAKE3 hash, keyed by the context string
 File names are resolved under the directory as standard verification
 resolves them, through `translate_par2_name_to_local_path`, so a name with
 subfolders is read there and a name that would leave the directory is read
-at its translated name inside it. The final component of a source that is a
+at its translated name inside it. On Windows a name the running version
+would open as a device or as another file is translated too: `NUL` to
+`%4EUL`, and `notes.` to `notes%2E`. A device name with an extension, such
+as `aux.txt`, is translated only where Windows reads it as the device,
+before Windows 11. The final component of a source that is a
 symlink is reported missing. No path of the index holds a whole slice:
 sources, rereads for the IFSC cross-check and recovery rows of more than
 16 MiB are hashed in pieces of one worker's share of the verification

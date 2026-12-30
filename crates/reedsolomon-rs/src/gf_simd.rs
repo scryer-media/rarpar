@@ -3446,6 +3446,16 @@ pub fn altmap_decode(buf: &mut [u8]) {
     let _ = buf;
 }
 
+/// Bytes of interleaved staging that one six-source group needs for a
+/// destination of `dst_len` bytes. The kernels load at offsets up to this
+/// length without bounds checks, so a product that does not fit `usize`
+/// panics instead of wrapping to a length a short staging buffer satisfies.
+fn folded_group_len(dst_len: usize) -> usize {
+    dst_len
+        .checked_mul(FOLDED_GROUP)
+        .expect("folded group staging length overflows usize")
+}
+
 /// Encode `src` into split layout and scatter its blocks into `staging` as
 /// lane `lane` of a `FOLDED_GROUP`-wide interleaved stream: block `k` of the
 /// source lands at `staging[(k * FOLDED_GROUP + lane) * 32..]`. Interleaving
@@ -3764,9 +3774,10 @@ pub fn mul_acc_folded_batch(
             len.is_multiple_of(SPLIT_BLOCK_BYTES),
             "split dst length must be a multiple of {SPLIT_BLOCK_BYTES}"
         );
+        let group_len = folded_group_len(len);
         for staging in stagings {
             assert!(
-                staging.len() >= len * FOLDED_GROUP,
+                staging.len() >= group_len,
                 "staging must cover the full group"
             );
         }
@@ -3811,9 +3822,10 @@ pub fn mul_acc_shuffle2x_batch(
             len.is_multiple_of(SPLIT_BLOCK_BYTES),
             "split dst length must be a multiple of {SPLIT_BLOCK_BYTES}"
         );
+        let group_len = folded_group_len(len);
         for staging in stagings {
             assert!(
-                staging.len() >= len * FOLDED_GROUP,
+                staging.len() >= group_len,
                 "staging must cover the full group"
             );
         }
@@ -3892,7 +3904,7 @@ pub fn mul_acc_folded_group(
         "split dst length must be a multiple of {SPLIT_BLOCK_BYTES}"
     );
     assert!(
-        staging.len() >= len * FOLDED_GROUP,
+        staging.len() >= folded_group_len(len),
         "staging must cover the full group"
     );
 
@@ -4864,9 +4876,11 @@ pub fn mul_acc_input_batch_prepared_interleaved(
         lanes == 1 || len.is_multiple_of(INPUT_BATCH_BLOCK_BYTES),
         "an interleaved region must be a whole number of blocks"
     );
+    // Checked: the kernels read `stream` without bounds checks, so a wrapped
+    // product must not pass for the length of a short stream.
     assert_eq!(
-        stream.len(),
-        lanes * len,
+        Some(stream.len()),
+        lanes.checked_mul(len),
         "interleaved stream must hold every lane of the region"
     );
 
@@ -11104,6 +11118,30 @@ mod tests {
         let src = [0u8; 64];
         let mut staging = vec![0u8; 64 * FOLDED_GROUP - 1];
         split_encode_scatter(&src, &mut staging, 0);
+    }
+
+    #[test]
+    fn folded_group_len_is_six_times_the_destination() {
+        assert_eq!(folded_group_len(0), 0);
+        assert_eq!(folded_group_len(64), 64 * FOLDED_GROUP);
+    }
+
+    /// The first destination length whose group no longer fits `usize`: the
+    /// unchecked product wraps to a few bytes, which any staging covers.
+    #[test]
+    #[should_panic(expected = "folded group staging length overflows usize")]
+    fn folded_group_len_refuses_a_length_that_wraps() {
+        folded_group_len(usize::MAX / FOLDED_GROUP + 1);
+    }
+
+    /// `lanes * len` wraps to exactly zero here, the length of the stream.
+    #[test]
+    #[should_panic(expected = "interleaved stream must hold every lane of the region")]
+    fn interleaved_batch_refuses_a_lane_count_that_wraps() {
+        let mut dst = vec![0u8; INPUT_BATCH_BLOCK_BYTES];
+        let lanes = 1usize << (usize::BITS - INPUT_BATCH_BLOCK_BYTES.trailing_zeros());
+        assert_eq!(lanes.wrapping_mul(dst.len()), 0);
+        mul_acc_input_batch_prepared_interleaved(&mut dst, &[], &[], lanes);
     }
 
     /// An exact-size staging area for a large source still passes the check:

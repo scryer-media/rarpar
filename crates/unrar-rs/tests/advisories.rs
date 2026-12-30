@@ -380,6 +380,85 @@ fn symlinks_that_point_out_are_refused() {
 
 #[test]
 #[cfg(unix)]
+fn symlinks_that_climb_out_through_each_other_are_refused() {
+    // Each target stays inside the root when read as
+    // text, but one climbs with `..` out of a name that is another symlink.
+    for members in [
+        [
+            Member::link("d/up", 1, ".."),
+            Member::link("d/out", 1, "up/../secret"),
+        ],
+        [
+            Member::link("d/out", 1, "up/../secret"),
+            Member::link("d/up", 1, ".."),
+        ],
+    ] {
+        let root = Root::new();
+        let results = root.extract(rar5_archive(false, &members));
+        assert!(results[0].is_ok(), "{:?}", results[0]);
+        assert!(
+            matches!(results[1], Err(RarError::UnsafeLinkTarget { .. })),
+            "{:?}",
+            results[1]
+        );
+        root.assert_contained();
+    }
+
+    // A chain that only goes down through symlinks is still made.
+    let root = Root::new();
+    let members = [
+        Member::stored("lib/v1/file", b"payload"),
+        Member::link("lib/current", 1, "v1"),
+        Member::link("file", 1, "lib/current/file"),
+    ];
+    let results = root.extract(rar5_archive(false, &members));
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert_eq!(std::fs::read(root.root.join("file")).unwrap(), b"payload");
+    root.assert_contained();
+}
+
+#[test]
+#[cfg(unix)]
+fn a_member_at_a_hard_links_name_does_not_write_into_an_existing_file() {
+    // `second` links through `alias`, so it names the existing file too.
+    use std::os::unix::fs::PermissionsExt;
+    let root = Root::new();
+    let existing = root.root.join("existing");
+    std::fs::write(&existing, b"before").unwrap();
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let members = [
+        Member::link("alias", 4, "existing"),
+        Member::link("second", 4, "alias"),
+        Member::stored("alias", b"payload"),
+    ];
+    let results = root.extract(rar5_archive(false, &members));
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let read = |name: &str| std::fs::read(root.root.join(name)).unwrap();
+    assert_eq!(read("alias"), b"payload");
+    assert_eq!(read("second"), b"before");
+    assert_eq!(read("existing"), b"before");
+    let mode = std::fs::metadata(&existing).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o600);
+}
+
+#[test]
+#[cfg(unix)]
+fn a_member_at_a_hard_links_target_does_not_write_into_the_link() {
+    let root = Root::new();
+    std::fs::write(root.root.join("existing"), b"before").unwrap();
+    let members = [
+        Member::link("alias", 4, "existing"),
+        Member::stored("existing", b"payload"),
+    ];
+    let results = root.extract(rar5_archive(false, &members));
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    let read = |name: &str| std::fs::read(root.root.join(name)).unwrap();
+    assert_eq!(read("existing"), b"payload");
+    assert_eq!(read("alias"), b"before");
+}
+
+#[test]
+#[cfg(unix)]
 fn a_member_under_a_symlink_is_written_inside_the_root() {
     // CVE-2022-30333 and CVE-2022-48579: a symlink extracted first, then a
     // member whose path runs through it. The symlink here stays inside the

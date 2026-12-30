@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::discovery::ExecutedAction;
 use crate::error::{EXIT_DATA_FAILURE, EXIT_SUCCESS, RarparError};
+use crate::windows_name::reads_as_itself;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Par3Set {
@@ -292,14 +293,40 @@ pub(crate) fn reject_symlinks(path: &Path) -> Result<(), RarparError> {
     Ok(())
 }
 
+/// Whether a name a PAR3 set records is only plain components, so that joined
+/// onto a directory it names something below it.
+///
+/// On Windows every component must also be one Windows opens as the file of
+/// that name; see [`is_windows_component`].
+pub(crate) fn is_plain_member_name(name: &str) -> bool {
+    is_plain_member_name_for(name, &|part| {
+        !cfg!(windows) || is_windows_component(part, &reads_as_itself)
+    })
+}
+
+/// [`is_plain_member_name`], with the host's own rule for one component.
+fn is_plain_member_name_for(name: &str, host_takes: &dyn Fn(&str) -> bool) -> bool {
+    !name.is_empty()
+        && !name.contains('\\')
+        && Path::new(name).components().all(|component| {
+            let Component::Normal(part) = component else {
+                return false;
+            };
+            part.to_str().is_some_and(host_takes)
+        })
+}
+
+/// Whether Windows takes `part` as one plain file name: no colon, which opens
+/// an alternate data stream or another drive, no character it forbids in a
+/// name, and `itself` says it is not read as a device or another file.
+fn is_windows_component(part: &str, itself: &dyn Fn(&str) -> bool) -> bool {
+    !part.contains(|c| c < ' ' || matches!(c, ':' | '?' | '*' | '"' | '<' | '>' | '|'))
+        && itself(part)
+}
+
 fn protected_path(root: &Path, name: &str) -> Result<PathBuf, RarparError> {
     let path = Path::new(name);
-    if name.is_empty()
-        || name.contains('\\')
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
+    if !is_plain_member_name(name) {
         return Err(RarparError::Unsafe(format!(
             "unsafe PAR3 member path: {name}"
         )));
@@ -1316,6 +1343,110 @@ mod tests {
         /// The paths [`is_carrier_candidate`] read a magic from, on this thread.
         pub(super) static SNIFFED: std::cell::RefCell<Vec<PathBuf>> =
             const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn member_names_that_are_not_plain_on_windows() {
+        use crate::windows_name::fakes::{before_windows_11, windows_11};
+
+        let before_11 = |name: &str| {
+            is_plain_member_name_for(name, &|part| is_windows_component(part, &before_windows_11))
+        };
+        let on_11 = |name: &str| {
+            is_plain_member_name_for(name, &|part| is_windows_component(part, &windows_11))
+        };
+        let elsewhere = |name: &str| is_plain_member_name_for(name, &|_| true);
+        // 200 characters are 600 bytes, and a name Windows can hold.
+        let long = "\u{672c}".repeat(200);
+        // Not plain on any Windows.
+        for name in [
+            "a:b",
+            "notes.txt:hidden",
+            "C:notes.txt",
+            "folder/notes.txt::$DATA",
+            "what?.txt",
+            "a*b",
+            "a\"b",
+            "<a>",
+            "a|b",
+            "a\u{1f}b",
+            "NUL",
+            "con",
+            "com1",
+            "COM\u{b9}",
+            "folder/LPT9",
+            "NUL/notes.txt",
+            "notes.",
+            "notes ",
+            "folder./notes.txt",
+            &format!("{long}:hidden"),
+            &format!("{long}."),
+        ] {
+            assert!(!before_11(name), "{name:?}");
+            assert!(!on_11(name), "{name:?}");
+            // `Path` itself sees the drive in `C:notes.txt` on Windows.
+            if cfg!(not(windows)) {
+                assert!(elsewhere(name), "{name:?}");
+            }
+        }
+        // Devices before Windows 11, ordinary files from it on.
+        for name in [
+            "aux.txt",
+            "folder/Aux.txt",
+            "PRN.tar.gz",
+            "COM9.log",
+            "lpt1.txt/notes.txt",
+            &format!("NUL.{long}"),
+        ] {
+            assert!(!before_11(name), "{name:?}");
+            assert!(on_11(name), "{name:?}");
+            assert!(elsewhere(name), "{name:?}");
+        }
+        // Plain on no host.
+        for name in ["", "/notes.txt", "../notes.txt", "a/../b", "a\\b", "."] {
+            assert!(!before_11(name), "{name:?}");
+            assert!(!on_11(name), "{name:?}");
+            assert!(!elsewhere(name), "{name:?}");
+        }
+        // Plain on every host.
+        for name in [
+            "notes.txt",
+            "folder/.hidden",
+            "console.txt",
+            "COM10",
+            "a..b",
+            &long,
+        ] {
+            assert!(before_11(name), "{name:?}");
+            assert!(on_11(name), "{name:?}");
+            assert!(elsewhere(name), "{name:?}");
+            assert!(is_plain_member_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn protected_path_applies_the_hosts_own_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        assert_eq!(
+            protected_path(&root, "folder/notes.txt").unwrap(),
+            root.join("folder").join("notes.txt")
+        );
+        #[cfg(windows)]
+        for name in ["notes.txt:hidden", "C:notes.txt", "NUL", "notes.", "notes "] {
+            let error = protected_path(&root, name).unwrap_err();
+            assert!(matches!(error, RarparError::Unsafe(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unsafe PAR3 member path: {name}")),
+                "{error}"
+            );
+        }
+        #[cfg(not(windows))]
+        for name in ["notes.txt:hidden", "nul.txt", "notes."] {
+            assert_eq!(protected_path(&root, name).unwrap(), root.join(name));
+        }
     }
 
     /// The placement wrapper passes on what the read strategies need: without

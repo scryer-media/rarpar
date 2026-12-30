@@ -589,6 +589,35 @@ fn outputs_keep_the_input_permissions_and_modification_time() {
     assert_eq!(meta.modified().unwrap(), std::time::SystemTime::from(stamp));
 }
 
+/// The output belongs to whoever runs rarpar, so an input's set-user-ID,
+/// set-group-ID and sticky bits stay off it.
+#[cfg(unix)]
+#[test]
+fn outputs_never_take_the_input_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mode = |name: &str| {
+        let meta = std::fs::metadata(root.join(name)).unwrap();
+        meta.permissions().mode() & 0o7777
+    };
+    let set_mode = |name: &str| {
+        let permissions = std::fs::Permissions::from_mode(0o4755);
+        std::fs::set_permissions(root.join(name), permissions).unwrap();
+        assert_eq!(mode(name), 0o4755);
+    };
+    std::fs::write(root.join("tool.bin"), sample(30_000, 31)).unwrap();
+    set_mode("tool.bin");
+    ok(&rarpar(root, &["xz", "compress", "tool.bin"]));
+    assert_eq!(mode("tool.bin.xz"), 0o755);
+
+    std::fs::remove_file(root.join("tool.bin")).unwrap();
+    set_mode("tool.bin.xz");
+    ok(&rarpar(root, &["xz", "decompress", "tool.bin.xz"]));
+    assert_eq!(mode("tool.bin"), 0o755);
+}
+
 #[test]
 fn delete_sources_is_refused_rather_than_ignored() {
     let temp = tempfile::tempdir().unwrap();

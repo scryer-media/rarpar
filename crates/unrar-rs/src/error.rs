@@ -163,8 +163,10 @@ pub enum RarError {
     /// A link member's target is refused: it would land outside the output
     /// directory, or, for a hard link or file copy, its path beneath the
     /// output directory passes through a symlink, junction or other reparse
-    /// point. Every Windows junction member is refused this way, whatever its
-    /// target.
+    /// point. A symlink is also refused when it would combine with another
+    /// one the same [`RarArchive`](crate::RarArchive) created to climb
+    /// through it with `..`. Every Windows junction member is refused this
+    /// way, whatever its target.
     #[error("unsafe link target for {member}: {target}")]
     UnsafeLinkTarget { member: String, target: String },
 
@@ -215,6 +217,11 @@ pub enum LimitKind {
     LinkTarget,
     /// [`Limits::max_ppmd_arena_size`](crate::Limits): a PPMd model's arena.
     PpmdArena,
+    /// [`Limits::max_header_metadata`](crate::Limits): the memory an
+    /// archive's member list and other kept header records take.
+    HeaderMetadata,
+    /// The decoder matrices a RAR5 recovery-volume restore solves with.
+    RecoveryMatrix,
 }
 
 impl std::fmt::Display for LimitKind {
@@ -230,6 +237,8 @@ impl std::fmt::Display for LimitKind {
             Self::Comment => "comment size",
             Self::LinkTarget => "link target size",
             Self::PpmdArena => "PPMd model arena size",
+            Self::HeaderMetadata => "kept header metadata size",
+            Self::RecoveryMatrix => "recovery decoder matrix size",
         })
     }
 }

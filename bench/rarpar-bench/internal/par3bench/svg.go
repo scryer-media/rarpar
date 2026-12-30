@@ -22,10 +22,16 @@ const par3ChartWidth = 1200
 // a numbered .1 backup, as par3cmdline does) or repairs in place (see
 // repairModeLabel). Every rarpar row is drawn; engine rows have no reference
 // ratio and stay in the Markdown report. The output is a pure function of
-// results.json: no timestamps or local paths.
+// results.json: no timestamps or local paths. An operation whose name is not
+// one plain file-name part fails before anything is written.
 func RenderSVGs(results *Results, out string) ([]string, error) {
 	if err := ValidateResults(results); err != nil {
 		return nil, err
+	}
+	for _, op := range results.Ops {
+		if !plainName(op) {
+			return nil, fmt.Errorf("operation %q cannot name a chart file", op)
+		}
 	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return nil, err
@@ -44,6 +50,14 @@ func RenderSVGs(results *Results, out string) ([]string, error) {
 		paths = append(paths, path)
 	}
 	return paths, nil
+}
+
+// plainName reports whether name is made of ASCII letters, digits, '-' and '_'
+// only, so it is one file-name part on every system.
+func plainName(name string) bool {
+	return name != "" && !strings.ContainsFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	})
 }
 
 type par3ChartRow struct {

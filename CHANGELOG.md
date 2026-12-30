@@ -3,6 +3,66 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.11.3
+
+- Fix: `auto` with several sets and `--output` extracts a set whose name
+  gives an empty or dots-only label (such as `...r00`) into
+  `OUTPUT/rarpar-set`. Such a label named the output folder's parent.
+- Fix: the 7z commands refuse an archive whose name without its extension is
+  `.` or `..` when `-o` contains `*`. The archive is reported with
+  `ERROR: Cannot use archive name as output folder`, counted as an archive
+  with errors (exit code 2) and kept under `-sdel`; other archives are still
+  extracted.
+- `xz compress` and `xz decompress` give the output the input's permission
+  bits only, never its set-user-ID, set-group-ID or sticky bits.
+- On Unix, `par3 archive` reads each member from a handle on the base folder,
+  one path component at a time, following no symbolic link. A folder or
+  member replaced by a link after the inputs were checked fails the run, as
+  does a member that is no longer a regular file or directory. Each member's
+  times and mode are read the same way.
+- On Windows, the `par3` commands refuse a set that records a member name
+  Windows does not take as plain file names: one with a colon or another
+  character Windows forbids, or one the running Windows version would open
+  as a device or as another file, such as `NUL` or a name with a trailing dot
+  or space. The refusal is `unsafe PAR3 member path: <name>`
+  (exit 3; exit 7 from the par3cmdline-style commands).
+- `cleanup` keeps the carrier files of a PAR3 set that records an unsafe
+  member name.
+- On Windows, `auto` with several sets and `--output` names a set's folder
+  with a leading `_` when the running Windows version would open its label
+  as a device, and with `_` in place of trailing dots.
+- On Windows, extraction prefixes a RAR member name with `_` when the running
+  Windows version would open it as a device, and `par` commands look for a
+  PAR2 file named that way, or with a trailing dot or space, under a
+  percent-encoded name (unrar-rs 0.17.0, par2-rs 0.15.7).
+- `rar extract` creates folder members through the same link-refusing path
+  as files, after the files, and gives them their archived times and mode.
+  A link target that climbs past a link the archive created is refused, and
+  a member written at a hard link's name replaces the name (unrar-rs
+  0.17.0).
+- 7z-compatible extraction limits each block's decoders to 4 GiB of memory;
+  `-smemx{Size}[b|k|m|g|t]` sets the limit. A block over it fails with
+  `ERROR: Decoding needs more memory than the limit (-smemx raises it)`
+  (exit 2). A link target with `..` after a named part is refused, a folder
+  member that names the output folder itself no longer changes its mode or
+  times, and `-sdel` deletes only the volumes the archive spans.
+- `xz` stages output made from a file owner-only until it takes the input's
+  mode.
+- `cleanup` relates a PAR2 file to a set only when its name continues the
+  set's label at a `.`, and never replaces a file already in the trash:
+  a taken name gets a numbered suffix.
+- `par` commands refuse a PAR2 set whose slice size pads a file far past its
+  length (exit 4) (par2-rs 0.15.7).
+- The par3cmdline-style self-repair bounds the hashing of damaged packets
+  and no longer zero-fills a declared gap.
+- `rar restore` with `--overwrite` replaces a symbolic link found at the name
+  of a volume it rebuilds instead of writing through it. A rebuilt volume
+  that fails its checksum is not installed and no volume is renamed
+  (unrar-rs 0.17.0).
+- `par repair` creates, writes and installs its staged files through one
+  handle on the working directory and one on its staging folder
+  (par2-rs 0.15.7).
+
 ## rarpar 0.11.2
 
 - Use `crc-turbo` 2.0 for CRC checks in the CLI, PAR2, PAR3 and RAR.

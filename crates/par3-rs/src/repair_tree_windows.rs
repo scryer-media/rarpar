@@ -1,5 +1,5 @@
-//! Private directory creation and file and directory identity checks through
-//! Windows handles.
+//! Private directory creation, directory opens that follow no link, and file
+//! and directory identity checks through Windows handles.
 //!
 //! This is the sole unsafe-code boundary in the crate. All callers use owned
 //! directory capabilities and safe wrappers; no pointer escapes this module.
@@ -76,27 +76,8 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+/// Create the directory `name` in `parent`, readable by its owner alone.
 pub(super) fn create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    let mut wide: Vec<u16> = name.encode_wide().collect();
-    let length = wide
-        .len()
-        .checked_mul(2)
-        .and_then(|n| u16::try_from(n).ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "staging name too long"))?;
-    if wide
-        .iter()
-        .any(|&c| c == 0 || c == b'/' as u16 || c == b'\\' as u16)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "staging name is not one component",
-        ));
-    }
-    let mut name = UnicodeString {
-        length,
-        capacity: length,
-        buffer: wide.as_mut_ptr(),
-    };
     // Protected DACL: only the object owner receives access. OI/CI carry
     // that rule to staging files and children; permissive parent ACLs do not.
     let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)\0".encode_utf16().collect();
@@ -114,12 +95,53 @@ pub(super) fn create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> 
         return Err(io::Error::last_os_error());
     }
     let descriptor = SecurityDescriptor(descriptor);
+    // FILE_CREATE is exclusive.
+    directory_handle(parent, name, Some(&descriptor), 0, 2, 0x21).map(Dir::from_std_file)
+}
+
+/// Open the directory `name` in `parent`, or the link itself when one is at
+/// the name: the caller refuses that from the handle's own metadata.
+pub(super) fn open_dir_nofollow(parent: &Dir, name: &OsStr) -> io::Result<std::fs::File> {
+    // FILE_OPEN with FILE_OPEN_REPARSE_POINT, and OBJ_CASE_INSENSITIVE as
+    // every Win32 open of an existing name asks for.
+    directory_handle(parent, name, None, 0x40, 1, 0x0020_0021)
+}
+
+/// One `NtCreateFile` of the directory `name` relative to `parent`.
+fn directory_handle(
+    parent: &Dir,
+    name: &OsStr,
+    security: Option<&SecurityDescriptor>,
+    object_attributes: u32,
+    disposition: u32,
+    options: u32,
+) -> io::Result<std::fs::File> {
+    let mut wide: Vec<u16> = name.encode_wide().collect();
+    let length = wide
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "directory name too long"))?;
+    if wide
+        .iter()
+        .any(|&c| c == 0 || c == b'/' as u16 || c == b'\\' as u16)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory name is not one component",
+        ));
+    }
+    let mut name = UnicodeString {
+        length,
+        capacity: length,
+        buffer: wide.as_mut_ptr(),
+    };
     let mut attributes = ObjectAttributes {
         length: size_of::<ObjectAttributes>() as u32,
         root: parent.as_raw_handle(),
         name: &mut name,
-        attributes: 0,
-        security: descriptor.0,
+        attributes: object_attributes,
+        security: security.map_or(null_mut(), |descriptor| descriptor.0),
         qos: null_mut(),
     };
     let mut status = IoStatusBlock {
@@ -127,7 +149,7 @@ pub(super) fn create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> 
         information: 0,
     };
     let mut handle = null_mut();
-    // FILE_CREATE is exclusive. Match cap-std's readable directory handles:
+    // Match cap-std's readable directory handles:
     // FILE_GENERIC_READ excludes DELETE, and sharing permits reads/writes but
     // not deletion. This allows identity reopens while preventing renames of
     // a live capability, as Dir::from_std_file requires on Windows.
@@ -142,8 +164,8 @@ pub(super) fn create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> 
             null_mut(),
             0x80,
             3,
-            2,
-            0x21,
+            disposition,
+            options,
             null_mut(),
             0,
         )
@@ -154,10 +176,8 @@ pub(super) fn create_private_dir(parent: &Dir, name: &OsStr) -> io::Result<Dir> 
             unsafe { RtlNtStatusToDosError(result) } as i32,
         ));
     }
-    // SAFETY: successful FILE_CREATE returned a new owned kernel handle.
-    Ok(Dir::from_std_file(unsafe {
-        std::fs::File::from_raw_handle(handle)
-    }))
+    // SAFETY: the successful call returned a new owned kernel handle.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
 }
 
 #[repr(C)]

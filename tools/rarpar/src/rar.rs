@@ -145,7 +145,17 @@ pub fn extract_set(
         // entry whose first volume is absent is not listed but still counts.
         let members = archive.listed_member_infos();
         preflight_outputs(&members, output_dir, cli.overwrite)?;
-        for listed in &members {
+        // Folders come last, the deepest first: `unpack_to` gives each its
+        // archived mode and times, which a member written into it afterwards
+        // would change or be refused by.
+        let mut order: Vec<_> = members.iter().collect();
+        order.sort_by_key(|listed| {
+            let member = &listed.info;
+            member
+                .is_directory
+                .then(|| std::cmp::Reverse(Path::new(&member.name).components().count()))
+        });
+        for listed in order {
             let (index, member) = (listed.index, &listed.info);
             let out_path = output_dir.join(&member.name);
             if !cli.json && !cli.quiet {
@@ -158,10 +168,6 @@ pub fn extract_set(
                     },
                     member.name
                 );
-            }
-            if member.is_directory {
-                std::fs::create_dir_all(&out_path)?;
-                continue;
             }
             archive.by_index(index)?.unpack_to(&out_path)?;
         }
@@ -301,14 +307,15 @@ pub fn test_set(set: &RarSet, passwords: &mut PasswordResolver) -> Result<RarOut
             .then(tempfile::tempdir)
             .transpose()?;
         for member in members {
+            // A folder holds nothing to test, and the members inside one make
+            // it as they are written.
+            if member.info.is_directory {
+                continue;
+            }
             if let Some(scratch) = &scratch {
                 let out = scratch.path().join(&member.info.name);
-                if member.info.is_directory {
-                    std::fs::create_dir_all(out)?;
-                } else {
-                    archive.by_index(member.index)?.unpack_to(&out)?;
-                }
-            } else if !member.info.is_directory {
+                archive.by_index(member.index)?.unpack_to(&out)?;
+            } else {
                 archive
                     .by_index(member.index)?
                     .copy_to(&mut std::io::sink())?;

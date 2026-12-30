@@ -370,6 +370,28 @@ fn needs_write(layout: &BlockLayout, outputs: &[StagedFile], block: u64) -> bool
     })
 }
 
+/// The first byte of `block` at or after `from` that some output being staged
+/// still needs written, or `None` when nothing past `from` is.
+fn next_needed(layout: &BlockLayout, outputs: &[StagedFile], block: u64, from: u64) -> Option<u64> {
+    let locations = layout.locations(block)?;
+    locations
+        .iter()
+        .filter(|location| {
+            outputs.iter().any(|target| {
+                target.index == location.file
+                    && !target.holds(&layout.files[location.file].extents, location.extent)
+            })
+        })
+        .filter_map(|location| {
+            let extents = &layout.files[location.file].extents;
+            let extent = extents.range(location.extent)?;
+            let (_, start) = extents.block_at(location.extent)?;
+            let end = start.saturating_add(extent.end - extent.start);
+            (from < end).then(|| start.max(from))
+        })
+        .min()
+}
+
 /// Whether one of `outputs` is `source` patched in place.
 fn patched_in_place(outputs: &[StagedFile], source: crate::source::SourceId) -> bool {
     outputs.iter().any(|target| {
@@ -388,6 +410,15 @@ pub(crate) struct ScratchFile(PathBuf);
 impl ScratchFile {
     pub(crate) fn new(destination: &Path, options: &ExecutionOptions) -> EngineResult<Self> {
         stage_path(destination, options).map(Self)
+    }
+
+    /// [`Self::new`], through [`stage_replacement`].
+    pub(crate) fn replacement(
+        destination: &Path,
+        options: &ExecutionOptions,
+        private: bool,
+    ) -> EngineResult<Self> {
+        stage_replacement(destination, options, private).map(|(temporary, _)| Self(temporary))
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -494,7 +525,7 @@ fn repair_inner(
         &session.options,
     )?;
     let result = (|| {
-        refuse_aliased_destinations(&tree, &assessment.files)?;
+        refuse_aliased_destinations(&tree, &assessment.files, &session.options.cancel)?;
         for (index, file) in assessment.files.iter().enumerate() {
             if file.complete {
                 continue;
@@ -1089,16 +1120,18 @@ fn copy_available(
         .reserve_as(MemoryCategory::SourceScratch, size * 2)?;
     let mut bytes = vec![0; size];
     let mut covered = vec![0; size];
-    let mut copied = false;
+    // The most windows any one block was walked in.
+    let mut widest = 0u64;
     let writers = StageWriters::new(tree, session, outputs, proof);
     for (block, _) in layout.blocks() {
-        // A block every staged clone already holds is not read at all.
-        if !needs_write(layout, outputs, block) {
-            continue;
-        }
-        copied = true;
-        let mut offset = 0;
-        while offset < layout.block_size {
+        // A block every staged clone already holds is not read at all, and of
+        // the others only the windows some output still takes
+        // bytes from: a set may declare a block far longer than anything
+        // stored in it.
+        let mut windows = 0u64;
+        let mut next = 0;
+        while let Some(needed) = next_needed(layout, outputs, block, next) {
+            let offset = needed - needed % size as u64;
             session.options.cancel.check()?;
             let take = (layout.block_size - offset).min(size as u64) as usize;
             checks.read_block(
@@ -1110,8 +1143,10 @@ fn copy_available(
             )?;
             scatter(&writers, layout, outputs, block, offset, &bytes[..take])?;
             progress.advance(take as u64);
-            offset += take as u64;
+            windows += 1;
+            next = offset + take as u64;
         }
+        widest = widest.max(windows);
     }
     // One check per source read, after the whole copy and before anything it
     // staged is verified or installed.
@@ -1122,10 +1157,8 @@ fn copy_available(
     // are, so it is counted once here rather than once per block — taken inside
     // the loop it reported N passes for a single extra pass over N blocks.
     // `reread_bytes` stays reserved for bytes genuinely fetched again.
-    if copied {
-        for _ in 1..layout.block_size.div_ceil(size as u64) {
-            session.options.diagnostics.note_stripe_pass();
-        }
+    for _ in 1..widest {
+        session.options.diagnostics.note_stripe_pass();
     }
     Ok(())
 }
@@ -3234,48 +3267,22 @@ fn destination_collision(
     None
 }
 
-fn collision_aliases(
-    tree: &RepairTree,
-    files: &[crate::session::AssessedFile],
-    key: impl Fn(&str) -> String,
-) -> EngineResult<bool> {
-    collision_aliases_by(files, key, |first, second| {
-        Ok(tree.paths_alias(first, second)?)
-    })
-}
-
-fn collision_aliases_by(
-    files: &[crate::session::AssessedFile],
-    key: impl Fn(&str) -> String,
-    mut probe: impl FnMut(&str, &str) -> EngineResult<bool>,
-) -> EngineResult<bool> {
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, file) in files.iter().enumerate() {
-        let previous = groups.entry(key(&file.path)).or_default();
-        for &first in previous.iter() {
-            if (!files[first].complete || !file.complete) && probe(&files[first].path, &file.path)?
-            {
-                return Ok(true);
-            }
-        }
-        previous.push(index);
-    }
-    Ok(false)
-}
-
 /// Refuse a set whose paths the destination filesystem cannot tell apart.
 ///
 /// Case and Unicode-normalization collisions belong to the mounted filesystem,
-/// not the operating system. Candidate pairs are found in memory, then probed
+/// not the operating system. Candidate groups are found in memory, then probed
 /// in their actual destination parents before any output is created.
 fn refuse_aliased_destinations(
     tree: &RepairTree,
     files: &[crate::session::AssessedFile],
+    cancel: &crate::runtime::CancellationToken,
 ) -> EngineResult<()> {
+    let names: Vec<(&str, bool)> = files
+        .iter()
+        .map(|file| (file.path.as_str(), !file.complete))
+        .collect();
     if destination_collision(files, str::to_owned).is_some()
-        || collision_aliases(tree, files, crate::paths::case_folded)?
-        || collision_aliases(tree, files, crate::repair_tree::normalization_key)?
-        || collision_aliases(tree, files, crate::repair_tree::case_normalization_key)?
+        || tree.destinations_alias(&names, || cancel.check())?
     {
         return Err(EngineError::InvalidState(
             "repair destinations resolve to the same filesystem path",
@@ -3359,17 +3366,72 @@ pub(crate) fn stage_file(
     destination: &Path,
     options: &ExecutionOptions,
 ) -> EngineResult<(PathBuf, File)> {
+    stage_replacement(destination, options, false)
+}
+
+/// The permission bits of the local file behind `source`, for the output that
+/// takes its place, or `None` when it has none to give. An original whose mode
+/// cannot be read counts as private.
+#[cfg(unix)]
+pub(crate) fn original_mode(
+    access: &dyn SourceAccess,
+    source: crate::source::SourceId,
+) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    match access.open_file(source) {
+        Ok(None) => None,
+        Ok(Some(original)) => Some(
+            original
+                .0
+                .metadata()
+                .map_or(0o600, |metadata| metadata.permissions().mode() & 0o777),
+        ),
+        Err(_) => Some(0o600),
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn original_mode(_: &dyn SourceAccess, _: crate::source::SourceId) -> Option<u32> {
+    None
+}
+
+/// Give a finished [`stage_replacement`] file the mode of its original,
+/// through the handle it was written with. Until then only its owner can open
+/// it, and it stays that way on a filesystem that refuses the change.
+pub(crate) fn finish_mode(file: &File, mode: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(mode) = mode
+        && let Err(error) = file.set_mode(mode)
+    {
+        tracing::debug!(%error, "PAR3 output keeps its staging mode");
+    }
+    #[cfg(not(unix))]
+    let _ = (file, mode);
+}
+
+/// [`stage_file`], created so that only its owner can open it when `private`:
+/// an output standing in for a file others may not read is never readable by
+/// them while it is written. [`finish_mode`] opens it up again.
+pub(crate) fn stage_replacement(
+    destination: &Path,
+    options: &ExecutionOptions,
+    private: bool,
+) -> EngineResult<(PathBuf, File)> {
+    let mut open = OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
     let parent = destination
         .parent()
         .ok_or(EngineError::InvalidState("output has no parent"))?;
     for _ in 0..128 {
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(".par3-repair-{sequence}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open_budgeted(&temporary, options)
-        {
+        match open.open_budgeted(&temporary, options) {
             Ok(file) => return Ok((temporary, file)),
             Err(EngineError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 continue;
@@ -3907,11 +3969,19 @@ mod charge_tests {
         };
 
         let repair_tree = RepairTree::new(tree.path(), ["Readme", "README"]).unwrap();
-        refuse_aliased_destinations(&repair_tree, &[assessed("Readme"), assessed("notes")])
-            .expect("two names that share nothing");
+        let cancel = crate::runtime::CancellationToken::default();
+        refuse_aliased_destinations(
+            &repair_tree,
+            &[assessed("Readme"), assessed("notes")],
+            &cancel,
+        )
+        .expect("two names that share nothing");
         let folds = repair_tree.paths_alias("Readme", "README").unwrap();
-        let outcome =
-            refuse_aliased_destinations(&repair_tree, &[assessed("Readme"), assessed("README")]);
+        let outcome = refuse_aliased_destinations(
+            &repair_tree,
+            &[assessed("Readme"), assessed("README")],
+            &cancel,
+        );
         if folds {
             let error = outcome.expect_err("two outputs would be written to one file here");
             assert!(
@@ -3943,37 +4013,64 @@ mod charge_tests {
         };
         let repair_tree = RepairTree::new(tree.path(), [composed, decomposed]).unwrap();
         let aliases = repair_tree.paths_alias(composed, decomposed).unwrap();
-        let outcome =
-            refuse_aliased_destinations(&repair_tree, &[assessed(composed), assessed(decomposed)]);
+        let outcome = refuse_aliased_destinations(
+            &repair_tree,
+            &[assessed(composed), assessed(decomposed)],
+            &crate::runtime::CancellationToken::default(),
+        );
         assert_eq!(outcome.is_err(), aliases);
     }
 
+    /// However many names fold together, each costs one probe: a probe per
+    /// pair would grow with the square of the group.
     #[test]
-    fn every_collision_group_and_pair_is_probed_until_an_alias_is_found() {
-        let files: Vec<_> = ["a/Readme", "a/README", "b/File", "b/FILE", "b/file"]
-            .into_iter()
-            .map(|path| crate::session::AssessedFile {
-                path: path.to_owned(),
-                source: None,
-                complete: false,
-                verified_prefix: 0,
-                unresolved: Vec::new(),
+    fn a_group_of_folded_names_is_probed_once_per_name() {
+        let tree = crate::test_reference::TempTree::new("folded-group");
+        // 64 spellings of one six-letter name.
+        let names: Vec<String> = (0..64u32)
+            .map(|bits| {
+                "readme"
+                    .chars()
+                    .enumerate()
+                    .map(|(at, letter)| match bits >> at & 1 {
+                        1 => letter.to_ascii_uppercase(),
+                        _ => letter,
+                    })
+                    .collect()
             })
             .collect();
-        let mut probed = Vec::new();
-        let aliases = collision_aliases_by(&files, crate::paths::case_folded, |first, second| {
-            probed.push((first.to_owned(), second.to_owned()));
-            Ok(first == "b/File" && second == "b/file")
-        })
-        .unwrap();
-        assert!(aliases);
+        let repair_tree = RepairTree::new(tree.path(), names.iter().map(String::as_str)).unwrap();
+        let folds = repair_tree.paths_alias("Readme", "README").unwrap();
+        for complete in [false, true] {
+            // Every name is written, or only the last is.
+            let files: Vec<(&str, bool)> = names
+                .iter()
+                .enumerate()
+                .map(|(at, name)| (name.as_str(), !complete || at + 1 == names.len()))
+                .collect();
+            let mut checks = 0;
+            let aliases = repair_tree
+                .destinations_alias(&files, || {
+                    checks += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(aliases, folds);
+            assert!(checks <= names.len() + 1, "{checks} checks");
+        }
+        let cancelled = repair_tree.destinations_alias(
+            &names
+                .iter()
+                .map(|name| (name.as_str(), true))
+                .collect::<Vec<_>>(),
+            || Err(EngineError::Cancelled),
+        );
+        assert!(matches!(cancelled, Err(EngineError::Cancelled)));
+        drop(repair_tree);
         assert_eq!(
-            probed,
-            vec![
-                ("a/Readme".into(), "a/README".into()),
-                ("b/File".into(), "b/FILE".into()),
-                ("b/File".into(), "b/file".into()),
-            ]
+            std::fs::read_dir(tree.path()).unwrap().count(),
+            0,
+            "a probe was left behind"
         );
     }
 }
@@ -4183,6 +4280,39 @@ mod proof_tests {
             let pieces = extents.iter().any(|(_, bytes)| bytes.len() > 1);
             assert_eq!(proof.proves(slot), !pieces, "output {slot}");
         }
+    }
+
+    /// A copy walks a block only where an output takes bytes from it: a short
+    /// tail costs its own length however long its block is declared.
+    #[test]
+    fn a_copy_walks_only_the_windows_an_output_needs() {
+        let case = case();
+        let size = 100;
+        let mut short = false;
+        for (block, locations) in case.layout.blocks() {
+            let mut walked = Vec::new();
+            let mut next = 0;
+            while let Some(needed) = next_needed(&case.layout, &case.staged, block, next) {
+                let offset = needed - needed % size;
+                walked.push(offset);
+                next = offset + size;
+            }
+            let expected: Vec<u64> = (0..case.layout.block_size)
+                .step_by(size as usize)
+                .filter(|&offset| {
+                    locations.iter().any(|location| {
+                        let extents = &case.layout.files[location.file].extents;
+                        let extent = extents.range(location.extent).unwrap();
+                        let (_, start) = extents.block_at(location.extent).unwrap();
+                        start < offset + size && start + extent.end - extent.start > offset
+                    })
+                })
+                .collect();
+            assert_eq!(walked, expected, "block {block}");
+            short |= (walked.len() as u64) < case.layout.block_size.div_ceil(size);
+            assert_eq!(next_needed(&case.layout, &[], block, 0), None);
+        }
+        assert!(short, "no block of the set is stored short");
     }
 
     /// The workers of a deferred set record their writes at once: pieces of

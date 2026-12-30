@@ -82,7 +82,11 @@ pub(crate) struct CacheAdvisedReader {
 
 impl CacheAdvisedReader {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::over(File::open(path)?, path)
+    }
+
+    /// Read `file` from its start; `path` only names it in the logs.
+    pub(crate) fn over(file: File, path: &Path) -> io::Result<Self> {
         let file_len = file.metadata()?.len();
         advise_sequential(&file, path, file_len);
         Ok(Self {
@@ -91,6 +95,12 @@ impl CacheAdvisedReader {
             file_len,
             touched: 0,
         })
+    }
+
+    pub(crate) fn read_to_vec(mut self) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.read_to_end(&mut data)?;
+        Ok(data)
     }
 }
 
@@ -109,10 +119,7 @@ impl Drop for CacheAdvisedReader {
 }
 
 pub(crate) fn read_to_vec(path: &Path) -> io::Result<Vec<u8>> {
-    let mut reader = CacheAdvisedReader::open(path)?;
-    let mut data = Vec::new();
-    reader.read_to_end(&mut data)?;
-    Ok(data)
+    CacheAdvisedReader::open(path)?.read_to_vec()
 }
 
 pub(crate) fn advise_sequential(file: &File, path: &Path, len: u64) {

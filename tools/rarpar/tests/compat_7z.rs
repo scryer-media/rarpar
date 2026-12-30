@@ -602,6 +602,49 @@ fn write_entries(path: &Path, entries: &[(&str, &[u8], bool)]) {
     std::fs::write(path, out).unwrap();
 }
 
+/// `*` in `-o` stands for the archive's stem. A stem of `..` or `.` would
+/// extract outside the folder given, so that archive is an error, is kept
+/// despite `-sdel`, and the next one is still extracted.
+#[test]
+fn an_archive_stem_never_leads_out_of_the_output_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    for name in ["...7z", "..7z", "crate.7z"] {
+        write_archive(&work.join(name), SOLID);
+    }
+    let output = facade(
+        &work,
+        &[
+            "x",
+            "-y",
+            "-sdel",
+            "-oout/*",
+            "...7z",
+            "-ai!..7z",
+            "-ai!crate.7z",
+        ],
+        b"",
+    );
+    let (out, err) = expect(&output, 2);
+    for (stem, name) in [("..", "...7z"), (".", "..7z")] {
+        let line = format!("ERROR: Cannot use archive name as output folder : {stem} : {name}");
+        assert!(err.contains(&line), "{err}");
+        assert!(work.join(name).exists());
+    }
+    assert!(out.contains("Archives with Errors: 2\n"), "{out}");
+    assert!(out.contains("OK archives: 1\n"), "{out}");
+    assert_tree(&work.join("out/crate"));
+    assert!(!work.join("crate.7z").exists());
+    assert!(!work.join("attic").exists());
+    assert!(!work.join("out/attic").exists());
+
+    // Without `*` the stem is not used, and testing extracts nothing.
+    expect(&facade(&work, &["x", "-y", "-oplain", "...7z"], b""), 0);
+    assert_tree(&work.join("plain"));
+    expect(&facade(&work, &["t", "-oout/*", "...7z"], b""), 0);
+}
+
 /// A link named `../../pivot` is created at `out/pivot`, so its target is
 /// judged from there: `../../outside` escapes and is refused, and the member
 /// meant to go through it cannot leave the output folder.
@@ -626,6 +669,117 @@ fn links_are_judged_from_where_they_are_created() {
     assert!(std::fs::symlink_metadata(dir.path().join("outside")).is_err());
     let pivot = work.join("out/pivot");
     assert!(!std::fs::symlink_metadata(&pivot).unwrap().is_symlink());
+}
+
+/// `turn` leads to its own folder, so a `..` after it climbs from there and
+/// not from the place its parts name: `exit`, whose parts alone stay inside,
+/// would reach `outside`. It is refused whichever of the two comes first.
+#[cfg(unix)]
+#[test]
+fn a_link_never_climbs_out_through_another_link() {
+    let exit: (&str, &[u8], bool) = ("exit", b"fold/turn/../../outside", true);
+    let turn: (&str, &[u8], bool) = ("fold/turn", b".", true);
+    for entries in [[turn, exit], [exit, turn]] {
+        let dir = tempfile::tempdir().unwrap();
+        write_entries(&dir.path().join("turn.7z"), &entries);
+        let (_, err) = expect(
+            &facade(dir.path(), &["x", "-y", "-oout", "turn.7z"], b""),
+            2,
+        );
+        assert!(
+            err.contains("Dangerous link path was ignored : exit : fold/turn/../../outside"),
+            "{err}"
+        );
+        assert!(std::fs::symlink_metadata(dir.path().join("out/exit")).is_err());
+        assert!(dir.path().join("out/fold/turn").is_symlink());
+    }
+
+    // Links to a name behind another link stay inside and are kept.
+    let dir = tempfile::tempdir().unwrap();
+    write_entries(
+        &dir.path().join("chain.7z"),
+        &[
+            ("v1/tool", b"bytes", false),
+            ("current", b"v1", true),
+            ("bin/tool", b"../current/tool", true),
+        ],
+    );
+    expect(
+        &facade(dir.path(), &["x", "-y", "-oout", "chain.7z"], b""),
+        0,
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("out/bin/tool")).unwrap(),
+        b"bytes"
+    );
+}
+
+/// A folder member named with dots alone is the output folder itself: its
+/// recorded mode is not applied there.
+#[cfg(unix)]
+#[test]
+fn a_dots_only_folder_never_changes_the_output_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = Vec::new();
+    {
+        let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+        for name in [".", "./.."] {
+            let mut entry = ArchiveEntry::new_directory(name);
+            entry.has_windows_attributes = true;
+            entry.windows_attributes = 0x8000 | 0x10 | (0o040_777 << 16);
+            writer.push_archive_entry::<&[u8]>(entry, None).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    std::fs::write(dir.path().join("dots.7z"), bytes).unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700)).unwrap();
+    expect(
+        &facade(dir.path(), &["x", "-y", "-oout", "dots.7z"], b""),
+        0,
+    );
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+}
+
+/// `-smemx` bounds the memory one block's decoders may ask for.
+#[test]
+fn a_block_over_the_memory_limit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_archive(&dir.path().join("crate.7z"), SOLID);
+    for command in ["x", "t"] {
+        let (_, err) = expect(
+            &facade(
+                dir.path(),
+                &[command, "-y", "-oout", "-smemx1k", "crate.7z"],
+                b"",
+            ),
+            2,
+        );
+        assert!(
+            err.contains(
+                "ERROR: Decoding needs more memory than the limit (-smemx raises it) : ledger.txt"
+            ),
+            "{err}"
+        );
+    }
+    assert!(!dir.path().join("out/ledger.txt").exists());
+    expect(
+        &facade(
+            dir.path(),
+            &["x", "-y", "-owide", "-smemx1g", "crate.7z"],
+            b"",
+        ),
+        0,
+    );
+    assert_tree(&dir.path().join("wide"));
+    let (_, err) = expect(&facade(dir.path(), &["t", "-smemx1q", "crate.7z"], b""), 7);
+    assert!(
+        err.contains("Unsupported switch postfix -smemx\n1q\n"),
+        "{err}"
+    );
 }
 
 /// A link target that is not UTF-8 keeps its own bytes: it is never rewritten
@@ -1786,6 +1940,27 @@ fn sdel_deletes_every_volume_of_a_split_set() {
         assert!(!volume.exists(), "{} survived", volume.display());
     }
     assert_tree(&dir.path().join("out"));
+}
+
+/// A numbered file past the volumes that hold the archive is not part of it,
+/// and `-sdel` leaves it.
+#[test]
+fn sdel_keeps_a_numbered_file_past_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    write_archive(&dir.path().join("whole.7z"), SOLID);
+    let whole = std::fs::read(dir.path().join("whole.7z")).unwrap();
+    let inbox = dir.path().join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    let volumes = write_volumes(&inbox, "crate.7z", &whole);
+    let extra = inbox.join(format!("crate.7z.{:03}", volumes.len() + 1));
+    std::fs::write(&extra, b"not this archive's").unwrap();
+    let out_arg = format!("-o{}", dir.path().join("out").display());
+    expect(
+        &facade(&inbox, &["x", "-sdel", "-y", &out_arg, "crate.7z.001"], b""),
+        0,
+    );
+    assert!(volumes.iter().all(|volume| !volume.exists()));
+    assert_eq!(std::fs::read(&extra).unwrap(), b"not this archive's");
 }
 
 /// A volume `-sdel` cannot delete is an error of its archive: it is named

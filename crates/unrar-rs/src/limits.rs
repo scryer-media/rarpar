@@ -46,6 +46,55 @@ pub const RAR_MAX_VOLUME_NUMBER: u64 = 1 << 20;
 /// the volume's byte length alone is not a useful bound on retained header state.
 pub const MAX_HEADERS_PER_VOLUME: usize = 1 << 20;
 
+/// Default for [`Limits::max_header_metadata`].
+///
+/// A member with a 100-byte name takes under 1 KiB, so this admits an archive
+/// of a million of them.
+pub const DEFAULT_MAX_HEADER_METADATA: u64 = 1 << 30;
+
+/// What a header walk may still keep in memory, charged once per header kept.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetadataBudget {
+    used: u64,
+    max: u64,
+}
+
+impl Default for MetadataBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_HEADER_METADATA)
+    }
+}
+
+impl MetadataBudget {
+    pub(crate) fn new(max: u64) -> Self {
+        Self { used: 0, max }
+    }
+
+    /// The same limit with nothing charged to it.
+    pub(crate) fn emptied(self) -> Self {
+        Self::new(self.max)
+    }
+
+    pub(crate) fn used(self) -> u64 {
+        self.used
+    }
+
+    /// Account for one header about to be kept.
+    pub(crate) fn charge(&mut self, bytes: usize) -> crate::error::RarResult<()> {
+        let used = self.used.saturating_add(bytes as u64);
+        if used > self.max {
+            return Err(crate::error::RarError::resource_limit(
+                crate::error::LimitKind::HeaderMetadata,
+                used,
+                self.max,
+                None,
+            ));
+        }
+        self.used = used;
+        Ok(())
+    }
+}
+
 /// Convert a header-declared volume number into a dense-vector index.
 ///
 /// Rejects anything above [`RAR_MAX_VOLUME_NUMBER`] rather than letting an untrusted
@@ -128,6 +177,22 @@ pub struct Limits {
     /// [`with_max_heap_ppmd_arena_size`](Self::with_max_heap_ppmd_arena_size).
     /// Unused without an allocator.
     pub max_heap_ppmd_arena_size: u64,
+    /// Most memory, in bytes, the file, service and comment headers an
+    /// archive keeps may take, over all its volumes (default
+    /// [`DEFAULT_MAX_HEADER_METADATA`], 1 GiB).
+    ///
+    /// Each kept header counts its record and its variable parts: names, link
+    /// target, owner names and service data. The header that passes the limit
+    /// fails the open, or the added volume, with
+    /// [`RarError::ResourceLimit`](crate::RarError::ResourceLimit).
+    ///
+    /// The first volume is read while the archive is opened, so
+    /// [`RarArchive::open_with_limits`](crate::RarArchive::open_with_limits)
+    /// is what applies another value to it. Every other way to open or parse
+    /// an archive holds it to the default.
+    /// [`RarArchive::set_limits`](crate::RarArchive::set_limits) covers the
+    /// volumes added afterwards.
+    pub max_header_metadata: u64,
 }
 
 impl Default for Limits {
@@ -141,6 +206,7 @@ impl Default for Limits {
             max_allocated_dict_size: RAR_UNPACK_MAX_DICT_SIZE,
             max_ppmd_arena_size: RAR_PPMD_MAX_ARENA_SIZE,
             max_heap_ppmd_arena_size: RAR_PPMD_MAX_ARENA_SIZE,
+            max_header_metadata: DEFAULT_MAX_HEADER_METADATA,
         }
     }
 }
@@ -159,6 +225,7 @@ impl std::fmt::Debug for Limits {
             .field("max_allocated_dict_size", &self.max_allocated_dict_size)
             .field("max_ppmd_arena_size", &self.max_ppmd_arena_size)
             .field("max_heap_ppmd_arena_size", &self.max_heap_ppmd_arena_size)
+            .field("max_header_metadata", &self.max_header_metadata)
             .finish()
     }
 }
@@ -230,6 +297,7 @@ mod tests {
         assert!(limits.window_allocator.is_none());
         assert_eq!(limits.max_allocated_dict_size, RAR_UNPACK_MAX_DICT_SIZE);
         assert_eq!(limits.max_heap_ppmd_arena_size, RAR_PPMD_MAX_ARENA_SIZE);
+        assert_eq!(limits.max_header_metadata, 1 << 30);
         // Without an allocator the allocator ceiling admits nothing more.
         assert_eq!(limits.dict_size_ceiling(), limits.max_dict_size);
     }
@@ -262,6 +330,22 @@ mod tests {
         let observed_bluray_member_size = 68_325_814_272;
         assert!(observed_bluray_member_size <= Limits::default().max_unpacked_size);
         assert_eq!(MAX_MEMBER_DATA_SIZE, 500 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn metadata_budget_refuses_the_charge_that_passes_it() {
+        let mut budget = MetadataBudget::new(100);
+        budget.charge(60).unwrap();
+        budget.charge(40).unwrap();
+        assert!(matches!(
+            budget.charge(1),
+            Err(crate::error::RarError::ResourceLimit {
+                kind: crate::error::LimitKind::HeaderMetadata,
+                ..
+            })
+        ));
+        assert_eq!(budget.used(), 100);
+        assert_eq!(budget.emptied().used(), 0);
     }
 
     #[test]

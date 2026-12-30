@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tracing::{debug, warn};
 
@@ -350,30 +350,38 @@ pub(crate) fn classify_matches(
 
 /// Execute a placement plan by renaming/swapping files on disk.
 ///
-/// Swaps use a temporary file to avoid data loss. If a swap partially fails,
-/// the temporary file is moved back to restore the original state.
+/// Swaps go through a temporary name, created exclusively so that no existing
+/// file is replaced. If a swap partially fails, the temporary file is moved
+/// back to restore the original state.
 ///
 /// Returns the number of files successfully moved.
 pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32> {
     let mut moved = 0u32;
+    if plan.swaps.is_empty() && plan.renames.is_empty() {
+        return Ok(moved);
+    }
+    // Every rename acts on the directory opened here, whatever its path comes
+    // to name meanwhile.
+    let root = crate::disk::RepairRoot::open(dir)?;
 
     // Execute swaps first (most critical — these are mutual renames).
     for (entry_a, entry_b) in &plan.swaps {
         let path_a = dir.join(&entry_a.current_name);
         let path_b = dir.join(&entry_b.current_name);
-        let temp = dir.join(format!(".swap.{}.tmp", entry_a.current_name));
+        let temp = reserve_swap_name(&root, dir, &entry_a.current_name)?;
 
         // Atomic-ish three-step swap.
-        crate::disk::rename_within_base(dir, &path_a, &temp).map_err(|e| {
+        root.rename(&path_a, &temp).map_err(|e| {
+            let _ = root.remove_file(&temp);
             io::Error::new(
                 e.kind(),
                 format!("swap step 1 failed ({} → temp): {e}", entry_a.current_name),
             )
         })?;
 
-        if let Err(e) = crate::disk::rename_within_base(dir, &path_b, &path_a) {
+        if let Err(e) = root.rename(&path_b, &path_a) {
             // Rollback: restore A from temp.
-            let _ = crate::disk::rename_within_base(dir, &temp, &path_a);
+            let _ = root.rename(&temp, &path_a);
             return Err(io::Error::new(
                 e.kind(),
                 format!(
@@ -383,15 +391,15 @@ pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32>
             ));
         }
 
-        if let Err(e) = crate::disk::rename_within_base(dir, &temp, &path_b) {
+        if let Err(e) = root.rename(&temp, &path_b) {
             // Partial state: A has B's data, temp has A's data. Try to restore.
             warn!(
                 "swap step 3 failed (temp → {}): {e} — attempting recovery",
                 entry_b.current_name
             );
             // Best-effort: move A back to B, temp back to A.
-            let _ = crate::disk::rename_within_base(dir, &path_a, &path_b);
-            let _ = crate::disk::rename_within_base(dir, &temp, &path_a);
+            let _ = root.rename(&path_a, &path_b);
+            let _ = root.rename(&temp, &path_a);
             return Err(io::Error::new(
                 e.kind(),
                 format!("swap step 3 failed (temp → {}): {e}", entry_b.current_name),
@@ -421,7 +429,7 @@ pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32>
             continue;
         }
 
-        crate::disk::rename_within_base(dir, &src, &dst).map_err(|e| {
+        root.rename(&src, &dst).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!(
@@ -440,6 +448,33 @@ pub fn apply_placement_plan(dir: &Path, plan: &PlacementPlan) -> io::Result<u32>
     }
 
     Ok(moved)
+}
+
+/// How many temporary names a swap tries before it gives up.
+const SWAP_NAME_ATTEMPTS: u32 = 1024;
+
+/// Create an empty file at a temporary name nothing else holds, for a swap to
+/// rename onto.
+fn reserve_swap_name(
+    root: &crate::disk::RepairRoot,
+    dir: &Path,
+    current_name: &str,
+) -> io::Result<PathBuf> {
+    for attempt in 0..SWAP_NAME_ATTEMPTS {
+        let temp = dir.join(match attempt {
+            0 => format!(".swap.{current_name}.tmp"),
+            _ => format!(".swap.{current_name}.{attempt}.tmp"),
+        });
+        match root.create_new(&temp) {
+            Ok(_) => return Ok(temp),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("no free temporary name to swap {current_name}"),
+    ))
 }
 
 /// Read up to `n` bytes from the start of a file.
@@ -636,6 +671,29 @@ mod tests {
         let swap_ids: HashSet<FileId> = [entry_a.file_id, entry_b.file_id].into();
         assert!(swap_ids.contains(&ids[0]));
         assert!(swap_ids.contains(&ids[1]));
+    }
+
+    #[test]
+    fn swap_keeps_a_file_at_its_temporary_name() {
+        let dir = TempDir::new().unwrap();
+        let data_a = b"File A content for swap testing!!!!";
+        let data_b = b"File B content for swap testing!!!!";
+        let (par2_set, _ids) =
+            setup_par2_set_multi(&[(data_a, "file_a.rar"), (data_b, "file_b.rar")], 1024);
+        fs::write(dir.path().join("file_a.rar"), data_b).unwrap();
+        fs::write(dir.path().join("file_b.rar"), data_a).unwrap();
+        for name in [".swap.file_a.rar.tmp", ".swap.file_b.rar.tmp"] {
+            fs::write(dir.path().join(name), b"unrelated").unwrap();
+        }
+
+        let plan = scan_placement(dir.path(), &par2_set).unwrap();
+        assert_eq!(apply_placement_plan(dir.path(), &plan).unwrap(), 2);
+        assert_eq!(fs::read(dir.path().join("file_a.rar")).unwrap(), data_a);
+        assert_eq!(fs::read(dir.path().join("file_b.rar")).unwrap(), data_b);
+        for name in [".swap.file_a.rar.tmp", ".swap.file_b.rar.tmp"] {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"unrelated");
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[test]

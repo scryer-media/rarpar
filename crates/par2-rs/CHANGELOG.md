@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.15.7
+
+- A set is refused with `Par2Error::ResourceLimitExceeded` when a file's last
+  slice needs more zero padding than the larger of 1 GiB and the file's
+  length. The CRC of long zero padding is combined arithmetically, and a
+  slice the file ends before is reported damaged without hashing its
+  declared length.
+- A main packet that repeats a file ID is refused with
+  `Par2Error::InvalidMainPacket`.
+- On Unix, an in-place repair refuses to write to or truncate a file that has
+  a second hard link.
+- Swapping two misplaced files reserves its temporary name with an exclusive
+  create, so an existing file of that name is kept.
+
+- A repair opens the working directory once, creates its staging folder
+  beneath that handle and holds both until it ends. Staged files are created,
+  written, read and installed relative to them, and backup renames, rollback,
+  the backup purge and the removal of the staging folder act on the same
+  handles. Renames of misnamed and displaced files open the working directory
+  once per operation.
+- On Unix, the folders of a nested staged name are resolved one component at
+  a time without following links.
+- On Unix, a staged file is installed only if it is a regular file with no
+  second link, and it is given its original's mode through a handle opened
+  without following a link.
+- On Windows, a PAR2 file name's component is percent-encoded where the
+  running Windows version would open it as something else: a final dot or
+  space (`notes.` to `notes%2E`), and the first character of a device name
+  (`NUL` to `%4EUL`). Other hosts are unchanged.
+- Two files of a set that map to the same staged name fail the repair when
+  the second is staged.
+
 ## 0.15.6
 
 - Use `crc-turbo` 2.0 for PAR2 slice checksums.

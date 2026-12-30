@@ -1,7 +1,11 @@
 //! Path sanitization for archive member names.
 //!
 //! Prevents path traversal attacks by stripping dangerous components
-//! from file paths extracted from RAR archives.
+//! from file paths extracted from RAR archives. On Windows every component of
+//! a member name is also made one plain file name: a character Windows forbids
+//! (a colon included) and a trailing dot or space become `_`, and a name the
+//! running Windows version would open as a device gets a leading `_`. That is
+//! `NUL` on every version, and `aux.txt` only before Windows 11.
 
 use crate::types::{ArchiveFormat, HostOs};
 use unicode_normalization::UnicodeNormalization;
@@ -24,23 +28,43 @@ pub fn sanitize_path(raw: &str) -> String {
     normalized[start..].to_string()
 }
 
+/// Sanitize the target a hard link or file copy names: the path of another
+/// member. On Windows its components are rewritten as that member's own were,
+/// so that the target is found under the name it was extracted to.
 pub fn sanitize_file_redirection_path(raw: &str) -> String {
+    sanitize_file_redirection_path_with(raw, cfg!(windows), &is_read_as_itself)
+}
+
+/// [`sanitize_file_redirection_path`] for Windows or any other host.
+/// `read_as_itself` says which components Windows reads as a file of that name.
+fn sanitize_file_redirection_path_with(
+    raw: &str,
+    target_is_windows: bool,
+    read_as_itself: &dyn Fn(&str) -> bool,
+) -> String {
     let cleaned = raw.split_once('\0').map_or(raw, |(prefix, _)| prefix);
     let normalized = cleaned.replace('\\', "/");
 
-    let start = convert_path_start(&normalized, cfg!(windows));
-    normalized[start..].to_string()
+    let start = convert_path_start(&normalized, target_is_windows);
+    if target_is_windows {
+        make_windows_member_name_compatible(&normalized[start..], read_as_itself)
+    } else {
+        normalized[start..].to_string()
+    }
 }
 
 pub(crate) fn sanitize_member_path(format: ArchiveFormat, host_os: HostOs, raw: &str) -> String {
-    sanitize_member_path_for_target(format, host_os, raw, cfg!(windows))
+    sanitize_member_path_with(format, host_os, raw, cfg!(windows), &is_read_as_itself)
 }
 
-fn sanitize_member_path_for_target(
+/// [`sanitize_member_path`] for Windows or any other host, with
+/// `read_as_itself` as in [`sanitize_file_redirection_path_with`].
+fn sanitize_member_path_with(
     format: ArchiveFormat,
     host_os: HostOs,
     raw: &str,
     target_is_windows: bool,
+    read_as_itself: &dyn Fn(&str) -> bool,
 ) -> String {
     let cleaned = raw.split_once('\0').map_or(raw, |(prefix, _)| prefix);
     let converted = match format {
@@ -58,23 +82,32 @@ fn sanitize_member_path_for_target(
         if matches!(host_os, HostOs::Unix | HostOs::Darwin) {
             sanitized = sanitized.nfc().collect();
         }
-        sanitized = make_windows_member_name_compatible(&sanitized);
+        sanitized = make_windows_member_name_compatible(&sanitized, read_as_itself);
     }
     sanitized
 }
 
-fn make_windows_member_name_compatible(path: &str) -> String {
+fn make_windows_member_name_compatible(
+    path: &str,
+    read_as_itself: &dyn Fn(&str) -> bool,
+) -> String {
     let mut converted = String::with_capacity(path.len());
     for (idx, component) in path.split('/').enumerate() {
         if idx != 0 {
             converted.push('/');
         }
-        converted.push_str(&make_windows_component_compatible(component));
+        converted.push_str(&make_windows_component_compatible(
+            component,
+            read_as_itself,
+        ));
     }
     converted
 }
 
-fn make_windows_component_compatible(component: &str) -> String {
+fn make_windows_component_compatible(
+    component: &str,
+    read_as_itself: &dyn Fn(&str) -> bool,
+) -> String {
     let mut converted: String = component
         .chars()
         .map(|ch| {
@@ -93,7 +126,7 @@ fn make_windows_component_compatible(component: &str) -> String {
         converted.replace_range(idx.., "_");
     }
 
-    if windows_reserved_device_component(&converted) {
+    if !matches!(converted.as_str(), "" | "." | "..") && !read_as_itself(&converted) {
         converted.insert(0, '_');
     }
 
@@ -144,12 +177,30 @@ fn make_unix_windows_share_component_compatible(
     converted
 }
 
-fn windows_reserved_device_component(component: &str) -> bool {
-    let upper = component.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.as_bytes()[3].is_ascii_digit()
+/// Whether Windows reads `component` as a file of exactly that name, by asking
+/// it to resolve two paths. Which names are devices differs between Windows
+/// versions, so there is no list here.
+///
+/// - The component inside a folder has to come back unchanged. A trailing dot
+///   or space is dropped, and a device name can come back as `\\.\NAME`.
+/// - The component alone must not come back as a `\\.\` device path. A version
+///   may keep a device name for the bare name only, and a name that is a device
+///   anywhere is not an ordinary file name.
+///
+/// The paths are only parsed: neither the drive nor the folder has to exist.
+#[cfg(windows)]
+fn is_read_as_itself(component: &str) -> bool {
+    let inside = format!(r"C:\x\{component}");
+    std::path::absolute(&inside)
+        .is_ok_and(|resolved| resolved.as_os_str() == std::ffi::OsStr::new(&inside))
+        && std::path::absolute(component)
+            .is_ok_and(|resolved| !resolved.to_string_lossy().starts_with(r"\\.\"))
+}
+
+/// Other hosts open every name as written.
+#[cfg(not(windows))]
+fn is_read_as_itself(_component: &str) -> bool {
+    true
 }
 
 fn convert_path_start(path: &str, strip_drive_specs: bool) -> usize {
@@ -264,7 +315,9 @@ pub(crate) fn is_safe_symlink_target_for_archive_member(
 /// output, and is refused, as RAR refuses it. On Unix the same string is a
 /// relative path (`C:..` is a file name) and is accepted, as RAR accepts it.
 /// Hard links and file copies resolve beneath the root and accept it on
-/// every host.
+/// every host. Windows also takes a backslash in the target for a separator,
+/// whichever kind of link the archive recorded; elsewhere it is an ordinary
+/// character of a name.
 fn is_safe_symlink_target_for_archive_member_on_host(
     format: ArchiveFormat,
     member_path: &str,
@@ -279,14 +332,14 @@ fn is_safe_symlink_target_for_archive_member_on_host(
         target,
         allow_drive_relative,
         false,
-        false,
+        windows_host,
         false,
     ) && is_safe_link_target_inner(
         raw_member_path,
         target,
         allow_drive_relative,
         raw_member_backslash_is_separator,
-        false,
+        windows_host,
         false,
     )
 }
@@ -632,7 +685,7 @@ mod tests {
             "file"
         );
         assert_eq!(
-            make_windows_member_name_compatible("./../still"),
+            make_windows_member_name_compatible("./../still", &before_windows_11),
             "./../still"
         );
     }
@@ -653,21 +706,159 @@ mod tests {
         );
     }
 
+    /// What the system reads as itself before Windows 11: no device name, with
+    /// or without an extension, and nothing ending in a dot or a space.
+    fn before_windows_11(component: &str) -> bool {
+        let stem = component.split('.').next().unwrap_or(component);
+        on_windows_11(component) && !is_device(stem.trim_end_matches(' '))
+    }
+
+    /// The same on Windows 11, where a device name with an extension is an
+    /// ordinary file.
+    fn on_windows_11(component: &str) -> bool {
+        !component.ends_with(['.', ' ']) && !is_device(component)
+    }
+
+    fn is_device(name: &str) -> bool {
+        let upper = name.to_uppercase();
+        ["CON", "PRN", "AUX", "NUL"].contains(&upper.as_str())
+            || ["COM", "LPT"].iter().any(|port| {
+                upper.strip_prefix(port).is_some_and(|number| {
+                    let mut digits = number.chars();
+                    matches!(
+                        digits.next(),
+                        Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+                    ) && digits.next().is_none()
+                })
+            })
+    }
+
+    fn sanitize_member_path_for_target(
+        format: ArchiveFormat,
+        host_os: HostOs,
+        raw: &str,
+        target_is_windows: bool,
+    ) -> String {
+        sanitize_member_path_with(format, host_os, raw, target_is_windows, &before_windows_11)
+    }
+
     #[test]
     fn windows_member_names_prefix_pure_reserved_devices_like_rar_behavior() {
-        assert_eq!(
-            sanitize_member_path_for_target(
-                ArchiveFormat::Rar5,
-                HostOs::Unix,
-                "aux/COM1/Lpt9",
-                true,
-            ),
-            "_aux/_COM1/_Lpt9"
-        );
-        assert_eq!(
-            sanitize_member_path_for_target(ArchiveFormat::Rar5, HostOs::Unix, "aux.txt", true,),
-            "aux.txt"
-        );
+        for read_as_itself in [before_windows_11, on_windows_11] {
+            for (name, expected) in [
+                ("aux/COM1/Lpt9", "_aux/_COM1/_Lpt9"),
+                ("NUL", "_NUL"),
+                ("COM\u{b9}", "_COM\u{b9}"),
+            ] {
+                assert_eq!(
+                    sanitize_member_path_with(
+                        ArchiveFormat::Rar5,
+                        HostOs::Unix,
+                        name,
+                        true,
+                        &read_as_itself
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    /// RAR prefixes a device name with an extension before Windows 11 and
+    /// leaves it alone from there on.
+    #[test]
+    fn windows_member_names_prefix_devices_with_extensions_only_where_they_are_devices() {
+        for (name, before_11) in [
+            ("aux.txt", "_aux.txt"),
+            ("CON.txt", "_CON.txt"),
+            ("nul.tar.gz", "_nul.tar.gz"),
+            ("aux .txt", "_aux .txt"),
+            ("com\u{b2}.txt", "_com\u{b2}.txt"),
+            ("dir/nul.d/lpt1.txt", "dir/_nul.d/_lpt1.txt"),
+        ] {
+            for format in [ArchiveFormat::Rar4, ArchiveFormat::Rar5] {
+                for host in [HostOs::Unix, HostOs::Windows] {
+                    let sanitize = |windows, read_as_itself: &dyn Fn(&str) -> bool| {
+                        sanitize_member_path_with(format, host, name, windows, read_as_itself)
+                    };
+                    assert_eq!(sanitize(true, &before_windows_11), before_11);
+                    assert_eq!(sanitize(true, &on_windows_11), name);
+                    assert_eq!(sanitize(false, &before_windows_11), name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn windows_member_names_read_as_themselves_or_already_rewritten_get_no_prefix() {
+        for read_as_itself in [before_windows_11, on_windows_11] {
+            for (name, expected) in [
+                ("console.txt", "console.txt"),
+                ("COM10", "COM10"),
+                ("a.con", "a.con"),
+                (".nul", ".nul"),
+                ("\u{672c}\u{672c}", "\u{672c}\u{672c}"),
+                ("a//b/./c", "a//b/./c"),
+                // The fixed rewrites come first and leave ordinary names.
+                ("notes.", "notes_"),
+                ("nul ", "nul_"),
+                ("nul:x", "nul_x"),
+            ] {
+                assert_eq!(
+                    sanitize_member_path_with(
+                        ArchiveFormat::Rar5,
+                        HostOs::Unix,
+                        name,
+                        true,
+                        &read_as_itself
+                    ),
+                    expected
+                );
+            }
+        }
+    }
+
+    /// A hard link or file copy finds its target under the name the target
+    /// member was extracted to.
+    #[test]
+    fn windows_redirection_targets_are_rewritten_as_member_names_are() {
+        for name in [
+            "dir/aux.txt",
+            "nul",
+            "a:b/c?.txt",
+            "dir./file.txt",
+            "plain/x",
+        ] {
+            for read_as_itself in [before_windows_11, on_windows_11] {
+                assert_eq!(
+                    sanitize_file_redirection_path_with(name, true, &read_as_itself),
+                    sanitize_member_path_with(
+                        ArchiveFormat::Rar5,
+                        HostOs::Windows,
+                        name,
+                        true,
+                        &read_as_itself
+                    )
+                );
+                assert_eq!(
+                    sanitize_file_redirection_path_with(name, false, &read_as_itself),
+                    name
+                );
+            }
+        }
+    }
+
+    /// Only what holds on every Windows version. `aux.txt` is left out because
+    /// it is the device before Windows 11 and an ordinary file from there on.
+    #[cfg(windows)]
+    #[test]
+    fn the_system_says_which_names_it_reads_as_themselves() {
+        for name in ["NUL", "COM1", "notes.", "notes "] {
+            assert!(!is_read_as_itself(name), "{name:?}");
+        }
+        for name in ["console.txt", "COM10", "a.b"] {
+            assert!(is_read_as_itself(name), "{name:?}");
+        }
     }
 
     #[test]
@@ -796,12 +987,32 @@ mod tests {
 
     #[test]
     fn unix_symlink_target_backslash_dotdot_is_literal_like_rar_behavior() {
-        assert!(is_safe_symlink_target_for_archive_member(
+        assert!(is_safe_symlink_target_for_archive_member_on_host(
             ArchiveFormat::Rar5,
             "link",
             "link",
-            "..\\not-parent"
+            "..\\not-parent",
+            false
         ));
+    }
+
+    #[test]
+    fn symlink_target_backslash_is_a_separator_on_windows() {
+        let safe = |target, windows_host| {
+            is_safe_symlink_target_for_archive_member_on_host(
+                ArchiveFormat::Rar5,
+                "dir/link",
+                "dir/link",
+                target,
+                windows_host,
+            )
+        };
+        for target in ["..\\..\\x", "sub\\..\\../..\\x", "\\abs", "\\\\host\\share"] {
+            assert!(!safe(target, true), "expected {target:?} to be refused");
+        }
+        assert!(safe("..\\..\\x", false));
+        assert!(safe("..\\sibling", true));
+        assert!(safe("sub\\file", true));
     }
 
     #[cfg(not(windows))]

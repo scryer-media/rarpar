@@ -105,9 +105,9 @@ fn read_raw_u32_lossy(data: &[u8], pos: &mut usize) -> u32 {
 pub struct FileHeader {
     /// File name (UTF-8).
     pub name: String,
-    /// Raw archive name bytes after the RAR name cap and short-read zero-fill
-    /// behavior. This preserves filename data that cannot be
-    /// represented losslessly in `name`.
+    /// Raw archive name bytes after the RAR name cap: the bytes the header
+    /// holds, which can be fewer than it declares. This preserves filename
+    /// data that cannot be represented losslessly in `name`.
     pub name_raw: Option<Vec<u8>>,
     /// Unpacked size in bytes (None if unknown).
     pub unpacked_size: Option<u64>,
@@ -145,6 +145,15 @@ pub struct FileHeader {
     pub version: Option<u64>,
     /// Service subdata payload, when this header is used as a service header.
     pub service_subdata: Option<Vec<u8>>,
+}
+
+impl FileHeader {
+    /// The bytes this header keeps outside itself.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.name.len()
+            + self.name_raw.as_ref().map_or(0, Vec::len)
+            + self.service_subdata.as_ref().map_or(0, Vec::len)
+    }
 }
 
 /// Parse a file header from a raw header.
@@ -217,10 +226,9 @@ pub fn parse(raw: &RawHeader, data_offset: u64) -> RarResult<FileHeader> {
     // Name (UTF-8)
     let read_name_len = usize::try_from(name_len.min(MAXPATHSIZE as u64))
         .map_err(|_| RarError::TruncatedHeader { offset: raw.offset })?;
-    let mut name_bytes = vec![0u8; read_name_len];
+    // A header can declare a longer name than it holds; keep what is there.
     let available = type_fields.get(pos..).unwrap_or(&[]);
-    let copy_len = available.len().min(read_name_len);
-    name_bytes[..copy_len].copy_from_slice(&available[..copy_len]);
+    let name_bytes = available[..available.len().min(read_name_len)].to_vec();
     let name = decode_rar5_name(&name_bytes);
 
     Ok(FileHeader {
@@ -464,6 +472,7 @@ mod tests {
 
         let fh = parse(&raw, data_offset).unwrap();
         assert_eq!(fh.name, "abc");
+        assert_eq!(fh.name_raw.as_deref(), Some(&b"abc"[..]));
     }
 
     #[test]
@@ -502,8 +511,7 @@ mod tests {
         let fh = parse(&raw, data_offset).unwrap();
         assert_eq!(fh.name, "valid/");
         let raw = fh.name_raw.as_deref().unwrap();
-        assert_eq!(&raw[..14], b"valid/\xffignored");
-        assert_eq!(&raw[14..], &[0, 0]);
+        assert_eq!(raw, b"valid/\xffignored");
     }
 
     #[test]
@@ -519,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn test_file_header_short_name_zero_fills_and_truncates_at_nul_like_rar_behavior() {
+    fn test_file_header_short_name_keeps_the_bytes_present() {
         let data = build_file_header_with_raw_name(0, 0, 0, None, None, 0, 0, 12, b"abc");
         let mut cursor = std::io::Cursor::new(data);
         let raw = read_raw_header(&mut cursor).unwrap().unwrap();
@@ -527,6 +535,7 @@ mod tests {
 
         let fh = parse(&raw, data_offset).unwrap();
         assert_eq!(fh.name, "abc");
+        assert_eq!(fh.name_raw.as_deref(), Some(&b"abc"[..]));
     }
 
     #[test]

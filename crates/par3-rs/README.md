@@ -291,17 +291,24 @@ par3cmdline:
   same code that the reference does not implement, and is refused.
 - **ZIP64 embedding:** needs the ZIP size and offset sentinel fields set.
 
-Two differences of its own:
+Three differences of its own:
 
 - **Streaming-engine data volumes** store whole blocks rather than trimming
   each tail block. Index and recovery volumes are unaffected.
+- **PAR-inside repair** (`SelfRepairPlan`) refuses an archive whose packet gap
+  would leave more unused than the larger of 1 GiB and the archive's
+  protected bytes.
 - **File names** are checked more strictly than either. A name is refused if
   any part is empty, `.` or `..`, or over 255 bytes; if it contains `\`,
   `:`, `?`, `*`, `"`, `<`, `>`, `|` or a control byte; if it is a Windows
   device name such as `CON`, `NUL` or `COM1`, with or without an extension;
   if it ends in a space or a dot; if the path is over 4096 bytes; or if it is
   absolute. Creating and repairing both refuse such a name, on every
-  platform. A set that already contains one still reads and verifies.
+  platform. A set that already contains one still reads and verifies, except
+  that on Windows a file is reported as unverifiable and not opened if its
+  name contains `:`, ends in a space or a dot, or is one the running Windows
+  version opens as a device: `NUL` on every version, `aux.txt` only before
+  Windows 11.
 
 The [interoperability record](https://github.com/scryer-media/rarpar/blob/main/crates/par3-rs/INTEROPERABILITY.md)
 has the tests against par3cmdline.

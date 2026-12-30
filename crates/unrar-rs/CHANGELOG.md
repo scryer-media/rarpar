@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.17.0
+
+- `Limits::max_header_metadata` (default 1 GiB,
+  `limits::DEFAULT_MAX_HEADER_METADATA`) bounds the header metadata an
+  archive retains across its volumes. Passing it returns
+  `RarError::ResourceLimit` with `LimitKind::HeaderMetadata`.
+  `RarArchive::open_with_limits` applies limits to the first volume.
+  `ParsedHeaders` and `Rar4ParsedVolume` can no longer be built literally.
+- A file name shorter than its header declares keeps the bytes present and is
+  no longer padded to the declared length. RAR5 redirection records are
+  parsed within the extra area without retaining each one; the last valid
+  record is kept.
+- A RAR5 Quick Open cache is parsed at most once per header walk.
+- A symbolic link whose target climbs with `..` past a link the same archive
+  created is refused with `RarError::UnsafeLinkTarget`. On Windows a
+  backslash counts as a separator in the target check for every link kind.
+- A file member written at a name the extraction made a hard link, or at a
+  hard link's target, replaces the name instead of truncating the shared
+  file. A hard-link member no longer changes the mode of a file the
+  extraction did not write.
+- RAR4 filter blocks queued after the output has passed the member's declared
+  size are dropped.
+- Restoring RAR5 volumes refuses a recovery matrix above 256 MiB with
+  `LimitKind::RecoveryMatrix` (`VolumeRestoreError::MatrixTooLarge` on the
+  stream path) and allocates it fallibly.
+- The in-memory sink's capacity hint is bounded by the spill threshold.
+- Inline recovery sizes are computed with checked arithmetic.
+
+- RAR5 recovery-volume restore always rebuilds a volume in a partial file
+  beside its output and renames it into place, including when a same-size
+  volume fails its CRC. With `overwrite_existing`, a symbolic link at an
+  output name is replaced instead of written through, and a failed decode
+  leaves no truncated output.
+- On Windows, a member name component gets its leading `_` when the running
+  Windows version would open it as a device, asked of the system instead of
+  read from a list. That covers `COM¹` and, before Windows 11, names with an
+  extension such as `aux.txt`. Hard-link and file-copy targets are rewritten
+  the same way as member names.
+- With `verify_restored`, a rebuilt RAR5 volume is compared with its recorded
+  CRC before anything is renamed or installed. A mismatch returns
+  `DataCrcMismatch` and leaves every volume where it was.
+
 ## 0.16.16
 
 - Use `crc-turbo` 2.0 for RAR and recovery record checksums.

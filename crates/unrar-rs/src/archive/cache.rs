@@ -768,6 +768,8 @@ impl RarArchive {
             kdf_cache,
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         };
         archive.sort_members_by_physical_order();
@@ -825,6 +827,8 @@ impl RarArchive {
             kdf_cache: Arc::clone(&self.kdf_cache),
             prefix_cursor: None,
             held_segments: None,
+            header_metadata: Default::default(),
+            outputs: Default::default(),
             catalog: super::chains::CatalogIndex::default(),
         })
     }

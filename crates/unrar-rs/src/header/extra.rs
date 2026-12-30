@@ -129,8 +129,15 @@ fn validated_password_check(check_data: [u8; 12]) -> Option<[u8; 12]> {
 }
 
 /// Parse all extra area records from the raw extra area bytes.
+///
+/// Records come back in area order, with one exception: a member has one
+/// redirection, the last record that states one, and it is the only
+/// [`ExtraRecord::Redirection`] returned, at the end. A record's target may
+/// run on past the record, so many short records can state overlapping long
+/// targets, and decoding each would multiply the area's size.
 pub fn parse_extra_area(data: &[u8], owner: ExtraAreaOwner) -> RarResult<Vec<ExtraRecord>> {
     let mut records = Vec::new();
+    let mut redirection = None;
     let mut pos = 0usize;
 
     while data.len().saturating_sub(pos) >= 2 {
@@ -174,7 +181,14 @@ pub fn parse_extra_area(data: &[u8], owner: ExtraAreaOwner) -> RarResult<Vec<Ext
             // The reference reader reads this record's fields and name from
             // the header buffer, bounded by the header's end rather than the
             // record's (arcread.cpp FHEXTRA_REDIR; rawread.cpp GetV, GetB).
-            record_type::REDIRECTION => parse_redirection(&data[pos + type_n..]),
+            record_type::REDIRECTION => match RawRedirection::parse(&data[pos + type_n..]) {
+                Some(parsed) => {
+                    redirection = Some(parsed);
+                    pos = record_end;
+                    continue;
+                }
+                None => invalid_redirection_record(),
+            },
             record_type::UNIX_OWNER => parse_unix_owner(record_body),
             record_type::SERVICE_DATA => ExtraRecord::ServiceData(record_body.to_vec()),
             other => ExtraRecord::Unknown { record_type: other },
@@ -184,6 +198,7 @@ pub fn parse_extra_area(data: &[u8], owner: ExtraAreaOwner) -> RarResult<Vec<Ext
         pos = record_end;
     }
 
+    records.extend(redirection.map(RawRedirection::into_record));
     Ok(records)
 }
 
@@ -303,42 +318,52 @@ fn parse_file_version(data: &[u8]) -> ExtraRecord {
     ExtraRecord::FileVersion { version }
 }
 
-/// `data` runs from the record body to the end of the extra area. A name
-/// longer than its record takes the following bytes of the area, and is
-/// zero filled past the area's end.
-fn parse_redirection(data: &[u8]) -> ExtraRecord {
-    let (redir_type, n) = read_raw_vint_lossy(data);
-    let rest = &data[n..];
-    let (flags, m) = read_raw_vint_lossy(rest);
-    let rest = &rest[m..];
-    let (name_len, k) = read_raw_vint_lossy(rest);
+/// A redirection record's fields, its target not decoded yet.
+struct RawRedirection<'a> {
+    redir_type: u64,
+    flags: u64,
+    /// The target bytes the area holds, at most the length the record states.
+    target: &'a [u8],
+}
 
-    let name_start = k;
-    if name_len == 0 || name_len >= MAXPATHSIZE {
-        return invalid_redirection_record();
-    }
-    // Type 0 is FSREDIR_NONE (headers.hpp). arcread.cpp stores the type as
-    // read, and extract.cpp takes a member for a link only when its type is
-    // not FSREDIR_NONE, so a record of type 0 leaves a plain file.
-    if redir_type == 0 {
-        return invalid_redirection_record();
-    }
-    let Ok(name_len) = usize::try_from(name_len) else {
-        return invalid_redirection_record();
-    };
-    let mut target_bytes = vec![0u8; name_len];
-    if name_start < rest.len() {
-        let copy_len = (rest.len() - name_start).min(name_len);
-        target_bytes[..copy_len].copy_from_slice(&rest[name_start..name_start + copy_len]);
-    }
-    let (target, target_raw) =
-        crate::header::common::decode_utf8_prefix_until_nul_with_encoded_bytes(&target_bytes);
+impl<'a> RawRedirection<'a> {
+    /// `data` runs from the record body to the end of the extra area. A name
+    /// longer than its record takes the following bytes of the area, and ends
+    /// where the area does. `None` for a record that names no link.
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        let (redir_type, n) = read_raw_vint_lossy(data);
+        let rest = &data[n..];
+        let (flags, m) = read_raw_vint_lossy(rest);
+        let rest = &rest[m..];
+        let (name_len, k) = read_raw_vint_lossy(rest);
+        let rest = &rest[k..];
 
-    ExtraRecord::Redirection {
-        redir_type,
-        target,
-        target_raw,
-        target_is_directory: flags & FHEXTRA_REDIR_DIR != 0,
+        if name_len == 0 || name_len >= MAXPATHSIZE {
+            return None;
+        }
+        // Type 0 is FSREDIR_NONE (headers.hpp). arcread.cpp stores the type as
+        // read, and extract.cpp takes a member for a link only when its type is
+        // not FSREDIR_NONE, so a record of type 0 leaves a plain file.
+        if redir_type == 0 {
+            return None;
+        }
+        let name_len = usize::try_from(name_len).ok()?;
+        Some(Self {
+            redir_type,
+            flags,
+            target: &rest[..name_len.min(rest.len())],
+        })
+    }
+
+    fn into_record(self) -> ExtraRecord {
+        let (target, target_raw) =
+            crate::header::common::decode_utf8_prefix_until_nul_with_encoded_bytes(self.target);
+        ExtraRecord::Redirection {
+            redir_type: self.redir_type,
+            target,
+            target_raw,
+            target_is_directory: self.flags & FHEXTRA_REDIR_DIR != 0,
+        }
     }
 }
 
@@ -807,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_redirection_zero_fills_and_truncates_short_target_like_rar_behavior() {
+    fn test_parse_redirection_keeps_the_present_bytes_of_a_short_target_like_rar_behavior() {
         let mut body = Vec::new();
         body.extend_from_slice(&encode_vint(1));
         body.extend_from_slice(&encode_vint(0));
@@ -822,6 +847,44 @@ mod tests {
             } => {
                 assert_eq!(target, "xy");
                 assert_eq!(target_raw, b"xy");
+            }
+            other => panic!("expected Redirection, got {other:?}"),
+        }
+    }
+
+    /// Records that each state a target running to the end of the area, over
+    /// one another: only the last is decoded and returned.
+    #[test]
+    fn overlapping_redirection_records_yield_only_the_last() {
+        let mut data = Vec::new();
+        for redir_type in 1..=5u64 {
+            let mut body = Vec::new();
+            body.extend_from_slice(&encode_vint(redir_type));
+            body.extend_from_slice(&encode_vint(0));
+            body.extend_from_slice(&encode_vint(MAXPATHSIZE - 1));
+            body.extend_from_slice(b"t");
+            data.extend_from_slice(&build_extra_record(record_type::REDIRECTION, &body));
+        }
+        let mut version = encode_vint(0);
+        version.extend_from_slice(&encode_vint(9));
+        data.extend_from_slice(&build_extra_record(record_type::FILE_VERSION, &version));
+
+        let records = parse_extra_area(&data, ExtraAreaOwner::File).unwrap();
+        assert_eq!(records.len(), 2);
+        assert!(matches!(
+            records[0],
+            ExtraRecord::FileVersion { version: 9 }
+        ));
+        match &records[1] {
+            ExtraRecord::Redirection {
+                redir_type,
+                target,
+                target_raw,
+                ..
+            } => {
+                assert_eq!(*redir_type, 5);
+                assert!(target.starts_with('t'));
+                assert!(target_raw.len() < data.len());
             }
             other => panic!("expected Redirection, got {other:?}"),
         }

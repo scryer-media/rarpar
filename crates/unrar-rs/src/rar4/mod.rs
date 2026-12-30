@@ -27,6 +27,7 @@ use tracing::{debug, warn};
 
 use crate::error::{LimitKind, RarError, RarResult};
 use crate::header::window::{self, HeaderWindow};
+use crate::limits::MetadataBudget;
 use crate::short_read::{HeaderScan, ShortRead, absorb_short_header, next_needed_in_header};
 use crate::types::{
     CompressionInfo, CompressionMethod, HostOs, MemberInfo, UnixOwnerInfo, VolumeSpan,
@@ -53,6 +54,8 @@ pub struct Rar4ParsedVolume {
     pub comments: Vec<Rar4CommentHeader>,
     pub recovery_records: Vec<Rar4RecoveryRecord>,
     pub end: Option<Rar4EndHeader>,
+    /// What the headers above were charged against.
+    pub(crate) metadata: MetadataBudget,
 }
 
 /// Termination guard for this module's header-scan loops.
@@ -226,7 +229,16 @@ impl ScanGuard {
 /// that cannot state its length, because packed-data ranges must be checked
 /// against the volume boundary before extraction.
 pub fn parse_rar14_headers<R: Read + Seek>(reader: &mut R) -> RarResult<Rar4ParsedVolume> {
-    parse_rar14_headers_with(reader, HeaderScan::ForDecode, &mut None)
+    parse_rar14_headers_within(reader, MetadataBudget::default())
+}
+
+/// [`parse_rar14_headers`] keeping no more header metadata than `metadata`
+/// allows.
+pub(crate) fn parse_rar14_headers_within<R: Read + Seek>(
+    reader: &mut R,
+    metadata: MetadataBudget,
+) -> RarResult<Rar4ParsedVolume> {
+    parse_rar14_headers_with(reader, HeaderScan::ForDecode, &mut None, metadata)
 }
 
 /// [`parse_rar14_headers`] for a volume-facts walk: the result is reported,
@@ -237,13 +249,19 @@ pub(crate) fn parse_rar14_headers_for_facts<R: Read + Seek>(
     reader: &mut R,
     short: &mut Option<ShortRead>,
 ) -> RarResult<Rar4ParsedVolume> {
-    parse_rar14_headers_with(reader, HeaderScan::ForFacts, short)
+    parse_rar14_headers_with(
+        reader,
+        HeaderScan::ForFacts,
+        short,
+        MetadataBudget::default(),
+    )
 }
 
 fn parse_rar14_headers_with<R: Read + Seek>(
     reader: &mut R,
     scan: HeaderScan,
     short: &mut Option<ShortRead>,
+    mut metadata: MetadataBudget,
 ) -> RarResult<Rar4ParsedVolume> {
     let main_offset = reader.stream_position().map_err(RarError::from)?;
     let mut main = [0u8; 7];
@@ -310,6 +328,7 @@ fn parse_rar14_headers_with<R: Read + Seek>(
         let Some(fh) = header::parse_rar14_file_header(&data, offset)? else {
             break;
         };
+        metadata.charge(fh.retained_bytes())?;
         if let Some(short_read) = guard.member_data_short_read(
             &fh.name,
             fh.data_offset,
@@ -339,6 +358,7 @@ fn parse_rar14_headers_with<R: Read + Seek>(
         comments,
         recovery_records: Vec::new(),
         end: None,
+        metadata,
     })
 }
 
@@ -411,7 +431,15 @@ pub(crate) fn parse_rar4_headers_with<R: Read + Seek>(
     scan: HeaderScan,
     short: &mut Option<ShortRead>,
 ) -> RarResult<Rar4ParsedVolume> {
-    resume_rar4_headers(reader, password, kdf_cache, scan, short, None)
+    resume_rar4_headers(
+        reader,
+        password,
+        kdf_cache,
+        scan,
+        short,
+        None,
+        MetadataBudget::default(),
+    )
 }
 
 pub(crate) fn resume_rar4_headers<R: Read + Seek>(
@@ -421,10 +449,12 @@ pub(crate) fn resume_rar4_headers<R: Read + Seek>(
     scan: HeaderScan,
     short: &mut Option<ShortRead>,
     archive_header: Option<Rar4ArchiveHeader>,
+    metadata: MetadataBudget,
 ) -> RarResult<Rar4ParsedVolume> {
     let resumed = archive_header.is_some();
     let mut walk = Rar4Walk {
         archive_header,
+        metadata,
         ..Rar4Walk::default()
     };
     window::walk(reader, scan, |reader| {
@@ -450,6 +480,8 @@ pub(crate) struct Rar4Walk {
     comments: Vec<Rar4CommentHeader>,
     recovery_records: Vec<Rar4RecoveryRecord>,
     end: Option<Rar4EndHeader>,
+    /// What the headers above were charged against.
+    metadata: MetadataBudget,
     /// The start of the header the walk last began to read.
     at: u64,
     /// What the headers wholly before `at` had left.
@@ -473,6 +505,7 @@ struct Rar4Mark {
     /// The owner the last file then had: a `UOW` service header sets the
     /// owner of the file before it.
     last_owner: Option<Option<UnixOwnerInfo>>,
+    metadata: MetadataBudget,
 }
 
 impl Rar4Walk {
@@ -490,6 +523,27 @@ impl Rar4Walk {
         self.at
     }
 
+    fn push_file(&mut self, file: Rar4FileHeader) -> RarResult<()> {
+        self.metadata.charge(file.retained_bytes())?;
+        self.files.push(file);
+        Ok(())
+    }
+
+    /// Keep a service header, giving the last file the owner a `UOW` one
+    /// names.
+    fn push_service(&mut self, service: Rar4FileHeader) -> RarResult<()> {
+        let owner = attach_rar4_uowner_to_previous_file(&service, &mut self.files);
+        self.metadata.charge(service.retained_bytes() + owner)?;
+        self.services.push(service);
+        Ok(())
+    }
+
+    fn push_old_service(&mut self, service: Rar4OldServiceHeader) -> RarResult<()> {
+        self.metadata.charge(service.retained_bytes())?;
+        self.old_services.push(service);
+        Ok(())
+    }
+
     /// Note that the header at `at` is next, with `headers` counted so far.
     fn begin(&mut self, at: u64, headers: usize) {
         #[cfg(test)]
@@ -504,6 +558,7 @@ impl Rar4Walk {
             recovery_records: self.recovery_records.len(),
             archive_header: self.archive_header.is_some(),
             last_owner: self.files.last().map(|file| file.owner.clone()),
+            metadata: self.metadata,
         };
     }
 
@@ -533,6 +588,7 @@ impl Rar4Walk {
             comments: std::mem::take(&mut self.comments),
             recovery_records: std::mem::take(&mut self.recovery_records),
             end: self.end.take(),
+            metadata: self.metadata,
         })
     }
 
@@ -562,6 +618,7 @@ impl Rar4Walk {
         self.old_services.truncate(mark.old_services);
         self.comments.truncate(mark.comments);
         self.recovery_records.truncate(mark.recovery_records);
+        self.metadata = mark.metadata;
         if !mark.archive_header {
             self.archive_header = None;
         }
@@ -686,14 +743,14 @@ fn walk_rar4_headers<R: Read + Seek>(
                         fh.split_after,
                     )? {
                         // The header is whole; only its data is not here yet.
-                        walk.files.push(fh);
+                        walk.push_file(fh)?;
                         *short = Some(short_read);
                         break;
                     }
                     // For files with LARGE flag, the raw header's data_area_size only
                     // has the low 32 bits. Use the fully-resolved packed_size instead.
                     let skip_size = fh.packed_size;
-                    walk.files.push(fh);
+                    walk.push_file(fh)?;
                     if scan.reached_file_limit(walk.files.len()) {
                         break;
                     }
@@ -712,6 +769,8 @@ fn walk_rar4_headers<R: Read + Seek>(
                         "RAR4 recovery: sectors={} blocks={} data_size={}",
                         recovery.recovery_sectors, recovery.total_blocks, recovery.data_size
                     );
+                    walk.metadata
+                        .charge(std::mem::size_of::<Rar4RecoveryRecord>())?;
                     walk.recovery_records.push(recovery);
                 }
                 Rar4HeaderType::NewSub => {
@@ -727,14 +786,12 @@ fn walk_rar4_headers<R: Read + Seek>(
                         service.split_after,
                     )? {
                         // The header is whole; only its data is not here yet.
-                        attach_rar4_uowner_to_previous_file(&service, &mut walk.files);
-                        walk.services.push(service);
+                        walk.push_service(service)?;
                         *short = Some(short_read);
                         break;
                     }
-                    attach_rar4_uowner_to_previous_file(&service, &mut walk.files);
                     let skip_size = service.packed_size;
-                    walk.services.push(service);
+                    walk.push_service(service)?;
                     header::skip_forward(reader, skip_size)?;
                     continue;
                 }
@@ -744,6 +801,8 @@ fn walk_rar4_headers<R: Read + Seek>(
                         "RAR4 old comment: packed={} unpacked={} method={:?}",
                         comment.packed_size, comment.unpacked_size, comment.method
                     );
+                    walk.metadata
+                        .charge(std::mem::size_of::<Rar4CommentHeader>())?;
                     walk.comments.push(comment);
                 }
                 Rar4HeaderType::Extra | Rar4HeaderType::Sub | Rar4HeaderType::Sign => {
@@ -761,7 +820,7 @@ fn walk_rar4_headers<R: Read + Seek>(
                             "RAR4 old service: subtype={:#x} level={} data_size={}",
                             old_service.subtype, old_service.level, old_service.data_size
                         );
-                        walk.old_services.push(old_service);
+                        walk.push_old_service(old_service)?;
                     } else {
                         debug!("RAR4 skipping header type {:?}", raw.header_type);
                     }
@@ -783,20 +842,28 @@ fn walk_rar4_headers<R: Read + Seek>(
     Ok(())
 }
 
-fn attach_rar4_uowner_to_previous_file(service: &Rar4FileHeader, files: &mut [Rar4FileHeader]) {
+/// Set the last file's owner from a `UOW` service header. Returns the bytes
+/// the owner record keeps, 0 when none was set.
+fn attach_rar4_uowner_to_previous_file(
+    service: &Rar4FileHeader,
+    files: &mut [Rar4FileHeader],
+) -> usize {
     if service.name != "UOW" {
-        return;
+        return 0;
     }
     let Some(owner) = service
         .service_subdata
         .as_deref()
         .and_then(parse_rar4_uowner_subdata)
     else {
-        return;
+        return 0;
     };
-    if let Some(file) = files.last_mut() {
-        file.owner = Some(owner);
-    }
+    let Some(file) = files.last_mut() else {
+        return 0;
+    };
+    let kept = owner.heap_bytes();
+    file.owner = Some(owner);
+    kept
 }
 
 pub(crate) fn parse_rar4_uowner_subdata(data: &[u8]) -> Option<UnixOwnerInfo> {
@@ -915,12 +982,12 @@ fn parse_rar4_encrypted_headers<R: Read + Seek>(
                     fh.split_after,
                 )? {
                     // The header is whole; only its data is not here yet.
-                    walk.files.push(fh);
+                    walk.push_file(fh)?;
                     *short = Some(short_read);
                     break;
                 }
                 let skip_size = fh.packed_size;
-                walk.files.push(fh);
+                walk.push_file(fh)?;
                 if scan.reached_file_limit(walk.files.len()) {
                     break;
                 }
@@ -940,14 +1007,12 @@ fn parse_rar4_encrypted_headers<R: Read + Seek>(
                     service.split_after,
                 )? {
                     // The header is whole; only its data is not here yet.
-                    attach_rar4_uowner_to_previous_file(&service, &mut walk.files);
-                    walk.services.push(service);
+                    walk.push_service(service)?;
                     *short = Some(short_read);
                     break;
                 }
-                attach_rar4_uowner_to_previous_file(&service, &mut walk.files);
                 let skip_size = service.packed_size;
-                walk.services.push(service);
+                walk.push_service(service)?;
                 header::skip_forward(reader, skip_size)?;
             }
             Rar4HeaderType::EndArchive => {
@@ -963,7 +1028,7 @@ fn parse_rar4_encrypted_headers<R: Read + Seek>(
                     old_service.subtype, old_service.level, old_service.data_size
                 );
                 let skip_size = old_service.data_size;
-                walk.old_services.push(old_service);
+                walk.push_old_service(old_service)?;
                 header::skip_forward(reader, skip_size)?;
             }
             _ => {
@@ -1302,6 +1367,31 @@ mod tests {
     /// Build a minimal RAR4 archive with one stored file.
     fn build_minimal_rar4_archive(filename: &str, content: &[u8]) -> Vec<u8> {
         build_minimal_rar4_archive_with_flags(filename, content, 0, 0)
+    }
+
+    #[test]
+    fn rar4_header_walk_stops_at_the_metadata_budget() {
+        let data = build_minimal_rar4_archive("hello.txt", b"Hello world");
+        let parse = |max| {
+            resume_rar4_headers(
+                &mut Cursor::new(&data),
+                None,
+                &crate::crypto::KdfCache::new(),
+                HeaderScan::ForDecode,
+                &mut None,
+                None,
+                MetadataBudget::new(max),
+            )
+        };
+        let used = parse(u64::MAX).unwrap().metadata.used();
+        assert_eq!(parse(used).unwrap().files.len(), 1);
+        assert!(matches!(
+            parse(used - 1),
+            Err(RarError::ResourceLimit {
+                kind: LimitKind::HeaderMetadata,
+                ..
+            })
+        ));
     }
 
     #[test]

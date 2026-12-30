@@ -454,6 +454,38 @@ pub(crate) fn checked_slice_len(slice_size: u64) -> Result<usize> {
         })
 }
 
+/// The most zero padding a short last slice may carry when its file is
+/// smaller than that.
+const MAX_SLICE_PADDING: u64 = 1 << 30;
+
+/// Refuse a slice size that pads a file's last slice with more zeros than
+/// both [`MAX_SLICE_PADDING`] and the file's own length.
+///
+/// The slice MD5 covers the padding, so checking a one-byte file costs a
+/// whole slice of hashing. A slice larger than its file is ordinary, since
+/// creators take any slice size the caller asks for; this keeps the hashing
+/// within 1 GiB or in proportion to the file. A slice of 1 GiB or less always
+/// passes.
+pub(crate) fn check_slice_padding(slice_size: u64, desc: &FileDescription) -> Result<()> {
+    padding_allowed(slice_size, desc.length, &desc.filename)
+}
+
+fn padding_allowed(slice_size: u64, length: u64, filename: &str) -> Result<()> {
+    if slice_size <= MAX_SLICE_PADDING || length.is_multiple_of(slice_size) {
+        return Ok(());
+    }
+    let padding = slice_size - length % slice_size;
+    if padding <= MAX_SLICE_PADDING.max(length) {
+        return Ok(());
+    }
+    Err(Par2Error::ResourceLimitExceeded {
+        reason: format!(
+            "PAR2 slice size {slice_size} pads {filename} ({length} bytes) with {padding} zero \
+             bytes; at most {MAX_SLICE_PADDING} bytes or the file's length is accepted"
+        ),
+    })
+}
+
 impl Par2FileSet {
     /// Create a new Par2FileSet by parsing packets from one or more .par2 file contents.
     ///
@@ -656,7 +688,9 @@ impl Par2FileSet {
     ///
     /// Used to add recovery slices from newly-downloaded PAR2 volumes.
     /// Ignores duplicate packets. Returns error if a conflicting recovery
-    /// set ID is encountered.
+    /// set ID is encountered, or if the slice size would pad a described
+    /// file's last slice with more than 1 GiB of zeros and more than the
+    /// file's length; the set is then unchanged.
     pub fn merge_packets(&mut self, packets: Vec<Packet>) -> Result<MergeResult> {
         if packets.iter().any(|packet| {
             matches!(
@@ -665,6 +699,11 @@ impl Par2FileSet {
             )
         }) {
             return Err(Par2Error::ConflictingRecoverySet);
+        }
+        for packet in &packets {
+            if let Packet::FileDescription(fd) = packet {
+                padding_allowed(self.slice_size, fd.file_length, &fd.filename)?;
+            }
         }
 
         let mut new_recovery_slices = 0u32;
@@ -1107,6 +1146,9 @@ impl Par2FileSetBuilder {
         let main = self.main_packet.ok_or(Par2Error::NoMainPacket)?;
         checked_slice_len(main.slice_size)?;
         self.unicode_names.apply(&mut self.files);
+        for desc in self.files.values() {
+            check_slice_padding(main.slice_size, desc)?;
+        }
 
         // Validate recovery block data lengths against slice_size.
         // PAR2 spec requires each recovery block to be exactly slice_size bytes.
@@ -1296,6 +1338,54 @@ mod tests {
             checked_slice_len(1u64 << 32).is_ok(),
             cfg!(target_pointer_width = "64")
         );
+    }
+
+    #[test]
+    fn a_slice_size_may_not_pad_a_small_file_without_end() {
+        let gib = 1u64 << 30;
+        // Up to 1 GiB, or whole slices, or padding within the file's length.
+        for (slice, length) in [
+            (gib, 1),
+            (4 * gib, 0),
+            (4 * gib, 4 * gib),
+            (4 * gib, 3 * gib),
+            (4 * gib, 6 * gib),
+        ] {
+            padding_allowed(slice, length, "a").unwrap();
+        }
+        for (slice, length) in [(gib + 4, 1), (4 * gib, gib), (1 << 62, 1)] {
+            assert!(matches!(
+                padding_allowed(slice, length, "a"),
+                Err(Par2Error::ResourceLimitExceeded { .. })
+            ));
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn loading_and_merging_refuse_a_tiny_file_in_a_huge_slice() {
+        let id = [0x07; 16];
+        let main_body = make_main_body(1 << 61, &[id]);
+        let rsid = compute_rsid(&main_body);
+        let main = make_full_packet(header::TYPE_MAIN, &main_body, rsid);
+        let body = make_file_desc_body(id, [0xAA; 16], [0xAA; 16], 1, "file.bin");
+        let description = make_full_packet(header::TYPE_FILE_DESC, &body, rsid);
+        assert!(matches!(
+            Par2FileSet::from_files(&[&main, &description]),
+            Err(Par2Error::ResourceLimitExceeded { .. })
+        ));
+
+        let mut set = Par2FileSet::from_files(&[&main]).unwrap();
+        let packets = crate::packet::scan_packets(&description, 0)
+            .unwrap()
+            .into_iter()
+            .map(|(packet, _)| packet)
+            .collect();
+        assert!(matches!(
+            set.merge_packets(packets),
+            Err(Par2Error::ResourceLimitExceeded { .. })
+        ));
+        assert!(set.files.is_empty());
     }
 
     /// Main, File Description, two fitting IFSC packets that differ, and one

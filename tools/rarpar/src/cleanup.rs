@@ -47,11 +47,12 @@ pub fn add_par3_carriers(
         set.metadata_complete
             && !set.protected_files.is_empty()
             && set.protected_files.iter().all(|name| {
-                working_dir
-                    .unwrap_or(&set.base_dir)
-                    .join(name)
-                    .canonicalize()
-                    .is_ok_and(|path| volumes.contains(&path))
+                crate::par3::is_plain_member_name(name)
+                    && working_dir
+                        .unwrap_or(&set.base_dir)
+                        .join(name)
+                        .canonicalize()
+                        .is_ok_and(|path| volumes.contains(&path))
             })
     };
     for set in sets.iter().filter(|set| consumed(set)) {
@@ -267,21 +268,71 @@ fn move_to_trash(paths: &[PathBuf]) -> Result<(), RarparError> {
         ))
     })?;
 
-    let mut moves = Vec::new();
-    for path in paths {
-        let dest = unique_trash_path(&trash_dir, path)?;
-        moves.push((path.clone(), dest));
-    }
+    move_into(&trash_dir, paths)
+}
 
-    for (source, dest) in moves {
-        std::fs::rename(&source, &dest).map_err(|error| {
+/// Moves `paths` into `trash_dir`, each under a name nothing there holds.
+fn move_into(trash_dir: &Path, paths: &[PathBuf]) -> Result<(), RarparError> {
+    let mut moves = Vec::with_capacity(paths.len());
+    for source in paths {
+        let name = source.file_name().ok_or_else(|| {
+            RarparError::Unsafe(format!(
+                "cleanup candidate has no file name: {}",
+                source.display()
+            ))
+        })?;
+        moves.push((source, name.to_string_lossy()));
+    }
+    for (source, name) in moves {
+        let moved = move_to_free_name(trash_dir, source, &name).map_err(|error| {
             RarparError::Unsafe(format!(
                 "failed to move {} to trash: {error}; no further files were moved",
                 source.display()
             ))
         })?;
+        if !moved {
+            return Err(RarparError::Unsafe(format!(
+                "could not allocate a unique trash path for {}",
+                source.display()
+            )));
+        }
     }
     Ok(())
+}
+
+/// Moves `source` to the first free one of `name`, `name.1`, `name.2`, ... in
+/// `trash_dir`, never replacing what holds a name; `false` when none is free.
+fn move_to_free_name(trash_dir: &Path, source: &Path, name: &str) -> std::io::Result<bool> {
+    for index in 0..10_000 {
+        let dest = trash_dir.join(if index == 0 {
+            name.to_string()
+        } else {
+            format!("{name}.{index}")
+        });
+        // A new link fails where a rename would replace.
+        match std::fs::hard_link(source, &dest) {
+            Ok(()) => {
+                return match std::fs::remove_file(source) {
+                    Ok(()) => Ok(true),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&dest);
+                        Err(error)
+                    }
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // The filesystem, or its rules for another user's file, allows no
+            // hard link here: rename to a name that is free when looked at.
+            Err(_) => match std::fs::symlink_metadata(&dest) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return std::fs::rename(source, &dest).map(|()| true);
+                }
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            },
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(target_os = "macos")]
@@ -302,27 +353,47 @@ fn trash_dir() -> Option<PathBuf> {
     None
 }
 
-fn unique_trash_path(trash_dir: &Path, source: &Path) -> Result<PathBuf, RarparError> {
-    let file_name = source.file_name().ok_or_else(|| {
-        RarparError::Unsafe(format!(
-            "cleanup candidate has no file name: {}",
-            source.display()
-        ))
-    })?;
-    let base = file_name.to_string_lossy();
-    for index in 0..10_000 {
-        let name = if index == 0 {
-            base.to_string()
-        } else {
-            format!("{base}.{index}")
-        };
-        let candidate = trash_dir.join(name);
-        if !candidate.exists() {
-            return Ok(candidate);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_named_files_each_keep_their_own_place_in_the_trash() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("trash");
+        std::fs::create_dir(&trash).unwrap();
+        std::fs::write(trash.join("set.rar"), b"earlier").unwrap();
+        let mut sources = Vec::new();
+        for name in ["a", "b", "c"] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let source = folder.join("set.rar");
+            std::fs::write(&source, name).unwrap();
+            sources.push(source);
         }
+        move_into(&trash, &sources).unwrap();
+        for (name, bytes) in [
+            ("set.rar", "earlier"),
+            ("set.rar.1", "a"),
+            ("set.rar.2", "b"),
+            ("set.rar.3", "c"),
+        ] {
+            assert_eq!(std::fs::read(trash.join(name)).unwrap(), bytes.as_bytes());
+        }
+        assert!(sources.iter().all(|source| !source.exists()));
     }
-    Err(RarparError::Unsafe(format!(
-        "could not allocate a unique trash path for {}",
-        source.display()
-    )))
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_in_the_trash_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("trash");
+        std::fs::create_dir(&trash).unwrap();
+        std::os::unix::fs::symlink("nowhere", trash.join("set.rar")).unwrap();
+        let source = dir.path().join("set.rar");
+        std::fs::write(&source, b"bytes").unwrap();
+        move_into(&trash, &[source]).unwrap();
+        assert!(trash.join("set.rar").is_symlink());
+        assert_eq!(std::fs::read(trash.join("set.rar.1")).unwrap(), b"bytes");
+    }
 }

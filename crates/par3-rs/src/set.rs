@@ -57,6 +57,15 @@ pub struct SetLimits {
     /// of strings. Every resolved file and directory path is charged against
     /// this, and exceeding it fails the set rather than truncating the tree.
     pub max_path_bytes: u64,
+    /// Most bytes the resolved files and directories of one set may take.
+    ///
+    /// Every place a File or Directory packet hangs in the tree holds its own
+    /// copy of that packet's description, so one packet with many chunks and
+    /// many parents costs its whole size again at each of them, with neither
+    /// many entries nor long paths. Each entry is counted before it is made:
+    /// its slot, its path and its copy of the packet. Exceeding this fails the
+    /// set.
+    pub max_expansion_bytes: u64,
 }
 
 impl SetLimits {
@@ -68,6 +77,9 @@ impl SetLimits {
     /// inside it; the exponential expansion a directed acyclic tree can describe
     /// does not.
     pub const DEFAULT_MAX_PATH_BYTES: u64 = 64 << 20;
+    /// 1 GiB of resolved entries, about a kilobyte for each of a million
+    /// files.
+    pub const DEFAULT_MAX_EXPANSION_BYTES: u64 = 1 << 30;
 }
 
 impl Default for SetLimits {
@@ -76,6 +88,7 @@ impl Default for SetLimits {
             max_entries: Self::DEFAULT_MAX_ENTRIES,
             max_depth: Self::DEFAULT_MAX_DEPTH,
             max_path_bytes: Self::DEFAULT_MAX_PATH_BYTES,
+            max_expansion_bytes: Self::DEFAULT_MAX_EXPANSION_BYTES,
         }
     }
 }
@@ -285,11 +298,36 @@ pub(crate) trait ExpansionCharge {
     fn charge(&mut self, bytes: usize) -> Result<()>;
 }
 
-/// The charger used when nobody is paying: every public constructor.
-pub(crate) struct NoExpansionCharge;
+/// The charger of every public constructor: counts what one set's tree costs
+/// against [`SetLimits::max_expansion_bytes`]. The engine reserves the same
+/// bytes from its own memory budget instead.
+struct CountedExpansion {
+    input_set_id: InputSetId,
+    limit: u64,
+    used: u64,
+}
 
-impl ExpansionCharge for NoExpansionCharge {
-    fn charge(&mut self, _bytes: usize) -> Result<()> {
+impl CountedExpansion {
+    fn new(input_set_id: InputSetId, limits: &SetLimits) -> Self {
+        Self {
+            input_set_id,
+            limit: limits.max_expansion_bytes,
+            used: 0,
+        }
+    }
+}
+
+impl ExpansionCharge for CountedExpansion {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.used = self.used.saturating_add(bytes as u64);
+        if self.used > self.limit {
+            return Err(Par3Error::ScanLimitExceeded {
+                reason: format!(
+                    "input set {} resolves to more than {} bytes of entries",
+                    self.input_set_id, self.limit
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -452,7 +490,9 @@ impl Par3Set {
         }
         grouped
             .into_iter()
-            .map(|(id, packets)| Self::build(id, packets, limits, &mut NoExpansionCharge))
+            .map(|(id, packets)| {
+                Self::build(id, packets, limits, &mut CountedExpansion::new(id, limits))
+            })
             .collect()
     }
 
@@ -474,7 +514,8 @@ impl Par3Set {
         if mine.is_empty() {
             return Err(Par3Error::UnknownInputSet { input_set_id });
         }
-        Self::build(input_set_id, mine, limits, &mut NoExpansionCharge)
+        let mut charge = CountedExpansion::new(input_set_id, limits);
+        Self::build(input_set_id, mine, limits, &mut charge)
     }
 
     /// Resolve one named input set, charging every byte the directory walk
@@ -2144,6 +2185,24 @@ mod tests {
             Par3Set::from_packets_with_limits(packets, &limits),
             Err(Par3Error::ScanLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn the_expansion_byte_limit_bounds_what_entries_cost() {
+        // 62 entries with short paths: far inside every other limit.
+        let limits = SetLimits {
+            max_expansion_bytes: 4096,
+            ..SetLimits::default()
+        };
+        for outcome in [
+            Par3Set::from_packets_with_limits(wide_dag(4, 5), &limits).map(|_| ()),
+            Par3Set::from_packets_for_with_limits(wide_dag(4, 5), ID, &limits).map(|_| ()),
+        ] {
+            assert!(matches!(
+                outcome,
+                Err(Par3Error::ScanLimitExceeded { reason }) if reason.contains("bytes of entries")
+            ));
+        }
     }
 
     #[test]

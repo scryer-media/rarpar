@@ -498,12 +498,14 @@ impl ExtractedMemberSink {
         // preview1 has no usable temp dir — `std::env::temp_dir()` is an
         // unconditional `panic!` stub and does not consult `$TMPDIR` — so
         // `NamedTempFile::new()` would abort. On wasm the sink therefore stays
-        // in memory (still bounded by the 512 MiB materialization limit checked
-        // elsewhere).
+        // in memory, bounded per write by `append_in_memory`.
+        //
+        // The hint is the member's declared size, which nothing has backed with
+        // data yet, so at most `threshold` bytes of it are reserved up front.
         let storage = if !cfg!(target_family = "wasm") && capacity_hint > threshold {
             ExtractedMemberSinkStorage::TempFile(NamedTempFile::new().map_err(RarError::from)?)
         } else {
-            ExtractedMemberSinkStorage::Memory(Vec::with_capacity(capacity_hint))
+            ExtractedMemberSinkStorage::Memory(Vec::with_capacity(capacity_hint.min(threshold)))
         };
 
         Ok(Self {
@@ -548,6 +550,28 @@ impl ExtractedMemberSink {
     }
 }
 
+/// Append to a member held in memory, refusing to grow it past `limit` bytes
+/// and reporting a failed allocation as an error.
+///
+/// Only a sink that cannot spill to a temporary file needs it; elsewhere the
+/// spill threshold bounds the buffer.
+fn append_in_memory(data: &mut Vec<u8>, buf: &[u8], limit: usize) -> std::io::Result<()> {
+    let len = data.len().saturating_add(buf.len());
+    if len > limit {
+        return Err(RarError::resource_limit(
+            LimitKind::MemoryExtraction,
+            len as u64,
+            limit as u64,
+            None,
+        )
+        .into_io());
+    }
+    data.try_reserve(buf.len())
+        .map_err(|_| RarError::AllocationFailed { bytes: len as u64 }.into_io())?;
+    data.extend_from_slice(buf);
+    Ok(())
+}
+
 impl Write for ExtractedMemberSink {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.write_all(buf)?;
@@ -565,7 +589,11 @@ impl Write for ExtractedMemberSink {
                 if cfg!(target_family = "wasm")
                     || data.len().saturating_add(buf.len()) <= self.threshold =>
             {
-                data.extend_from_slice(buf);
+                if cfg!(target_family = "wasm") {
+                    append_in_memory(data, buf, MEMORY_EXTRACT_MEMBER_MAX_BUFFERED_BYTES)?;
+                } else {
+                    data.extend_from_slice(buf);
+                }
             }
             ExtractedMemberSinkStorage::Memory(_) => {
                 self.promote_to_tempfile()?;
@@ -1370,6 +1398,34 @@ mod tests {
         .unwrap();
 
         assert!(matches!(result, ExtractedMember::TempFile { len: 0, .. }));
+    }
+
+    #[test]
+    fn in_memory_sink_reserves_no_more_than_the_spill_threshold() {
+        let threshold = spool_threshold_bytes().min(MEMORY_EXTRACT_MEMBER_MAX_BUFFERED_BYTES);
+        let sink = ExtractedMemberSink::with_capacity_hint(threshold).unwrap();
+        let ExtractedMemberSinkStorage::Memory(data) = &sink.storage else {
+            panic!("a hint at the threshold stays in memory");
+        };
+        assert!(data.capacity() >= threshold && data.capacity() < 2 * threshold);
+    }
+
+    #[test]
+    fn append_in_memory_refuses_growth_past_its_limit() {
+        let mut data = Vec::new();
+        append_in_memory(&mut data, b"abcd", 6).unwrap();
+        append_in_memory(&mut data, b"ef", 6).unwrap();
+        let err = append_in_memory(&mut data, b"g", 6).unwrap_err();
+        assert!(matches!(
+            err.downcast::<RarError>(),
+            Ok(RarError::ResourceLimit {
+                kind: LimitKind::MemoryExtraction,
+                requested: 7,
+                max: 6,
+                ..
+            })
+        ));
+        assert_eq!(data, b"abcdef");
     }
 
     #[test]

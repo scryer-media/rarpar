@@ -543,6 +543,15 @@ fn plausible(head: &[u8], pos: u64, limit: u64) -> Option<usize> {
     .then_some(chunk_size as usize)
 }
 
+/// The unit size RAR gives `protected_size` bytes over `data_units` units:
+/// an even share, rounded up to a whole symbol. `None` when no `u64` holds
+/// it; the protected size is whatever the chunk states.
+fn unit_size_for(protected_size: u64, data_units: u64) -> Option<u64> {
+    protected_size
+        .div_ceil(data_units)
+        .checked_next_multiple_of(2)
+}
+
 /// Parse one whole chunk whose sizes [`plausible`] has checked: its CRC64
 /// and a geometry RAR would write.
 fn parse_chunk(chunk: &[u8]) -> Option<Chunk> {
@@ -562,7 +571,7 @@ fn parse_chunk(chunk: &[u8]) -> Option<Chunk> {
         || row >= parity_units
         || nd + u64::from(parity_units) > MAX_UNITS
         || protected_size == 0
-        || unit_size != protected_size.div_ceil(nd).next_multiple_of(2)
+        || unit_size_for(protected_size, nd) != Some(unit_size)
         || !slice_offset.is_multiple_of(SLICE)
         || slice_offset >= unit_size
         || chunk.len() as u64 - header_size != SLICE.min(unit_size - slice_offset)
@@ -889,6 +898,14 @@ mod tests {
     fn unit_range(layout: &RecoveryRecordLayout, unit: u64) -> (u64, u64) {
         let range = layout.unit_range(unit);
         (range.start, range.end - range.start)
+    }
+
+    #[test]
+    fn unit_size_past_u64_is_none() {
+        assert_eq!(unit_size_for(5_000, 5), Some(1_000));
+        assert_eq!(unit_size_for(5_001, 5), Some(1_002));
+        assert_eq!(unit_size_for(u64::MAX - 1, 1), Some(u64::MAX - 1));
+        assert_eq!(unit_size_for(u64::MAX, 1), None);
     }
 
     #[test]

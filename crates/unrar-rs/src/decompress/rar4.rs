@@ -2696,6 +2696,19 @@ impl Rar4LzDecoder {
                 return Ok(());
             }
 
+            // Output already past the declared size ends the member, so no
+            // further block is staged or written. The oracle tests this only
+            // after it has drained the whole queue (unpack30.cpp:64-65), and a
+            // block's output is sized by its own `R[4]`, so zero-length blocks
+            // could otherwise write a full block each without decoding a
+            // byte. The block that crosses the declared size is still written
+            // whole; a member never exceeds that size by more than one block.
+            if self.size_stop_reached() {
+                self.pending_vm_filters.clear();
+                self.window.mark_flushed(total_written);
+                return Ok(());
+            }
+
             let filter_block_length = self.pending_vm_filters[0].block_length;
             // `VM_MEM_SIZE` itself is in range: the VM copies the block into
             // its memory unmasked and only the *reported* filtered size is
@@ -2768,7 +2781,8 @@ impl Rar4LzDecoder {
             // No clamp: the oracle hands `FilteredDataSize` straight to
             // `UnpWrite` and adds all of it to `WrittenFileSize`
             // (unpack30.cpp:597-599), so a filtered block is emitted in full
-            // even when it carries the member past its declared size.
+            // even when it carries the member past its declared size. The size
+            // stop above keeps any later block from adding to that.
             writer
                 .write_all(&self.filter_scratch)
                 .map_err(RarError::from)?;
@@ -6197,6 +6211,39 @@ mod tests {
         assert_eq!(decoder.current_file_emitted, 2);
         assert_eq!(decoder.current_file_written_size, 4);
         assert_eq!(decoder.window.total_flushed(), 8);
+    }
+
+    /// Queued blocks of length zero whose `R[4]` asks for a full block of
+    /// output: the first one crosses the declared size and is written whole,
+    /// the rest are dropped with the member.
+    #[test]
+    fn queued_filter_blocks_stop_once_output_passes_the_declared_size() {
+        const FILTER_OUTPUT: usize = VM_MEM_MASK;
+
+        let mut decoder = Rar4LzDecoder::new(1024);
+        decoder.begin_file_decode(1);
+        decoder.window.put_bytes(b"abcd");
+        for _ in 0..64 {
+            decoder.pending_vm_filters.push(Rar4PendingVmFilter {
+                filter_type: Rar4StandardFilter::E8,
+                block_start_total: 0,
+                block_length: 0,
+                init_regs: [0, 0, 0, 0, FILTER_OUTPUT as u32, 0, 0],
+            });
+        }
+
+        let mut out = Vec::new();
+        decoder
+            .flush_ready_output_to_writer(&mut out, true)
+            .unwrap();
+
+        assert_eq!(out.len(), FILTER_OUTPUT);
+        assert_eq!(decoder.current_file_emitted, FILTER_OUTPUT as u64);
+        assert!(decoder.pending_vm_filters.is_empty());
+        assert_eq!(
+            decoder.window.total_flushed(),
+            decoder.window.total_written()
+        );
     }
 
     #[test]

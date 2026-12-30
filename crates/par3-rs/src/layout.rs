@@ -937,6 +937,22 @@ fn runs_of(file: &crate::Par3File, block_size: u64) -> usize {
         .sum()
 }
 
+/// The ranges of `contested` that share a block with `start..end`.
+///
+/// `contested` is in block order and disjoint, so the first is found by
+/// bisection and the rest follow it: a span costs the ranges it touches, not
+/// every range the set has.
+fn contested_within(
+    contested: &[Range<u64>],
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = &Range<u64>> {
+    let first = contested.partition_point(|range| range.end <= start);
+    contested[first..]
+        .iter()
+        .take_while(move |range| range.start < end)
+}
+
 /// Lay the collected spans out, splitting off every block more than one extent
 /// names into a charged alias list.
 fn build_index(
@@ -1039,9 +1055,11 @@ fn build_index(
         // the budget must see them while they are being built.
         reservation.grow_by(extra)?;
         for span in &spans {
-            for range in &contested {
+            options.cancel.check()?;
+            let span_end = span.first_block + span.count;
+            for range in contested_within(&contested, span.first_block, span_end) {
                 let start = span.first_block.max(range.start);
-                let end = (span.first_block + span.count).min(range.end);
+                let end = span_end.min(range.end);
                 for block in start..end {
                     // Inside the block loop, not merely once per span: one span
                     // can cover millions of contested blocks, and a cancelled
@@ -1066,12 +1084,11 @@ fn build_index(
     }
     // Whatever the aliases took is no longer a span; the rest stays compact.
     for span in spans {
+        options.cancel.check()?;
         let mut at = span.first_block;
         let end = span.first_block + span.count;
-        for range in &contested {
-            if range.end <= at || range.start >= end {
-                continue;
-            }
+        for range in contested_within(&contested, at, end) {
+            options.cancel.check()?;
             if range.start > at {
                 push_span(&mut index.spans, span, at, range.start)?;
             }
@@ -1140,6 +1157,33 @@ fn push_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_span_visits_only_the_contested_ranges_it_touches() {
+        let contested = [2..4, 6..7, 7..9, 20..30];
+        let within = |start, end| {
+            contested_within(&contested, start, end)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(within(0, 2), []);
+        assert_eq!(within(0, 3), vec![std::ops::Range { start: 2, end: 4 }]);
+        assert_eq!(within(4, 6), []);
+        assert_eq!(within(3, 8), [2..4, 6..7, 7..9]);
+        assert_eq!(within(25, 26), vec![std::ops::Range { start: 20, end: 30 }]);
+        assert_eq!(within(30, 40), []);
+        // The same answer as asking every range, for every span over them.
+        for start in 0..32u64 {
+            for end in start + 1..33 {
+                let every: Vec<_> = contested
+                    .iter()
+                    .filter(|range| range.start < end && range.end > start)
+                    .cloned()
+                    .collect();
+                assert_eq!(within(start, end), every, "{start}..{end}");
+            }
+        }
+    }
 
     #[test]
     fn extent_count_is_summed_without_overflow() {

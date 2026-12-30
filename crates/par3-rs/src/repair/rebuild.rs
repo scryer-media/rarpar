@@ -62,7 +62,7 @@ pub(super) fn solve_lost_blocks(
         {
             continue;
         }
-        let path = resolve(base, file.path());
+        let path = resolve(base, file.path())?;
         let mut handle = open(&path)?;
         for region in regions {
             if is_lost(lost, region.block_index) {
@@ -136,9 +136,12 @@ pub(super) fn write_files(
             continue;
         }
         let file = &set.files()[index];
-        let target = tree
-            .unresolved_destination(file.path())
-            .map_err(|source| io_error(&resolve(base, file.path()), source))?;
+        let target = tree.unresolved_destination(file.path()).map_err(|source| {
+            match resolve(base, file.path()) {
+                Ok(path) => io_error(&path, source),
+                Err(error) => error,
+            }
+        })?;
         tree.check_existing_destination(&target)
             .map_err(|source| io_error(&target.display, source))?;
         let (stage_name, temporary, output) = tree
@@ -195,47 +198,22 @@ fn destination_collision(
     None
 }
 
-fn collision_aliases(
-    tree: &RepairTree,
-    set: &Par3Set,
-    plan: &RepairPlan,
-    key: fn(&str) -> String,
-    base: &Path,
-) -> Result<bool> {
-    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, file) in set.files().iter().enumerate() {
-        let previous = groups.entry(key(file.path())).or_default();
-        for &first in previous.iter() {
-            if (!plan.verify().files()[first].verdict().is_complete()
-                || !plan.verify().files()[index].verdict().is_complete())
-                && tree
-                    .paths_alias(set.files()[first].path(), file.path())
-                    .map_err(|source| io_error(base, source))?
-            {
-                return Ok(true);
-            }
-        }
-        previous.push(index);
-    }
-    Ok(false)
-}
-
 fn refuse_aliased_destinations(
     tree: &RepairTree,
     set: &Par3Set,
     plan: &RepairPlan,
     base: &Path,
 ) -> Result<()> {
+    let names: Vec<(&str, bool)> = set
+        .files()
+        .iter()
+        .zip(plan.verify().files())
+        .map(|(file, report)| (file.path(), !report.verdict().is_complete()))
+        .collect();
     if destination_collision(set, plan, str::to_owned).is_some()
-        || collision_aliases(tree, set, plan, crate::paths::case_folded, base)?
-        || collision_aliases(tree, set, plan, crate::repair_tree::normalization_key, base)?
-        || collision_aliases(
-            tree,
-            set,
-            plan,
-            crate::repair_tree::case_normalization_key,
-            base,
-        )?
+        || tree
+            .destinations_alias(&names, || Ok(()))
+            .map_err(|error| io_error(base, error.into_io()))?
     {
         return Err(Par3Error::UnrepairableSet {
             reason: "repair destinations resolve to the same filesystem path".into(),

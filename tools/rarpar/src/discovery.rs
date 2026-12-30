@@ -12,6 +12,7 @@ use serde::Serialize;
 use crate::cleanup::{CleanupManifest, CleanupResult};
 use crate::error::RarparError;
 use crate::par3_inside::fold_case;
+use crate::windows_name::reads_as_itself;
 use rarpar::cli::Cli;
 
 const PAR2_MAGIC: &[u8] = b"PAR2\0PKT";
@@ -1480,6 +1481,8 @@ fn rar_group_key(file: &DiscoveredFile, info: &RarVolumeInfo) -> String {
     format!("{}:{}", parent_key(&file.path), label)
 }
 
+/// Whether the file at `path` is named for the set `label`: the label alone,
+/// or followed by a `.` and more. `show2.par2` is not named for `show`.
 fn label_related(label: &str, path: Option<&Path>) -> bool {
     let Some(path) = path else {
         return false;
@@ -1488,7 +1491,10 @@ fn label_related(label: &str, path: Option<&Path>) -> bool {
         return false;
     };
     let stem = set_hint(path).unwrap_or_else(|| name.to_string());
-    stem == label || name.starts_with(label)
+    stem == label
+        || name
+            .strip_prefix(label)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 /// Read at most `len` bytes from the start of `path` for a format check.
@@ -1665,8 +1671,18 @@ fn common_base_dir(paths: &[PathBuf]) -> PathBuf {
         .to_path_buf()
 }
 
+/// `label` as the name of one directory inside another: never empty, never
+/// only dots, so it cannot name the directory itself or its parent, and read
+/// by this host as itself.
 fn safe_label(label: &str) -> String {
-    let converted = label
+    safe_label_for(label, &reads_as_itself)
+}
+
+/// [`safe_label`], with the host's answer to whether it reads a name as
+/// itself. Where Windows would drop trailing dots they become `_`, and a name
+/// it would open as a device gets a leading `_`.
+fn safe_label_for(label: &str, itself: &dyn Fn(&str) -> bool) -> String {
+    let mut converted = label
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
@@ -1676,11 +1692,19 @@ fn safe_label(label: &str) -> String {
             }
         })
         .collect::<String>();
-    if converted.is_empty() {
-        "rarpar-set".to_string()
-    } else {
-        converted
+    if converted.chars().all(|ch| ch == '.') {
+        return "rarpar-set".to_string();
     }
+    if !itself(&converted) {
+        let kept = converted.trim_end_matches('.').len();
+        let dots = converted.len() - kept;
+        converted.truncate(kept);
+        converted.extend(std::iter::repeat_n('_', dots));
+        if !itself(&converted) {
+            converted.insert(0, '_');
+        }
+    }
+    converted
 }
 
 pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
@@ -1724,6 +1748,100 @@ mod tests {
         names
             .iter()
             .all(|name| fixture_is_hydrated(&rar4_fixture(name)))
+    }
+
+    #[test]
+    fn a_related_name_continues_the_label_at_a_dot() {
+        for name in [
+            "show",
+            "show.par2",
+            "show.vol00+01.par2",
+            "show.part1.rar",
+            "show.extras.par2",
+        ] {
+            assert!(label_related("show", Some(Path::new(name))), "{name}");
+        }
+        for name in ["show2.par2", "show-extras.par2", "showcase.vol00+01.par2"] {
+            assert!(!label_related("show", Some(Path::new(name))), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_label_is_always_one_plain_directory_name() {
+        for (label, directory) in [
+            ("..", "rarpar-set"),
+            (".", "rarpar-set"),
+            ("...", "rarpar-set"),
+            ("", "rarpar-set"),
+            ("movie.2024-x_1", "movie.2024-x_1"),
+            ("..a", "..a"),
+            ("../a b", ".._a_b"),
+        ] {
+            assert_eq!(safe_label(label), directory, "{label:?}");
+        }
+    }
+
+    /// The names Windows would not take as the folder named are changed
+    /// there and only there.
+    #[test]
+    fn a_label_names_the_folder_windows_makes() {
+        use crate::windows_name::fakes::{before_windows_11, windows_11};
+
+        for (label, elsewhere, before_11, on_11) in [
+            ("nul", "nul", "_nul", "_nul"),
+            ("CON", "CON", "_CON", "_CON"),
+            ("Prn", "Prn", "_Prn", "_Prn"),
+            ("lpt9", "lpt9", "_lpt9", "_lpt9"),
+            ("aux.txt", "aux.txt", "_aux.txt", "aux.txt"),
+            ("aux.tar.gz", "aux.tar.gz", "_aux.tar.gz", "aux.tar.gz"),
+            ("Com1.backup", "Com1.backup", "_Com1.backup", "Com1.backup"),
+            // The superscript digit is already replaced on every host.
+            ("COM\u{b9}", "COM_", "COM_", "COM_"),
+            ("nul.", "nul.", "nul_", "nul_"),
+            ("nul.txt.", "nul.txt.", "_nul.txt_", "nul.txt_"),
+            ("notes.", "notes.", "notes_", "notes_"),
+            ("movie...", "movie...", "movie___", "movie___"),
+            ("movie ", "movie_", "movie_", "movie_"),
+            ("a:b", "a_b", "a_b", "a_b"),
+            ("..a", "..a", "..a", "..a"),
+            ("..", "rarpar-set", "rarpar-set", "rarpar-set"),
+            ("movie.x_1", "movie.x_1", "movie.x_1", "movie.x_1"),
+            ("console.txt", "console.txt", "console.txt", "console.txt"),
+            ("com10", "com10", "com10", "com10"),
+            ("nul_", "nul_", "nul_", "nul_"),
+        ] {
+            assert_eq!(safe_label_for(label, &|_| true), elsewhere, "{label:?}");
+            assert_eq!(
+                safe_label_for(label, &before_windows_11),
+                before_11,
+                "{label:?}"
+            );
+            assert_eq!(safe_label_for(label, &windows_11), on_11, "{label:?}");
+        }
+    }
+
+    /// `...r00` and `...001` are labelled `..`: with several sets, theirs is
+    /// still extracted inside `--output`.
+    #[test]
+    fn a_set_labelled_as_the_parent_stays_under_the_output() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from(["rarpar", "--output", "out", "inspect", "."]).unwrap();
+        for name in ["...r00", "...001"] {
+            let set = RarSet {
+                id: "dir:..".to_string(),
+                label: set_hint(Path::new(name)).unwrap(),
+                base_dir: PathBuf::from("dir"),
+                volumes: Vec::new(),
+                recovery_volumes: Vec::new(),
+            };
+            assert_eq!(set.label, "..", "{name}");
+            assert_eq!(
+                output_dir_for_rar_set(&cli, &set, 2),
+                Path::new("out/rarpar-set")
+            );
+            assert_eq!(output_dir_for_rar_set(&cli, &set, 1), Path::new("out"));
+        }
     }
 
     fn real_path_calls() -> usize {

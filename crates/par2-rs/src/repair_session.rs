@@ -1107,24 +1107,14 @@ impl Par2RepairSession {
         verification: VerificationResult,
         options: Par2RepairerOptions,
     ) -> Result<Par2RepairOutcome, Par2Error> {
-        let post = match repair.verify_staged(
+        let post = repair.verify_staged(
             &self.state.set,
             &self.state.files,
             self.options.source_access.clone(),
             &verification,
             crate::verify::Reads::new(options.read_strategy, &options.read_diagnostics),
-        ) {
-            Ok(post) => post,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&repair.install_dir);
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.state.install_repaired_files(&repair, &options) {
-            let _ = fs::remove_dir_all(&repair.install_dir);
-            return Err(error);
-        }
-        let _ = fs::remove_dir_all(&repair.install_dir);
+        )?;
+        self.state.install_repaired_files(&repair, &options)?;
         Ok(self.state.outcome(
             Par2RepairStatus::Repaired,
             repair.bytes_copied,

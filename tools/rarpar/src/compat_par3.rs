@@ -1736,10 +1736,11 @@ fn print_listing(set: &Par3Set, file_order: &[usize], directory_order: &[usize],
     safe_println!();
 }
 
-/// Join a name the PAR3 set supplies onto `root`, refusing anything but plain
-/// components and any symlink on the way. With `link_at_name`, a read-only run
-/// may find a link at the name itself and read through it, as par3cmdline
-/// does; a run that may write there never accepts one.
+/// Join a name the PAR3 set supplies onto `root`, refusing anything but the
+/// plain components [`crate::par3::is_plain_member_name`] accepts on this
+/// host and any symlink on the way. With `link_at_name`, a read-only run may
+/// find a link at the name itself and read through it, as par3cmdline does;
+/// a run that may write there never accepts one.
 fn member_path(root: &Path, name: &str, link_at_name: bool) -> Result<PathBuf, Failure> {
     let unsafe_name = || {
         Failure::new(
@@ -1748,12 +1749,7 @@ fn member_path(root: &Path, name: &str, link_at_name: bool) -> Result<PathBuf, F
         )
     };
     let path = Path::new(name);
-    if name.is_empty()
-        || name.contains('\\')
-        || path
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
+    if !crate::par3::is_plain_member_name(name) {
         return Err(unsafe_name());
     }
     let mut joined = root.to_path_buf();

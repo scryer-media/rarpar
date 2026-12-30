@@ -579,8 +579,10 @@ fn bench_go_command(go_binary: &str, args: &[String]) -> String {
         .join(" ")
 }
 
+/// `value` as one POSIX shell word: single-quoted, with each apostrophe
+/// written as `'\''` (close the quotes, an escaped apostrophe, reopen them).
 fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\\"'\\\"'"))
+    format!("'{}'", value.replace('\'', r"'\''"))
 }
 
 fn run_docs(args: Vec<OsString>) -> Result<()> {
@@ -1515,6 +1517,39 @@ mod tests {
             );
         }
         assert!(!script.contains("cargo run"));
+    }
+
+    #[test]
+    fn shell_quote_makes_one_literal_word() {
+        assert_eq!(shell_quote("plain"), "'plain'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        for value in [
+            "",
+            "it's",
+            "'",
+            "''; echo stray #'",
+            "two  words",
+            "a;b",
+            "a #b",
+            "$HOME `id` $(id)",
+            r"back\slash\",
+            r#"double "quote""#,
+            "line\nbreak",
+        ] {
+            let quoted = shell_quote(value);
+            #[cfg(unix)]
+            {
+                let output = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("printf %s {quoted}"))
+                    .output()
+                    .expect("sh must run");
+                assert!(output.status.success(), "{quoted}");
+                assert_eq!(output.stdout, value.as_bytes(), "{quoted}");
+            }
+            #[cfg(not(unix))]
+            assert!(quoted.starts_with('\'') && quoted.ends_with('\''));
+        }
     }
 
     #[test]

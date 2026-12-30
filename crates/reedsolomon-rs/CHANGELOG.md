@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.2
+
+- `Rar5RsCoder::decoder_memory_bytes` reports what a decoder for a given
+  number of missing volumes allocates, and the decoder matrices are
+  allocated fallibly.
+- The folded-group and AArch64 interleaved entry points check their length
+  products for overflow.
+
+- The pooled and tiled FFT row transforms, sums and derivatives return `TransformError::Geometry` when a row's `AsMut` view is not as long as the width checked through its `AsRef` view.
+
 ## 0.6.1
 
 - On 32-bit x86, the GF(2^8) and GF(2^16) SSSE3, AVX2 and GFNI kernels, the split-layout folded and shuffle kernels, and the FFT XOR kernels run when the CPU reports them. AVX-512 tiers and the XOR JIT remain x86-64 only.

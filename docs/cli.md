@@ -14,6 +14,11 @@ rarpar rar restore-volumes --dry-run archive.part1.rar
 rarpar rar test-volumes archive.part1.rev archive.part2.rev
 ```
 
+`rar extract` writes files and links first and folders last, the deepest
+first, so each folder keeps its archived time and permissions. A symbolic link
+already in the output folder at a member folder's name is replaced by a folder,
+not followed.
+
 ### Recovery volumes
 
 `rar restore-volumes` rebuilds missing or damaged data volumes of a set from
@@ -300,6 +305,10 @@ during extraction and deletes its consumed volumes after successful extraction.
 
 PAR3 verification opens each supplied search directory before assessment.
 Smart placement enumerates candidates only when the set needs them.
+A set that records a member name leading outside its directory is refused
+(exit 3). On Windows so is a name with a colon or another character Windows
+forbids, or one this version of Windows would open as a device or as another
+file: a device name such as `NUL`, or a trailing dot or space.
 
 For existing installations, change the prefix on kernel and benchmark
 environment overrides to `RARPAR_`. For PAR2 verification, select the policy
@@ -544,8 +553,10 @@ OUTPUT wins and ignores `-o`, and `-` is always standard output; `par3 create`
 and `par3 archive` place their OUTPUT the same way. Inputs are
 always kept, so `--delete-sources` is refused. An existing output requires
 `--overwrite`; the output is staged beside its destination, installed only once
-complete, and keeps the input's permissions and modification time. Compressed
-data is not written to a terminal.
+complete, and keeps the input's permissions (never its set-user-ID, set-group-ID
+or sticky bits) and modification time. While staged, output made from a file is
+readable by its owner only. Compressed data is not written to a
+terminal.
 
 `--level` 0-9 and `--extreme` select the xz preset of that number; the default
 is 6 with a CRC-64 check, and `--check` selects `crc32`, `crc64`, `sha256` or
@@ -722,6 +733,26 @@ positively identified as consumed source files for an extracted set:
 It does not delete unrelated sidecar files such as `.nfo`, `.sfv`, samples,
 subtitles, or PAR2-protected data files. Standalone `cleanup` validates expected
 outputs before deleting anything for a set.
+
+Files moved to the trash take the first free name there (`name`, `name.1`, ...)
+and never replace what it already holds.
+
+## 7-Zip-Compatible Mode
+
+`rarpar 7z x|e|t|l ...`, or `rarpar` started as `7z`, `7za`, `7zz` or `7zr`,
+takes 7-Zip command lines for `.7z` archives and their `.001` volumes.
+`rarpar 7z -h` lists the switches.
+
+- `-smemx{Size}[b|k|m|g|t]` limits the memory the decoders of one block may ask
+  for; without a unit, Size is in bytes. The default is 4 GiB. A block that
+  needs more is not decoded: each of its members is reported with
+  `ERROR: Decoding needs more memory than the limit (-smemx raises it)`, other
+  blocks are still extracted, and the command exits 2.
+- `-sdel` deletes the volumes that hold the archive. A numbered file past the
+  archive's end is kept.
+- A symbolic link whose target leaves the output folder, or has `..` after a
+  name (`a/../b`), is not created. It is reported with
+  `ERROR: Dangerous link path was ignored`, and the command exits 2.
 
 ## UnRAR-Compatible Mode
 

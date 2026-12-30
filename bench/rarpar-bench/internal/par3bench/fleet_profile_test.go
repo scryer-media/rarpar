@@ -213,6 +213,19 @@ func TestCarrierRunsOneFrontEndRow(t *testing.T) {
 	}
 }
 
+func TestRenderSVGsRefusesAnOperationThatIsNotAFileName(t *testing.T) {
+	for _, op := range []string{"", ".", "..", "/../../escaped", `..\escaped`, "a/b", "c:x", "a\x00"} {
+		if plainName(op) {
+			t.Fatalf("%q was accepted", op)
+		}
+	}
+	for _, op := range []string{OpCreate, OpRepair, "verify-damaged", "x_2"} {
+		if !plainName(op) {
+			t.Fatalf("%q was refused", op)
+		}
+	}
+}
+
 func TestRenderSVGsCarriesWallCPUAndRSS(t *testing.T) {
 	results := &Results{
 		Schema: ResultsSchema, Profile: "unit", Ops: []string{OpCreate, OpRepair}, Repeats: 2, Workers: []int{4, 8},

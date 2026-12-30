@@ -242,7 +242,16 @@ impl<'a> Entry<'a> {
     /// (`path` with the member's name taken off) without following symlinks.
     /// A target whose path passes through a symlink, junction or other
     /// reparse point is refused with [`RarError::UnsafeLinkTarget`], even
-    /// when the link points back inside the root.
+    /// when the link points back inside the root. A hardlink may name a file
+    /// that was there before. The two names then share that file, which keeps
+    /// its mode and attributes; a file this archive value wrote takes the
+    /// link member's. A regular member written later at either name replaces
+    /// that name with a new file and leaves the other name's file as it was.
+    ///
+    /// A symlink is refused with that error when its target leads outside the
+    /// root, or uses `..` after a name that is a symlink this archive value
+    /// created. So is a symlink at a name that an earlier symlink's target
+    /// climbs out of.
     ///
     /// Returns the number of bytes written.
     pub fn unpack_to<P: AsRef<Path>>(self, path: P) -> RarResult<u64> {
