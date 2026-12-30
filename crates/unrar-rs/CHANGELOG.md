@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.17
+
+- RAR5 recovery-volume restore always rebuilds a volume in a partial file
+  beside its output and renames it into place, including when a same-size
+  volume fails its CRC. With `overwrite_existing`, a symbolic link at an
+  output name is replaced instead of written through, and a failed decode
+  leaves no truncated output.
+
 ## 0.16.16
 
 - Use `crc-turbo` 2.0 for RAR and recovery record checksums.
