@@ -10,8 +10,7 @@ documented in each crate's own changelog so those notes ship with the crate.
   removes an existing `par3_<set id>_0.tmp`.
 - A crafted multi-volume RAR5 member can no longer stall extraction
   (unrar-rs 0.17.1).
-- Dependencies: `sevenz-turbo` 0.31.10, `lzma-turbo` 0.12.6, `zip` 9.10.1
-  and unrar-rs 0.17.3, par2-rs 0.15.8 and par3-rs 0.9.8.
+- Dependencies: `sevenz-turbo` 0.31.10, `lzma-turbo` 0.12.6 and `zip` 9.10.1.
 
 ## rarpar 0.11.3
 

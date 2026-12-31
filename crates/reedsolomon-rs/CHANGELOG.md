@@ -1,10 +1,5 @@
 # Changelog
 
-## 0.6.3
-
-- The `wgpu` feature builds against `wgpu` 31 and `pollster` 1.0.3, and the
-  `metal` feature against `objc2` 0.6.5.
-
 ## 0.6.2
 
 - `Rar5RsCoder::decoder_memory_bytes` reports what a decoder for a given

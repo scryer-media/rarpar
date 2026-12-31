@@ -12,14 +12,14 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.6.3"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.100.1"
 repository = "https://github.com/scryer-media/rarpar"
 
 [workspace.dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
-aws-lc-rs = { version = "1.20", default-features = false, features = ["non-fips"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["non-fips"] }
 blake2s_simd = { version = "1.0", default-features = false, features = ["std"] }
 blake3 = { version = "1.8", default-features = false, features = ["std"] }
 cbc = { version = "0.2", features = ["zeroize"] }
@@ -43,7 +43,7 @@ thiserror = { version = "2.0", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "env-filter"] }
 unicode-normalization = { version = "0.1.26", default-features = false }
-windows-sys = { version = "0.101", default-features = false }
+windows-sys = { version = "0.61", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc", "derive"] }
 
 [profile.release]
