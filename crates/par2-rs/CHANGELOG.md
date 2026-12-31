@@ -1,9 +1,5 @@
 # Changelog
 
-## 0.15.8
-
-- Requires reedsolomon-rs 0.6.3.
-
 ## 0.15.7
 
 - A set is refused with `Par2Error::ResourceLimitExceeded` when a file's last
