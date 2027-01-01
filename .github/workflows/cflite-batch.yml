@@ -67,64 +67,85 @@ jobs:
         with:
           language: rust
 
+      - name: Install age
+        run: .github/scripts/apt-install.sh age
+      # A failing run says only which targets failed: the inputs and the traces
+      # are kept as an artifact, encrypted (docs/fuzzing.md).
+      #
+      # Deliberately not `output-sarif: true`. This job carried that flag
+      # for nineteen failing nights (2026-08-16 → 09-04) and nothing ever
+      # reached the Security tab, for two reasons. run_fuzzers is a bare
+      # Docker action: the flag makes it *write* cifuzz-sarif/results.sarif
+      # and nothing here uploaded it. Worse, the file it writes is not a
+      # report of the run — batch mode fuzzes every target without stopping
+      # at the first bug, then serialises only the target it walked last
+      # (run_fuzzers.py, "TODO: Handle multiple crashes"), so a rar_extract
+      # finding followed by a clean par2 target uploads an empty SARIF, and
+      # its rule table has no entry for timeouts or Rust panics. The
+      # reproducers CIFuzz saves under out/artifacts are complete and
+      # accurate, so the SARIF is rendered from those instead, below.
+      #
+      # Timeouts are findings here, and without this they are discarded.
+      #
+      # The 2026-08-17 run watched rar_extract spend 34 s on a single unit
+      # against a 25 s limit, logged "Detected bug", and then two seconds
+      # later logged "finished running without reportable crashes" and went
+      # green. Nothing was uploaded, the SARIF came out empty, and the
+      # reproducer — written to a container /tmp, not to out/artifacts — was
+      # destroyed with the container. The corpus could not answer the
+      # question afterwards: replaying all 3873 retained inputs takes 223 ms
+      # total, slowest unit 19 ms, because libFuzzer only promotes an input
+      # that adds coverage and a unit that merely runs long adds none.
+      #
+      # The cause is a classifier in CIFuzz that keys off the artifact's
+      # filename: a testcase named `timeout-*` is reportable only if
+      # REPORT_TIMEOUTS says so, and it defaults to False
+      # (infra/cifuzz/config_utils.py: `environment.get_bool('REPORT_TIMEOUTS',
+      # False)`). It short-circuits there, which is why the log shows no
+      # reproducibility check at all. There is no action input for it, so it
+      # goes through the environment; `get_bool` accepts only 'true'/'false',
+      # and anything else raises rather than silently reading as false.
+      #
+      # REPORT_OOMS already defaults to True, so out-of-memory findings were
+      # never subject to this and need no flag.
+      #
+      # Deliberately not set on the pull request lane: until a timeout is
+      # captured we cannot tell a pathological input from a stalled shared
+      # runner, and that ambiguity belongs in a nightly report rather than in
+      # a gate that blocks someone's merge.
       - name: Run fuzzers
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: ${{ inputs.fuzz-seconds || 7200 }}
-          mode: batch
-          sanitizer: address
-        # Deliberately not `output-sarif: true`. This job carried that flag
-        # for nineteen failing nights (2026-08-16 → 09-04) and nothing ever
-        # reached the Security tab, for two reasons. run_fuzzers is a bare
-        # Docker action: the flag makes it *write* cifuzz-sarif/results.sarif
-        # and nothing here uploaded it. Worse, the file it writes is not a
-        # report of the run — batch mode fuzzes every target without stopping
-        # at the first bug, then serialises only the target it walked last
-        # (run_fuzzers.py, "TODO: Handle multiple crashes"), so a rar_extract
-        # finding followed by a clean par2 target uploads an empty SARIF, and
-        # its rule table has no entry for timeouts or Rust panics. The
-        # reproducers CIFuzz saves under out/artifacts are complete and
-        # accurate, so the SARIF is rendered from those instead, below.
-        #
-        # Timeouts are findings here, and without this they are discarded.
-        #
-        # The 2026-08-17 run watched rar_extract spend 34 s on a single unit
-        # against a 25 s limit, logged "Detected bug", and then two seconds
-        # later logged "finished running without reportable crashes" and went
-        # green. Nothing was uploaded, the SARIF came out empty, and the
-        # reproducer — written to a container /tmp, not to out/artifacts — was
-        # destroyed with the container. The corpus could not answer the
-        # question afterwards: replaying all 3873 retained inputs takes 223 ms
-        # total, slowest unit 19 ms, because libFuzzer only promotes an input
-        # that adds coverage and a unit that merely runs long adds none.
-        #
-        # The cause is a classifier in CIFuzz that keys off the artifact's
-        # filename: a testcase named `timeout-*` is reportable only if
-        # REPORT_TIMEOUTS says so, and it defaults to False
-        # (infra/cifuzz/config_utils.py: `environment.get_bool('REPORT_TIMEOUTS',
-        # False)`). It short-circuits there, which is why the log shows no
-        # reproducibility check at all. There is no action input for it, so it
-        # goes through the environment; `get_bool` accepts only 'true'/'false',
-        # and anything else raises rather than silently reading as false.
-        #
-        # REPORT_OOMS already defaults to True, so out-of-memory findings were
-        # never subject to this and need no flag.
-        #
-        # Deliberately not set on the pull request lane: until a timeout is
-        # captured we cannot tell a pathological input from a stalled shared
-        # runner, and that ambiguity belongs in a nightly report rather than in
-        # a gate that blocks someone's merge.
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FUZZ_SECONDS: ${{ inputs.fuzz-seconds || 7200 }}
+          MODE: batch
+          SANITIZER: address
           REPORT_TIMEOUTS: 'true'
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
+        run: .github/scripts/run-fuzz.sh cflite-batch out/artifacts .github/scripts/cflite-run.sh
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-failure-cflite-batch
+          path: ${{ runner.temp }}/fuzz-failure
+          if-no-files-found: ignore
+          retention-days: 90
+      # The next run downloads what this step uploads. The image is the one the
+      # fuzzers ran in.
+      - name: Keep the corpora
+        if: ${{ !cancelled() }}
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1
+        with:
+          entrypoint: /bin/bash
+          args: .github/scripts/cflite-upload-corpora.sh cifuzz-corpus
 
-      # One SARIF result per saved reproducer, across every target, from the
-      # out/artifacts/<target>/<sanitizer>/ tree that run_fuzzers leaves
-      # behind (the same files the crashes-<target> artifacts hold). Both
-      # steps run `if: always()`: run_fuzzers exits non-zero precisely when it
-      # has something to report, and a clean night must still upload an empty
-      # run so code scanning can mark earlier alerts fixed. Stdlib Python
-      # only; nothing is installed on this runner after the container exits.
+      # One SARIF result per failing target, from the
+      # out/artifacts/<target>/<sanitizer>/ tree that the fuzzers leave
+      # behind. It names the target only. Both steps run `if: always()`: the
+      # fuzzing step fails precisely when it has something to report, and a
+      # clean night must still upload an empty run so code scanning can mark
+      # earlier alerts fixed. Stdlib Python only.
       - name: Render findings as SARIF
         if: always()
         env:
@@ -133,7 +154,6 @@ jobs:
           python3 -B .github/scripts/cflite_sarif.py \
             --artifacts out/artifacts \
             --output cflite-findings.sarif \
-            --source-prefix /src/rarpar/ \
             --run-url "$RUN_URL" \
             --summary-path "$GITHUB_STEP_SUMMARY"
 
@@ -223,9 +243,29 @@ jobs:
         with:
           language: rust
 
+      - name: Install age
+        run: .github/scripts/apt-install.sh age
       - name: Prune
-        uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FUZZ_SECONDS: 3600
+          MODE: prune
+          SANITIZER: address
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
+        run: .github/scripts/run-fuzz.sh cflite-prune out/artifacts .github/scripts/cflite-run.sh
+      # Only after a complete prune: a corpus from an interrupted one would
+      # replace the whole one.
+      - name: Keep the pruned corpora
+        uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: 3600
-          mode: prune
+          entrypoint: /bin/bash
+          args: .github/scripts/cflite-upload-corpora.sh cifuzz-pruned-corpus
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-failure-cflite-prune
+          path: ${{ runner.temp }}/fuzz-failure
+          if-no-files-found: ignore
+          retention-days: 90

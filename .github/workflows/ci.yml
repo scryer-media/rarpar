@@ -2960,22 +2960,37 @@ jobs:
         if: steps.gate.outputs.run == 'true' && matrix.crate == 'blake3-scryer-media' && matrix.sanitizer == 'address' && matrix.platform == 'linux-aarch64'
         with:
           tool: cargo-fuzz@0.13.2
+      - name: Install age
+        if: steps.gate.outputs.run == 'true' && matrix.crate == 'blake3-scryer-media' && matrix.sanitizer == 'address' && matrix.platform == 'linux-aarch64'
+        run: .github/scripts/apt-install.sh age
       - name: Fuzz the BLAKE3 kernel against the blake3 crate
         # ClusterFuzzLite fuzzes on x86-64, where this crate is the `blake3`
         # crate plus its piece assembler; the NEON and SVE2 kernels and the
         # streaming tree run only here. Two minutes from the committed seeds,
         # optimised with debug assertions as ClusterFuzzLite builds it
-        # (docs/fuzzing.md). cargo-fuzz sets its own sanitizer flags.
+        # (docs/fuzzing.md). cargo-fuzz sets its own sanitizer flags. A
+        # failing input and its trace are kept encrypted, not logged.
         if: steps.gate.outputs.run == 'true' && matrix.crate == 'blake3-scryer-media' && matrix.sanitizer == 'address' && matrix.platform == 'linux-aarch64'
         working-directory: crates/blake3-scryer-media
         env:
           RUSTFLAGS: ""
+          FUZZ_AGE_RECIPIENT: ${{ secrets.FUZZ_AGE_RECIPIENT }}
+          FUZZ_RETAIN_DIR: ${{ runner.temp }}/fuzz-failure
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/blake3-fuzz-corpus"
-          cargo "+$SANITIZER_TOOLCHAIN" fuzz run -O -a blake3_differential \
+          "$GITHUB_WORKSPACE/.github/scripts/run-fuzz.sh" blake3_differential fuzz/artifacts/blake3_differential \
+            cargo "+$SANITIZER_TOOLCHAIN" fuzz run -O -a blake3_differential \
             "$RUNNER_TEMP/blake3-fuzz-corpus" fuzz/corpus/blake3_differential \
             -- -max_total_time=120 -rss_limit_mb=4096
+      - name: Keep the encrypted failure
+        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' && matrix.crate == 'blake3-scryer-media' && matrix.sanitizer == 'address' && matrix.platform == 'linux-aarch64' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-failure-blake3_differential
+          path: ${{ runner.temp }}/fuzz-failure
+          if-no-files-found: ignore
+          retention-days: 90
 
   unsafe-miri-plan:
     name: unsafe-miri-plan
