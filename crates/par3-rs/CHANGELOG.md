@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.9.8
+
+- `DiskSourceAccess::insert_file` registers a file the caller already has
+  open, and `DiskSourceAccess::insert_opener` a source by the function that
+  opens it. Neither is looked up by path.
+- `verify_open_file`, `verify_set_files`, `plan_repair_files` and
+  `repair_set_files` read the files of a set through handles the caller
+  opens. `repair_set_files` still writes under the directory it is given.
+- `scan_packets_from_file` and `scan_packets_from_file_with_limits` scan an
+  already open `.par3` file.
+
 ## 0.9.7
 
 - The carrier spool a PAR-inside repair writes in its scratch folder is

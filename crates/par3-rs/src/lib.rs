@@ -336,13 +336,15 @@ pub use packet::{
 };
 pub use paths::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES, PathRule, PathViolation};
 pub use repair::{
-    RepairLimits, RepairOptions, RepairPlan, RepairReport, RepairedFile, plan_repair, repair_set,
+    RepairLimits, RepairOptions, RepairPlan, RepairReport, RepairedFile, plan_repair,
+    plan_repair_files, repair_set, repair_set_files,
 };
 pub use scan::{
-    ScanLimits, scan_packets, scan_packets_from_path, scan_packets_from_path_with_limits,
-    scan_packets_with_limits,
+    ScanLimits, scan_packets, scan_packets_from_file, scan_packets_from_file_with_limits,
+    scan_packets_from_path, scan_packets_from_path_with_limits, scan_packets_with_limits,
 };
 pub use set::{Par3Directory, Par3File, Par3Set, RecoveryBlock, SetLimits};
 pub use verify::{
-    FileReport, FileVerdict, VerifyReport, verify_file, verify_file_at_path, verify_set,
+    FileReport, FileVerdict, VerifyReport, verify_file, verify_file_at_path, verify_open_file,
+    verify_set, verify_set_files,
 };

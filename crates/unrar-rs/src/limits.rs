@@ -52,11 +52,25 @@ pub const MAX_HEADERS_PER_VOLUME: usize = 1 << 20;
 /// of a million of them.
 pub const DEFAULT_MAX_HEADER_METADATA: u64 = 1 << 30;
 
-/// What a header walk may still keep in memory, charged once per header kept.
+/// Default for [`Limits::max_quick_open_headers`]: as many as
+/// [`MAX_HEADERS_PER_VOLUME`].
+pub const DEFAULT_MAX_QUICK_OPEN_HEADERS: u64 = MAX_HEADERS_PER_VOLUME as u64;
+
+/// Default for [`Limits::max_quick_open_size`].
+///
+/// Room for [`DEFAULT_MAX_QUICK_OPEN_HEADERS`] records of 256 bytes each. A
+/// record is a copy of one header behind a few bytes of framing, and a file
+/// header with a 100-byte name, times and a checksum is under 200 bytes.
+pub const DEFAULT_MAX_QUICK_OPEN_SIZE: u64 = DEFAULT_MAX_QUICK_OPEN_HEADERS * 256;
+
+/// What a header walk may still keep in memory, charged once per header kept,
+/// and the bounds on the Quick Open data it may read instead.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MetadataBudget {
     used: u64,
     max: u64,
+    max_quick_open_size: u64,
+    max_quick_open_headers: u64,
 }
 
 impl Default for MetadataBudget {
@@ -67,12 +81,54 @@ impl Default for MetadataBudget {
 
 impl MetadataBudget {
     pub(crate) fn new(max: u64) -> Self {
-        Self { used: 0, max }
+        Self {
+            used: 0,
+            max,
+            max_quick_open_size: DEFAULT_MAX_QUICK_OPEN_SIZE,
+            max_quick_open_headers: DEFAULT_MAX_QUICK_OPEN_HEADERS,
+        }
     }
 
-    /// The same limit with nothing charged to it.
+    /// What `limits` leave for one volume's headers when the archive's other
+    /// volumes were charged `kept` bytes.
+    pub(crate) fn within(limits: &Limits, kept: u64) -> Self {
+        Self {
+            used: 0,
+            max: limits.max_header_metadata.saturating_sub(kept),
+            max_quick_open_size: limits.max_quick_open_size,
+            max_quick_open_headers: limits.max_quick_open_headers,
+        }
+    }
+
+    /// The same limits with nothing charged to them.
     pub(crate) fn emptied(self) -> Self {
-        Self::new(self.max)
+        Self { used: 0, ..self }
+    }
+
+    /// Refuse Quick Open data that declares more bytes than the limit.
+    pub(crate) fn check_quick_open_size(self, declared: u64) -> crate::error::RarResult<()> {
+        if declared > self.max_quick_open_size {
+            return Err(crate::error::RarError::resource_limit(
+                crate::error::LimitKind::QuickOpenSize,
+                declared,
+                self.max_quick_open_size,
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse the Quick Open record that would be number `count`.
+    pub(crate) fn check_quick_open_headers(self, count: u64) -> crate::error::RarResult<()> {
+        if count > self.max_quick_open_headers {
+            return Err(crate::error::RarError::resource_limit(
+                crate::error::LimitKind::QuickOpenHeaders,
+                count,
+                self.max_quick_open_headers,
+                None,
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn used(self) -> u64 {
@@ -193,6 +249,27 @@ pub struct Limits {
     /// [`RarArchive::set_limits`](crate::RarArchive::set_limits) covers the
     /// volumes added afterwards.
     pub max_header_metadata: u64,
+    /// Most bytes one volume's Quick Open data may declare, packed or unpacked
+    /// (default [`DEFAULT_MAX_QUICK_OPEN_SIZE`], 256 MiB).
+    ///
+    /// The Quick Open data is an optional copy of the volume's headers. Data
+    /// that declares more is not read: the headers are read from the archive
+    /// itself, so it still opens, and
+    /// [`ParsedHeaders::quick_open_error`](crate::header::ParsedHeaders::quick_open_error)
+    /// returns the refusal, of kind
+    /// [`LimitKind::QuickOpenSize`](crate::LimitKind::QuickOpenSize). `0`
+    /// never reads the data.
+    ///
+    /// Applied where [`max_header_metadata`](Self::max_header_metadata) is.
+    pub max_quick_open_size: u64,
+    /// Most header records read from one volume's Quick Open data (default
+    /// [`DEFAULT_MAX_QUICK_OPEN_HEADERS`], 1,048,576).
+    ///
+    /// Data with more records is dropped and the headers are read from the
+    /// archive itself, as for
+    /// [`max_quick_open_size`](Self::max_quick_open_size); the refusal is of
+    /// kind [`LimitKind::QuickOpenHeaders`](crate::LimitKind::QuickOpenHeaders).
+    pub max_quick_open_headers: u64,
 }
 
 impl Default for Limits {
@@ -207,6 +284,8 @@ impl Default for Limits {
             max_ppmd_arena_size: RAR_PPMD_MAX_ARENA_SIZE,
             max_heap_ppmd_arena_size: RAR_PPMD_MAX_ARENA_SIZE,
             max_header_metadata: DEFAULT_MAX_HEADER_METADATA,
+            max_quick_open_size: DEFAULT_MAX_QUICK_OPEN_SIZE,
+            max_quick_open_headers: DEFAULT_MAX_QUICK_OPEN_HEADERS,
         }
     }
 }
@@ -226,6 +305,8 @@ impl std::fmt::Debug for Limits {
             .field("max_ppmd_arena_size", &self.max_ppmd_arena_size)
             .field("max_heap_ppmd_arena_size", &self.max_heap_ppmd_arena_size)
             .field("max_header_metadata", &self.max_header_metadata)
+            .field("max_quick_open_size", &self.max_quick_open_size)
+            .field("max_quick_open_headers", &self.max_quick_open_headers)
             .finish()
     }
 }
@@ -298,6 +379,8 @@ mod tests {
         assert_eq!(limits.max_allocated_dict_size, RAR_UNPACK_MAX_DICT_SIZE);
         assert_eq!(limits.max_heap_ppmd_arena_size, RAR_PPMD_MAX_ARENA_SIZE);
         assert_eq!(limits.max_header_metadata, 1 << 30);
+        assert_eq!(limits.max_quick_open_size, 256 << 20);
+        assert_eq!(limits.max_quick_open_headers, 1 << 20);
         // Without an allocator the allocator ceiling admits nothing more.
         assert_eq!(limits.dict_size_ceiling(), limits.max_dict_size);
     }

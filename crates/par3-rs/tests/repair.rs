@@ -22,9 +22,13 @@ use common::{
     write_gf16_inputs,
 };
 use par3_rs::create::{CreateOptions, InputSpec, RecoveryAmount, create};
-use par3_rs::repair::{RepairLimits, RepairOptions, plan_repair, repair_set};
+use par3_rs::repair::{
+    RepairLimits, RepairOptions, plan_repair, plan_repair_files, repair_set, repair_set_files,
+};
 use par3_rs::{
-    CodecLimits, FileVerdict, Par3Error, Par3Set, verify_file, verify_file_at_path, verify_set,
+    CodecLimits, FileVerdict, Par3Error, Par3File, Par3Set, scan_packets_from_file,
+    scan_packets_from_path, verify_file, verify_file_at_path, verify_open_file, verify_set,
+    verify_set_files,
 };
 
 // ---------------------------------------------------------------------------
@@ -922,4 +926,108 @@ fn an_unwritable_destination_is_refused_before_the_first_file_is_staged() {
     );
     drop(session);
     assert_eq!(execution.memory.used(), 0, "the session leaked");
+}
+
+// ---------------------------------------------------------------------------
+// Files the caller opens
+// ---------------------------------------------------------------------------
+
+/// Opens the set's files under `root`, `None` for one that is not there, each
+/// handle standing past its first byte.
+fn open_under(root: &Path) -> impl FnMut(&Par3File) -> std::io::Result<Option<std::fs::File>> {
+    use std::io::{Seek, SeekFrom};
+    let root = root.to_owned();
+    move |file| match std::fs::File::open(root.join(file.path())) {
+        Ok(mut handle) => {
+            handle.seek(SeekFrom::Start(3))?;
+            Ok(Some(handle))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[test]
+fn files_the_caller_opens_verify_and_plan_as_by_path() {
+    use std::io::{Seek, SeekFrom};
+    let (tree, set) = gf8_tree("open-verify");
+    flip(&tree, "a.bin", 4500);
+    remove(&tree, "b.txt");
+
+    let by_path = verify_set(&set, tree.path()).expect("verification");
+    assert!(!by_path.is_complete());
+    assert_eq!(
+        verify_set_files(&set, open_under(tree.path())).expect("verification"),
+        by_path
+    );
+    let limits = RepairLimits::default();
+    let plan = plan_repair_files(&set, open_under(tree.path()), &limits).expect("a plan");
+    let expected = plan_repair(&set, tree.path(), &limits).expect("a plan");
+    assert_eq!(plan.lost_blocks(), expected.lost_blocks());
+    assert_eq!(plan.files_to_rewrite(), expected.files_to_rewrite());
+
+    let file = set
+        .files()
+        .iter()
+        .find(|file| file.path() == "a.bin")
+        .expect("a.bin");
+    let path = tree.path().join("a.bin");
+    let mut handle = std::fs::File::open(&path).expect("a.bin opens");
+    handle.seek(SeekFrom::End(0)).expect("a seek");
+    assert_eq!(
+        verify_open_file(&set, file, handle).expect("the file reads"),
+        verify_file_at_path(&set, file, &path).expect("the file reads")
+    );
+
+    let volume = tree.write("set.par3", &set_par3());
+    let mut handle = std::fs::File::open(&volume).expect("the volume opens");
+    handle.seek(SeekFrom::End(0)).expect("a seek");
+    assert_eq!(
+        scan_packets_from_file(handle).expect("a scan"),
+        scan_packets_from_path(&volume).expect("a scan")
+    );
+}
+
+/// What survives is read only through the caller's handles: the files of the
+/// set are kept apart from the directory the repair writes in.
+#[test]
+fn a_repair_reads_what_survives_only_through_the_callers_handles() {
+    let (sources, set, contents) = packed_tree("open-repair-in", 2);
+    flip(&sources, "big.bin", 1500);
+    remove(&sources, "small/c.bin");
+    let output = TempTree::new("open-repair-out");
+
+    let report = repair_set_files(
+        &set,
+        output.path(),
+        open_under(sources.path()),
+        &RepairOptions::default(),
+    )
+    .expect("the repair runs");
+    assert!(report.is_complete());
+    let mut repaired: Vec<&str> = report.repaired().iter().map(|file| file.path()).collect();
+    repaired.sort_unstable();
+    assert_eq!(repaired, ["big.bin", "small/c.bin"]);
+    for (name, expected) in &contents {
+        if repaired.contains(name) {
+            assert_block_eq(&output.read(name), expected, name);
+        } else {
+            assert!(!output.path().join(name).exists());
+        }
+    }
+    assert!(no_temp_files_left(output.path()));
+}
+
+#[test]
+fn an_open_the_caller_refuses_is_reported_by_the_files_name_in_the_set() {
+    let (_tree, set) = gf8_tree("open-refused");
+    let refused = verify_set_files(&set, |file| match file.path() {
+        "b.txt" => Err(std::io::ErrorKind::PermissionDenied.into()),
+        _ => Ok(None),
+    });
+    assert!(matches!(
+        refused,
+        Err(Par3Error::FileIo { path, source })
+            if path == "b.txt" && source.kind() == std::io::ErrorKind::PermissionDenied
+    ));
 }

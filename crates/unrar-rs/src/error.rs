@@ -222,6 +222,12 @@ pub enum LimitKind {
     HeaderMetadata,
     /// The decoder matrices a RAR5 recovery-volume restore solves with.
     RecoveryMatrix,
+    /// [`Limits::max_quick_open_size`](crate::Limits): the bytes one volume's
+    /// Quick Open data declares.
+    QuickOpenSize,
+    /// [`Limits::max_quick_open_headers`](crate::Limits): the header records
+    /// in one volume's Quick Open data.
+    QuickOpenHeaders,
 }
 
 impl std::fmt::Display for LimitKind {
@@ -239,6 +245,8 @@ impl std::fmt::Display for LimitKind {
             Self::PpmdArena => "PPMd model arena size",
             Self::HeaderMetadata => "kept header metadata size",
             Self::RecoveryMatrix => "recovery decoder matrix size",
+            Self::QuickOpenSize => "Quick Open data size",
+            Self::QuickOpenHeaders => "Quick Open header count",
         })
     }
 }
@@ -249,7 +257,79 @@ fn for_member(member: &Option<String>) -> String {
         .map_or_else(String::new, |member| format!(" for {member}"))
 }
 
+/// Why a file-copy member (RAR's `-oi`) has no source to copy.
+///
+/// It is what a [`RarError::Io`] of kind [`io::ErrorKind::NotFound`] carries
+/// then, and [`RarError::file_copy_source`] reads it back out.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FileCopySourceError {
+    /// No member of the archive has the name the copy refers to.
+    #[error("RAR file-copy source member {target} was not found")]
+    NotFound {
+        /// The name the copy refers to, as the archive states it.
+        target: String,
+    },
+    /// The source comes after the copy, so it has not been extracted yet.
+    #[error("RAR file-copy source member {target} appears after {member} and is not available yet")]
+    AppearsLater {
+        /// The name the copy refers to, as the archive states it.
+        target: String,
+        /// The member that is the copy.
+        member: String,
+    },
+}
+
+impl From<FileCopySourceError> for RarError {
+    fn from(error: FileCopySourceError) -> Self {
+        Self::Io(io::Error::new(io::ErrorKind::NotFound, error))
+    }
+}
+
 impl RarError {
+    /// The error of this crate that `error` carries, if it does.
+    ///
+    /// The crate's readers and writers report their own errors through
+    /// [`io::Error`]. This finds one without consuming `error`, at any depth of
+    /// `io::Error`s and [`VolumeProviderError`](crate::VolumeProviderError)s
+    /// wrapped around it, so a cause can be matched rather than read out of the
+    /// message. A [`RarError::Io`] is looked through as well; it is the answer
+    /// when nothing more exact is inside it.
+    #[must_use]
+    pub fn carried_by(error: &io::Error) -> Option<&Self> {
+        let mut error = error;
+        let mut found = None;
+        loop {
+            let Some(inner) = error.get_ref() else {
+                return found;
+            };
+            error = if let Some(rar) = inner.downcast_ref::<Self>() {
+                found = Some(rar);
+                match rar {
+                    Self::Io(inner) => inner,
+                    _ => return found,
+                }
+            } else if let Some(inner) = inner.downcast_ref::<io::Error>() {
+                inner
+            } else if let Some(crate::volume::VolumeProviderError::Io { error, .. }) =
+                inner.downcast_ref()
+            {
+                error
+            } else {
+                return found;
+            };
+        }
+    }
+
+    /// Why a file-copy member has no source, when that is this error.
+    #[must_use]
+    pub fn file_copy_source(&self) -> Option<&FileCopySourceError> {
+        match self {
+            Self::Io(error) => error.get_ref()?.downcast_ref(),
+            _ => None,
+        }
+    }
+
     /// A [`RarError::ResourceLimit`].
     #[must_use]
     pub fn resource_limit(
@@ -320,6 +400,72 @@ pub type RarResult<T> = Result<T, RarError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_carried_error_is_found_by_reference_at_any_depth() {
+        let checksum = || {
+            RarError::BlockHeaderChecksumMismatch {
+                expected: 1,
+                actual: 2,
+            }
+            .into_io()
+        };
+        let is_checksum = |error: &io::Error| {
+            matches!(
+                RarError::carried_by(error),
+                Some(RarError::BlockHeaderChecksumMismatch {
+                    expected: 1,
+                    actual: 2
+                })
+            )
+        };
+        assert!(is_checksum(&checksum()));
+        assert!(is_checksum(&io::Error::other(checksum())));
+        assert!(is_checksum(&io::Error::other(RarError::Io(checksum()))));
+        assert!(is_checksum(&io::Error::other(
+            crate::VolumeProviderError::Io {
+                volume: 3,
+                error: checksum(),
+            }
+        )));
+
+        let plain = RarError::Io(io::ErrorKind::UnexpectedEof.into());
+        assert!(matches!(
+            RarError::carried_by(&io::Error::other(plain)),
+            Some(RarError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(RarError::carried_by(&io::Error::other("text")).is_none());
+        assert!(RarError::carried_by(&io::ErrorKind::NotFound.into()).is_none());
+    }
+
+    #[test]
+    fn a_missing_file_copy_source_is_typed_and_reads_as_before() {
+        let missing = RarError::from(FileCopySourceError::NotFound {
+            target: "a.bin".into(),
+        });
+        assert_eq!(
+            missing.to_string(),
+            "I/O error: RAR file-copy source member a.bin was not found"
+        );
+        let later = RarError::from(FileCopySourceError::AppearsLater {
+            target: "a.bin".into(),
+            member: "b.bin".into(),
+        });
+        assert_eq!(
+            later.to_string(),
+            "I/O error: RAR file-copy source member a.bin appears after b.bin and is not \
+             available yet"
+        );
+        for error in [&missing, &later] {
+            assert!(matches!(error, RarError::Io(io) if io.kind() == io::ErrorKind::NotFound));
+        }
+        assert!(matches!(
+            later.file_copy_source(),
+            Some(FileCopySourceError::AppearsLater { target, member })
+                if target == "a.bin" && member == "b.bin"
+        ));
+        assert!(RarError::EncryptedArchive.file_copy_source().is_none());
+    }
 
     // An error carried through a `Read` path comes back out as itself, with
     // its limit as fields rather than words.
