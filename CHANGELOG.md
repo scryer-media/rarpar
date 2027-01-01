@@ -3,6 +3,13 @@
 This file records user-visible `rarpar` CLI changes. Library API changes are
 documented in each crate's own changelog so those notes ship with the crate.
 
+## rarpar 0.11.5
+
+- A RAR5 volume whose Quick Open data declares more than 256 MiB, or holds
+  more than 1,048,576 header records, is opened by reading its headers from
+  the archive itself (unrar-rs 0.17.3).
+- Dependencies: `unrar-rs` 0.17.3 and `par3-rs` 0.9.8.
+
 ## rarpar 0.11.4
 
 - The par3cmdline-style self-repair stages the rebuilt file in a new private
