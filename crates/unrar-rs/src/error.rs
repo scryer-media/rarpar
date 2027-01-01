@@ -222,6 +222,12 @@ pub enum LimitKind {
     HeaderMetadata,
     /// The decoder matrices a RAR5 recovery-volume restore solves with.
     RecoveryMatrix,
+    /// [`Limits::max_quick_open_size`](crate::Limits): the bytes one volume's
+    /// Quick Open data declares.
+    QuickOpenSize,
+    /// [`Limits::max_quick_open_headers`](crate::Limits): the header records
+    /// in one volume's Quick Open data.
+    QuickOpenHeaders,
 }
 
 impl std::fmt::Display for LimitKind {
@@ -239,6 +245,8 @@ impl std::fmt::Display for LimitKind {
             Self::PpmdArena => "PPMd model arena size",
             Self::HeaderMetadata => "kept header metadata size",
             Self::RecoveryMatrix => "recovery decoder matrix size",
+            Self::QuickOpenSize => "Quick Open data size",
+            Self::QuickOpenHeaders => "Quick Open header count",
         })
     }
 }
