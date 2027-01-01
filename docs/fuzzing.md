@@ -70,6 +70,23 @@ job also runs `blake3_differential` for 120 s under AddressSanitizer from the
 committed seeds, built the same way (`cargo fuzz run -O -a`), whenever the
 crate is affected.
 
+**What a failing run leaves.** These logs are public and a failing input is a
+security report (`SECURITY.md`), so a failing job says only which target
+failed, in the log, in the job summary and in code scanning. The input and the
+fuzzer's output are kept for 90 days as a `fuzz-failure-*` artifact, encrypted
+with [age](https://age-encryption.org) to the maintainers' key. A pull request
+from a fork has no key, so its failing input is not kept: reproduce it locally
+with the target's own command below. To read a kept file:
+
+```sh
+age -d -i <key file> fuzz-failure-<lane>.tar.age | tar -xf -
+```
+
+It holds the log and the `artifacts` tree, with each input under its target's
+name. The fuzzers run through `.github/scripts/cflite-run.sh` rather than
+ClusterFuzzLite's `run_fuzzers` action, which uploads the input and prints the
+trace.
+
 **Why one sanitizer.** The fuzzed crates are pure Rust — no C, no assembly;
 `par3_packets` and `blake3_differential` turn on blake3's `pure` feature to keep it that way — and Rust has no `-Zsanitizer=undefined`, so a UBSan lane would
 instrument nothing in this link while looking like coverage; its first run
@@ -116,7 +133,7 @@ lane, where that same ambiguity would block merges on a runner hiccup.
 # nightly is required: -Zsanitizer
 cargo +nightly fuzz run rar_extract
 
-# reproduce a specific artifact
+# reproduce a specific input
 cargo +nightly fuzz run rar_extract fuzz/artifacts/rar_extract/crash-<hash>
 
 # minimise it before filing
