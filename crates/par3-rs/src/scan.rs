@@ -25,6 +25,8 @@
 //! packets from several files are combined.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{Par3Error, Result};
@@ -183,7 +185,28 @@ pub fn scan_packets_from_path_with_limits(
     path: &Path,
     limits: &ScanLimits,
 ) -> Result<Vec<(u64, Packet)>> {
-    let data = std::fs::read(path)?;
+    scan_packets_from_file_with_limits(File::open(path)?, limits)
+}
+
+/// Read an already open `.par3` file and scan it, using the default
+/// [`ScanLimits`].
+///
+/// [`scan_packets_from_path`] for a caller that opened the file itself.
+pub fn scan_packets_from_file(file: File) -> Result<Vec<(u64, Packet)>> {
+    scan_packets_from_file_with_limits(file, &ScanLimits::default())
+}
+
+/// Read an already open `.par3` file and scan it under explicit limits.
+///
+/// The file is read from its first byte wherever the handle stands, and whole,
+/// as [`scan_packets_from_path_with_limits`] reads it.
+pub fn scan_packets_from_file_with_limits(
+    mut file: File,
+    limits: &ScanLimits,
+) -> Result<Vec<(u64, Packet)>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
     scan_packets_with_limits(&data, limits)
 }
 

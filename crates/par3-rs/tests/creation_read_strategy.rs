@@ -334,3 +334,63 @@ fn a_narrow_stripe_charges_its_read_bookkeeping_or_reads_sequentially() {
     assert!(tight == serial, "tight: bytes differ");
     assert!(scratch < 24 << 20, "tight: scratch peak {scratch}");
 }
+
+/// Sources registered already open, or by what opens them, give the set their
+/// paths give, byte for byte.
+#[test]
+fn sources_without_paths_create_the_same_set() {
+    let tree = common::TempTree::new("creation-open-sources");
+    let files: Vec<std::path::PathBuf> = [3_000_017u32, 30, 800_001]
+        .iter()
+        .enumerate()
+        .map(|(index, len)| {
+            let bytes: Vec<u8> = (0..*len)
+                .map(|at| (at.wrapping_mul(2_654_435_761) >> 13) as u8 ^ index as u8)
+                .collect();
+            tree.write(&format!("in/{index}.bin"), &bytes)
+        })
+        .collect();
+    type Register = fn(&mut DiskSourceAccess, SourceId, &std::path::Path);
+    let registrations: [(&str, Register); 3] = [
+        ("path", |access, id, path| access.insert(id, path.into())),
+        ("file", |access, id, path| {
+            access
+                .insert_file(id, std::fs::File::open(path).unwrap())
+                .unwrap()
+        }),
+        ("opener", |access, id, path| {
+            let path = path.to_owned();
+            access.insert_opener(id, move || std::fs::File::open(&path));
+        }),
+    ];
+    let sets = registrations.map(|(label, register)| {
+        let mut options = CreationOptions {
+            block_size: BLOCK,
+            recovery_count: 2,
+            ..CreationOptions::default()
+        };
+        // Execution reads the sources again.
+        options.execution.retained_bytes = 1 << 20;
+        let mut access = DiskSourceAccess::with_options(options.execution.clone());
+        let mut sources = Vec::new();
+        for (index, path) in files.iter().enumerate() {
+            let id = SourceId(index as u64 + 1);
+            register(&mut access, id, path);
+            sources.push(CreationSource {
+                name: format!("{index}.bin"),
+                source: id,
+            });
+        }
+        let out = tree.path().join(label);
+        std::fs::create_dir_all(&out).unwrap();
+        let plan = CreationPlan::build(Arc::new(access), &sources, options).unwrap();
+        plan.execute(&out.join("set"), &out)
+            .unwrap()
+            .iter()
+            .map(|path| std::fs::read(path).unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(!sets[0].is_empty());
+    assert!(sets[0] == sets[1], "sources registered open");
+    assert!(sets[0] == sets[2], "sources registered by what opens them");
+}
