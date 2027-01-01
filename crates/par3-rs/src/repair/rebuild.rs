@@ -10,16 +10,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::layout::{Layout, Region};
-use super::{RepairLimits, RepairOptions, RepairPlan, RepairedFile, geometry_for, resolve};
+use super::{
+    Inputs, RepairLimits, RepairOptions, RepairPlan, RepairedFile, geometry_for, open_survivor,
+    resolve,
+};
 use crate::cauchy::{CodecLimits, Decoder, Geometry, RecoveredBlock};
 use crate::error::{Par3Error, Result};
 use crate::gf::{AnyField, Gf8, Gf16, for_set};
 use crate::packet::{ChunkDescription, ChunkTail, GaloisField};
 use crate::repair_tree::{Destination, RepairTree};
-use crate::set::Par3Set;
+use crate::set::{Par3File, Par3Set};
 use crate::verify::{FileVerdict, verify_file_handle};
 
 /// Rebuild every lost input block, keyed by index.
@@ -29,7 +32,7 @@ use crate::verify::{FileVerdict, verify_file_handle};
 /// chunk tail short enough to live in its File packet.
 pub(super) fn solve_lost_blocks(
     set: &Par3Set,
-    base: &Path,
+    inputs: &mut Inputs<'_>,
     layout: &Layout,
     plan: &RepairPlan,
     limits: &RepairLimits,
@@ -62,8 +65,17 @@ pub(super) fn solve_lost_blocks(
         {
             continue;
         }
-        let path = resolve(base, file.path())?;
-        let mut handle = open(&path)?;
+        let (path, mut handle) = match inputs {
+            Inputs::Base(base) => {
+                let path = resolve(base, file.path())?;
+                let handle = open(&path)?;
+                (path, handle)
+            }
+            Inputs::Open(open) => (
+                PathBuf::from(file.path()),
+                open_survivor(file, &mut **open)?,
+            ),
+        };
         for region in regions {
             if is_lost(lost, region.block_index) {
                 continue;
@@ -119,6 +131,7 @@ pub(super) fn solve_lost_blocks(
 pub(super) fn write_files(
     set: &Par3Set,
     base: &Path,
+    inputs: &mut Inputs<'_>,
     layout: &Layout,
     plan: &RepairPlan,
     recovered: &BTreeMap<u64, Vec<u8>>,
@@ -149,6 +162,7 @@ pub(super) fn write_files(
             .map_err(|source| io_error(base, source))?;
         build(
             file,
+            inputs,
             &tree,
             &target,
             output,
@@ -229,7 +243,8 @@ fn refuse_aliased_destinations(
     reason = "the staging handles and rebuild inputs remain distinct security boundaries"
 )]
 fn build(
-    file: &crate::set::Par3File,
+    file: &Par3File,
+    inputs: &mut Inputs<'_>,
     tree: &RepairTree,
     target: &Destination,
     output: File,
@@ -262,6 +277,8 @@ fn build(
             let at = offset.saturating_add(step * block_size);
             let bytes = piece(
                 &mut source,
+                file,
+                inputs,
                 tree,
                 target,
                 recovered,
@@ -286,6 +303,8 @@ fn build(
             } => {
                 let bytes = piece(
                     &mut source,
+                    file,
+                    inputs,
                     tree,
                     target,
                     recovered,
@@ -320,6 +339,8 @@ fn build(
 )]
 fn piece<'a>(
     source: &mut Option<File>,
+    file: &Par3File,
+    inputs: &mut Inputs<'_>,
     tree: &RepairTree,
     target: &Destination,
     recovered: &'a BTreeMap<u64, Vec<u8>>,
@@ -344,10 +365,12 @@ fn piece<'a>(
     }
     let handle = match source {
         Some(handle) => handle,
-        none => none.insert(
-            tree.open_destination(target)
+        none => none.insert(match inputs {
+            Inputs::Base(_) => tree
+                .open_destination(target)
                 .map_err(|source| io_error(&target.display, source))?,
-        ),
+            Inputs::Open(open) => open_survivor(file, &mut **open)?,
+        }),
     };
     read_at(handle, &target.display, file_offset, &mut buffer[..length])?;
     Ok(&buffer[..length])

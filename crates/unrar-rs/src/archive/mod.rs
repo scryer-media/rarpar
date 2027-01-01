@@ -292,7 +292,7 @@ struct HeaderMetadata {
 impl HeaderMetadata {
     /// What is left of `limits` for the headers of one more volume.
     fn remaining(&self, limits: &Limits) -> MetadataBudget {
-        MetadataBudget::new(limits.max_header_metadata.saturating_sub(self.total))
+        MetadataBudget::within(limits, self.total)
     }
 
     fn add(&mut self, volume: usize, bytes: u64) {
@@ -425,7 +425,7 @@ impl RarArchive {
             Arc::new(crate::crypto::KdfCache::new()),
             crate::short_read::HeaderScan::ForDecode,
             None,
-            MetadataBudget::new(limits.max_header_metadata),
+            MetadataBudget::within(&limits, 0),
         )?;
         archive.limits = limits;
         Ok(archive)

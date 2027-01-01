@@ -11,6 +11,7 @@ use zeroize::Zeroize;
 
 use super::store_copy::{FinishSpan, STORE_READ_AHEAD_CHUNKS, StoreSpans, copy_overlapped};
 use super::*;
+use crate::FileCopySourceError;
 use crate::crypto::Blake2spHasher;
 use crate::hash_pipeline::{SegmentCrcs, SharedHashStream};
 use crate::volume::VolumeProvider;
@@ -4330,10 +4331,9 @@ impl RarArchive {
         let source_index = self
             .find_member_sanitized(&target_member_name)
             .ok_or_else(|| {
-                RarError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("RAR file-copy source member {target} was not found"),
-                ))
+                RarError::from(FileCopySourceError::NotFound {
+                    target: target.to_string(),
+                })
             })?;
 
         if source_index == index {
@@ -4343,12 +4343,10 @@ impl RarArchive {
             });
         }
         if source_index > index {
-            return Err(RarError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!(
-                    "RAR file-copy source member {target} appears after {raw_member_name} and is not available yet"
-                ),
-            )));
+            return Err(RarError::from(FileCopySourceError::AppearsLater {
+                target: target.to_string(),
+                member: raw_member_name.to_string(),
+            }));
         }
 
         if self.members[source_index].file_header.is_directory {

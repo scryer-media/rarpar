@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom};
 use tracing::{debug, warn};
 use zeroize::Zeroize;
 
-use crate::error::{RarError, RarResult};
+use crate::error::{LimitKind, RarError, RarResult};
 use crate::limits::MetadataBudget;
 use crate::short_read::{HeaderScan, ShortRead, absorb_short_header, absorb_short_read};
 use crate::vint;
@@ -171,8 +171,35 @@ pub struct ParsedHeaders {
     /// rejected, so `quick_open_offset.is_some()` says only that a locator
     /// exists, never that these headers came from it.
     pub headers_from_quick_open: bool,
+    /// What [`Self::quick_open_error`] reports.
+    pub(crate) quick_open_refusal: Option<QuickOpenRefusal>,
     /// What `files` and `services` were charged against.
     pub(crate) metadata: MetadataBudget,
+}
+
+/// The limit a Quick Open cache was over.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QuickOpenRefusal {
+    kind: LimitKind,
+    requested: u64,
+    max: u64,
+}
+
+impl ParsedHeaders {
+    /// The limit the archive's Quick Open cache was refused for, when it was
+    /// over one: a [`RarError::ResourceLimit`] of kind
+    /// [`LimitKind::QuickOpenSize`], [`LimitKind::QuickOpenHeaders`] or
+    /// [`LimitKind::HeaderMetadata`].
+    ///
+    /// The headers were then read off the physical chain, so this is not a
+    /// failure of the parse. `None` when the cache was used, absent, not asked
+    /// for, or unusable for any other reason.
+    #[must_use]
+    pub fn quick_open_error(&self) -> Option<RarError> {
+        self.quick_open_refusal.map(|refusal| {
+            RarError::resource_limit(refusal.kind, refusal.requested, refusal.max, None)
+        })
+    }
 }
 
 fn empty_parsed_headers(metadata: MetadataBudget) -> ParsedHeaders {
@@ -184,6 +211,7 @@ fn empty_parsed_headers(metadata: MetadataBudget) -> ParsedHeaders {
         end: None,
         is_encrypted: false,
         headers_from_quick_open: false,
+        quick_open_refusal: None,
         metadata,
     }
 }
@@ -429,7 +457,7 @@ pub(crate) fn resume_headers_for_facts<R: Read + Seek>(
     let walk = window::walk(reader, HeaderScan::ForFacts, |reader| {
         if options.allow_quick_open
             && let Some(quick_open) =
-                try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
+                try_parse_quick_open_headers(reader, &mut result, password, kdf_cache)?
         {
             return Ok(HeaderWalk::Parsed(Box::new(quick_open)));
         }
@@ -655,7 +683,7 @@ fn walk_headers_from<R: Read + Seek>(
                 ask_quick_open &= !ask;
                 if ask
                     && let Some(quick_open) =
-                        try_parse_quick_open_headers(reader, &result, password, kdf_cache)?
+                        try_parse_quick_open_headers(reader, &mut result, password, kdf_cache)?
                 {
                     // This is the one path that answers from the cache, so it
                     // is the one path whose result is flagged cache-derived.
@@ -912,9 +940,11 @@ fn dispatch_header(raw: &RawHeader, data_offset: u64, result: &mut ParsedHeaders
     Ok(())
 }
 
+/// The headers the Quick Open cache holds, or `None` for the caller to read
+/// the physical ones, with the refusal left in `parsed` when a limit was it.
 fn try_parse_quick_open_headers<R: Read + Seek>(
     reader: &mut HeaderWindow<'_, R>,
-    parsed: &ParsedHeaders,
+    parsed: &mut ParsedHeaders,
     password: Option<&str>,
     kdf_cache: &crate::crypto::KdfCache,
 ) -> RarResult<Option<ParsedHeaders>> {
@@ -945,6 +975,19 @@ fn try_parse_quick_open_headers<R: Read + Seek>(
                 "RAR5 QuickOpen at offset {} was unusable; falling back to full header scan: {}",
                 quick_open_offset, error
             );
+            if let RarError::ResourceLimit {
+                kind,
+                requested,
+                max,
+                ..
+            } = error
+            {
+                parsed.quick_open_refusal = Some(QuickOpenRefusal {
+                    kind,
+                    requested,
+                    max,
+                });
+            }
             Ok(None)
         }
     }
@@ -977,6 +1020,17 @@ fn parse_quick_open_headers_at<R: Read + Seek>(
         return Ok(None);
     }
 
+    // Both sizes are the archive's claim, so they are held to the limit before
+    // the window is widened, a key derived or a payload byte read.
+    let unpacked_size = qopen_service
+        .header
+        .inner
+        .unpacked_size
+        .unwrap_or(qopen_raw.data_area_size);
+    cached
+        .metadata
+        .check_quick_open_size(qopen_raw.data_area_size.max(unpacked_size))?;
+
     // The payload is headers end to end, plaintext or encrypted, and the
     // caller seeks back from it: read it in larger pieces. An encrypted one
     // is read as ciphertext here, below the cipher and its blocks.
@@ -993,12 +1047,6 @@ fn parse_quick_open_headers_at<R: Read + Seek>(
             kdf_cache,
         );
     }
-
-    let unpacked_size = qopen_service
-        .header
-        .inner
-        .unpacked_size
-        .unwrap_or(qopen_raw.data_area_size);
 
     parse_quick_open_records(
         reader,
@@ -1077,8 +1125,14 @@ fn parse_quick_open_records<R: Read>(
     // then true of the result at every point it exists, encrypted `QO` block
     // included (that path decrypts into this same builder).
     result.headers_from_quick_open = true;
+    let mut records = 0u64;
 
-    while let Some(raw) = read_quick_open_record(reader, &mut remaining, qopen_header_offset)? {
+    while remaining > 0 {
+        records += 1;
+        result.metadata.check_quick_open_headers(records)?;
+        let Some(raw) = read_quick_open_record(reader, &mut remaining, qopen_header_offset)? else {
+            break;
+        };
         let data_offset = raw.offset + 4 + raw.header_size_vint_len as u64 + raw.header_size;
         match raw.header_type {
             HeaderType::Encryption => return Ok(None),
@@ -2059,6 +2113,183 @@ mod tests {
         assert_eq!(parsed_file_names(&parsed), ["silver.horizon.mkv"]);
     }
 
+    /// Parse `archive` with the Quick Open limits `limits` sets.
+    fn parse_within(
+        archive: &[u8],
+        password: Option<&str>,
+        limits: &crate::Limits,
+    ) -> ParsedHeaders {
+        let mut cursor = std::io::Cursor::new(archive);
+        cursor.set_position(RAR5_SIGNATURE.len() as u64);
+        parse_headers_with_scan(
+            &mut cursor,
+            password,
+            &crate::crypto::KdfCache::new(),
+            HeaderParseOptions::default(),
+            HeaderScan::ForDecode,
+            MetadataBudget::within(limits, 0),
+        )
+        .expect("the archive opens whatever becomes of its cache")
+    }
+
+    /// The physical headers, and the limit the cache was refused for.
+    fn assert_quick_open_refused(
+        parsed: &ParsedHeaders,
+        kind: crate::LimitKind,
+        requested: u64,
+        max: u64,
+    ) {
+        assert!(!parsed.headers_from_quick_open);
+        assert_eq!(parsed_file_names(parsed), ["physical.bin"]);
+        assert!(parsed.end.is_some());
+        match parsed.quick_open_error() {
+            Some(RarError::ResourceLimit {
+                kind: refused,
+                requested: asked,
+                max: limit,
+                member: None,
+            }) => assert_eq!((refused, asked, limit), (kind, requested, max)),
+            other => panic!("expected a resource limit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn quick_open_data_over_the_size_limit_is_refused_and_the_archive_still_opens() {
+        let (archive, _) = build_test_archive_with_forged_quick_open_member();
+        let size = (0..archive.len() as u64)
+            .find(|&size| {
+                let service = build_test_qopen_service_with_sizes(size, size);
+                256 + service.len() as u64 + size == archive.len() as u64
+            })
+            .expect("the payload ends the archive");
+
+        let mut limits = crate::Limits {
+            max_quick_open_size: size,
+            ..crate::Limits::default()
+        };
+        let adopted = parse_within(&archive, None, &limits);
+        assert!(adopted.headers_from_quick_open);
+        assert!(adopted.quick_open_error().is_none());
+
+        limits.max_quick_open_size = size - 1;
+        assert_quick_open_refused(
+            &parse_within(&archive, None, &limits),
+            crate::LimitKind::QuickOpenSize,
+            size,
+            size - 1,
+        );
+    }
+
+    #[test]
+    fn quick_open_data_with_more_records_than_the_limit_is_refused_and_the_archive_still_opens() {
+        let (archive, _) = build_test_archive_with_forged_quick_open_member();
+        // Two files and the end record.
+        let mut limits = crate::Limits {
+            max_quick_open_headers: 3,
+            ..crate::Limits::default()
+        };
+        assert!(parse_within(&archive, None, &limits).headers_from_quick_open);
+
+        limits.max_quick_open_headers = 2;
+        assert_quick_open_refused(
+            &parse_within(&archive, None, &limits),
+            crate::LimitKind::QuickOpenHeaders,
+            3,
+            2,
+        );
+    }
+
+    /// Either declared size alone refuses the data, under the default limits,
+    /// for a plain and an encrypted cache, before a key is derived for it.
+    #[test]
+    fn each_declared_quick_open_size_is_held_to_the_default_limit() {
+        let over = crate::limits::DEFAULT_MAX_QUICK_OPEN_SIZE + 1;
+        let (salt, iv) = ([0x41; 16], [0x82; 16]);
+        let plain = |unpacked, packed| build_test_qopen_service_with_sizes(unpacked, packed);
+        for service in [plain(over, 16), plain(16, over)] {
+            let parsed = parse_within(
+                &archive_with_quick_open_service(&service),
+                None,
+                &crate::Limits::default(),
+            );
+            assert_quick_open_refused(&parsed, crate::LimitKind::QuickOpenSize, over, over - 1);
+        }
+
+        let service = build_test_encrypted_qopen_service(&[0; 16], &[0; 16], &salt, &iv, 4);
+        let archive = archive_with_quick_open_service(&service);
+        let limits = crate::Limits {
+            max_quick_open_size: 15,
+            ..crate::Limits::default()
+        };
+        let cache = crate::crypto::KdfCache::new();
+        let mut cursor = std::io::Cursor::new(&archive);
+        cursor.set_position(RAR5_SIGNATURE.len() as u64);
+        let parsed = parse_headers_with_scan(
+            &mut cursor,
+            Some("quick-open-pass"),
+            &cache,
+            HeaderParseOptions::default(),
+            HeaderScan::ForDecode,
+            MetadataBudget::within(&limits, 0),
+        )
+        .unwrap();
+        assert_quick_open_refused(&parsed, crate::LimitKind::QuickOpenSize, 16, 15);
+        assert_eq!(cache.rar5_cached_entry_count(), 0);
+    }
+
+    /// One physical file and its end record, then `service` where the main
+    /// header's locator points.
+    fn archive_with_quick_open_service(service: &[u8]) -> Vec<u8> {
+        let at = 256u64;
+        let mut archive = RAR5_SIGNATURE.to_vec();
+        archive.extend_from_slice(&build_test_main_with_qopen_locator(at - 8));
+        archive.extend_from_slice(&build_test_file_header("physical.bin", 0, 0));
+        archive.extend_from_slice(&build_test_end_header());
+        archive.resize(at as usize, 0);
+        archive.extend_from_slice(service);
+        archive
+    }
+
+    /// The Quick Open data RAR itself wrote, in every RAR5 fixture that has
+    /// some, is far under both default limits.
+    #[test]
+    fn the_default_quick_open_limits_leave_real_archives_a_wide_margin() {
+        let root = fixture_path(&["tests", "fixtures", "rar5"]);
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            eprintln!("skipping test: rar5 fixtures not present");
+            return;
+        };
+        let (mut archives, mut largest, mut most_records) = (0u64, 0u64, 0u64);
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|extension| extension != "rar") {
+                continue;
+            }
+            // Some fixtures are RAR4, damaged, or need a password.
+            let Ok(facts) = crate::RarArchive::parse_volume_facts(
+                std::fs::File::open(&path).unwrap(),
+                Some("testpass123"),
+            ) else {
+                continue;
+            };
+            for service in facts.services.iter().filter(|service| service.name == "QO") {
+                archives += 1;
+                largest = largest.max(service.unpacked_size.unwrap_or(0));
+                // Each record is the copy of one header of this volume.
+                most_records =
+                    most_records.max((facts.members.len() + facts.services.len()) as u64);
+            }
+        }
+        if archives == 0 {
+            eprintln!("skipping test: fixtures with Quick Open data not present");
+            return;
+        }
+        eprintln!("{archives} archives, at most {largest} bytes and {most_records} headers");
+        assert!(largest > 0);
+        assert!(largest.saturating_mul(1000) <= crate::limits::DEFAULT_MAX_QUICK_OPEN_SIZE);
+        assert!(most_records.saturating_mul(1000) <= crate::limits::DEFAULT_MAX_QUICK_OPEN_HEADERS);
+    }
+
     #[test]
     fn header_walk_stops_at_the_metadata_budget() {
         let archive = build_test_plain_archive();
@@ -2404,6 +2635,7 @@ mod tests {
             end: None,
             is_encrypted: true,
             headers_from_quick_open: false,
+            quick_open_refusal: None,
             metadata: MetadataBudget::default(),
         };
 

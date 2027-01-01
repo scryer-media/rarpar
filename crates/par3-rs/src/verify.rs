@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{Par3Error, Result};
 use crate::hash::{FingerprintHasher, TAIL_HASH_LEN, fingerprint, rolling_hash};
 use crate::packet::{ChunkDescription, ChunkTail, InputSetId};
 use crate::set::{Par3File, Par3Set};
@@ -265,6 +265,16 @@ pub fn verify_file_at_path(set: &Par3Set, file: &Par3File, path: &Path) -> Resul
     verify_file_handle(set, file, handle)
 }
 
+/// Check one input file the caller already has open for reading.
+///
+/// [`verify_file_at_path`] for a caller that opened the file itself: the same
+/// verdicts at the same memory cost. The file is read from its first byte
+/// wherever the handle stands.
+pub fn verify_open_file(set: &Par3Set, file: &Par3File, mut handle: File) -> Result<FileVerdict> {
+    handle.seek(SeekFrom::Start(0))?;
+    verify_file_handle(set, file, handle)
+}
+
 pub(crate) fn verify_file_handle(
     set: &Par3Set,
     file: &Par3File,
@@ -351,6 +361,67 @@ pub fn verify_set(set: &Par3Set, base: &Path) -> Result<VerifyReport> {
         input_set_id: set.input_set_id(),
         files,
     })
+}
+
+/// Check every file in a set, each through a handle `open` returns.
+///
+/// [`verify_set`] for a caller that opens the files itself. `open` is asked
+/// for each file of the set in turn, and nothing is opened by name here, so
+/// where a file's path leads is the caller's to decide. `None`, or an error of
+/// kind [`NotFound`](std::io::ErrorKind::NotFound), is a
+/// [`FileVerdict::Missing`] file. One handle is held at a time.
+///
+/// # Errors
+///
+/// [`Par3Error::FileIo`](crate::Par3Error::FileIo), naming the file by its path
+/// in the set, for any other error `open` returns, and an I/O error for a read
+/// that failed.
+pub fn verify_set_files(
+    set: &Par3Set,
+    mut open: impl FnMut(&Par3File) -> std::io::Result<Option<File>>,
+) -> Result<VerifyReport> {
+    let mut files = Vec::with_capacity(set.files().len());
+    for file in set.files() {
+        let verdict = match open_set_file(file, &mut open)? {
+            Some(handle) => verify_open_file(set, file, handle)?,
+            None => FileVerdict::Missing,
+        };
+        files.push(FileReport {
+            path: file.path().to_owned(),
+            verdict,
+        });
+    }
+    Ok(VerifyReport {
+        input_set_id: set.input_set_id(),
+        files,
+    })
+}
+
+/// Ask `open` for one file of a set, a file that is not there being `None`.
+pub(crate) fn open_set_file(
+    file: &Par3File,
+    open: &mut dyn FnMut(&Par3File) -> std::io::Result<Option<File>>,
+) -> Result<Option<File>> {
+    match open(file) {
+        Ok(handle) => Ok(handle),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Par3Error::FileIo {
+            path: file.path().to_owned(),
+            source,
+        }),
+    }
+}
+
+impl VerifyReport {
+    /// This report with the files `repaired` names, by path, now complete.
+    pub(crate) fn with_complete(mut self, repaired: &dyn Fn(&str) -> bool) -> Self {
+        for file in &mut self.files {
+            if repaired(&file.path) {
+                file.verdict = FileVerdict::Complete;
+            }
+        }
+        self
+    }
 }
 
 #[derive(Default)]

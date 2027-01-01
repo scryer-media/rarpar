@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.17.3
+
+- `Limits::max_quick_open_size` (default 256 MiB,
+  `limits::DEFAULT_MAX_QUICK_OPEN_SIZE`) bounds the packed and unpacked size
+  a volume's Quick Open data may declare, and
+  `Limits::max_quick_open_headers` (default 1,048,576,
+  `limits::DEFAULT_MAX_QUICK_OPEN_HEADERS`) the header records read from it.
+  Both are checked before the data is read. Over either, the headers are read
+  from the archive itself and `ParsedHeaders::quick_open_error` returns the
+  `RarError::ResourceLimit`, of kind `LimitKind::QuickOpenSize` or
+  `LimitKind::QuickOpenHeaders`.
+- `FileCopySourceError` is the cause inside the `RarError::Io` a file-copy
+  member without a source returns; `RarError::file_copy_source` reads it. The
+  error's variant, kind and text are unchanged.
+- `RarError::carried_by` finds the crate's error inside an `io::Error` by
+  reference, also through `VolumeProviderError::Io`.
+
 ## 0.17.2
 
 - A volume facts walk (`RarArchive::parse_volume_facts` and its variants,

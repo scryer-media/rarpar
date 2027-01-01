@@ -45,6 +45,8 @@
 mod layout;
 mod rebuild;
 
+use std::collections::HashSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use layout::Layout;
@@ -53,8 +55,8 @@ use crate::cauchy::{CodecLimits, Geometry};
 use crate::error::{Par3Error, Result};
 use crate::hash::Fingerprint;
 use crate::packet::PacketBody;
-use crate::set::Par3Set;
-use crate::verify::{FileVerdict, VerifyReport, verify_set};
+use crate::set::{Par3File, Par3Set};
+use crate::verify::{FileVerdict, VerifyReport, open_set_file, verify_set, verify_set_files};
 
 /// Bounds on what a repair may allocate, and on how large a set it will work on.
 ///
@@ -315,7 +317,24 @@ impl RepairReport {
 /// [`RepairLimits`] allow; and an I/O error for anything the file system refused
 /// other than a missing input file, which is a verdict rather than a failure.
 pub fn plan_repair(set: &Par3Set, base: &Path, limits: &RepairLimits) -> Result<RepairPlan> {
-    Ok(prepare(set, base, limits)?.1)
+    Ok(prepare(set, limits, || verify_set(set, base))?.1)
+}
+
+/// Work out what repairing a set would take, reading each of its files through
+/// a handle `open` returns.
+///
+/// [`plan_repair`] for a caller that opens the files itself; `open` answers as
+/// for [`verify_set_files`].
+///
+/// # Errors
+///
+/// Everything [`plan_repair`] and [`verify_set_files`] can return.
+pub fn plan_repair_files(
+    set: &Par3Set,
+    open: impl FnMut(&Par3File) -> std::io::Result<Option<File>>,
+    limits: &RepairLimits,
+) -> Result<RepairPlan> {
+    Ok(prepare(set, limits, || verify_set_files(set, open))?.1)
 }
 
 /// Repair a set's files under `base`.
@@ -351,7 +370,66 @@ pub fn plan_repair(set: &Par3Set, base: &Path, limits: &RepairLimits) -> Result<
 /// [`Par3Error::FileIo`] for anything the file system refused while a file was
 /// being read or written, naming it.
 pub fn repair_set(set: &Par3Set, base: &Path, options: &RepairOptions) -> Result<RepairReport> {
-    let (layout, plan) = prepare(set, base, &options.limits)?;
+    let prepared = prepare(set, &options.limits, || verify_set(set, base))?;
+    repair_prepared(set, base, prepared, Inputs::Base(base), options)
+}
+
+/// Repair a set's files under `base`, reading the surviving ones through
+/// handles `open` returns.
+///
+/// [`repair_set`] for a caller that opens the files itself: verification and
+/// the rebuild read only what `open` gives them, and never open a file of the
+/// set by its path. `open` answers as for [`verify_set_files`]. A file is asked
+/// for once to verify it, and once more for each of the two passes that need
+/// what survives of it. `base` is where the rebuilt files are staged and
+/// installed, exactly as [`repair_set`] does it.
+///
+/// No file is read again once the rebuilt ones are in place: in
+/// [`RepairReport::verify_after`] a rebuilt file carries the verdict of the
+/// check it passed before it was moved, and any other file the one it had
+/// before the repair.
+///
+/// # Errors
+///
+/// Everything [`repair_set`] and [`verify_set_files`] can return, and
+/// [`Par3Error::FileIo`] for a file `open` no longer has when the rebuild asks
+/// for it again.
+pub fn repair_set_files(
+    set: &Par3Set,
+    base: &Path,
+    mut open: impl FnMut(&Par3File) -> std::io::Result<Option<File>>,
+    options: &RepairOptions,
+) -> Result<RepairReport> {
+    let prepared = prepare(set, &options.limits, || verify_set_files(set, &mut open))?;
+    repair_prepared(set, base, prepared, Inputs::Open(&mut open), options)
+}
+
+/// Where a repair reads what survives of the set's files.
+enum Inputs<'a> {
+    /// By path, under this directory.
+    Base(&'a Path),
+    /// Through handles the caller opens.
+    Open(&'a mut dyn FnMut(&Par3File) -> std::io::Result<Option<File>>),
+}
+
+/// Ask the caller for a file the plan needs, which has to be there.
+fn open_survivor(
+    file: &Par3File,
+    open: &mut dyn FnMut(&Par3File) -> std::io::Result<Option<File>>,
+) -> Result<File> {
+    open_set_file(file, open)?.ok_or_else(|| Par3Error::FileIo {
+        path: file.path().to_owned(),
+        source: std::io::ErrorKind::NotFound.into(),
+    })
+}
+
+fn repair_prepared(
+    set: &Par3Set,
+    base: &Path,
+    (layout, plan): (Layout, RepairPlan),
+    mut inputs: Inputs<'_>,
+    options: &RepairOptions,
+) -> Result<RepairReport> {
     if !plan.is_possible() {
         return Err(Par3Error::InsufficientRecovery {
             lost: plan.lost_blocks.len() as u64,
@@ -367,10 +445,23 @@ pub fn repair_set(set: &Par3Set, base: &Path, options: &RepairOptions) -> Result
         });
     }
 
-    let recovered = rebuild::solve_lost_blocks(set, base, &layout, &plan, &options.limits)?;
-    let repaired = rebuild::write_files(set, base, &layout, &plan, &recovered, options)?;
+    let recovered = rebuild::solve_lost_blocks(set, &mut inputs, &layout, &plan, &options.limits)?;
+    let repaired =
+        rebuild::write_files(set, base, &mut inputs, &layout, &plan, &recovered, options)?;
     drop(recovered);
-    let verify_after = verify_set(set, base)?;
+    let verify_after = match inputs {
+        Inputs::Base(base) => verify_set(set, base)?,
+        Inputs::Open(_) => {
+            let complete: HashSet<&str> = repaired
+                .iter()
+                .filter(|file| file.verified)
+                .map(RepairedFile::path)
+                .collect();
+            plan.verify
+                .clone()
+                .with_complete(&|path| complete.contains(path))
+        }
+    };
     Ok(RepairReport {
         plan,
         repaired,
@@ -379,9 +470,13 @@ pub fn repair_set(set: &Par3Set, base: &Path, options: &RepairOptions) -> Result
 }
 
 /// The block table and the plan, which every entry point needs.
-fn prepare(set: &Par3Set, base: &Path, limits: &RepairLimits) -> Result<(Layout, RepairPlan)> {
+fn prepare(
+    set: &Par3Set,
+    limits: &RepairLimits,
+    verify: impl FnOnce() -> Result<VerifyReport>,
+) -> Result<(Layout, RepairPlan)> {
     let layout = Layout::build(set, limits.max_input_blocks)?;
-    let verify = verify_set(set, base)?;
+    let verify = verify()?;
     let plan = plan_from(set, &layout, verify)?;
     Ok((layout, plan))
 }

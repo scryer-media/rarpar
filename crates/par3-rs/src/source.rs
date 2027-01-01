@@ -4,6 +4,7 @@ use crate::runtime::{EngineFile as File, ExecutionOptions};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::ops::Range;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -140,9 +141,16 @@ pub trait SourceAccess: Send + Sync {
 /// snapshot; callers with immutable backing objects should implement
 /// [`SourceAccess`] with their own stable generations to retain read-free
 /// reassessment.
+///
+/// A source can also be given already open ([`Self::insert_file`]) or by a
+/// function that opens it ([`Self::insert_opener`]). Nothing about such a
+/// source is looked up by name: its bytes, length and generation all come from
+/// the handle. Its generation is the one the same file registered by path has.
 #[derive(Debug, Default)]
 pub struct DiskSourceAccess {
     paths: BTreeMap<SourceId, PathBuf>,
+    /// Sources with no path. An id is in this map or in `paths`, never both.
+    unnamed: BTreeMap<SourceId, UnnamedSource>,
     options: ExecutionOptions,
     handles: Arc<ReadHandles>,
     /// Held while a positioned read opens a handle to cache, so readers
@@ -152,11 +160,47 @@ pub struct DiskSourceAccess {
     mounts: Mutex<HashMap<PathBuf, MountKind>>,
 }
 
+/// Opens one source for reading, from its first byte.
+type Opener = dyn Fn() -> io::Result<std::fs::File> + Send + Sync;
+
+/// A disk source registered without a path.
+enum UnnamedSource {
+    /// Held open for as long as it is registered.
+    Open(Arc<File>),
+    /// Opened when read, and cached like a source with a path.
+    Opener(AssertUnwindSafe<Box<Opener>>),
+}
+
+impl std::fmt::Debug for UnnamedSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Open(_) => "Open",
+            Self::Opener(_) => "Opener",
+        })
+    }
+}
+
+/// A front-to-back reader that keeps its own position, so it never depends on
+/// or moves the position of a handle other readers share.
+struct SequentialReader {
+    file: Arc<File>,
+    offset: u64,
+}
+
+impl Read for SequentialReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read_at(self.offset, out)?;
+        self.offset = self.offset.saturating_add(read as u64);
+        Ok(read)
+    }
+}
+
 impl DiskSourceAccess {
     /// Share the engine's allocation, cancellation, and handle controls.
     pub fn with_options(options: ExecutionOptions) -> Self {
         Self {
             paths: BTreeMap::new(),
+            unnamed: BTreeMap::new(),
             options,
             handles: Arc::default(),
             opening: Mutex::default(),
@@ -167,15 +211,183 @@ impl DiskSourceAccess {
     /// Register a caller-selected path. File selection and containment belong to
     /// the caller; PAR3 paths are never interpreted by this registry.
     pub fn insert(&mut self, id: SourceId, path: PathBuf) {
-        let closed = self.handles.lock().remove(id);
-        drop(closed);
+        self.forget_source(id);
         self.paths.insert(id, path);
     }
 
-    fn path(&self, id: SourceId) -> io::Result<&PathBuf> {
-        self.paths
+    /// Register a file the caller already has open for reading.
+    ///
+    /// The handle stays open until the source is registered again or the
+    /// registry is dropped, and counts against the handle budget
+    /// ([`ExecutionOptions::handles`]) and [`ExecutionOptions::open_handles`]
+    /// all that time. Reads start at the file's first byte wherever the
+    /// handle's own position is. On Windows the sharing mode is the one the
+    /// caller opened the file with. Use [`Self::insert_opener`] for more files
+    /// than may be open at once.
+    ///
+    /// # Errors
+    ///
+    /// The handle budget's refusal when it has no handle left. The source is
+    /// then not registered, and one registered before under `id` still is.
+    pub fn insert_file(&mut self, id: SourceId, file: std::fs::File) -> EngineResult<()> {
+        let file = File::open_with(&self.options, || Ok(file))?;
+        self.forget_source(id);
+        self.unnamed.insert(id, UnnamedSource::Open(Arc::new(file)));
+        Ok(())
+    }
+
+    /// Register a source that `open` opens for reading.
+    ///
+    /// `open` is called when a handle is needed, from any thread, and handles
+    /// are cached and charged as for a source registered by path. Every call
+    /// must return a handle on the same file. An error of kind
+    /// [`NotFound`](io::ErrorKind::NotFound) means the source is missing.
+    pub fn insert_opener(
+        &mut self,
+        id: SourceId,
+        open: impl Fn() -> io::Result<std::fs::File> + Send + Sync + 'static,
+    ) {
+        self.forget_source(id);
+        self.unnamed
+            .insert(id, UnnamedSource::Opener(AssertUnwindSafe(Box::new(open))));
+    }
+
+    /// Drop what is registered under `id`, closing its handles.
+    fn forget_source(&mut self, id: SourceId) {
+        let closed = self.handles.lock().remove(id);
+        drop(closed);
+        self.paths.remove(&id);
+        self.unnamed.remove(&id);
+    }
+
+    fn unnamed(&self, id: SourceId) -> io::Result<&UnnamedSource> {
+        self.unnamed
             .get(&id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unregistered PAR3 source"))
+    }
+
+    /// A handle on a source registered without a path.
+    fn open_unnamed(&self, id: SourceId) -> io::Result<Arc<File>> {
+        match self.unnamed(id)? {
+            UnnamedSource::Open(file) => Ok(Arc::clone(file)),
+            UnnamedSource::Opener(AssertUnwindSafe(open)) => {
+                self.cached_or_opened(id, || File::open_with(&self.options, open))
+            }
+        }
+    }
+
+    /// The snapshot of a source registered without a path, read through its
+    /// handle.
+    fn unnamed_snapshot(&self, source: SourceId) -> io::Result<Option<SourceSnapshot>> {
+        if !self.unnamed.contains_key(&source) {
+            return Ok(None);
+        }
+        let file = match self.open_unnamed(source) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PAR3 source is not a regular file",
+            ));
+        }
+        #[allow(unused_mut)]
+        let mut hash = disk_metadata_hash(&metadata);
+        #[cfg(windows)]
+        match crate::repair_tree::windows::file_stamp(file.as_std())? {
+            Some(stamp) => hash_file_stamp(&stamp, &mut hash),
+            None => hash_open_disk_contents(&file, source, &metadata, &self.options, &mut hash)
+                .map_err(EngineError::into_io)?,
+        }
+        #[cfg(not(any(unix, windows)))]
+        hash_open_disk_contents(&file, source, &metadata, &self.options, &mut hash)
+            .map_err(EngineError::into_io)?;
+        Ok(Some(SourceSnapshot {
+            len: metadata.len(),
+            generation: disk_generation(hash),
+        }))
+    }
+
+    /// Read a source registered without a path.
+    fn read_unnamed(&self, source: SourceId, offset: u64, out: &mut [u8]) -> io::Result<usize> {
+        match self.unnamed(source)? {
+            UnnamedSource::Open(file) => file.read_at(offset, out),
+            UnnamedSource::Opener(AssertUnwindSafe(open)) => {
+                self.read_cached(source, offset, out, || File::open_with(&self.options, open))
+            }
+        }
+    }
+
+    /// Read through the cached handle, or through one `open` opens and the
+    /// cache may keep.
+    fn read_cached(
+        &self,
+        source: SourceId,
+        offset: u64,
+        out: &mut [u8],
+        open: impl Fn() -> EngineResult<File>,
+    ) -> io::Result<usize> {
+        let capacity = self.cached_handles();
+        if capacity == 0 {
+            let file = open().map_err(EngineError::into_io)?;
+            return file.read_at(offset, out);
+        }
+        self.options.validate().map_err(EngineError::into_io)?;
+        let epoch = match self.handles.lookup(source) {
+            Ok(file) => match file.read_at(offset, out) {
+                Ok(read) => return Ok(read),
+                // The handle may have gone stale under a replaced path, as on
+                // network mounts; read through the path as before.
+                Err(_) => {
+                    self.handles.forget(source, &file);
+                    self.handles.lookup(source).err().unwrap_or(0)
+                }
+            },
+            Err(epoch) => epoch,
+        };
+        let _opening = self
+            .opening
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another reader may have cached a handle while this one waited.
+        let epoch = match self.handles.lookup(source) {
+            Ok(file) => match file.read_at(offset, out) {
+                Ok(read) => return Ok(read),
+                Err(_) => {
+                    self.handles.forget(source, &file);
+                    self.handles.lookup(source).err().unwrap_or(epoch)
+                }
+            },
+            Err(latest) => latest,
+        };
+        let file = Arc::new(open().map_err(EngineError::into_io)?);
+        self.handles
+            .offer(source, epoch, &file, capacity, &self.options.handles);
+        file.read_at(offset, out)
+    }
+
+    /// The cached handle, or one `open` opens and the cache may keep.
+    fn cached_or_opened(
+        &self,
+        source: SourceId,
+        open: impl Fn() -> EngineResult<File>,
+    ) -> io::Result<Arc<File>> {
+        let capacity = self.cached_handles();
+        if capacity == 0 {
+            return Ok(Arc::new(open().map_err(EngineError::into_io)?));
+        }
+        self.options.validate().map_err(EngineError::into_io)?;
+        let epoch = match self.handles.lookup(source) {
+            Ok(file) => return Ok(file),
+            Err(epoch) => epoch,
+        };
+        let file = Arc::new(open().map_err(EngineError::into_io)?);
+        self.handles
+            .offer(source, epoch, &file, capacity, &self.options.handles);
+        Ok(file)
     }
 
     fn cached_handles(&self) -> usize {
@@ -486,7 +698,13 @@ impl SourceAccess for DiskSourceAccess {
     ) -> io::Result<Option<Arc<dyn SourceAccess>>> {
         use crate::runtime::OpenBudgeted;
         use std::os::windows::fs::OpenOptionsExt;
-        let path = self.path(source)?;
+        let Some(path) = self.paths.get(&source) else {
+            // The caller chose the sharing mode of a source with no path, so
+            // no view of it can deny writers; its snapshots are compared
+            // instead, as on Unix.
+            self.unnamed(source)?;
+            return Ok(None);
+        };
         let reservation = options
             .memory
             .reserve_as(
@@ -502,7 +720,7 @@ impl SourceAccess for DiskSourceAccess {
         // aside while the session that scanned it is still alive.
         const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_DELETE: u32 = 4;
-        let mut file = std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open_budgeted(path, options)
@@ -518,7 +736,7 @@ impl SourceAccess for DiskSourceAccess {
         let mut hash = disk_metadata_hash(&metadata);
         match crate::repair_tree::windows::file_stamp(file.as_std())? {
             Some(stamp) => hash_file_stamp(&stamp, &mut hash),
-            None => hash_open_disk_contents(&mut file, source, &metadata, options, &mut hash)
+            None => hash_open_disk_contents(&file, source, &metadata, options, &mut hash)
                 .map_err(EngineError::into_io)?,
         }
         let generation = u64::from_le_bytes(
@@ -539,7 +757,7 @@ impl SourceAccess for DiskSourceAccess {
 
     fn snapshot(&self, source: SourceId) -> io::Result<Option<SourceSnapshot>> {
         let Some(path) = self.paths.get(&source) else {
-            return Ok(None);
+            return self.unnamed_snapshot(source);
         };
         let stat = DiskStat::of(path);
         if self.cached_handles() != 0 {
@@ -576,44 +794,10 @@ impl SourceAccess for DiskSourceAccess {
     }
 
     fn read_at(&self, source: SourceId, offset: u64, out: &mut [u8]) -> io::Result<usize> {
-        let path = self.path(source)?;
-        let capacity = self.cached_handles();
-        if capacity == 0 {
-            let file = File::open(path, &self.options).map_err(EngineError::into_io)?;
-            return file.read_at(offset, out);
-        }
-        self.options.validate().map_err(EngineError::into_io)?;
-        let epoch = match self.handles.lookup(source) {
-            Ok(file) => match file.read_at(offset, out) {
-                Ok(read) => return Ok(read),
-                // The handle may have gone stale under a replaced path, as on
-                // network mounts; read through the path as before.
-                Err(_) => {
-                    self.handles.forget(source, &file);
-                    self.handles.lookup(source).err().unwrap_or(0)
-                }
-            },
-            Err(epoch) => epoch,
+        let Some(path) = self.paths.get(&source) else {
+            return self.read_unnamed(source, offset, out);
         };
-        let _opening = self
-            .opening
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Another reader may have cached a handle while this one waited.
-        let epoch = match self.handles.lookup(source) {
-            Ok(file) => match file.read_at(offset, out) {
-                Ok(read) => return Ok(read),
-                Err(_) => {
-                    self.handles.forget(source, &file);
-                    self.handles.lookup(source).err().unwrap_or(epoch)
-                }
-            },
-            Err(latest) => latest,
-        };
-        let file = Arc::new(File::open(path, &self.options).map_err(EngineError::into_io)?);
-        self.handles
-            .offer(source, epoch, &file, capacity, &self.options.handles);
-        file.read_at(offset, out)
+        self.read_cached(source, offset, out, || File::open(path, &self.options))
     }
 
     fn next_available(&self, source: SourceId, offset: u64) -> io::Result<Option<Range<u64>>> {
@@ -623,8 +807,17 @@ impl SourceAccess for DiskSourceAccess {
     }
 
     fn open_sequential(&self, source: SourceId) -> io::Result<Option<Box<dyn Read + Send>>> {
+        let Some(path) = self.paths.get(&source) else {
+            let file = match self.unnamed(source)? {
+                UnnamedSource::Open(file) => Arc::clone(file),
+                UnnamedSource::Opener(AssertUnwindSafe(open)) => {
+                    Arc::new(File::open_with(&self.options, open).map_err(EngineError::into_io)?)
+                }
+            };
+            return Ok(Some(Box::new(SequentialReader { file, offset: 0 })));
+        };
         Ok(Some(Box::new(
-            File::open(self.path(source)?, &self.options).map_err(EngineError::into_io)?,
+            File::open(path, &self.options).map_err(EngineError::into_io)?,
         )))
     }
 
@@ -632,28 +825,27 @@ impl SourceAccess for DiskSourceAccess {
     /// again; otherwise a fresh read-only handle, cached as a positioned read
     /// would cache it, so the reads that follow do not open the file again.
     fn open_file(&self, source: SourceId) -> io::Result<Option<SourceFile>> {
-        let path = self.path(source)?;
-        let capacity = self.cached_handles();
-        if capacity == 0 {
-            let file = File::open(path, &self.options).map_err(EngineError::into_io)?;
-            return Ok(Some(SourceFile(Arc::new(file))));
-        }
-        self.options.validate().map_err(EngineError::into_io)?;
-        let epoch = match self.handles.lookup(source) {
-            Ok(file) => return Ok(Some(SourceFile(file))),
-            Err(epoch) => epoch,
+        let file = match self.paths.get(&source) {
+            Some(path) => self.cached_or_opened(source, || File::open(path, &self.options))?,
+            None => self.open_unnamed(source)?,
         };
-        let file = Arc::new(File::open(path, &self.options).map_err(EngineError::into_io)?);
-        self.handles
-            .offer(source, epoch, &file, capacity, &self.options.handles);
         Ok(Some(SourceFile(file)))
     }
 
     /// A registered source read through cached handles. With handle caching
     /// off (fewer than four open handles allowed), every positioned read
-    /// would open the file, so the source reads sequentially instead.
+    /// would open the file, so the source reads sequentially instead. A file
+    /// registered open is read through the handle it came with.
     fn positioned_reads(&self, source: SourceId) -> bool {
-        self.paths.contains_key(&source) && self.cached_handles() != 0
+        if self.paths.contains_key(&source) {
+            return self.cached_handles() != 0;
+        }
+        match self.unnamed.get(&source) {
+            // Elsewhere a positioned read moves the handle's one position.
+            Some(UnnamedSource::Open(_)) => cfg!(any(unix, windows)),
+            Some(UnnamedSource::Opener(_)) => self.cached_handles() != 0,
+            None => false,
+        }
     }
 
     /// Advice through the cached read handle, opening and caching it as a
@@ -671,9 +863,10 @@ impl SourceAccess for DiskSourceAccess {
     }
 
     /// Probed once per directory, never per file: sources of one set share a
-    /// directory or a few.
+    /// directory or a few. A source registered without a path has no
+    /// directory to probe and is [`MountKind::Unknown`].
     fn mount_kind(&self, source: SourceId) -> MountKind {
-        let Ok(path) = self.path(source) else {
+        let Some(path) = self.paths.get(&source) else {
             return MountKind::Unknown;
         };
         let dir = match path.parent() {
@@ -752,8 +945,8 @@ fn hash_disk_contents(
     options: &ExecutionOptions,
     hash: &mut blake3::Hasher,
 ) -> EngineResult<()> {
-    let mut file = File::open(path, options)?;
-    hash_open_disk_contents(&mut file, source, expected, options, hash)
+    let file = File::open(path, options)?;
+    hash_open_disk_contents(&file, source, expected, options, hash)
 }
 
 /// The scan-work refusal of a generation hash.
@@ -762,7 +955,7 @@ const GENERATION_HASH_WORK: &str = "cumulative scanning work (source generation 
 
 #[cfg(any(not(unix), test))]
 fn hash_open_disk_contents(
-    file: &mut File,
+    file: &File,
     source: SourceId,
     expected: &std::fs::Metadata,
     options: &ExecutionOptions,
@@ -781,21 +974,23 @@ fn hash_open_disk_contents(
         .memory
         .reserve_as(crate::runtime::MemoryCategory::SourceScratch, size)?;
     let mut buffer = vec![0; size];
+    let mut offset = 0;
     let mut remaining = expected.len();
     while remaining != 0 {
         options.cancel.check()?;
         let take = remaining.min(size as u64) as usize;
         charge(take)?;
-        let count = file.read(&mut buffer[..take])?;
+        let count = file.read_at(offset, &mut buffer[..take])?;
         if count == 0 {
             return Err(EngineError::SourceChanged(source));
         }
         hash.update(&buffer[..count]);
+        offset += count as u64;
         remaining -= count as u64;
     }
     let current = file.metadata()?;
     charge(1)?;
-    if file.read(&mut [0])? != 0
+    if file.read_at(offset, &mut [0])? != 0
         || current.len() != expected.len()
         || current.modified()? != expected.modified()?
     {
@@ -1295,6 +1490,81 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
+    /// A source registered open, or by what opens it, is the source its path
+    /// would be: same snapshot, same bytes wherever the handle stands, and the
+    /// same file after the name is gone.
+    #[test]
+    fn sources_registered_without_a_path_read_as_by_path() {
+        use std::io::Seek;
+        let directory = TestDirectory::new();
+        let path = directory.path().join("source");
+        let bytes: Vec<u8> = (0..100_000u32).map(|at| at as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ExecutionOptions::default();
+        let mut access = DiskSourceAccess::with_options(options.clone());
+        access.insert(SourceId(1), path.clone());
+        let mut moved = std::fs::File::open(&path).unwrap();
+        moved.seek(std::io::SeekFrom::Start(77)).unwrap();
+        access.insert_file(SourceId(2), moved).unwrap();
+        assert_eq!(options.handles.used(), 1);
+        let opener = path.clone();
+        access.insert_opener(SourceId(3), move || std::fs::File::open(&opener));
+        assert_eq!(options.handles.used(), 1, "nothing is opened before a read");
+
+        let named = access.snapshot(SourceId(1)).unwrap();
+        assert!(named.is_some());
+        for id in [SourceId(2), SourceId(3)] {
+            assert_eq!(access.snapshot(id).unwrap(), named);
+            let mut readers = [
+                access.open_sequential(id).unwrap().unwrap(),
+                access.open_sequential(id).unwrap().unwrap(),
+            ];
+            let mut out = [0; 16];
+            assert_eq!(access.read_at(id, 500, &mut out).unwrap(), 16);
+            assert_eq!(out, bytes[500..516]);
+            for reader in &mut readers {
+                let mut all = Vec::new();
+                reader.read_to_end(&mut all).unwrap();
+                assert_eq!(all, bytes);
+            }
+            let size = bytes.len() as u64;
+            assert_eq!(access.next_available(id, 7).unwrap(), Some(7..size));
+            assert!(access.open_file(id).unwrap().is_some());
+            assert!(access.pin(id, &options).unwrap().is_none());
+            assert_eq!(access.mount_kind(id), MountKind::Unknown);
+        }
+        assert!(access.positioned_reads(SourceId(2)));
+
+        // Registering an id again closes what it held.
+        access.insert(SourceId(2), path);
+        access.insert_opener(SourceId(3), || Err(io::ErrorKind::NotFound.into()));
+        assert_eq!(access.snapshot(SourceId(2)).unwrap(), named);
+        assert_eq!(access.snapshot(SourceId(3)).unwrap(), None);
+        drop(access);
+        assert_eq!(options.handles.used(), 0);
+    }
+
+    #[test]
+    fn an_open_source_the_handle_budget_has_no_room_for_is_refused_and_changes_nothing() {
+        let directory = TestDirectory::new();
+        let path = directory.path().join("source");
+        std::fs::write(&path, b"bytes").unwrap();
+        let options = ExecutionOptions {
+            handles: crate::runtime::HandleBudget::new(1),
+            ..ExecutionOptions::default()
+        };
+        let mut access = DiskSourceAccess::with_options(options.clone());
+        let open = || std::fs::File::open(&path).unwrap();
+        access.insert_file(SourceId(1), open()).unwrap();
+        access.insert(SourceId(2), path.clone());
+        assert!(matches!(
+            access.insert_file(SourceId(2), open()),
+            Err(EngineError::ResourceLimit(_))
+        ));
+        assert_eq!(access.paths.get(&SourceId(2)), Some(&path));
+        assert_eq!(options.handles.used(), 1);
+    }
+
     #[test]
     fn disk_snapshots_read_nothing_and_see_rewrites_keeping_length_and_mtime() {
         use std::io::Write;

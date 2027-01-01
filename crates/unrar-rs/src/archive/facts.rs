@@ -960,7 +960,7 @@ impl RarArchive {
                         return (outcome, None, Changed::default());
                     }
                     Ok((ArchiveFormat::Rar4, at)) => FactsResume::Rar4(
-                        crate::rar4::Rar4Walk::starting_at(at),
+                        Box::new(crate::rar4::Rar4Walk::starting_at(at)),
                         super::member::Rar4OwnerPayloads::default(),
                         Box::default(),
                     ),
@@ -1300,7 +1300,7 @@ pub struct RarVolumeFactsCursor {
 /// What a walk carries to the next one over the same volume.
 enum FactsResume {
     Rar4(
-        crate::rar4::Rar4Walk,
+        Box<crate::rar4::Rar4Walk>,
         super::member::Rar4OwnerPayloads,
         Box<Rar4Reported>,
     ),
