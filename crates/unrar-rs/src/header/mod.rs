@@ -2163,8 +2163,10 @@ mod tests {
             })
             .expect("the payload ends the archive");
 
-        let mut limits = crate::Limits::default();
-        limits.max_quick_open_size = size;
+        let mut limits = crate::Limits {
+            max_quick_open_size: size,
+            ..crate::Limits::default()
+        };
         let adopted = parse_within(&archive, None, &limits);
         assert!(adopted.headers_from_quick_open);
         assert!(adopted.quick_open_error().is_none());
@@ -2181,10 +2183,11 @@ mod tests {
     #[test]
     fn quick_open_data_with_more_records_than_the_limit_is_refused_and_the_archive_still_opens() {
         let (archive, _) = build_test_archive_with_forged_quick_open_member();
-        let mut limits = crate::Limits::default();
-
         // Two files and the end record.
-        limits.max_quick_open_headers = 3;
+        let mut limits = crate::Limits {
+            max_quick_open_headers: 3,
+            ..crate::Limits::default()
+        };
         assert!(parse_within(&archive, None, &limits).headers_from_quick_open);
 
         limits.max_quick_open_headers = 2;
@@ -2214,8 +2217,10 @@ mod tests {
 
         let service = build_test_encrypted_qopen_service(&[0; 16], &[0; 16], &salt, &iv, 4);
         let archive = archive_with_quick_open_service(&service);
-        let mut limits = crate::Limits::default();
-        limits.max_quick_open_size = 15;
+        let limits = crate::Limits {
+            max_quick_open_size: 15,
+            ..crate::Limits::default()
+        };
         let cache = crate::crypto::KdfCache::new();
         let mut cursor = std::io::Cursor::new(&archive);
         cursor.set_position(RAR5_SIGNATURE.len() as u64);
