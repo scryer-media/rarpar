@@ -4454,6 +4454,16 @@ fn test_extract_member_to_file_rejects_later_rar5_filecopy_source_like_unrar() {
     assert!(
         matches!(err, unrar_rs::RarError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound)
     );
+    assert!(matches!(
+        err.file_copy_source(),
+        Some(unrar_rs::FileCopySourceError::AppearsLater { target, member })
+            if target == "original.txt" && member == "copy.txt"
+    ));
+    assert_eq!(
+        err.to_string(),
+        "I/O error: RAR file-copy source member original.txt appears after copy.txt and is not \
+         available yet"
+    );
     assert!(!out_path.exists());
 }
 
@@ -4543,6 +4553,14 @@ fn test_extract_member_to_file_rejects_missing_rar5_filecopy_source() {
 
     assert!(
         matches!(err, unrar_rs::RarError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(matches!(
+        err.file_copy_source(),
+        Some(unrar_rs::FileCopySourceError::NotFound { target }) if target == "missing.txt"
+    ));
+    assert_eq!(
+        err.to_string(),
+        "I/O error: RAR file-copy source member missing.txt was not found"
     );
 }
 
