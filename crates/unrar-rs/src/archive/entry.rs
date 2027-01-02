@@ -10,6 +10,7 @@
 use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::archive::RarArchive;
 use crate::error::{RarError, RarResult};
@@ -59,7 +60,8 @@ use crate::volume::VolumeProvider;
 pub struct Entry<'a> {
     archive: &'a mut RarArchive,
     index: usize,
-    info: MemberInfo,
+    /// Built when something first asks for it; extraction reads the headers.
+    info: OnceLock<MemberInfo>,
     provider: Option<&'a dyn VolumeProvider>,
     progress: Option<&'a dyn ProgressHandler>,
     password: Option<String>,
@@ -72,16 +74,16 @@ impl<'a> Entry<'a> {
         index: usize,
         provider: Option<&'a dyn VolumeProvider>,
     ) -> RarResult<Self> {
-        let info = archive
-            .member_info(index)
-            .ok_or(RarError::MemberIndexOutOfRange {
+        if index >= archive.len() {
+            return Err(RarError::MemberIndexOutOfRange {
                 index,
                 len: archive.len(),
-            })?;
+            });
+        }
         Ok(Self {
             archive,
             index,
-            info,
+            info: OnceLock::new(),
             provider,
             progress: None,
             password: None,
@@ -96,7 +98,10 @@ impl<'a> Entry<'a> {
 
     /// Everything the headers state about this member.
     pub fn info(&self) -> &MemberInfo {
-        &self.info
+        self.info.get_or_init(|| {
+            self.archive
+                .make_member_info(&self.archive.members[self.index])
+        })
     }
 
     /// The member's name, sanitized for use as a relative path.
@@ -104,17 +109,17 @@ impl<'a> Entry<'a> {
     /// The name as stored, before sanitizing, is
     /// [`info().raw_name`](MemberInfo::raw_name).
     pub fn name(&self) -> &str {
-        &self.info.name
+        &self.info().name
     }
 
     /// The member's size once decoded, when the headers state it.
     pub fn size(&self) -> Option<u64> {
-        self.info.unpacked_size
+        self.info().unpacked_size
     }
 
     /// Whether the member is a directory rather than a file.
     pub fn is_dir(&self) -> bool {
-        self.info.is_directory
+        self.info().is_directory
     }
 
     /// Report this member's extraction to `handler`.
@@ -143,6 +148,16 @@ impl<'a> Entry<'a> {
         options
     }
 
+    /// Report the start of this member to the progress handler, if it has one.
+    fn start_report(&mut self) -> Report<'a> {
+        let progress = self.progress.map(|progress| {
+            self.info();
+            let info = self.info.take().expect("built just above");
+            (info, progress)
+        });
+        Report::start(progress)
+    }
+
     /// Refuse a solid consumption while the decoder state is poisoned.
     fn check_solid_poison(&self) -> RarResult<()> {
         self.archive.check_solid_poison_at(self.index)
@@ -159,19 +174,17 @@ impl<'a> Entry<'a> {
     /// Returns the number of bytes written. A corrupt or hostile compressed
     /// member can write more than its declared size: a filtered block that
     /// crosses that size is written whole, and counted.
-    pub fn copy_to<W: Write + ?Sized>(self, writer: &mut W) -> RarResult<u64> {
+    pub fn copy_to<W: Write + ?Sized>(mut self, writer: &mut W) -> RarResult<u64> {
         let _decode = self.archive.execution.enter();
         self.check_solid_poison()?;
         let options = self.options();
+        let report = self.start_report();
         let Entry {
             archive,
             index,
-            info,
             provider,
-            progress,
             ..
         } = self;
-        let report = Report::start(&info, progress);
         let mut writer = report.wrap(writer);
         let result = match provider {
             Some(provider) => {
@@ -200,7 +213,7 @@ impl<'a> Entry<'a> {
     /// non-solid member comes from the provider's segment stream, and there is
     /// no attribution to report without one. A solid archive with its volumes
     /// attached needs no provider.
-    pub fn copy_to_volumes<W, F>(self, mut writer_factory: F) -> RarResult<Vec<(usize, u64)>>
+    pub fn copy_to_volumes<W, F>(mut self, mut writer_factory: F) -> RarResult<Vec<(usize, u64)>>
     where
         W: Write,
         F: FnMut(usize) -> RarResult<W>,
@@ -208,15 +221,13 @@ impl<'a> Entry<'a> {
         let _decode = self.archive.execution.enter();
         self.check_solid_poison()?;
         let options = self.options();
+        let report = self.start_report();
         let Entry {
             archive,
             index,
-            info,
             provider,
-            progress,
             ..
         } = self;
-        let report = Report::start(&info, progress);
         let factory = |volume| writer_factory(volume).map(|writer| report.wrap(writer));
         let result = match provider {
             Some(provider) => {
@@ -226,7 +237,7 @@ impl<'a> Entry<'a> {
                 archive.extract_member_solid_chunked_core(index, &options, factory)
             }
             None => Err(RarError::VolumeProviderRequired {
-                member: info.name.clone(),
+                member: archive.make_member_info(&archive.members[index]).name,
             }),
         };
         report.finish(archive, index, result)
@@ -280,7 +291,7 @@ impl<'a> Entry<'a> {
     /// Unix stays one literal component rather than becoming a separator.
     /// Intermediate directories are created. Returns the path written.
     pub fn unpack_in<P: AsRef<Path>>(self, dir: P) -> RarResult<PathBuf> {
-        let destination = dir.as_ref().join(&self.info.name);
+        let destination = dir.as_ref().join(&self.info().name);
         self.unpack_to(&destination)?;
         Ok(destination)
     }
@@ -291,21 +302,15 @@ impl<'a> Entry<'a> {
     /// next member needs is built from it — but discards the output. In a
     /// non-solid archive nothing is decoded and the member's declared size is
     /// returned.
-    pub fn skip(self) -> RarResult<u64> {
+    pub fn skip(mut self) -> RarResult<u64> {
         let _decode = self.archive.execution.enter();
         if !self.archive.member_is_solid_at(self.index) {
-            return Ok(self.info.unpacked_size.unwrap_or(0));
+            return Ok(self.info().unpacked_size.unwrap_or(0));
         }
         self.check_solid_poison()?;
         let options = self.options();
-        let Entry {
-            archive,
-            index,
-            info,
-            progress,
-            ..
-        } = self;
-        let report = Report::start(&info, progress);
+        let report = self.start_report();
+        let Entry { archive, index, .. } = self;
         let mut sink = report.wrap(io::sink());
         let result = archive.extract_member_solid_to_writer_local(index, &options, &mut sink);
         report.finish(archive, index, result)
@@ -376,18 +381,17 @@ pub(super) fn poison_on_error<T>(
 /// One member's progress reporting, from the start event to the completion
 /// event, shared by every writer the consuming call hands the decoder.
 struct Report<'r> {
-    info: &'r MemberInfo,
-    progress: Option<&'r dyn ProgressHandler>,
+    /// The handler and the member it is told about.
+    progress: Option<(MemberInfo, &'r dyn ProgressHandler)>,
     written: Cell<u64>,
 }
 
 impl<'r> Report<'r> {
-    fn start(info: &'r MemberInfo, progress: Option<&'r dyn ProgressHandler>) -> Self {
-        if let Some(progress) = progress {
+    fn start(progress: Option<(MemberInfo, &'r dyn ProgressHandler)>) -> Self {
+        if let Some((info, progress)) = &progress {
             progress.on_member_start(info);
         }
         Self {
-            info,
             progress,
             written: Cell::new(0),
         }
@@ -410,17 +414,17 @@ impl<'r> Report<'r> {
         result: RarResult<T>,
     ) -> RarResult<T> {
         let result = poison_on_error(archive, index, result);
-        let Some(progress) = self.progress else {
+        let Some((info, progress)) = &self.progress else {
             return result;
         };
         match result {
             Ok(value) => {
-                progress.on_member_complete(self.info, &Ok(()));
+                progress.on_member_complete(info, &Ok(()));
                 Ok(value)
             }
             Err(error) => {
                 let failure: Result<(), RarError> = Err(error);
-                progress.on_member_complete(self.info, &failure);
+                progress.on_member_complete(info, &failure);
                 failure.map(|()| unreachable!("a failure holds no value"))
             }
         }
@@ -438,8 +442,8 @@ impl<W: Write> Write for Reporting<'_, '_, W> {
         let written = self.inner.write(buf)?;
         let total = self.report.written.get() + written as u64;
         self.report.written.set(total);
-        if let Some(progress) = self.report.progress {
-            progress.on_member_progress(self.report.info, total);
+        if let Some((info, progress)) = &self.report.progress {
+            progress.on_member_progress(info, total);
         }
         Ok(written)
     }
@@ -454,7 +458,7 @@ impl std::fmt::Debug for Entry<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Entry")
             .field("index", &self.index)
-            .field("name", &self.info.name)
+            .field("name", &self.info().name)
             .finish_non_exhaustive()
     }
 }
