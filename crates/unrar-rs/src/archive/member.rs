@@ -9104,8 +9104,10 @@ pub struct ChainedSegmentReader<'a> {
     format: ArchiveFormat,
     /// Password for encrypted header parsing.
     password: Option<String>,
-    /// Shared KDF cache for encrypted continuation headers.
-    kdf_cache: Arc<crate::crypto::KdfCache>,
+    /// Shared KDF cache for encrypted continuation headers. Made when the
+    /// first continuation is discovered, if the caller shared none: an empty
+    /// one already holds room for its entries, too much for every member.
+    kdf_cache: Option<Arc<crate::crypto::KdfCache>>,
     /// Shared metadata sink updated when continuation headers are discovered.
     /// The caller holds an Rc clone to read final values after streaming.
     metadata_sink: Option<Rc<RefCell<ContinuationMetadata>>>,
@@ -9286,7 +9288,7 @@ impl<'a> ChainedSegmentReader<'a> {
             next_discover_vol: next_vol,
             format: ArchiveFormat::Rar5,
             password: None,
-            kdf_cache: Arc::new(crate::crypto::KdfCache::new()),
+            kdf_cache: None,
             metadata_sink: None,
             volume_tracker: None,
             packed_hash_key: None,
@@ -9319,7 +9321,7 @@ impl<'a> ChainedSegmentReader<'a> {
     }
 
     fn with_kdf_cache(mut self, kdf_cache: Arc<crate::crypto::KdfCache>) -> Self {
-        self.kdf_cache = kdf_cache;
+        self.kdf_cache = Some(kdf_cache);
         self
     }
 
@@ -9425,13 +9427,14 @@ impl<'a> ChainedSegmentReader<'a> {
             return Err(RarError::corrupt("RAR continuation changed archive format").into_io());
         }
         let scan = crate::short_read::HeaderScan::ThroughFile(std::num::NonZeroUsize::MIN);
+        let kdf_cache = Arc::clone(self.kdf_cache.get_or_insert_default());
 
         if format.is_rar4_family() {
             // RAR4: parse headers to find the continuation file entry.
             let parsed = crate::rar4::parse_rar4_headers_with(
                 &mut reader,
                 self.password.as_deref(),
-                &self.kdf_cache,
+                &kdf_cache,
                 scan,
                 &mut None,
             )
@@ -9462,7 +9465,7 @@ impl<'a> ChainedSegmentReader<'a> {
             let parsed = crate::header::parse_headers_with_scan(
                 &mut reader,
                 self.password.as_deref(),
-                &self.kdf_cache,
+                &kdf_cache,
                 crate::header::HeaderParseOptions {
                     allow_quick_open: false,
                 },
@@ -14694,6 +14697,22 @@ mod tests {
         ));
         let err = read(&segments(0), None).expect_err("no key");
         assert!(err.to_string().contains("missing a RAR5 hash key"), "{err}");
+    }
+
+    /// A reader given no key cache still finds the volumes that follow.
+    #[test]
+    fn chained_segment_reader_discovers_volumes_without_a_shared_cache() {
+        let content = stored_payload(5_000);
+        let volumes = HashedMember::StoredCrc.volumes(&content, &content, &[1_000, 3_000]);
+        let first = open_test_archive(&volumes[0]).members[0].segments.clone();
+        assert_eq!(first.len(), 1);
+        let provider = MemoryVolumes(&volumes);
+        let mut output = Vec::new();
+        ChainedSegmentReader::new(&first, &provider)
+            .with_continuation(true, ArchiveFormat::Rar5, None)
+            .read_to_end(&mut output)
+            .expect("read");
+        assert!(output == content, "the bytes differ");
     }
 
     /// When a write error, a later read error and a wrong checksum coincide,
