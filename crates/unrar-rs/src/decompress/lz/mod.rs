@@ -629,6 +629,9 @@ pub struct LzDecoder {
     /// so a multi-member archive pays for a new staging area only when a member
     /// calls for a larger one.
     staged_input: Option<StagedInput>,
+    /// Recycled input buffer of the single-threaded streaming decode, so that
+    /// each member does not clear and fault in a new one.
+    input_buffer: Option<Box<[u8]>>,
     /// Batches this decoder streamed behind an earlier one in the same ring.
     ///
     /// Per instance, so a test that owns its decoder observes only the
@@ -702,6 +705,7 @@ impl LzDecoder {
             parallel_batch_scratch: parallel::BatchScratch::default(),
             parallel_mode_exhausted: false,
             staged_input: None,
+            input_buffer: None,
             #[cfg(test)]
             pipelined_dispatches: 0,
             #[cfg(test)]
@@ -1982,7 +1986,7 @@ impl LzDecoder {
         mut output_size: u64,
     ) -> RarResult<u64> {
         self.begin_file_decode(unpacked_size);
-        let mut reader = StreamingBitReader::new(input);
+        let mut reader = StreamingBitReader::with_buffer(input, self.take_input_buffer());
 
         while output_size < self.decode_limit() {
             if self.block_bits_remaining <= 0 {
@@ -1996,6 +2000,7 @@ impl LzDecoder {
             self.decode_block(&mut reader, self.decode_limit(), &mut output_size, writer)?;
         }
 
+        self.input_buffer = Some(reader.into_buffer());
         self.flush_filters_and_write(writer)?;
         Ok(self.current_file_emitted)
     }
@@ -2398,7 +2403,7 @@ impl LzDecoder {
         F: FnMut(usize) -> RarResult<W>,
     {
         self.begin_file_decode(unpacked_size);
-        let mut reader = StreamingBitReader::new(input);
+        let mut reader = StreamingBitReader::with_buffer(input, self.take_input_buffer());
         let mut output_size: u64 = 0;
         let mut boundary_idx = 0;
 
@@ -2447,6 +2452,7 @@ impl LzDecoder {
             // in-flight-block-finishes-first rule is unchanged.
         }
 
+        self.input_buffer = Some(reader.into_buffer());
         self.flush_filters_and_write(erase(&mut current_writer))?;
         let chunk_bytes = self.current_file_emitted - chunk_start;
         if chunk_bytes > 0 || chunks.is_empty() {
@@ -2673,6 +2679,14 @@ impl LzDecoder {
             return staged;
         }
         StagedInput::new(capacity)
+    }
+
+    /// Take the recycled single-threaded input buffer, or allocate one. A
+    /// member that fails drops it, and the next one allocates again.
+    fn take_input_buffer(&mut self) -> Box<[u8]> {
+        self.input_buffer
+            .take()
+            .unwrap_or_else(StreamingBitReader::<std::io::Empty>::alloc_buffer)
     }
 
     fn recycle_staged_input(&mut self, staged: StagedInput) {
@@ -3633,6 +3647,40 @@ mod tests {
                 .as_ptr(),
             staged_ptr
         );
+    }
+
+    /// The bytes an earlier member left in the recycled buffer are not decoded.
+    #[test]
+    fn a_reused_decoder_recycles_its_single_threaded_input_buffer() {
+        let Some(member) = fixture_member("test_read_format_rar5_win32.rar", "test.bin") else {
+            return;
+        };
+        let decode = |decoder: &mut LzDecoder| {
+            let mut out = Vec::new();
+            decoder
+                .decompress_reader_to_writer_single_thread(
+                    member.packed.as_slice(),
+                    member.unpacked_size,
+                    &mut out,
+                    0,
+                )
+                .unwrap();
+            out
+        };
+        let buffer_ptr = |decoder: &LzDecoder| {
+            let buffer = decoder.input_buffer.as_ref();
+            buffer.expect("the buffer survives the member").as_ptr()
+        };
+
+        let mut decoder = LzDecoder::try_new(128 * 1024, member.version).unwrap();
+        let expected = decode(&mut decoder);
+        assert_eq!(expected.len() as u64, member.unpacked_size);
+        let first = buffer_ptr(&decoder);
+        decoder.input_buffer.as_mut().unwrap().fill(0xa5);
+
+        decoder.prepare_reuse(128 * 1024, member.version).unwrap();
+        assert!(decode(&mut decoder) == expected);
+        assert_eq!(buffer_ptr(&decoder), first);
     }
 
     #[test]

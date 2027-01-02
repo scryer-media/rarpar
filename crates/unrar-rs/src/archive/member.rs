@@ -51,8 +51,32 @@ const OUTPUT_WRITE_BUFFER_BYTES: usize = 512 * 1024;
 /// every compressed byte of a 512 KiB request instead of reading straight into
 /// the decoder's buffer. At 256 KiB every decoder-sized request passes through,
 /// while short reads — notably the shrinking tail of the RAR5 staged refill
-/// loop — stay buffered.
+/// loop — stay buffered. A member with less packed data than this gets a
+/// small one; see [`decode_input_buffer_bytes`].
 const DECODE_INPUT_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Input buffer for a member with fewer packed bytes than
+/// [`DECODE_INPUT_BUFFER_BYTES`].
+const SMALL_DECODE_INPUT_BUFFER_BYTES: usize = 4096;
+
+/// Capacity of the input buffer for a member whose known segments are
+/// `segments`, of which more follow in later volumes if `split_after`.
+///
+/// A member with fewer packed bytes than the full buffer fits in the decoder's
+/// own input buffer, whose reads bypass a small one here. They need not bypass
+/// a full one, and `BufReader` clears a new buffer before it first fills it,
+/// which costs a short member more than the read.
+fn decode_input_buffer_bytes(segments: &[DataSegment], split_after: bool) -> usize {
+    let packed = segments
+        .iter()
+        .fold(0u64, |sum, segment| sum.saturating_add(segment.data_size));
+    if split_after || packed >= DECODE_INPUT_BUFFER_BYTES as u64 {
+        DECODE_INPUT_BUFFER_BYTES
+    } else {
+        SMALL_DECODE_INPUT_BUFFER_BYTES
+    }
+}
+
 const MAX_LINK_TARGET_BYTES: usize = 0x10000;
 const MAX_COMMENT_BYTES: u64 = 0x1000000;
 
@@ -7920,6 +7944,7 @@ impl RarArchive {
             .with_kdf_cache(Arc::clone(&self.kdf_cache))
             .with_metadata_sink(Rc::clone(continuations));
 
+        let input_buffer_bytes = decode_input_buffer_bytes(segments, split_after);
         // Wrap in DecryptingReader if encrypted.
         let inner: Box<dyn Read + '_> = if let Some(pwd) = password {
             if self.format.is_rar4_family() {
@@ -7967,12 +7992,12 @@ impl RarArchive {
         };
 
         let written = if self.format == ArchiveFormat::Rar5 {
-            let mut buf_reader = BufReader::with_capacity(DECODE_INPUT_BUFFER_BYTES, inner);
+            let mut buf_reader = BufReader::with_capacity(input_buffer_bytes, inner);
             let decoder =
                 Self::prepare_rar5_member_decoder(&mut self.solid_decoder, fh, &self.limits)?;
             decoder.decompress_reader_to_writer(&mut buf_reader, unpacked_size, &mut hash_writer)?
         } else {
-            let mut buf_reader = BufReader::with_capacity(DECODE_INPUT_BUFFER_BYTES, inner);
+            let mut buf_reader = BufReader::with_capacity(input_buffer_bytes, inner);
             Self::solid_decode_reader_to_writer(
                 &mut self.solid_decoder_rar4,
                 &mut self.solid_decoder,
@@ -8565,6 +8590,7 @@ impl RarArchive {
             .with_metadata_sink(Rc::clone(continuations))
             .with_volume_tracker(Arc::clone(&volume_tracker));
 
+        let input_buffer_bytes = decode_input_buffer_bytes(segments, split_after);
         // Build reader chain, wrapping in DecryptingReader if encrypted.
         let inner: Box<dyn Read + '_> = if let Some(pwd) = password {
             if self.format.is_rar4_family() {
@@ -8610,7 +8636,7 @@ impl RarArchive {
         let chunks = if self.format == ArchiveFormat::Rar5 {
             let shared_transitions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let tracking_reader = VolumeTrackingReader::new(
-                BufReader::with_capacity(DECODE_INPUT_BUFFER_BYTES, inner),
+                BufReader::with_capacity(input_buffer_bytes, inner),
                 volume_tracker,
             )
             .with_shared_transitions(Arc::clone(&shared_transitions));
@@ -8636,7 +8662,7 @@ impl RarArchive {
         } else {
             let shared_transitions = Arc::new(std::sync::Mutex::new(Vec::new()));
             let tracking_reader = VolumeTrackingReader::new(
-                BufReader::with_capacity(DECODE_INPUT_BUFFER_BYTES, inner),
+                BufReader::with_capacity(input_buffer_bytes, inner),
                 volume_tracker,
             )
             .with_shared_transitions(Arc::clone(&shared_transitions));
@@ -11932,6 +11958,34 @@ mod tests {
             assert_eq!(chained.read(&mut bytes).unwrap(), bytes.len());
             assert_eq!(bytes, [0x5a; 16]);
             assert_eq!(chained.remaining_in_segment, size - 16);
+        }
+    }
+
+    /// A short member is read straight into the decoder's buffer. One that may
+    /// not fit there, or whose size is not known yet, is buffered in full.
+    #[test]
+    fn a_short_member_gets_a_small_input_buffer() {
+        let full = DECODE_INPUT_BUFFER_BYTES as u64;
+        let segments = |sizes: &[u64]| -> Vec<DataSegment> {
+            let sized = sizes.iter().enumerate();
+            sized
+                .map(|(volume, &size)| DataSegment::new(volume, 0, size))
+                .collect()
+        };
+        for (sizes, split_after, expected) in [
+            (&[][..], false, SMALL_DECODE_INPUT_BUFFER_BYTES),
+            (&[1], false, SMALL_DECODE_INPUT_BUFFER_BYTES),
+            (&[full - 1], false, SMALL_DECODE_INPUT_BUFFER_BYTES),
+            (&[full], false, DECODE_INPUT_BUFFER_BYTES),
+            (&[full / 2, full / 2], false, DECODE_INPUT_BUFFER_BYTES),
+            (&[u64::MAX, u64::MAX], false, DECODE_INPUT_BUFFER_BYTES),
+            (&[1], true, DECODE_INPUT_BUFFER_BYTES),
+        ] {
+            assert_eq!(
+                decode_input_buffer_bytes(&segments(sizes), split_after),
+                expected,
+                "{sizes:?} {split_after}"
+            );
         }
     }
 
