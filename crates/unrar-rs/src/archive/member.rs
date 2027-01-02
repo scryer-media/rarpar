@@ -26,6 +26,13 @@ const STORE_HASHED_CHUNK_BYTES: usize = crate::hash_pipeline::PENDING_FLUSH_BYTE
 // A staged encrypted copy decrypts each span on its own, so a span must hold
 // whole cipher blocks. A full one does without cutting a tail off it.
 const _: () = assert!(STORE_HASHED_CHUNK_BYTES.is_multiple_of(crate::crypto::AES_BLOCK));
+/// The most of a decoded member that is written at a time. The decoder passes
+/// on up to 4 MiB at once, and a writer that keeps what it is given, or queues
+/// it, would hold that much for each write. Not below
+/// [`OUTPUT_WRITE_BUFFER_BYTES`], so that the spans still bypass the
+/// `BufWriter`.
+const DECODED_WRITE_BYTES: usize = 1024 * 1024;
+const _: () = assert!(DECODED_WRITE_BYTES >= OUTPUT_WRITE_BUFFER_BYTES);
 /// Output buffer for member extraction, deliberately smaller than the spans the
 /// producers hand down (unhashed store copies at
 /// [`STREAMING_STORE_CHUNK_BUFFER_BYTES`], hashed ones at
@@ -8704,8 +8711,10 @@ impl<W: Write + ?Sized> Write for HashingWriter<'_, W> {
 
 /// Writer wrapper that feeds a shared hash stream while forwarding writes.
 ///
-/// A write may be shorter than it was asked for: the hash of a small member
-/// takes its bytes a span at a time, to work on one while the next is written.
+/// A write may be shorter than it was asked for: no more than
+/// [`DECODED_WRITE_BYTES`] are passed on at once, and the hash of a small
+/// member takes its bytes a span at a time, to work on one while the next is
+/// written.
 struct HashTrackingWriter<W: Write> {
     inner: W,
     hash: Option<Arc<SharedHashStream>>,
@@ -8713,6 +8722,7 @@ struct HashTrackingWriter<W: Write> {
 
 impl<W: Write> Write for HashTrackingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let buf = &buf[..buf.len().min(DECODED_WRITE_BYTES)];
         let Some(ref hash) = self.hash else {
             return self.inner.write(buf);
         };
@@ -13048,6 +13058,53 @@ mod tests {
         limit: StoreCopyLimit,
     ) -> RarResult<u64> {
         RarArchive::copy_reader_hashed(reader, writer, stream_hash, limit, "member.bin")
+    }
+
+    /// Keeps what it is given, and how long each write was.
+    #[derive(Default)]
+    struct SpanWriter {
+        bytes: Vec<u8>,
+        spans: Vec<usize>,
+    }
+
+    impl Write for SpanWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(buf);
+            self.spans.push(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the decoder passes on at once goes out in bounded spans, with or
+    /// without a hash, and the bytes and checksums are those of one write.
+    #[test]
+    fn hash_tracking_writer_bounds_its_writes() {
+        let data = stored_payload(4 * DECODED_WRITE_BYTES + 77);
+        let full = [vec![DECODED_WRITE_BYTES; 4], vec![77]].concat();
+        for hash in [
+            None,
+            Some(SharedHashStream::inline(true, false, true)),
+            Some(SharedHashStream::new(true, false, true, u64::MAX)),
+        ] {
+            let mut writer = HashTrackingWriter {
+                inner: SpanWriter::default(),
+                hash: hash.clone(),
+            };
+            writer.write_all(&data).expect("write");
+            assert!(writer.inner.bytes == data, "the bytes differ");
+            assert_eq!(writer.inner.spans, full);
+            let (crc, blake) = finalize_shared_hash(hash.clone()).expect("finalize");
+            if hash.is_some() {
+                let mut expected = Blake2spHasher::new();
+                expected.update(&data);
+                assert_eq!(crc, Some(crate::crc::hash(&data)));
+                assert_eq!(blake, Some(expected.finalize()));
+            }
+        }
     }
 
     /// The overlapped store copy writes and hashes exactly what the serial
