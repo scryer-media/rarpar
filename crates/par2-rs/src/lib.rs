@@ -155,6 +155,18 @@ compile_error!(
      or `crypto-rust` (portable)."
 );
 
+// A wasm artifact built with `+simd128` must reach blake3's wasm SIMD kernels
+// when it hashes with blake3 at all. They are behind blake3's `wasm32_simd`
+// feature, which `wasm-simd` forwards. blake3 publishes its active tier as
+// `MAX_SIMD_DEGREE`: four with the wasm kernels compiled in and one without.
+#[cfg(all(feature = "blake3", target_arch = "wasm32", target_feature = "simd128"))]
+const _: () = assert!(
+    blake3::platform::MAX_SIMD_DEGREE > 1,
+    "a wasm build with -C target-feature=+simd128 and par2-rs's `blake3` feature \
+     must also enable par2-rs's `wasm-simd` feature, which forwards blake3's \
+     `wasm32_simd`"
+);
+
 #[cfg(feature = "blake3")]
 mod blake3_extension;
 pub mod checksum;
