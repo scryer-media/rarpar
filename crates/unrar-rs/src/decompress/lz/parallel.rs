@@ -345,6 +345,47 @@ struct TableSet {
     rc: Arc<HuffmanTable>,
 }
 
+impl TableSet {
+    /// Build the set a block's code lengths describe, in the storage of `old`
+    /// where nothing else holds any of it.
+    ///
+    /// Building fails only for an alphabet larger than any RAR5 has.
+    fn build(
+        old: Option<Self>,
+        code_lengths: &[u8],
+        extra_dist: bool,
+        payload_bits: usize,
+    ) -> RarResult<Self> {
+        if let Some(mut set) = old
+            && let (Some(nc), Some(dc), Some(ldc), Some(rc)) = (
+                Arc::get_mut(&mut set.nc),
+                Arc::get_mut(&mut set.dc),
+                Arc::get_mut(&mut set.ldc),
+                Arc::get_mut(&mut set.rc),
+            )
+        {
+            let lengths = huffman::split_code_lengths(code_lengths, extra_dist);
+            nc.rebuild(lengths[0])?;
+            dc.rebuild(lengths[1])?;
+            ldc.rebuild(lengths[2])?;
+            rc.rebuild(lengths[3])?;
+            // The size `SpanTables::for_block` builds the wide lookups at.
+            if payload_bits >= huffman::WIDE_MIN_BLOCK_BITS {
+                nc.refill_wide();
+                dc.refill_wide();
+            }
+            return Ok(set);
+        }
+        let (nc, dc, ldc, rc) = huffman::build_tables(code_lengths, extra_dist)?;
+        Ok(Self {
+            nc: Arc::new(nc.into()),
+            dc: Arc::new(dc.into()),
+            ldc: Arc::new(ldc),
+            rc: Arc::new(rc),
+        })
+    }
+}
+
 struct WorkerState {
     tables: Option<TableSet>,
     code_lengths: Vec<u8>,
@@ -1861,6 +1902,12 @@ fn adjust_length_for_distance(length: usize, distance: usize) -> usize {
     len
 }
 
+/// Locate a block's symbols, first replacing `tables` by the set the block
+/// carries, if it carries one.
+///
+/// The storage of the old set is reused unless something else holds it. A
+/// rejected block leaves `tables` as it was; `code_lengths` may then be partly
+/// overwritten.
 fn prepare_block(
     input: &[u8],
     source: &BlockInfo,
@@ -1880,20 +1927,12 @@ fn prepare_block(
         reader.skip_bits(bit_remainder as u32)?;
     }
 
-    // Parse into locals and validate before publishing: a rejected block must
-    // not leave half-installed tables behind, which is what lets the worker
-    // loop drop its per-block state snapshots.
-    let parsed = if source.table_present {
-        Some(huffman::read_tables_bitreader(
-            &mut reader,
-            code_lengths,
-            extra_dist,
-        )?)
-    } else {
-        None
-    };
-
-    if parsed.is_none() && tables.is_none() {
+    // Everything that can reject the block comes before the tables are touched:
+    // a rejected block must leave the set as it was, which is what lets the
+    // worker loop go without per-block state snapshots.
+    if source.table_present {
+        huffman::read_code_lengths_bitreader(&mut reader, code_lengths, extra_dist)?;
+    } else if tables.is_none() {
         return Err(RarError::CorruptArchive {
             detail: "RAR5 block has no Huffman tables".into(),
         });
@@ -1905,13 +1944,14 @@ fn prepare_block(
         });
     }
 
-    if let Some((nc, dc, ldc, rc)) = parsed {
-        *tables = Some(TableSet {
-            nc: Arc::new(nc.into()),
-            dc: Arc::new(dc.into()),
-            ldc: Arc::new(ldc),
-            rc: Arc::new(rc),
-        });
+    if source.table_present {
+        let payload_bits = source.payload_bits - table_bits;
+        *tables = Some(TableSet::build(
+            tables.take(),
+            code_lengths,
+            extra_dist,
+            payload_bits,
+        )?);
     }
 
     Ok(BlockInfo {
@@ -2110,7 +2150,8 @@ fn build_assignments(
 
 /// Decode one block into `items`, publishing the tables it carries.
 ///
-/// On failure `items` is empty and `tables` is what it was on entry.
+/// On failure `items` is empty, and `tables` is what it was on entry unless the
+/// block's own tables were good and its symbols were not.
 #[allow(clippy::too_many_arguments)]
 fn decode_worker_block(
     input: &[u8],
@@ -3504,6 +3545,10 @@ impl LzDecoder {
         scope_timer.finish();
 
         let helper_counters = helper.diagnostics;
+        // Both may hold the installed set, which would keep its storage from
+        // being reused.
+        drop(helper);
+        drop(inherited_tables);
         let (mut buffers, counters) = ring.into_parts();
         buffers.append(&mut taken);
         self.parallel_item_buffers = buffers;
@@ -3535,13 +3580,11 @@ impl LzDecoder {
         let Some(root) = applied.iter().rev().find(|block| block.table_present) else {
             return Ok(());
         };
-        let mut tables = None;
+        let mut tables = self.take_current_tables();
         let extra_dist = self.extra_dist;
-        prepare_block(input, root, &mut tables, &mut self.code_lengths, extra_dist)?;
-        if let Some(tables) = &tables {
-            self.install_inline_tables(tables);
-        }
-        Ok(())
+        let prepared = prepare_block(input, root, &mut tables, &mut self.code_lengths, extra_dist);
+        self.put_back_tables(tables);
+        prepared.map(drop)
     }
 
     fn has_current_tables(&self) -> bool {
@@ -3572,19 +3615,36 @@ impl LzDecoder {
 
     fn set_table_state(&mut self, state: WorkerState) {
         if let Some(tables) = state.tables {
-            self.nc_table = Some(tables.nc);
-            self.dc_table = Some(tables.dc);
-            self.ldc_table = Some(tables.ldc);
-            self.rc_table = Some(tables.rc);
+            self.install_tables_from(tables);
         }
         self.code_lengths = state.code_lengths;
     }
 
-    fn install_inline_tables(&mut self, tables: &TableSet) {
-        self.nc_table = Some(Arc::clone(&tables.nc));
-        self.dc_table = Some(Arc::clone(&tables.dc));
-        self.ldc_table = Some(Arc::clone(&tables.ldc));
-        self.rc_table = Some(Arc::clone(&tables.rc));
+    /// Move the installed tables out, so that reading the next set can reuse
+    /// their storage. [`Self::put_back_tables`] installs what comes of it.
+    fn take_current_tables(&mut self) -> Option<TableSet> {
+        if !self.has_current_tables() {
+            return None;
+        }
+        Some(TableSet {
+            nc: self.nc_table.take()?,
+            dc: self.dc_table.take()?,
+            ldc: self.ldc_table.take()?,
+            rc: self.rc_table.take()?,
+        })
+    }
+
+    fn put_back_tables(&mut self, tables: Option<TableSet>) {
+        if let Some(tables) = tables {
+            self.install_tables_from(tables);
+        }
+    }
+
+    fn install_tables_from(&mut self, tables: TableSet) {
+        self.nc_table = Some(tables.nc);
+        self.dc_table = Some(tables.dc);
+        self.ldc_table = Some(tables.ldc);
+        self.rc_table = Some(tables.rc);
     }
 
     fn decode_span_inline<W: std::io::Write + ?Sized>(
@@ -3595,26 +3655,21 @@ impl LzDecoder {
         output_size: &mut u64,
         writer: &mut W,
     ) -> RarResult<()> {
-        let mut tables = if span.first().is_some_and(|block| block.table_present) {
-            None
-        } else {
-            self.current_tables()
-        };
         let mut code_lengths = self.code_lengths.clone();
         for source in span {
             if source.is_large {
                 self.parallel_mode_exhausted = true;
             }
+            let mut tables = self.take_current_tables();
             let prepared = prepare_block(
                 input,
                 source,
                 &mut tables,
                 &mut code_lengths,
                 self.extra_dist,
-            )?;
-            if source.table_present {
-                self.install_inline_tables(tables.as_ref().expect("prepared block has tables"));
-            }
+            );
+            self.put_back_tables(tables);
+            let prepared = prepared?;
             self.code_lengths.copy_from_slice(&code_lengths);
             self.decode_block_inline(input, &prepared, unpacked_size, output_size, writer)?;
             if *output_size >= unpacked_size {
@@ -4235,7 +4290,7 @@ pub(super) mod tests {
         pipelined: bool,
     ) -> (RarResult<()>, u64, Vec<u8>, usize) {
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
         let mut output_size = 0u64;
         let mut output = Vec::new();
         let result = decoder.run_block_controller(
@@ -5451,7 +5506,7 @@ pub(super) mod tests {
     fn inline_match_flushes_before_crossing_write_border() {
         let mut decoder = LzDecoder::new(8, 0);
         let tables = rar7_tables();
-        decoder.install_inline_tables(&tables);
+        decoder.install_tables_from(tables.clone());
         decoder.window.put_bytes(b"abcdef");
         let block = BlockInfo {
             payload_bit_offset: 0,
@@ -5507,7 +5562,7 @@ pub(super) mod tests {
     #[test]
     fn inline_span_makes_a_nonleading_large_block_file_sticky() {
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
         let mut blocks = vec![test_block(0, 0, false), test_block(0, 0, false)];
         blocks[1].is_large = true;
         let mut output_size = 0;
@@ -5569,21 +5624,86 @@ pub(super) mod tests {
         assert!(items[1].is_empty());
     }
 
+    /// Four bits of code length for each symbol of the bootstrap code.
+    fn bootstrap_lengths(present: &[usize]) -> Vec<u8> {
+        let mut input = vec![0u8; huffman::HUFF_BC / 2];
+        for &symbol in present {
+            input[symbol / 2] |= if symbol.is_multiple_of(2) { 0x10 } else { 0x01 };
+        }
+        input
+    }
+
     #[test]
     fn worker_leaves_no_partial_table_state_behind_a_rejected_block() {
-        // Tables parse cleanly but claim more bits than the payload holds, so
-        // `prepare_block` must reject before publishing them.
+        // All-zero lengths are a full (degenerate) table read.
+        let too_long = vec![0u8; 2048];
+        let truncated = vec![0u8; huffman::HUFF_BC / 2 + 4];
+        // Codes 0 and 1 stand for length 0 and for "repeat the last one".
+        let mut bad_repeat = bootstrap_lengths(&[0, 16]);
+        bad_repeat.resize(2048, 0xff);
+
+        let lookups = |set: &TableSet| -> Vec<(u16, u32)> {
+            (0..1u32 << 15)
+                .flat_map(|bits| {
+                    let bits = bits << 1;
+                    [
+                        set.nc.lookup(bits),
+                        set.dc.lookup(bits),
+                        set.ldc.lookup(bits),
+                        set.rc.lookup(bits),
+                    ]
+                })
+                .collect()
+        };
+        for (input, payload_bits, expected) in [
+            (&too_long, 1, "exceed block payload"),
+            (&truncated, 1 << 14, "cannot skip"),
+            (&bad_repeat, 1 << 14, "repeat used at index zero"),
+        ] {
+            let source = test_block(0, payload_bits, true);
+            let mut tables = Some(rar7_tables());
+            // What the block is refused with when there is nothing to reuse.
+            let first = prepare_block(input, &source, &mut None, &mut [0u8; 484], true)
+                .err()
+                .unwrap();
+            assert!(first.to_string().contains(expected), "{first}");
+
+            let before = tables.as_ref().map(|set| Arc::as_ptr(&set.nc));
+            let looked_up = lookups(tables.as_ref().unwrap());
+            let error = prepare_block(input, &source, &mut tables, &mut [0u8; 484], true)
+                .err()
+                .unwrap();
+
+            assert!(matches!(error, RarError::CorruptArchive { .. }));
+            assert_eq!(error.to_string(), first.to_string());
+            let after = tables.as_ref().unwrap();
+            assert_eq!(before, Some(Arc::as_ptr(&after.nc)));
+            assert!(lookups(after) == looked_up, "{expected}");
+        }
+    }
+
+    #[test]
+    fn table_storage_is_reused_unless_something_else_holds_it() {
+        // Every length zero: a table without codes.
+        let input = vec![0u8; 2048];
+        let source = test_block(0, 1 << 14, true);
         let mut code_lengths = vec![0u8; 484];
         let mut tables = Some(rar7_tables());
-        let before = tables.as_ref().map(|set| Arc::as_ptr(&set.nc));
-        let source = test_block(0, 1, true);
+        let storage = Arc::as_ptr(&tables.as_ref().unwrap().nc);
 
-        // 2 KiB of zeros is enough for a full (degenerate) table read; the
-        // block then claims only one payload bit.
-        let result = prepare_block(&[0u8; 2048], &source, &mut tables, &mut code_lengths, true);
+        prepare_block(&input, &source, &mut tables, &mut code_lengths, true).unwrap();
+        let held = tables.clone().unwrap();
+        assert_eq!(Arc::as_ptr(&held.nc), storage);
+        assert_eq!(held.nc.max_length(), 0);
 
-        assert!(matches!(result, Err(RarError::CorruptArchive { .. })));
-        assert_eq!(before, tables.as_ref().map(|set| Arc::as_ptr(&set.nc)));
+        // Now shared, so the next block's tables go elsewhere.
+        let mut one_code = bootstrap_lengths(&[0, 1]);
+        one_code.resize(2048, 0xff);
+        prepare_block(&one_code, &source, &mut tables, &mut code_lengths, true).unwrap();
+        let after = tables.as_ref().unwrap();
+        assert_ne!(Arc::as_ptr(&after.nc), storage);
+        assert_eq!(after.nc.max_length(), 1);
+        assert_eq!(held.nc.max_length(), 0);
     }
 
     #[test]
@@ -5599,7 +5719,7 @@ pub(super) mod tests {
             test_block((input.len() + 1) * 8, 9, false),
         ];
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
         let mut output_size = 0;
         let mut output = Vec::new();
 
@@ -5686,7 +5806,7 @@ pub(super) mod tests {
         let per_round = batch_plan::capacity(MAX_PARALLEL_THREADS) * 2;
         let (input, blocks, expected) = literal_block_stream(per_round * 4);
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
         let mut output_size = 0;
         let mut output = Vec::new();
         let mut feedback = super::super::adaptive::AdaptiveDecode::default();
@@ -5799,7 +5919,7 @@ pub(super) mod tests {
         let bound = batch_plan::capacity(worker_count) * PIPELINE_DEPTH;
         let (input, blocks, expected) = literal_block_stream(bound * 3);
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
 
         // Far more blocks than buffers, twice: every buffer comes back, and
         // neither round holds more than the ring's bound.
@@ -5855,7 +5975,7 @@ pub(super) mod tests {
             let mut states = Vec::new();
             for pipelined in [true, false] {
                 let mut decoder = LzDecoder::new(128 * 1024, 1);
-                decoder.install_inline_tables(&rar7_tables());
+                decoder.install_tables_from(rar7_tables());
                 decoder.code_lengths.fill(3);
                 let mut output_size = 0;
                 let mut output = Vec::new();
@@ -6536,7 +6656,7 @@ pub(super) mod tests {
         let (input, blocks, expected) =
             literal_block_stream(batch_plan::capacity(MAX_PARALLEL_THREADS) * PIPELINE_DEPTH);
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
         for cap in [0, 2, 0] {
             let _cap = cap_threads(cap);
             let mut output_size = 0;
@@ -6687,7 +6807,7 @@ pub(super) mod tests {
         before: impl FnMut(usize) -> std::io::Result<()>,
     ) -> (RarResult<()>, u64, LzDecoder, Vec<u8>, usize) {
         let mut decoder = LzDecoder::new(128 * 1024, 1);
-        decoder.install_inline_tables(&rar7_tables());
+        decoder.install_tables_from(rar7_tables());
         let mut writer = PacedWriter {
             output: Vec::new(),
             writes: 0,

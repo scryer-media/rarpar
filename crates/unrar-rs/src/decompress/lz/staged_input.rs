@@ -1,7 +1,31 @@
-//! Fixed-capacity input staging with a zeroed readable tail.
+//! Input staging of bounded capacity with a zeroed readable tail.
 
-/// Logical input capacity, in bytes.
+/// Largest logical input capacity, in bytes.
 pub const LOGICAL_CAPACITY: usize = 4 * 1024 * 1024;
+
+/// Capacity [`capacity_for`] adds to a member's unpacked size, in bytes.
+///
+/// A block that is not large is at most 128 KiB, and the stage must hold one
+/// whole, with its header and the margin behind it, however small the member.
+const CAPACITY_MARGIN: usize = 128 * 1024 + CAPACITY_STEP / 2;
+
+/// What a capacity below [`LOGICAL_CAPACITY`] is a multiple of.
+const CAPACITY_STEP: usize = 64 * 1024;
+
+/// Logical capacity for a member of `unpacked_size` bytes.
+///
+/// A compressed member is rarely larger than its content, so the whole of a
+/// small one fits. One that is larger is staged in several rounds, like any
+/// member above [`LOGICAL_CAPACITY`]. A member of unknown size comes with the
+/// largest size it may have.
+pub fn capacity_for(unpacked_size: u64) -> usize {
+    usize::try_from(unpacked_size)
+        .unwrap_or(usize::MAX)
+        .min(LOGICAL_CAPACITY)
+        .saturating_add(CAPACITY_MARGIN)
+        .next_multiple_of(CAPACITY_STEP)
+        .min(LOGICAL_CAPACITY)
+}
 
 /// Bytes kept readable after the logical input and always maintained as zero.
 pub const ZERO_TAIL: usize = 1024;
@@ -31,12 +55,20 @@ pub struct StagedInput {
 
 impl StagedInput {
     /// Creates an empty staging buffer with a zeroed logical area and tail.
-    pub fn new() -> Self {
+    ///
+    /// `capacity` is the number of logical bytes it can hold.
+    pub fn new(capacity: usize) -> Self {
         Self {
-            backing: vec![0; LOGICAL_CAPACITY + ZERO_TAIL].into_boxed_slice(),
+            backing: vec![0; capacity + ZERO_TAIL].into_boxed_slice(),
             start: 0,
             logical_len: 0,
         }
+    }
+
+    /// Returns the number of logical bytes the whole buffer can hold.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.backing.len() - ZERO_TAIL
     }
 
     /// Returns the number of committed, unread logical bytes.
@@ -48,7 +80,7 @@ impl StagedInput {
     /// Returns the number of bytes that can currently be appended or read into.
     #[inline]
     pub fn read_space_len(&self) -> usize {
-        LOGICAL_CAPACITY - self.start - self.logical_len
+        self.capacity() - self.start - self.logical_len
     }
 
     /// Returns only committed unread input, excluding the zero tail.
@@ -89,7 +121,8 @@ impl StagedInput {
     /// [`Self::commit_read`] is called with their count.
     pub fn read_space(&mut self) -> &mut [u8] {
         let begin = self.start + self.logical_len;
-        &mut self.backing[begin..LOGICAL_CAPACITY]
+        let end = self.capacity();
+        &mut self.backing[begin..end]
     }
 
     /// Commits the first `count` bytes from the most recently returned read space.
@@ -159,19 +192,52 @@ impl StagedInput {
     }
 }
 
-impl Default for StagedInput {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn capacity_follows_the_member_between_its_bounds() {
+        let large_block = 128 * 1024;
+        for size in [0, 1, 1000, 65_536, 227_000, 3 << 20] {
+            let capacity = capacity_for(size);
+            assert!(capacity as u64 >= size + large_block + 2 * ZERO_TAIL as u64);
+            assert!(capacity as u64 <= size + large_block + 2 * CAPACITY_STEP as u64);
+            assert!(capacity.is_multiple_of(CAPACITY_STEP));
+        }
+        for size in [(4 << 20) - 1, 4 << 20, 1 << 40, u64::MAX] {
+            assert_eq!(capacity_for(size), LOGICAL_CAPACITY);
+        }
+    }
+
+    #[test]
+    fn a_small_stage_keeps_its_tail_zero_at_every_fill() {
+        let mut staged = StagedInput::new(CAPACITY_STEP);
+        assert_eq!(staged.capacity(), CAPACITY_STEP);
+        assert_eq!(staged.read_space_len(), CAPACITY_STEP);
+        staged.read_space().fill(0xA5);
+        staged.commit_read(CAPACITY_STEP).unwrap();
+        assert_eq!(staged.read_space_len(), 0);
+        assert!(staged.read_space().is_empty());
+        assert_eq!(
+            staged.commit_read(1),
+            Err(StagedInputError::ReadCommitExceedsSpace {
+                requested: 1,
+                available: 0
+            })
+        );
+        assert_eq!(&staged.padded_input()[CAPACITY_STEP..], &[0; ZERO_TAIL]);
+
+        staged.consume_prefix(CAPACITY_STEP - 3).unwrap();
+        staged.compact();
+        assert_eq!(staged.read_space_len(), CAPACITY_STEP - 3);
+        assert_eq!(staged.logical_input(), [0xA5; 3]);
+        assert_eq!(&staged.padded_input()[3..], &[0; ZERO_TAIL]);
+    }
+
+    #[test]
     fn zero_tail_survives_append_and_compaction() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         staged.append(b"abcdef").unwrap();
         staged.consume_prefix(2).unwrap();
 
@@ -194,7 +260,7 @@ mod tests {
 
     #[test]
     fn accepts_full_logical_capacity() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         let input = vec![0xA5; LOGICAL_CAPACITY];
 
         staged.append(&input).unwrap();
@@ -218,7 +284,7 @@ mod tests {
 
     #[test]
     fn partial_prefix_consumption_preserves_unread_input() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         staged.append(b"0123456789").unwrap();
 
         staged.consume_prefix(3).unwrap();
@@ -230,7 +296,7 @@ mod tests {
 
     #[test]
     fn stale_bytes_are_not_exposed_after_consumption_and_reuse() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         staged.append(b"old-data").unwrap();
         staged.consume_prefix(4).unwrap();
         staged.compact();
@@ -246,7 +312,7 @@ mod tests {
 
     #[test]
     fn read_space_commits_only_the_requested_prefix() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         let space = staged.read_space();
         space[..4].copy_from_slice(b"keep");
         space[4..9].copy_from_slice(b"stale");
@@ -262,7 +328,7 @@ mod tests {
 
     #[test]
     fn reset_restores_full_capacity_without_exposing_previous_input() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         staged.append(b"previous-member-input").unwrap();
         staged.consume_prefix(4).unwrap();
 
@@ -284,7 +350,7 @@ mod tests {
 
     #[test]
     fn compaction_reclaims_consumed_prefix_capacity() {
-        let mut staged = StagedInput::new();
+        let mut staged = StagedInput::new(LOGICAL_CAPACITY);
         staged.append(b"prefix-data").unwrap();
         staged.consume_prefix(7).unwrap();
 

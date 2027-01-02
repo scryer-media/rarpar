@@ -872,7 +872,8 @@ pub(crate) fn split_code_lengths(all_lengths: &[u8], extra_dist: bool) -> [&[u8]
     [nc_lengths, dc_lengths, ldc_lengths, &rest[..HUFF_RC]]
 }
 
-fn build_tables_from_combined_lengths(
+/// The four tables over the [`total_symbols`] code lengths of a block.
+pub(crate) fn build_tables(
     all_lengths: &[u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
@@ -916,7 +917,7 @@ pub fn read_tables<R: BitRead>(
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
     read_code_lengths(reader, prev_lengths, extra_dist)?;
-    build_tables_from_combined_lengths(prev_lengths, extra_dist)
+    build_tables(prev_lengths, extra_dist)
 }
 
 /// The reading half of [`read_tables`]: the code lengths alone, for a caller
@@ -998,13 +999,14 @@ pub(crate) fn read_code_lengths<R: BitRead>(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn read_tables_bitreader(
     reader: &mut BitReader<'_>,
     prev_lengths: &mut [u8],
     extra_dist: bool,
 ) -> RarResult<(HuffmanTable, HuffmanTable, HuffmanTable, HuffmanTable)> {
     read_code_lengths_bitreader(reader, prev_lengths, extra_dist)?;
-    build_tables_from_combined_lengths(prev_lengths, extra_dist)
+    build_tables(prev_lengths, extra_dist)
 }
 
 /// Slice-reader form of [`read_code_lengths`].
