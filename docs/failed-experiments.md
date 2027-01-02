@@ -431,3 +431,47 @@ Against the `blake3` crate built without AVX-512 (its AVX2 assembly), hash 716,8
 - **Why it lost:** the extra CPU of a split comes from the pool's idle workers waking on each fork, so it follows the pool's width, not the number of tasks. Capping the share removed tasks but not wake-ups: wall rose and CPU stayed where it was or grew.
 - **Shipped instead:** a floor per pool thread. A piece is split across the pool only when it holds at least 1 MiB per pool thread; between 1 MiB and that, the whole-file hash runs beside the piece's whole blocks as two tasks.
 - **Try again if:** the pool stops waking every idle worker on a fork, so that the cost of a split follows its task count.
+
+## RAR stored extraction
+
+### Filling the whole buffer before writing stored data
+
+- **Tried:** the copy of a stored member through a volume provider read until its 1 MiB buffer was full, across volume boundaries, and only then wrote.
+- **Measured:** topping up a buffer that a volume boundary cut short cost about 10% more processor time on x86-64, over a 256 MiB stored set of five volumes.
+- **Why it lost:** it also holds back bytes that a volume still being written already has, so a caller streaming from it receives them later.
+- **Shipped instead:** bytes are written as soon as they are read. Only the size of the next read changes: it ends where the current 1 MiB span does, so the copy returns to whole spans after a short read.
+- **Try again if:** the copy knows that every volume is complete, and the cost of topping up is gone.
+
+### Returning to whole spans while a thread hashes
+
+- **Tried:** the same shortened read after a volume boundary when the member's hash is taken on another thread, which holds more than one buffer at a time.
+- **Measured:** Apple M5 Max, a 168 MB encrypted stored member in eleven 15 MB volumes, CRC32 on a hashing thread.
+
+| Archive | Instructions | Peak heap |
+|---|---|---|
+| RAR5 | 601.3M → 604.4M | 5.27 → 6.31 MB |
+| RAR4 | 497.1M → 500.2M | 5.27 → 6.32 MB |
+
+With BLAKE2sp the instructions rose by 0.1%.
+
+- **Why it lost:** the shortened read is one more buffer for the hashing thread at every boundary, and nothing is gained from whole spans there.
+- **Shipped instead:** the shortened read applies only when the member is hashed on the thread that copies it.
+- **Try again if:** the hashing thread takes a buffer without allocating one.
+
+### No off-thread work at all for members with only a CRC32
+
+- **Tried:** on paper, as the simpler way to take a lone CRC32 on the calling thread: turn off the whole off-thread path for such members. It was not built.
+- **Measured:** nothing; rejected by design.
+- **Why it lost:** the same switch controls the overlap of reading and writing for stored members, which would go with it.
+- **Shipped instead:** only the hashing thread is skipped. Stored reads keep their read-ahead.
+- **Try again if:** read-ahead and hashing have separate switches.
+
+## RAR decryption
+
+### Aligning the AES-CBC decryptor to keep its round keys inside one page
+
+- **Tried:** `#[repr(align(512))]` on the structs that hold the AWS-LC CBC keys, so that the round keys could not span two pages.
+- **Measured:** Apple M5 Max, an 86 MB RAR5 archive with encrypted headers, one decode thread, 25 interleaved rounds over five builds with different heap layouts. The decode takes about 777M cycles, or about 889M when a page boundary falls inside the decrypt key schedule, at 1,679M instructions either way. With the alignment, two of the five builds still had medians of 825M and 889M.
+- **Why it lost:** `aws-lc-rs` 1.20 keeps the key schedules in a heap allocation of its own, so the alignment of the struct around it does not move them. The CBC loop loads round keys again for every three blocks, and a load that spans two pages is slow each time. The alignment of the data being decrypted makes no difference.
+- **Shipped instead:** nothing.
+- **Try again if:** `aws-lc-rs` aligns its key schedules. With 512-byte alignment there, the median was 777M to 778M cycles in each of four builds.
