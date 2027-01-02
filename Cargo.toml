@@ -19,6 +19,7 @@ repository = "https://github.com/scryer-media/rarpar"
 
 [workspace.dependencies]
 aes = { version = "0.9", features = ["zeroize"] }
+aes-wasm-turbo = "0.1.0"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["non-fips"] }
 blake2s_simd = { version = "1.0", default-features = false, features = ["std"] }
 blake3 = { version = "1.8", default-features = false, features = ["std"] }

@@ -4,7 +4,8 @@
 //! other backends' 8-item seam, but the *bulk* AES-CBC decrypt crosses the wasm
 //! boundary to the embedding host's AES, while the KDF primitives
 //! (HMAC-SHA256 / SHA-256 / the test encrypt helpers) stay in-wasm and are
-//! re-exported verbatim from the portable RustCrypto backend. Delegating only
+//! re-exported verbatim from the portable RustCrypto backend, and the AES-CBC
+//! encryptors from whichever backend has the in-guest AES. Delegating only
 //! the AES keeps the hot bulk path on the host's AES-NI, and leaves the
 //! RAR5/RAR4 key-derivation loops running locally where their clone-per-sign
 //! HMAC reuse is cheap.
@@ -38,14 +39,22 @@
 // only names the `hmac_sha256*` functions, so allow it to ride along unused.
 // The two `Aes*CbcEnc` encryptors ride along with them: re-encryption is not a
 // decrypt path, so there is no host call to delegate it to and no reason to
-// invent one — the portable encryptors are already in the guest.
+// invent one — the guest has encryptors already: `aes-wasm-turbo`'s with
+// `simd128`, RustCrypto's without.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+pub(crate) use super::rust::{Aes128CbcEnc, Aes256CbcEnc};
 #[allow(unused_imports)]
 pub(crate) use super::rust::{
-    Aes128CbcEnc, Aes256CbcEnc, HmacSha256Key, encrypt_aes128_cbc_for_test,
-    encrypt_aes256_cbc_for_test, hmac_sha256, hmac_sha256_key, sha256,
+    HmacSha256Key, encrypt_aes128_cbc_for_test, encrypt_aes256_cbc_for_test, hmac_sha256,
+    hmac_sha256_key, sha256,
 };
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(crate) use super::wasm::{Aes128CbcEnc, Aes256CbcEnc};
 
 use crate::crypto::AES_BLOCK;
+
+/// Who runs this backend's AES decrypt (see [`crate::crypto::aes_backend`]).
+pub(crate) const AES_BACKEND: &str = "host";
 
 // ---------------------------------------------------------------------------
 // The embedder hook (the real seam) and its native test-reference stand-in.

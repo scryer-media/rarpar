@@ -52,6 +52,12 @@ scalar accumulation, including unaligned starts and tails on the native kernels.
 The `blake2sp_wasm_check` example exercises the SIMD128 path against the
 reference digest under a WebAssembly engine.
 
+`aes-wasm-turbo`, the AES of a `crypto-rust` build for `wasm32` with `simd128`,
+is tested in its own repository. Here the `wasm-unrar-harness` job runs the
+`crypto::` unit tests in WebAssembly, where it must agree with RustCrypto, and
+compares the members of encrypted archives with a native run's. No
+memory-safety lane runs WebAssembly.
+
 ## Lanes per crate
 
 | Lane | `reedsolomon-rs` | `unrar-rs` | `par2-rs` | `par3-rs` | `blake3-scryer-media` |

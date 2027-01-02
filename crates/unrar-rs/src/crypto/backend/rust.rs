@@ -5,7 +5,8 @@
 //! so it compiles for `wasm32` and any other target the RustCrypto crates
 //! support. On native targets it also compiles alongside the AWS-LC backend
 //! (only one is re-exported as active) so the two can be compared directly in
-//! the differential tests.
+//! the differential tests. On `wasm32` with `simd128` the sibling `wasm`
+//! backend supplies the AES and is compared with this one in its own tests.
 
 use aes::cipher::block::{BlockModeDecrypt, BlockModeEncrypt};
 use aes::cipher::{Array, KeyIvInit};
@@ -13,6 +14,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::crypto::AES_BLOCK;
+
+/// The library behind this module's AES (see [`crate::crypto::aes_backend`]).
+pub(crate) const AES_BACKEND: &str = "rustcrypto";
 
 /// HMAC-SHA256 key handle. Unlike the AWS-LC backend (where the key is a raw
 /// handle), here the *pre-keyed HMAC instance itself* is the key: it carries

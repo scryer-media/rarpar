@@ -19,12 +19,13 @@ exclude = ["tests/fixtures/**", "fuzz/**", "tests/fuzz_corpus_regressions.rs"]
 # AWS-LC backend wins whenever `crypto-aws-lc` is enabled, even if
 # `crypto-rust` is also on (both modules still compile, which powers the
 # differential tests). On `wasm` targets the AWS-LC deps vanish via a target
-# gate, so `crypto-rust` is selected automatically. Enabling neither backend
+# gate, so `crypto-rust` is selected automatically. On `wasm32` with `simd128`
+# its AES is `aes-wasm-turbo` rather than RustCrypto. Enabling neither backend
 # (on a target where AWS-LC is unavailable) is a compile error.
 [features]
 default = ["crypto-aws-lc"]
 crypto-aws-lc = ["dep:aws-lc-rs"]
-crypto-rust = ["dep:hmac", "dep:aes", "dep:cbc", "dep:sha2"]
+crypto-rust = ["dep:hmac", "dep:aes", "dep:cbc", "dep:sha2", "dep:aes-wasm-turbo"]
 # Delegate the bulk AES-CBC decrypt to an embedder-installed hook (see the
 # `hooks` module) while reusing the RustCrypto KDF primitives in-guest; it
 # therefore pulls in `crypto-rust`. Engaged on `wasm32` only: on a native
@@ -76,6 +77,12 @@ libc = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 aws-lc-rs = { workspace = true, optional = true }
+
+# AES for `crypto-rust` in a `simd128` module. Cargo cannot key a dependency on
+# a target feature, so every `wasm32` build compiles it; without `simd128`
+# nothing in this crate names it and RustCrypto stays the AES.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aes-wasm-turbo = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "arm"))'.dependencies]
 sha2 = { workspace = true }
