@@ -1,7 +1,7 @@
 //! A small read window for the header walks.
 //!
-//! A header is read in pieces: its checksum, its size field byte by byte, its
-//! body. Straight from a file each piece is a system call, and so is every
+//! A header is read in pieces: its checksum and size field, then its body.
+//! Straight from a file each piece is a system call, and so is every
 //! position query between them. [`HeaderWindow`] sits between a walk and the
 //! caller's reader, reads a few KiB at a time, and answers those pieces and
 //! the position from memory.

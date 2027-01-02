@@ -284,10 +284,8 @@ impl RarArchive {
         Self::integrate_service_entries(&mut services, volume_number, parsed_services);
 
         // Store the volume reader.
-        let mut volumes: Vec<Option<VolumeData>> = Vec::new();
-        while volumes.len() <= volume_number {
-            volumes.push(None);
-        }
+        let mut volumes: Vec<Option<VolumeData>> = Vec::with_capacity(volume_number + 1);
+        volumes.resize_with(volume_number + 1, || None);
         volumes[volume_number] = Some(VolumeData { reader });
         let mut header_metadata = HeaderMetadata::default();
         header_metadata.add(volume_number, parsed.metadata.used());

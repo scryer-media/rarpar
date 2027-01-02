@@ -250,7 +250,7 @@ fn read_plain_header<R: Read + Seek>(reader: &mut R) -> RarResult<Option<RawHead
 
 fn header_crc(size: u64, size_len: usize, body: &[u8]) -> u32 {
     let mut hasher = crate::Hasher::new();
-    hasher.update(&common::vint_encode_for_crc(size, size_len));
+    hasher.update(&common::vint_encode_for_crc(size, size_len)[..size_len]);
     hasher.update(body);
     hasher.finalize()
 }

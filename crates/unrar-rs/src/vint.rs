@@ -9,7 +9,7 @@ use std::io::Read;
 use crate::error::{RarError, RarResult};
 
 /// Maximum number of bytes a vint can occupy.
-const VINT_MAX_BYTES: usize = 10;
+pub(crate) const VINT_MAX_BYTES: usize = 10;
 
 /// Read a vint from a byte slice, returning (value, bytes_consumed).
 pub fn read_vint(data: &[u8]) -> RarResult<(u64, usize)> {
