@@ -19,6 +19,8 @@
 #   * every I/O row reports an exact whole-file fill (the short-read/64 KiB-cap
 #     regression class);
 #   * every create row carries a 16-hex-digit digest;
+#   * the par3 and unrar reports name the BLAKE3 tier and the AES library their
+#     lane is meant to run;
 #   * the harness's own totals line matches the expected case count exactly.
 #
 # It then writes the report's *canonical* form: the lane-invariant subset, in a
@@ -292,6 +294,18 @@ unrar)
 		"rar4 lz plain SOLIDmv"
 		"rar4 ppmd plain SOLIDmv"
 	)
+
+	# The AES library is a property of the artifact. Every one of them decrypts
+	# to the same bytes, so a `+simd128` lane that fell back to RustCrypto would
+	# pass every digest check, only slower; it is asserted here against the lane
+	# header. Lane-dependent, so it stays out of the canonical form.
+	case "$lane_line" in
+	"lane=native" | "lane=wasm32 portable"*) aes_expected="rustcrypto" ;;
+	*) aes_expected="aes-wasm-turbo" ;;
+	esac
+	aes_row="$(require_row "aes=")"
+	[ "$aes_row" = "aes=$aes_expected" ] ||
+		die "$harness: lane '$lane_line' reports '$aes_row', expected 'aes=$aes_expected'"
 
 	for label in "${extract_cases[@]}"; do
 		# The trailing " |" matters: it is what stops the key

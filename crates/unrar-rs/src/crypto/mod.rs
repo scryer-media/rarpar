@@ -472,6 +472,15 @@ pub fn blake2sp_hash(data: &[u8]) -> [u8; 32] {
     state.finalize()
 }
 
+/// The library that decrypts AES-CBC in this build: `aws-lc`, `rustcrypto`,
+/// `aes-wasm-turbo`, or `host` when an embedder's hook does. The `wasm32`
+/// harness reports it, so that a lane on the wrong one fails.
+/// `#[doc(hidden)]`: not part of the public API.
+#[doc(hidden)]
+pub fn aes_backend() -> &'static str {
+    backend::AES_BACKEND
+}
+
 /// Re-export of the in-crate SIMD BLAKE2sp differential-corpus runner, used by
 /// the `wasm32` validation harness (an example) to exercise the `simd128`
 /// backend under `wasmtime`. `#[doc(hidden)]`: not part of the public API.

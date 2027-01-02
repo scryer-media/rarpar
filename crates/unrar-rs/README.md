@@ -257,7 +257,9 @@ the original error, so `io::Error::downcast` gives back the `RarError` or the
 - `crypto-aws-lc` (default): AWS-LC. It needs a C compiler, and it is what
   the speed figures below were measured with.
 - `crypto-rust`: pure Rust. Use it where AWS-LC does not build, such as
-  WebAssembly. Decryption is slower; the output is the same.
+  WebAssembly. Decryption is slower; the output is the same. The AES is
+  RustCrypto's, and in a WebAssembly module built with `simd128` it is
+  [`aes-wasm-turbo`](https://github.com/scryer-media/aes-wasm-turbo)'s.
 
 ```toml
 unrar-rs = { version = "0.16", default-features = false, features = ["crypto-rust"] }
@@ -273,7 +275,9 @@ nothing.
 ## WebAssembly
 
 Build with `crypto-rust`, or with `crypto-host` and `crc-host`. Decoding
-runs on one thread, and uses `simd128` when the module is built with it.
+runs on one thread, and uses `simd128` when the module is built with it
+(`RUSTFLAGS="-C target-feature=+simd128"`). That includes AES and BLAKE2sp;
+see [the AES measurements](https://github.com/scryer-media/rarpar/blob/main/docs/unrar-wasm-aes-performance.md).
 
 | Target | Runs under | CI |
 |---|---|---|

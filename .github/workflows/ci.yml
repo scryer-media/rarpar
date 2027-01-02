@@ -471,10 +471,15 @@ jobs:
         # A browser build: no WASI, so no libc `mktime` (RAR4 DOS times are
         # read as UTC there). Same linker note as above. The second check is
         # the feature set an embedder that supplies AES and CRC-32 turns on.
+        # Both again with simd128, where the AES in the guest is
+        # aes-wasm-turbo: all of it, then the encryption alone.
         env:
           RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=.
         run: |
           set -euo pipefail
+          cargo check --locked -p unrar-rs --no-default-features --features crypto-rust --target wasm32-unknown-unknown
+          cargo check --locked -p unrar-rs --no-default-features --features crypto-host,crc-host --target wasm32-unknown-unknown
+          export RUSTFLAGS="$RUSTFLAGS -C target-feature=+simd128"
           cargo check --locked -p unrar-rs --no-default-features --features crypto-rust --target wasm32-unknown-unknown
           cargo check --locked -p unrar-rs --no-default-features --features crypto-host,crc-host --target wasm32-unknown-unknown
       - name: Check par2-rs and par3-rs for wasm32-unknown-unknown
@@ -2602,6 +2607,22 @@ jobs:
           build_lane emscripten-portable wasm32-unknown-emscripten "$EMSCRIPTEN_LINK_FLAGS"
           build_lane emscripten-simd128  wasm32-unknown-emscripten \
             "-C target-feature=+simd128 $EMSCRIPTEN_LINK_FLAGS"
+      - name: Run the cryptography unit tests in WebAssembly
+        # With simd128 these hold aes-wasm-turbo to RustCrypto, both compiled
+        # to WebAssembly.
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run
+        run: |
+          set -euo pipefail
+          for lane in wasip1-portable wasip1-simd128; do
+            flags=""
+            if [ "$lane" = wasip1-simd128 ]; then
+              flags="-C target-feature=+simd128"
+            fi
+            CARGO_TARGET_DIR="$WASM_LANES/$lane" RUSTFLAGS="$flags" \
+              cargo test --locked --no-fail-fast -p unrar-rs --no-default-features \
+                --features crypto-rust --target wasm32-wasip1 --lib -- crypto::
+          done
       - name: Run the UnRAR harness natively, then on every wasm lane
         run: |
           set -euo pipefail

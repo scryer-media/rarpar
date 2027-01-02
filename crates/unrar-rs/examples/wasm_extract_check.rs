@@ -15,6 +15,10 @@
 //!     decode path that Gate 2 forces onto the single-thread route on wasm),
 //!     capturing bytes into an in-memory buffer.
 //!
+//! The report names the library the build decrypts AES with, which
+//! `.github/scripts/wasm-harness-check.sh` holds to the lane: `aes-wasm-turbo`
+//! with `simd128`, RustCrypto without.
+//!
 //! Build (WASI; `wasm32-wasip2` builds the same way, as a component):
 //!   RUSTFLAGS="-C target-feature=+simd128" cargo build --release \
 //!     -p unrar-rs --no-default-features --features crypto-rust \
@@ -472,6 +476,7 @@ fn main() {
 
     let mut stdout = io::stdout();
     let _ = writeln!(stdout, "lane={}", lane_label());
+    let _ = writeln!(stdout, "aes={}", unrar_rs::crypto::aes_backend());
     let _ = writeln!(stdout, "==== wasm extraction PASS/FAIL ====");
     for r in &rows {
         let _ = writeln!(stdout, "{r}");

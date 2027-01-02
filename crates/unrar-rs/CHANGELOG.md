@@ -16,6 +16,11 @@
   error's variant, kind and text are unchanged.
 - `RarError::carried_by` finds the crate's error inside an `io::Error` by
   reference, also through `VolumeProviderError::Io`.
+- `crypto-rust` builds for `wasm32` with `simd128` run AES through
+  `aes-wasm-turbo`, a new dependency on `wasm32` only. An encrypted 82 MB
+  member extracts in 47% to 58% of the instructions. Output is unchanged.
+  Builds without `simd128` and native builds keep their backends, and
+  `crypto-host` still hands decryption to the embedder.
 
 ## 0.17.2
 

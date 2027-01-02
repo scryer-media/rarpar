@@ -36,6 +36,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-wasm-turbo"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c452b1460eb17b9df91bfb908bc4787d737b515296847b700039854c16b0fe5a"
+dependencies = [
+ "aes",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2997,6 +3006,7 @@ name = "unrar-rs"
 version = "0.17.3"
 dependencies = [
  "aes",
+ "aes-wasm-turbo",
  "aws-lc-rs",
  "blake2s_simd",
  "cbc",

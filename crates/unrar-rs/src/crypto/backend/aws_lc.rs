@@ -17,6 +17,9 @@ use aws_lc_rs::iv::FixedLength;
 
 use crate::crypto::AES_BLOCK;
 
+/// The library behind this module's AES (see [`crate::crypto::aes_backend`]).
+pub(crate) const AES_BACKEND: &str = "aws-lc";
+
 /// HMAC-SHA256 key handle used for MAC conversion
 /// ([`crate::crypto::convert_crc32_to_mac`] / `convert_blake2_to_mac`).
 ///
