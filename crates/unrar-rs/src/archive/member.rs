@@ -7691,6 +7691,51 @@ impl RarArchive {
         }
     }
 
+    /// Copy a stored member whose volumes come from a [`VolumeProvider`], on
+    /// the calling thread. Returns the bytes written, which the member's end
+    /// or `limit` bounds.
+    ///
+    /// Everything a read returned is written before the next read, which may
+    /// wait for a volume or fail. A read that ended early, at the end of a
+    /// volume or of what has arrived of one, is made up for by the next: that
+    /// one asks only for what completes the span, so that the writes keep
+    /// ending on whole spans of the output. A writer that gathers its input
+    /// into spans of that size then never holds most of two. The buffer itself
+    /// is not topped up, for the reason given at [`Self::read_store_chunks`].
+    ///
+    /// With `whole_reads` every read asks for a whole span. That is for hashes
+    /// a large member has a thread for: the thread holds a number of spans,
+    /// whatever their length, and a cut one would be one more buffer.
+    fn copy_provided_store<R: Read, W: Write + ?Sized>(
+        reader: &mut R,
+        writer: &mut W,
+        stream_hash: &SharedHashStream,
+        limit: StoreCopyLimit,
+        whole_reads: bool,
+        member_name: &str,
+    ) -> RarResult<u64> {
+        const SPAN: u64 = STORE_HASHED_CHUNK_BYTES as u64;
+        let mut written = 0u64;
+        loop {
+            let past_span = if whole_reads { 0 } else { written % SPAN };
+            let to_read = limit.next_read_len(written, (SPAN - past_span) as usize);
+            if to_read == 0 {
+                Self::enforce_store_ceiling_not_exceeded(reader, limit, member_name)?;
+                break;
+            }
+            let mut chunk = stream_hash.take_buffer_len(to_read);
+            let read = reader.read(&mut chunk).map_err(RarError::from)?;
+            if read == 0 {
+                break;
+            }
+            chunk.truncate(read);
+            writer.write_all(&chunk).map_err(RarError::from)?;
+            written += read as u64;
+            stream_hash.submit(chunk).map_err(RarError::from)?;
+        }
+        Ok(written)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn extract_member_streaming_store<W: Write>(
         &self,
@@ -7750,7 +7795,6 @@ impl RarArchive {
             unpacked_size,
         );
         let chained = chained.with_segment_crcs(stream_hash.segment_crcs());
-        let mut written = 0u64;
 
         // For declared Store members, use the unpacked size to avoid copying
         // encrypted padding. Unknown-size members are capped by archive limits.
@@ -7781,22 +7825,18 @@ impl RarArchive {
             Box::new(chained)
         };
 
-        loop {
-            let to_read = store_limit.next_read_len(written, STORE_HASHED_CHUNK_BYTES);
-            if to_read == 0 {
-                Self::enforce_store_ceiling_not_exceeded(&mut reader, store_limit, &fh.name)?;
-                break;
-            }
-            let mut chunk = stream_hash.take_buffer_len(to_read);
-            let n = reader.read(&mut chunk[..to_read]).map_err(RarError::from)?;
-            if n == 0 {
-                break;
-            }
-            chunk.truncate(n);
-            writer.write_all(&chunk).map_err(RarError::from)?;
-            written += n as u64;
-            stream_hash.submit(chunk).map_err(RarError::from)?;
-        }
+        // From what is hashed alone, so that a copy that fails has written the
+        // same bytes whether or not a thread was started.
+        let whole_reads = stream_hash.segment_crcs().is_none()
+            && crate::hash_pipeline::worth_a_pipeline(hash_plan.crc32, hash_plan.blake2sp);
+        let written = Self::copy_provided_store(
+            &mut reader,
+            writer,
+            &stream_hash,
+            store_limit,
+            whole_reads,
+            &fh.name,
+        )?;
 
         writer.flush().map_err(RarError::from)?;
 
@@ -13079,6 +13119,117 @@ mod tests {
         }
     }
 
+    /// After a read that ends early, the copy from a provider ends its writes
+    /// on whole spans again, unless it is to read whole spans.
+    #[test]
+    fn provided_store_copy_returns_to_whole_spans() {
+        const MIB: usize = STORE_HASHED_CHUNK_BYTES;
+        let data = stored_payload(4 * MIB + 777);
+        let ends = [MIB + 300_001, 2 * MIB, 3 * MIB + 5];
+        let exact = StoreCopyLimit::Exact(data.len() as u64);
+        let at_most = StoreCopyLimit::AtMost(u64::MAX);
+        let realigned = [MIB, 300_001, MIB - 300_001, MIB, 5, MIB - 5, 777];
+        let whole = [MIB, 300_001, MIB - 300_001, MIB, 5, MIB, 772];
+        for (whole_reads, limit, spans) in [
+            (false, exact, realigned),
+            (false, at_most, realigned),
+            (true, exact, whole),
+            (true, at_most, whole),
+        ] {
+            let hash = SharedHashStream::inline(true, false, false);
+            let mut writer = SpanWriter::default();
+            let written = RarArchive::copy_provided_store(
+                &mut volume_store_reader(&data, &ends, None),
+                &mut writer,
+                &hash,
+                limit,
+                whole_reads,
+                "member.bin",
+            )
+            .expect("copy");
+            assert_eq!(written, data.len() as u64);
+            assert!(writer.bytes == data, "the bytes differ");
+            assert_eq!(writer.spans, spans);
+            let outputs = hash.finalize().expect("finalize");
+            assert_eq!(outputs.crc32, Some(crate::crc::hash(&data)));
+        }
+    }
+
+    /// A read error is returned after everything read before it was written,
+    /// also when the last read before it ended early.
+    #[test]
+    fn provided_store_copy_writes_what_it_read_before_an_error() {
+        const MIB: usize = STORE_HASHED_CHUNK_BYTES;
+        let data = stored_payload(3 * MIB);
+        let ends = [MIB + 9_000];
+        for fail_at in [0, 5, MIB, MIB + 9_000, MIB + 9_016, 2 * MIB + 1] {
+            let mut writer = SpanWriter::default();
+            let err = RarArchive::copy_provided_store(
+                &mut volume_store_reader(&data, &ends, Some(fail_at)),
+                &mut writer,
+                &SharedHashStream::inline(true, false, false),
+                StoreCopyLimit::Exact(data.len() as u64),
+                false,
+                "member.bin",
+            )
+            .expect_err("the read must fail");
+            assert!(err.to_string().contains("scripted read failure"), "{err}");
+            assert!(writer.bytes == data[..fail_at], "fails at {fail_at}");
+        }
+    }
+
+    /// A volume that is still growing returns what it has. That is written
+    /// before the copy asks for more, which is when the rest arrives.
+    #[test]
+    fn provided_store_copy_holds_nothing_back_from_a_growing_volume() {
+        struct Growing<'a> {
+            data: &'a [u8],
+            arrivals: std::slice::Iter<'a, usize>,
+            given: usize,
+            written: &'a RefCell<Vec<u8>>,
+        }
+        impl Read for Growing<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert_eq!(self.written.borrow().len(), self.given, "bytes held back");
+                let arrived = self.arrivals.next().copied().unwrap_or(usize::MAX);
+                let rest = &self.data[self.given..];
+                let read = rest.len().min(arrived).min(buf.len());
+                buf[..read].copy_from_slice(&rest[..read]);
+                self.given += read;
+                Ok(read)
+            }
+        }
+        struct Written<'a>(&'a RefCell<Vec<u8>>);
+        impl Write for Written<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let data = stored_payload(2 * STORE_HASHED_CHUNK_BYTES + 300);
+        let written = RefCell::new(Vec::new());
+        let copied = RarArchive::copy_provided_store(
+            &mut Growing {
+                data: &data,
+                arrivals: [1, 70_000, 15, 400_000, 16].iter(),
+                given: 0,
+                written: &written,
+            },
+            &mut Written(&written),
+            &SharedHashStream::inline(true, false, false),
+            StoreCopyLimit::Exact(data.len() as u64),
+            false,
+            "member.bin",
+        )
+        .expect("copy");
+        assert_eq!(copied, data.len() as u64);
+        assert!(written.take() == data, "the bytes differ");
+    }
+
     /// What the decoder passes on at once goes out in bounded spans, with or
     /// without a hash, and the bytes and checksums are those of one write.
     #[test]
@@ -14402,7 +14553,14 @@ mod tests {
                             } else {
                                 STORE_HASHED_CHUNK_BYTES
                             };
-                            start + (end - start - 1) / read * read
+                            // Reads from a provider end on whole spans of the
+                            // member, the others on those of the volume.
+                            let from = if route == StoredRoute::ProviderToWriter {
+                                0
+                            } else {
+                                start
+                            };
+                            start.max(from + (end - from - 1) / read * read)
                         };
                         // A failed extraction to memory hands nothing back.
                         if route != StoredRoute::ToMemory {
