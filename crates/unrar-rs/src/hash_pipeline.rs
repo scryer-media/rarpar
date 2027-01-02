@@ -56,6 +56,7 @@ use blake2s_simd::Params as Blake2sParams;
     target_arch = "x86_64"
 )))]
 use blake2s_simd::State as Blake2sState;
+use crc_turbo::{CrcAlgorithm, CrcCombine};
 
 /// Chunk buffers cycled between the submitter and the hash workers, sized to
 /// the largest span any submitter fills ([`PENDING_FLUSH_BYTES`]): a larger
@@ -460,7 +461,7 @@ struct CrcLanes {
     crc: u32,
     // Typical streams use one chunk size plus a tail. Keep even irregular
     // producer writes bounded, instead of retaining every length ever seen.
-    ops: VecDeque<(u64, CrcShiftOp)>,
+    ops: VecDeque<(u64, CrcCombine)>,
 }
 
 struct ChunkCrc {
@@ -535,10 +536,10 @@ impl CrcLanes {
             if self.ops.len() == MAX_IN_FLIGHT {
                 self.ops.pop_front();
             }
-            self.ops.push_back((entry.len, CrcShiftOp::new(entry.len)));
+            self.ops.push_back((entry.len, crc_combine(entry.len)));
         }
         let (_, op) = self.ops.iter().find(|(len, _)| *len == entry.len).unwrap();
-        self.crc = op.shift(self.crc) ^ entry.crc;
+        self.crc = op.combine(self.crc.into(), entry.crc.into()) as u32;
         self.next_fold += 1;
         Ok(())
     }
@@ -567,89 +568,10 @@ impl Drop for CrcLanes {
     }
 }
 
-/// Operator that advances a finalized CRC32 past `len` zero bytes, so
-/// per-chunk CRCs can be folded into the CRC of the concatenated stream.
-struct CrcShiftOp {
-    op: Option<[u32; 32]>,
-}
-
-impl CrcShiftOp {
-    fn new(len: u64) -> Self {
-        if len == 0 {
-            return Self { op: None };
-        }
-
-        fn mat_vec(mat: &[u32; 32], mut vec: u32) -> u32 {
-            let mut sum = 0u32;
-            let mut idx = 0usize;
-            while vec != 0 {
-                if vec & 1 != 0 {
-                    sum ^= mat[idx];
-                }
-                vec >>= 1;
-                idx += 1;
-            }
-            sum
-        }
-        fn mat_square(dst: &mut [u32; 32], src: &[u32; 32]) {
-            for n in 0..32 {
-                dst[n] = mat_vec(src, src[n]);
-            }
-        }
-
-        // One-bit shift operator over the reflected CRC32 polynomial; square
-        // it up to the byte level, then square-and-multiply over `len`.
-        let mut odd = [0u32; 32];
-        odd[0] = 0xEDB8_8320;
-        for (n, item) in odd.iter_mut().enumerate().skip(1) {
-            *item = 1 << (n - 1);
-        }
-        let mut even = [0u32; 32];
-        mat_square(&mut even, &odd); // 2 bits
-        mat_square(&mut odd, &even); // 4 bits
-        mat_square(&mut even, &odd); // 8 bits = 1 byte
-
-        let mut combined = [0u32; 32];
-        for (n, item) in combined.iter_mut().enumerate() {
-            *item = 1 << n;
-        }
-        let mut per_step = even;
-        let mut scratch = [0u32; 32];
-        let mut remaining = len;
-        loop {
-            if remaining & 1 != 0 {
-                let previous = combined;
-                for n in 0..32 {
-                    combined[n] = mat_vec(&per_step, previous[n]);
-                }
-            }
-            remaining >>= 1;
-            if remaining == 0 {
-                break;
-            }
-            mat_square(&mut scratch, &per_step);
-            per_step = scratch;
-        }
-
-        Self { op: Some(combined) }
-    }
-
-    fn shift(&self, crc: u32) -> u32 {
-        let Some(ref op) = self.op else {
-            return crc;
-        };
-        let mut sum = 0u32;
-        let mut vec = crc;
-        let mut idx = 0usize;
-        while vec != 0 {
-            if vec & 1 != 0 {
-                sum ^= op[idx];
-            }
-            vec >>= 1;
-            idx += 1;
-        }
-        sum
-    }
+/// The operator that appends `len` bytes to a CRC32: it takes the CRC32 of what
+/// precedes them and their own, and yields that of both.
+fn crc_combine(len: u64) -> CrcCombine {
+    CrcCombine::new(CrcAlgorithm::Crc32IsoHdlc, len)
 }
 
 /// Compares the CRC32 of a segment's bytes with what its header states.
@@ -691,7 +613,7 @@ impl SegmentFold {
     /// Append the `len` bytes that went into `crc`, and return their CRC32.
     fn append(&mut self, len: u64, crc: crate::crc::Crc32) -> u32 {
         let crc = crc.finalize();
-        self.crc = CrcShiftOp::new(len).shift(self.crc) ^ crc;
+        self.crc = crc_combine(len).combine(self.crc.into(), crc.into()) as u32;
         crc
     }
 }
@@ -1818,15 +1740,132 @@ mod tests {
         assert!(outputs.blake2sp.is_none());
     }
 
+    /// The combination written out as a matrix over GF(2), which takes a
+    /// finalized CRC32 past `len` zero bytes, as an independent reference.
+    struct CrcShiftOp {
+        op: Option<[u32; 32]>,
+    }
+
+    impl CrcShiftOp {
+        fn new(len: u64) -> Self {
+            if len == 0 {
+                return Self { op: None };
+            }
+
+            fn mat_vec(mat: &[u32; 32], mut vec: u32) -> u32 {
+                let mut sum = 0u32;
+                let mut idx = 0usize;
+                while vec != 0 {
+                    if vec & 1 != 0 {
+                        sum ^= mat[idx];
+                    }
+                    vec >>= 1;
+                    idx += 1;
+                }
+                sum
+            }
+            fn mat_square(dst: &mut [u32; 32], src: &[u32; 32]) {
+                for n in 0..32 {
+                    dst[n] = mat_vec(src, src[n]);
+                }
+            }
+
+            // One-bit shift operator over the reflected CRC32 polynomial; square
+            // it up to the byte level, then square-and-multiply over `len`.
+            let mut odd = [0u32; 32];
+            odd[0] = 0xEDB8_8320;
+            for (n, item) in odd.iter_mut().enumerate().skip(1) {
+                *item = 1 << (n - 1);
+            }
+            let mut even = [0u32; 32];
+            mat_square(&mut even, &odd); // 2 bits
+            mat_square(&mut odd, &even); // 4 bits
+            mat_square(&mut even, &odd); // 8 bits = 1 byte
+
+            let mut combined = [0u32; 32];
+            for (n, item) in combined.iter_mut().enumerate() {
+                *item = 1 << n;
+            }
+            let mut per_step = even;
+            let mut scratch = [0u32; 32];
+            let mut remaining = len;
+            loop {
+                if remaining & 1 != 0 {
+                    let previous = combined;
+                    for n in 0..32 {
+                        combined[n] = mat_vec(&per_step, previous[n]);
+                    }
+                }
+                remaining >>= 1;
+                if remaining == 0 {
+                    break;
+                }
+                mat_square(&mut scratch, &per_step);
+                per_step = scratch;
+            }
+
+            Self { op: Some(combined) }
+        }
+
+        fn shift(&self, crc: u32) -> u32 {
+            let Some(ref op) = self.op else {
+                return crc;
+            };
+            let mut sum = 0u32;
+            let mut vec = crc;
+            let mut idx = 0usize;
+            while vec != 0 {
+                if vec & 1 != 0 {
+                    sum ^= op[idx];
+                }
+                vec >>= 1;
+                idx += 1;
+            }
+            sum
+        }
+    }
+
+    /// Combining by length agrees with the matrix reference and with one pass
+    /// over the joined bytes, whatever the lengths, zero included.
     #[test]
-    fn crc_shift_op_folds_chunk_crcs() {
-        let data: Vec<u8> = (0..1_000_003).map(|i| (i * 131 % 256) as u8).collect();
-        let whole = crc32fast::hash(&data);
-        for split in [0usize, 1, 63, 4096, 65_536, 999_999, 1_000_003] {
-            let (a, b) = data.split_at(split);
-            let folded =
-                CrcShiftOp::new(b.len() as u64).shift(crc32fast::hash(a)) ^ crc32fast::hash(b);
-            assert_eq!(folded, whole, "split at {split}");
+    fn crc_combine_matches_the_matrix_and_the_joined_bytes() {
+        let data = deterministic_bytes(70_000, 41);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let combine = |a: u32, b: u32, len| crc_combine(len).combine(a.into(), b.into()) as u32;
+
+        for case in 0..2_000u32 {
+            let (mut split, mut end) = (next() as usize % 4_097, next() as usize % 4_097);
+            match case {
+                0 => (split, end) = (0, 0),
+                1 => split = 0,
+                2 => end = 0,
+                3 => (split, end) = (1, 69_999),
+                _ => {}
+            }
+            let (a, b) = data[..split + end].split_at(split);
+            let (crc_a, crc_b) = (crc32fast::hash(a), crc32fast::hash(b));
+            let len = b.len() as u64;
+            let joined = crc32fast::hash(&data[..split + end]);
+            assert_eq!(combine(crc_a, crc_b, len), joined, "{split} + {end}");
+            assert_eq!(CrcShiftOp::new(len).shift(crc_a) ^ crc_b, joined);
+        }
+
+        // Lengths no test could hold in memory, over arbitrary checksums.
+        for shift in 0..64 {
+            for len in [next() >> shift, 1 << shift] {
+                let (a, b) = (next() as u32, next() as u32);
+                assert_eq!(
+                    combine(a, b, len),
+                    CrcShiftOp::new(len).shift(a) ^ b,
+                    "length {len}"
+                );
+            }
         }
     }
 }
