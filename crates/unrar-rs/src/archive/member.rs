@@ -13986,9 +13986,16 @@ mod tests {
         /// Hash pipelines and read-ahead threads an extraction starts by
         /// default on a wide host.
         fn default_threads(self, via_provider: bool) -> (usize, usize) {
+            let apple_silicon = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
             match (self, via_provider) {
                 // Decoded beside the volumes, a CRC32 stays on the decoder.
                 (Self::CompressedCrc, false) => (0, 0),
+                // There a CRC32 on its own is taken where the bytes are.
+                (Self::StoredCrc | Self::EncryptedStoredCrc | Self::CompressedCrc, true)
+                    if apple_silicon =>
+                {
+                    (0, 0)
+                }
                 // A stored copy reads ahead on one thread and hashes on that
                 // one and the calling one. An encrypted one fetches its
                 // ciphertext on another.
@@ -14189,7 +14196,8 @@ mod tests {
     /// alike by default, in serial mode and with inline hashing: the same
     /// bytes, the same bytes per volume and the same errors. A copy to a
     /// writer starts one thread by default, or two for an encrypted member.
-    /// The others start one unless the checksum is combined from the volumes'.
+    /// The others start one unless the checksum is combined from the volumes',
+    /// or is a CRC32 on Apple silicon.
     #[test]
     fn stored_member_across_volumes_copies_alike_in_every_mode() {
         let threshold = crate::hash_pipeline::PIPELINE_MIN_BYTES as usize;
@@ -14232,7 +14240,10 @@ mod tests {
                             if mode == StoredMode::Default && route == StoredRoute::ToWriter {
                                 let encrypted = member == HashedMember::EncryptedStoredCrc;
                                 [1 + usize::from(encrypted), 0, 0]
-                            } else if member == HashedMember::StoredCrc {
+                            } else if member == HashedMember::StoredCrc
+                                || (cfg!(all(target_vendor = "apple", target_arch = "aarch64"))
+                                    && !member.blake())
+                            {
                                 [0, 0, 0]
                             } else {
                                 [0, 1, 0]

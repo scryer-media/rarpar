@@ -7,7 +7,8 @@
 //! - CRC32 uses two chunk workers for completed archives. Results are folded
 //!   in stream order as they arrive, with bounded outstanding work and no
 //!   end-of-member result accumulation or sorting. On Apple silicon the
-//!   coordinator computes it itself (see [`COORDINATOR_CRC`]).
+//!   coordinator computes it itself, and a member with no other checksum gets
+//!   no pipeline: the thread that produces it does (see [`COORDINATOR_CRC`]).
 //! - BLAKE2sp is parallelized by construction: the format defines 8
 //!   independent BLAKE2s leaf streams, interleaved in 64-byte blocks. Each
 //!   incoming chunk is shared with the lane workers, and every worker walks
@@ -98,8 +99,10 @@ const SMALL_PIPELINE_SPAN: usize = 128 * 1024;
 /// Whether the coordinator computes the CRC32 itself instead of fanning chunks
 /// out to [`CrcLanes`]. One Apple silicon core folds CRC32 many times faster
 /// than the kernel copies the same bytes in and out, so there a lane only adds
-/// a wakeup in each direction per chunk and holds its buffer for longer.
-/// Elsewhere one core may not keep up, and the lanes stay.
+/// a wakeup in each direction per chunk and holds its buffer for longer. The
+/// same holds of the coordinator when the CRC32 is all it would compute, so
+/// such a member is hashed where it is produced (see [`worth_a_pipeline`]).
+/// Elsewhere one core may not keep up, and the pipeline and its lanes stay.
 const COORDINATOR_CRC: bool = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
 
 pub(crate) struct HashPipelineOutputs {
@@ -1084,6 +1087,12 @@ fn off_thread(
         && !crate::decompress::policy::inline_hashing()
 }
 
+/// Whether the hashes of a member that may be taken [`off_thread`] start a
+/// pipeline. A CRC32 on its own does not where [`COORDINATOR_CRC`] holds.
+pub(crate) const fn worth_a_pipeline(compute_crc: bool, compute_blake: bool) -> bool {
+    compute_blake || (compute_crc && !COORDINATOR_CRC)
+}
+
 impl SharedHashStream {
     /// The hash stream of a member whose threshold is [`PIPELINE_MIN_BYTES`]
     /// whatever its hashes are.
@@ -1093,7 +1102,9 @@ impl SharedHashStream {
         compute_blake: bool,
         expected_len: u64,
     ) -> std::sync::Arc<Self> {
-        if off_thread(compute_crc, compute_rar14, compute_blake, expected_len) {
+        if off_thread(compute_crc, compute_rar14, compute_blake, expected_len)
+            && worth_a_pipeline(compute_crc, compute_blake)
+        {
             Self::pipelined(HashPipeline::new(compute_crc, compute_blake))
         } else {
             Self::inline(compute_crc, compute_rar14, compute_blake)
@@ -1107,7 +1118,9 @@ impl SharedHashStream {
         compute_blake: bool,
         expected_len: u64,
     ) -> std::sync::Arc<Self> {
-        if off_thread(compute_crc, false, compute_blake, expected_len) {
+        if off_thread(compute_crc, false, compute_blake, expected_len)
+            && worth_a_pipeline(compute_crc, compute_blake)
+        {
             Self::pipelined(HashPipeline::stored(compute_crc, compute_blake))
         } else {
             Self::inline(compute_crc, false, compute_blake)
@@ -2081,7 +2094,7 @@ mod scheduling_tests {
                     assert!(decoded(crc, true, PIPELINE_MIN_BYTES));
                 }
                 assert!(!decoded(true, false, PIPELINE_MIN_BYTES - 1));
-                assert!(decoded(true, false, PIPELINE_MIN_BYTES));
+                assert_eq!(decoded(true, false, PIPELINE_MIN_BYTES), !COORDINATOR_CRC);
 
                 let blake_only = |len| SharedHashStream::blake_for_decoded(len).is_pipelined();
                 assert!(!blake_only(BELOW));
@@ -2099,6 +2112,44 @@ mod scheduling_tests {
         let _serial = crate::DecodeMode::Serial.enter();
         test_policy::with_cpus(16, || {
             assert!(!SharedHashStream::for_decoded(false, true, AT).is_pipelined());
+        });
+    }
+
+    /// A large member with only a CRC32 starts a hashing thread except on
+    /// Apple silicon, and its checksum is the same either way. A BLAKE2sp
+    /// digest keeps the thread everywhere, and a copy that can read ahead
+    /// still overlaps.
+    #[test]
+    fn a_crc_alone_starts_a_hashing_thread_except_on_apple_silicon() {
+        let data: Vec<u8> = (0..PIPELINE_MIN_BYTES as usize + 4_099)
+            .map(|at| ((at * 131) ^ (at >> 9)) as u8)
+            .collect();
+        let len = data.len() as u64;
+        let apple_silicon = cfg!(all(target_vendor = "apple", target_arch = "aarch64"));
+        test_policy::with_cpus(8, || {
+            type Make = fn(bool, bool, u64) -> Arc<SharedHashStream>;
+            let makers: [Make; 3] = [
+                SharedHashStream::for_stored,
+                SharedHashStream::for_decoded,
+                |crc, blake, len| SharedHashStream::new(crc, false, blake, len),
+            ];
+            for make in makers {
+                test_policy::take_pipelines();
+                let stream = make(true, false, len);
+                assert_eq!(stream.is_pipelined(), !apple_silicon);
+                assert_eq!(test_policy::take_pipelines(), usize::from(!apple_silicon));
+                for piece in data.chunks(700_001) {
+                    stream.update(piece).unwrap();
+                }
+                let outputs = stream.finalize().unwrap();
+                assert_eq!(outputs.crc32, Some(crc32fast::hash(&data)));
+
+                for crc in [false, true] {
+                    assert!(make(crc, true, len).is_pipelined());
+                }
+            }
+            assert!(SharedHashStream::for_stored_copy(true, false, false, len).overlaps_copy());
+            assert!(SharedHashStream::for_stored_segments(len, true).overlaps_copy());
         });
     }
 
