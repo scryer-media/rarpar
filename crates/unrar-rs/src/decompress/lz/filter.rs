@@ -157,6 +157,62 @@ fn delta_four_wasm(lanes: [&[u8]; 4], out: &mut [u8]) {
     }
 }
 
+/// Decode the rows that come in whole groups of sixteen and return how many
+/// that is. Every lane is as long as `rows`.
+///
+/// A prefix sum of the sixteen deltas in each lane gives the distance from the
+/// last byte of the previous group, and the interleaving stores put the lanes
+/// of a group in place. All additions wrap within byte lanes.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+fn delta_rows_neon<const CHANNELS: usize>(
+    lanes: [&[u8]; CHANNELS],
+    rows: &mut [[u8; CHANNELS]],
+) -> usize {
+    use core::arch::aarch64::{
+        uint8x16_t, uint8x16x2_t, uint8x16x3_t, uint8x16x4_t, vaddq_u8, vdupq_laneq_u8, vdupq_n_u8,
+        vextq_u8, vld1q_u8, vst1q_u8, vst2q_u8, vst3q_u8, vst4q_u8, vsubq_u8,
+    };
+
+    const { assert!(CHANNELS >= 1 && CHANNELS <= 4) };
+    let zero = vdupq_n_u8(0);
+    let mut carry = [zero; CHANNELS];
+    let (groups, _) = rows.as_chunks_mut::<16>();
+    let streams = lanes.map(|lane| &lane.as_chunks::<16>().0[..groups.len()]);
+    for (index, group) in groups.iter_mut().enumerate() {
+        let values: [uint8x16_t; CHANNELS] = std::array::from_fn(|channel| {
+            let deltas: &[u8; 16] = &streams[channel][index];
+            // SAFETY: `deltas` is a reference to sixteen bytes, and the load
+            // has no alignment requirement.
+            let mut sum = unsafe { vld1q_u8(deltas.as_ptr()) };
+            sum = vaddq_u8(sum, vextq_u8::<15>(zero, sum));
+            sum = vaddq_u8(sum, vextq_u8::<14>(zero, sum));
+            sum = vaddq_u8(sum, vextq_u8::<12>(zero, sum));
+            sum = vaddq_u8(sum, vextq_u8::<8>(zero, sum));
+            let values = vsubq_u8(carry[channel], sum);
+            carry[channel] = vdupq_laneq_u8::<15>(values);
+            values
+        });
+        let dst = group.as_flattened_mut().as_mut_ptr();
+        // SAFETY: `dst` points at the `16 * CHANNELS` bytes of `group`, which
+        // is borrowed mutably. Each arm stores exactly that many for its value
+        // of `CHANNELS`, and the stores have no alignment requirement. The
+        // assertion above leaves no other value.
+        unsafe {
+            match CHANNELS {
+                1 => vst1q_u8(dst, values[0]),
+                2 => vst2q_u8(dst, uint8x16x2_t(values[0], values[1])),
+                3 => vst3q_u8(dst, uint8x16x3_t(values[0], values[1], values[2])),
+                _ => vst4q_u8(
+                    dst,
+                    uint8x16x4_t(values[0], values[1], values[2], values[3]),
+                ),
+            }
+        }
+    }
+    groups.len() * 16
+}
+
 /// Undo a delta with few channels one output row at a time.
 ///
 /// Each byte depends on the one before it in its own channel only, so a row's
@@ -172,8 +228,21 @@ fn delta_rows<const CHANNELS: usize>(src: &[u8], out: &mut [u8]) {
 
     let mut prev = [0u8; CHANNELS];
     let full = lanes.map(|lane| &lane[..rows.len()]);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
     let start = 0;
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let start = {
+        // SAFETY: the only requirement is NEON, and this is compiled only where
+        // the whole build has it.
+        let rows_done = unsafe { delta_rows_neon(full, rows) };
+        if rows_done != 0 {
+            prev = rows[rows_done - 1];
+        }
+        rows_done
+    };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let start = if CHANNELS == 4 && rows.len() >= 16 {
         let rows_done = rows.len() / 16 * 16;
@@ -617,24 +686,64 @@ mod tests {
         (*state >> 40) as u8
     }
 
+    fn delta_byte_loop(src: &[u8], channels: u8) -> Vec<u8> {
+        let mut expected = vec![0u8; src.len()];
+        let mut encoded = src.iter();
+        for channel in 0..usize::from(channels) {
+            let mut prev = 0u8;
+            for byte in expected
+                .iter_mut()
+                .skip(channel)
+                .step_by(usize::from(channels))
+            {
+                prev = prev.wrapping_sub(*encoded.next().unwrap());
+                *byte = prev;
+            }
+        }
+        expected
+    }
+
+    /// Random lengths at random places in a larger buffer: whatever the
+    /// alignment, nothing outside the output changes.
+    #[test]
+    fn delta_matches_the_byte_loop_at_every_offset() {
+        let mut state = 13u64;
+        let mut random = |below: usize| {
+            let value = usize::from(filter_bytes(&mut state)) << 8;
+            (value | usize::from(filter_bytes(&mut state))) % below
+        };
+        for round in 0..3000 {
+            // Short blocks, whole groups give or take a byte, and any length.
+            let len = match round % 4 {
+                0 => random(40),
+                1 => (16 * (1 + random(12)) * (1 + random(4)) + random(3)).saturating_sub(1),
+                _ => random(3000),
+            };
+            let (from, to) = (random(33), random(33));
+            let channels = 1 + random(if round % 8 == 0 { 32 } else { 5 }) as u8;
+            let source: Vec<u8> = (0..from + len).map(|_| random(256) as u8).collect();
+            let encoded = &source[from..];
+
+            let mut out = vec![0xAAu8; to + len + 64];
+            apply_delta_into(encoded, &mut out[to..to + len], channels);
+
+            let case = format!("len {len} channels {channels} from {from} to {to}");
+            assert!(
+                out[to..to + len] == delta_byte_loop(encoded, channels),
+                "{case}"
+            );
+            assert!(out[..to].iter().all(|&byte| byte == 0xAA), "{case}");
+            assert!(out[to + len..].iter().all(|&byte| byte == 0xAA), "{case}");
+        }
+    }
+
     #[test]
     fn delta_matches_the_byte_loop_for_every_channel_count() {
         let mut state = 7u64;
         for len in (0..70usize).chain(125..=133).chain([255, 256, 1021, 4097]) {
             let src: Vec<u8> = (0..len).map(|_| filter_bytes(&mut state)).collect();
             for channels in 1..=32u8 {
-                let mut expected = vec![0u8; len];
-                let mut src_pos = 0;
-                for channel in 0..usize::from(channels) {
-                    let mut prev = 0u8;
-                    let mut dest = channel;
-                    while dest < len {
-                        prev = prev.wrapping_sub(src[src_pos]);
-                        expected[dest] = prev;
-                        src_pos += 1;
-                        dest += usize::from(channels);
-                    }
-                }
+                let expected = delta_byte_loop(&src, channels);
                 let mut out = vec![0xAAu8; len];
                 apply_delta_into(&src, &mut out, channels);
                 assert_eq!(out, expected, "len {len} channels {channels}");

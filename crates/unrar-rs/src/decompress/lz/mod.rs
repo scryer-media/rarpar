@@ -625,10 +625,13 @@ pub struct LzDecoder {
     parallel_mode_exhausted: bool,
     /// Recycled input staging buffer for the streaming decode paths.
     ///
-    /// Allocated on the first streaming decode and reset per member, so a
-    /// multi-member archive pays for the staging area once rather than once
-    /// per file.
+    /// Sized to the first member that streams through it and reset per member,
+    /// so a multi-member archive pays for a new staging area only when a member
+    /// calls for a larger one.
     staged_input: Option<StagedInput>,
+    /// Recycled input buffer of the single-threaded streaming decode, so that
+    /// each member does not clear and fault in a new one.
+    input_buffer: Option<Box<[u8]>>,
     /// Batches this decoder streamed behind an earlier one in the same ring.
     ///
     /// Per instance, so a test that owns its decoder observes only the
@@ -702,6 +705,7 @@ impl LzDecoder {
             parallel_batch_scratch: parallel::BatchScratch::default(),
             parallel_mode_exhausted: false,
             staged_input: None,
+            input_buffer: None,
             #[cfg(test)]
             pipelined_dispatches: 0,
             #[cfg(test)]
@@ -1772,7 +1776,7 @@ impl LzDecoder {
             return self.decompress_reader_to_writer_single_thread(input, unpacked_size, writer, 0);
         }
 
-        let mut staged = self.take_staged_input();
+        let mut staged = self.take_staged_input(unpacked_size);
         let result =
             self.decompress_reader_to_writer_staged(&mut input, unpacked_size, writer, &mut staged);
         self.recycle_staged_input(staged);
@@ -1982,7 +1986,7 @@ impl LzDecoder {
         mut output_size: u64,
     ) -> RarResult<u64> {
         self.begin_file_decode(unpacked_size);
-        let mut reader = StreamingBitReader::new(input);
+        let mut reader = StreamingBitReader::with_buffer(input, self.take_input_buffer());
 
         while output_size < self.decode_limit() {
             if self.block_bits_remaining <= 0 {
@@ -1996,6 +2000,7 @@ impl LzDecoder {
             self.decode_block(&mut reader, self.decode_limit(), &mut output_size, writer)?;
         }
 
+        self.input_buffer = Some(reader.into_buffer());
         self.flush_filters_and_write(writer)?;
         Ok(self.current_file_emitted)
     }
@@ -2135,7 +2140,7 @@ impl LzDecoder {
         W: Write,
         F: FnMut(usize) -> RarResult<W>,
     {
-        let mut staged = self.take_staged_input();
+        let mut staged = self.take_staged_input(unpacked_size);
         let result = self.decompress_reader_to_writer_chunked_staged(
             &mut input,
             unpacked_size,
@@ -2398,7 +2403,7 @@ impl LzDecoder {
         F: FnMut(usize) -> RarResult<W>,
     {
         self.begin_file_decode(unpacked_size);
-        let mut reader = StreamingBitReader::new(input);
+        let mut reader = StreamingBitReader::with_buffer(input, self.take_input_buffer());
         let mut output_size: u64 = 0;
         let mut boundary_idx = 0;
 
@@ -2447,6 +2452,7 @@ impl LzDecoder {
             // in-flight-block-finishes-first rule is unchanged.
         }
 
+        self.input_buffer = Some(reader.into_buffer());
         self.flush_filters_and_write(erase(&mut current_writer))?;
         let chunk_bytes = self.current_file_emitted - chunk_start;
         if chunk_bytes > 0 || chunks.is_empty() {
@@ -2662,15 +2668,25 @@ impl LzDecoder {
         Ok(())
     }
 
-    /// Borrow the recycled input stage, or allocate it on first streaming use.
-    fn take_staged_input(&mut self) -> StagedInput {
-        match self.staged_input.take() {
-            Some(mut staged) => {
-                staged.reset();
-                staged
-            }
-            None => StagedInput::new(),
+    /// Borrow the recycled input stage, or allocate one where there is none or
+    /// it is smaller than a member of `unpacked_size` bytes calls for.
+    fn take_staged_input(&mut self, unpacked_size: u64) -> StagedInput {
+        let capacity = staged_input::capacity_for(unpacked_size);
+        if let Some(mut staged) = self.staged_input.take()
+            && staged.capacity() >= capacity
+        {
+            staged.reset();
+            return staged;
         }
+        StagedInput::new(capacity)
+    }
+
+    /// Take the recycled single-threaded input buffer, or allocate one. A
+    /// member that fails drops it, and the next one allocates again.
+    fn take_input_buffer(&mut self) -> Box<[u8]> {
+        self.input_buffer
+            .take()
+            .unwrap_or_else(StreamingBitReader::<std::io::Empty>::alloc_buffer)
     }
 
     fn recycle_staged_input(&mut self, staged: StagedInput) {
@@ -3631,6 +3647,40 @@ mod tests {
                 .as_ptr(),
             staged_ptr
         );
+    }
+
+    /// The bytes an earlier member left in the recycled buffer are not decoded.
+    #[test]
+    fn a_reused_decoder_recycles_its_single_threaded_input_buffer() {
+        let Some(member) = fixture_member("test_read_format_rar5_win32.rar", "test.bin") else {
+            return;
+        };
+        let decode = |decoder: &mut LzDecoder| {
+            let mut out = Vec::new();
+            decoder
+                .decompress_reader_to_writer_single_thread(
+                    member.packed.as_slice(),
+                    member.unpacked_size,
+                    &mut out,
+                    0,
+                )
+                .unwrap();
+            out
+        };
+        let buffer_ptr = |decoder: &LzDecoder| {
+            let buffer = decoder.input_buffer.as_ref();
+            buffer.expect("the buffer survives the member").as_ptr()
+        };
+
+        let mut decoder = LzDecoder::try_new(128 * 1024, member.version).unwrap();
+        let expected = decode(&mut decoder);
+        assert_eq!(expected.len() as u64, member.unpacked_size);
+        let first = buffer_ptr(&decoder);
+        decoder.input_buffer.as_mut().unwrap().fill(0xa5);
+
+        decoder.prepare_reuse(128 * 1024, member.version).unwrap();
+        assert!(decode(&mut decoder) == expected);
+        assert_eq!(buffer_ptr(&decoder), first);
     }
 
     #[test]
@@ -4708,5 +4758,148 @@ mod tests {
         decode(&mut decoder, &block(&first, true));
         assert_ne!(Arc::as_ptr(decoder.nc_table.as_ref().unwrap()), storage);
         assert!((0..1 << 15).all(|bits| held.lookup(bits << 1) == before[bits as usize]));
+    }
+
+    /// The buffered block paths: a member with a malformed table in it fails
+    /// like the serial decoder, and the set in force before it stays usable.
+    #[test]
+    fn a_malformed_table_after_good_blocks_fails_alike_on_every_path() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut model = TestModel::new(128 * 1024);
+        let mut block = |tables: &TestTables, carried: bool, last: bool, stream: &mut Vec<u8>| {
+            let mut payload = Vec::new();
+            if carried {
+                tables.write(&mut payload);
+            }
+            for _ in 0..3000 {
+                let symbol = random_test_symbol(&model, &mut state);
+                tables.symbol(&mut payload, symbol);
+                model.apply(symbol);
+            }
+            write_test_block(stream, &payload, carried, last);
+            model.output.len()
+        };
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let sets: Vec<_> = (0..6).map(|_| TestTables::random(&mut rng)).collect();
+
+        let mut good = Vec::new();
+        let mut good_size = 0;
+        for (index, tables) in sets.iter().enumerate() {
+            good_size = block(tables, true, index + 1 == sets.len(), &mut good);
+        }
+        let mut after = Vec::new();
+        let total = block(sets.last().unwrap(), false, true, &mut after);
+
+        // Lengths of 1 for symbols 0 and 16, then symbol 16: a repeat with
+        // nothing in front of it.
+        let mut payload = Vec::new();
+        for symbol in 0..huffman::HUFF_BC {
+            write_test_bits(&mut payload, u32::from(symbol == 0 || symbol == 16), 4);
+        }
+        write_test_bits(&mut payload, 0xffff, 16);
+        let mut lone = Vec::new();
+        write_test_block(&mut lone, &payload, true, true);
+        // The same block behind good ones that carry tables and write nothing
+        // the next member could see, and a good one behind it.
+        let mut among = Vec::new();
+        for tables in &sets {
+            let mut payload = Vec::new();
+            tables.write(&mut payload);
+            write_test_block(&mut among, &payload, true, false);
+        }
+        write_test_block(&mut among, &payload, true, false);
+        let mut payload = Vec::new();
+        sets[0].write(&mut payload);
+        sets[0].symbol(&mut payload, TestSymbol::Literal(7));
+        write_test_block(&mut among, &payload, true, true);
+
+        let run = |decoder: &mut LzDecoder, stream: &[u8], size: usize| {
+            let mut output = Vec::new();
+            decoder.prepare_solid_continuation();
+            decoder
+                .decompress_reader_to_writer(stream, size as u64, &mut output)
+                .map(|_| output)
+        };
+        let mut errors = Vec::new();
+        for serial in [true, false] {
+            let _serial = serial.then(|| crate::DecodeMode::Serial.enter());
+            let mut decoder = LzDecoder::new(128 * 1024, 0);
+            assert!(run(&mut decoder, &good, good_size).unwrap() == model.output[..good_size]);
+            let error = run(&mut decoder, &lone, 1).unwrap_err();
+            assert!(matches!(error, RarError::CorruptArchive { .. }));
+            errors.push(error.to_string());
+            let output = run(&mut decoder, &after, total - good_size).unwrap();
+            assert!(output == model.output[good_size..], "serial {serial}");
+
+            let mut decoder = LzDecoder::new(128 * 1024, 0);
+            errors.push(run(&mut decoder, &among, 1).unwrap_err().to_string());
+        }
+        for error in errors {
+            assert!(error.contains("repeat used at index zero"), "{error}");
+        }
+    }
+
+    /// A member packed into far more bytes than it unpacks to passes through a
+    /// stage sized for its content, and a block of the largest size that is
+    /// not a large one is staged whole.
+    #[test]
+    fn a_stage_sized_to_the_member_holds_whole_blocks() {
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let tables = TestTables::random(&mut state);
+        let mut model = TestModel::new(128 * 1024);
+        let mut stream = Vec::new();
+        for block in 0..2000 {
+            let mut payload = Vec::new();
+            tables.write(&mut payload);
+            let literal = TestSymbol::Literal(test_rng(&mut state) as u8);
+            tables.symbol(&mut payload, literal);
+            model.apply(literal);
+            write_test_block(&mut stream, &payload, true, block == 1999);
+        }
+        assert!(stream.len() > 2 * staged_input::capacity_for(2000));
+
+        let mut decoder = LzDecoder::new(128 * 1024, 0);
+        let mut decode = |stream: &[u8], expected: &[u8]| {
+            let mut output = Vec::new();
+            decoder.prepare_solid_continuation();
+            decoder
+                .decompress_reader_to_writer(stream, expected.len() as u64, &mut output)
+                .unwrap();
+            assert!(output == expected);
+            decoder.staged_input.as_ref().map(StagedInput::capacity)
+        };
+        let Some(capacity) = decode(&stream, &model.output) else {
+            // The parallel path is switched off.
+            return;
+        };
+        assert_eq!(capacity, staged_input::capacity_for(2000));
+        assert!(capacity < staged_input::LOGICAL_CAPACITY);
+
+        // One literal and then literals up to the size limit of a block.
+        let mut payload = Vec::new();
+        tables.write(&mut payload);
+        let start = model.output.len();
+        while payload.len() + 15 <= STREAMING_LARGE_BLOCK_BYTES as usize * 8 {
+            let literal = TestSymbol::Literal(test_rng(&mut state) as u8);
+            tables.symbol(&mut payload, literal);
+            model.apply(literal);
+        }
+        let mut stream = Vec::new();
+        write_test_block(&mut stream, &payload, true, false);
+        write_test_block(&mut stream, &payload, true, true);
+        let repeated = model.output[start..].to_vec();
+        model.output.extend_from_slice(&repeated);
+
+        // Declared sizes that keep the stage, then one that needs a larger.
+        parallel::reset_streaming_block_fallback_count();
+        let expected = &model.output[start..];
+        assert_eq!(decode(&stream, &expected[..1000]), Some(capacity));
+        assert_eq!(parallel::streaming_block_fallback_count(), 0);
+        let larger = decode(&stream, expected).unwrap();
+        assert_eq!(larger, staged_input::capacity_for(expected.len() as u64));
+        assert!(larger > capacity);
+        assert_eq!(parallel::streaming_block_fallback_count(), 0);
+        // A smaller member keeps the larger stage.
+        assert_eq!(decode(&stream, &expected[..1000]), Some(larger));
     }
 }

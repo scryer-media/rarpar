@@ -21,7 +21,7 @@ crate.
 | Crate | Unsafe-bearing code |
 | --- | --- |
 | `reedsolomon-rs` | GF(2^8)/GF(2^16) SIMD kernels (`gf_simd`, `gf8`, `gf_pmul`, `sve2`: SSSE3/AVX2/AVX-512/GFNI, NEON, SVE2); the FFT's shared row banks and raw row views (`fft`); the tiled inversion's byte views (`matrix_tiled`); the x86-64 XOR JIT (`xor_jit`: W^X mappings and an `asm!` trampoline); the Metal and wgpu backends (opt-in features) |
-| `unrar-rs` | The LZ window and bit readers' unaligned loads and stores (`decompress::lz::window`, `block_reader`); the parallel RAR5 decoder's fast symbol path (`decompress::lz::parallel`); BLAKE2sp and AES SIMD (`crypto::`); the AWS-LC backend's FFI; member metadata FFI (`archive::member`: umask, owners, extended attributes, Windows security); `mktime` in `rar4` |
+| `unrar-rs` | The LZ window and bit readers' unaligned loads and stores (`decompress::lz::window`, `block_reader`); the parallel RAR5 decoder's fast symbol path (`decompress::lz::parallel`); the RAR5 delta filter's AArch64 NEON and SIMD128 kernels (`decompress::lz::filter`); BLAKE2sp and AES SIMD (`crypto::`); the AWS-LC backend's FFI; member metadata FFI (`archive::member`: umask, owners, extended attributes, Windows security); `mktime` in `rar4` |
 | `par2-rs` | The repair controller's interleaved output pointers and packed checksums (`repair`); MD5 SIMD (`md5_simd`); the single-stream and paired MD5 assembly (`md5_asm`, `md5_avx512_asm`, `md5_pair_asm`, reached through `checksum`); checksum tests' guard-page mmap/mprotect wrapper; the repair transform and matrix byte views; `openat`/`unlinkat` (`disk`); create's aligned encode buffers and JIT calls (`create::encode`); output-file FFI (`create::output`); the repairer's `MappedFile` mmap wrapper (`repairer`); `posix_fadvise` on Linux for sources of 64 MiB or more (`file_cache`) |
 | `blake3-scryer-media` | The AArch64 NEON BLAKE3 kernel, its SVE2 build, and its tests' guard-page mapping |
 | `par3-rs` | Only OS FFI: `statfs`/`GetVolumePathNameW` (`mount`), `fclonefileat`/`FICLONE`/`copy_file_range` (`repair_tree_clone`), Windows file identity (`repair_tree_windows`), `posix_fadvise` on Linux and `F_RDADVISE` on macOS for read-ahead advice (`runtime_handles`). Its threading (hash, FFT, repair and creation pools) has no unsafe code but is where a race would come from |
@@ -48,6 +48,16 @@ BLAKE2sp's `crypto::` tests exercise the x86 kernels available on the host,
 including AVX-512VL, and the AArch64 whole-tree SVE2 bulk path when available.
 The `gf_simd` tests compare four-source GF16 accumulation against independent
 scalar accumulation, including unaligned starts and tails on the native kernels.
+
+The RAR5 delta filter's NEON kernel decodes groups of sixteen rows for one to
+four channels; the scalar loop takes the remainder and every other channel
+count. Each load and store covers one fixed-size array obtained in safe code.
+NEON is the AArch64 baseline, so the kernel always runs there.
+`delta_matches_the_byte_loop_for_every_channel_count` and
+`delta_matches_the_byte_loop_at_every_offset` compare it with a byte loop over
+empty and short blocks, group boundaries, random lengths, 1 to 32 channels and
+unaligned inputs and outputs, and check the bytes around the output. Both are
+in `decompress::`, which the ARM64 Memcheck and AddressSanitizer jobs select.
 
 The `blake2sp_wasm_check` example exercises the SIMD128 path against the
 reference digest under a WebAssembly engine.

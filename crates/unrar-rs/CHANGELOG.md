@@ -21,6 +21,27 @@
   member extracts in 47% to 58% of the instructions. Output is unchanged.
   Builds without `simd128` and native builds keep their backends, and
   `crypto-host` still hands decryption to the embedder.
+- Extraction takes fewer instructions and less memory; see
+  [the measurements](https://github.com/scryer-media/rarpar/blob/main/docs/unrar-memory-performance.md).
+  Output is unchanged.
+  - On Apple Silicon a member of 8 MiB or more whose only hash is CRC32 is
+    hashed on the calling thread instead of a thread of its own.
+  - CRC32 values of adjacent ranges are combined with `crc-turbo`.
+  - Decoded output reaches the caller's writer in writes of at most 1 MiB.
+  - After a read of stored data that ends at a volume boundary, the next one
+    completes the current 1 MiB span.
+  - The multi-threaded RAR5 decoder rebuilds its Huffman tables in place
+    instead of allocating a set for each block that carries one, and sizes
+    its input buffer to the member, from 192 KiB to 4 MiB.
+  - RAR5 delta filters of one to four channels are decoded with NEON on
+    AArch64.
+  - The key cache for a member read across volumes is created on first use.
+  - A compressed member with less than 256 KiB of packed data is read
+    straight into the decoder's input buffer. The single-threaded RAR5
+    decoder keeps that buffer from one member to the next.
+  - `Entry` builds its `MemberInfo` on the first call that needs it.
+  - A RAR5 header is read with two reads instead of three, and opening a
+    member or volume makes fewer allocations.
 
 ## 0.17.2
 

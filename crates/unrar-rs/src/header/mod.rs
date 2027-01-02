@@ -830,7 +830,7 @@ fn parse_encrypted_headers<R: Read + Seek>(
         let vint_encoded = common::vint_encode_for_crc(header_size, vint_len);
         let computed_crc = {
             let mut hasher = crc32fast::Hasher::new();
-            hasher.update(&vint_encoded);
+            hasher.update(&vint_encoded[..vint_len]);
             hasher.update(&body);
             hasher.finalize()
         };
@@ -2924,7 +2924,7 @@ mod tests {
         let archive = build_test_many_member_archive(files, 10, false, None);
         let (plain, plain_reads, plain_seeks) =
             window::testing::with_capacity(0, || count_calls(&archive, None));
-        assert!(plain_reads >= 3 * files, "{plain_reads} reads");
+        assert!(plain_reads >= 2 * files, "{plain_reads} reads");
         assert!(plain_seeks >= 2 * files, "{plain_seeks} seeks");
 
         let (parsed, reads, seeks) = count_calls(&archive, None);

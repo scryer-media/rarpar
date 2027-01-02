@@ -7,6 +7,8 @@
 //! running Windows version would open as a device gets a leading `_`. That is
 //! `NUL` on every version, and `aux.txt` only before Windows 11.
 
+use std::borrow::Cow;
+
 use crate::types::{ArchiveFormat, HostOs};
 use unicode_normalization::UnicodeNormalization;
 
@@ -69,10 +71,12 @@ fn sanitize_member_path_with(
     let cleaned = raw.split_once('\0').map_or(raw, |(prefix, _)| prefix);
     let converted = match format {
         ArchiveFormat::Rar5 if target_is_windows || matches!(host_os, HostOs::Windows) => {
-            cleaned.replace('\\', "_")
+            Cow::Owned(cleaned.replace('\\', "_"))
         }
-        ArchiveFormat::Rar5 => cleaned.to_string(),
-        ArchiveFormat::Rar4 | ArchiveFormat::Rar14 => cleaned.replace('\\', "/"),
+        ArchiveFormat::Rar4 | ArchiveFormat::Rar14 if cleaned.contains('\\') => {
+            Cow::Owned(cleaned.replace('\\', "/"))
+        }
+        _ => Cow::Borrowed(cleaned),
     };
 
     let start = convert_path_start(&converted, target_is_windows);

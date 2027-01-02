@@ -16,7 +16,7 @@ use tracing::warn;
 
 use crate::error::{RarError, RarResult};
 use crate::limits::RAR5_MAX_HEADER_BODY;
-use crate::vint;
+use crate::vint::{self, VINT_MAX_BYTES};
 
 /// Maximum header body size accepted by the RAR5 parser.
 ///
@@ -131,17 +131,29 @@ pub(crate) fn read_raw_header_sized<R: Read + Seek>(
 ) -> RarResult<Option<RawHeader>> {
     let offset = reader.stream_position().map_err(RarError::from)?;
 
-    // Read CRC32 (4 bytes little-endian)
-    let mut crc_buf = [0u8; 4];
-    match reader.read_exact(&mut crc_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(RarError::from(e)),
+    // The CRC32 (4 bytes little-endian) and the first byte of the header size,
+    // which every header has, asked for together.
+    let mut start = [0u8; 5];
+    let mut held = loop {
+        match reader.read(&mut start) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            read => break read.unwrap_or(0),
+        }
+    };
+    if held < 4 {
+        // The reader ended, failed or came up short. Asking for the CRC32
+        // alone gives its own answer for those bytes and no others.
+        match reader.read_exact(&mut start[held..4]) {
+            Ok(()) => held = 4,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(RarError::from(e)),
+        }
     }
-    let stored_crc = u32::from_le_bytes(crc_buf);
+    let stored_crc = u32::from_le_bytes([start[0], start[1], start[2], start[3]]);
 
     // Read header size vint
-    let (header_size, header_size_vint_len) = vint::read_vint_from(reader)?;
+    let (header_size, header_size_vint_len) =
+        vint::read_vint_from(&mut start[4..held].chain(&mut *reader))?;
 
     validate_header_size(offset, header_size, header_size_vint_len)?;
     *size = Some(4 + header_size_vint_len as u64 + header_size);
@@ -162,7 +174,7 @@ pub(crate) fn read_raw_header_sized<R: Read + Seek>(
         let mut hasher = crc32fast::Hasher::new();
         // CRC covers the header size vint encoding and then the body
         let header_size_encoded = vint_encode_for_crc(header_size, header_size_vint_len);
-        hasher.update(&header_size_encoded);
+        hasher.update(&header_size_encoded[..header_size_vint_len]);
         hasher.update(&body);
         hasher.finalize()
     };
@@ -231,19 +243,19 @@ pub fn skip_data_area<R: Read + Seek>(reader: &mut R, raw: &RawHeader) -> RarRes
     Ok(())
 }
 
-/// Re-encode a vint value to the exact number of bytes for CRC calculation.
-pub(crate) fn vint_encode_for_crc(value: u64, byte_count: usize) -> Vec<u8> {
+/// Re-encode a vint value to the exact number of bytes for CRC calculation:
+/// the first `byte_count` of the returned array, no more than a vint has.
+pub(crate) fn vint_encode_for_crc(value: u64, byte_count: usize) -> [u8; VINT_MAX_BYTES] {
     // We need to produce exactly `byte_count` bytes encoding `value`.
     // Leading 0x80 padding bytes are allowed.
-    let mut result = Vec::with_capacity(byte_count);
+    let mut result = [0u8; VINT_MAX_BYTES];
     let mut v = value;
-    for i in 0..byte_count {
-        let mut byte = (v & 0x7F) as u8;
+    for (i, out) in result.iter_mut().take(byte_count).enumerate() {
+        *out = (v & 0x7F) as u8;
         v >>= 7;
         if i < byte_count - 1 {
-            byte |= 0x80;
+            *out |= 0x80;
         }
-        result.push(byte);
     }
     result
 }
@@ -254,7 +266,13 @@ pub(crate) fn vint_encode_for_crc(value: u64, byte_count: usize) -> Vec<u8> {
 /// overlong sequences are decoded instead of rejected. Header readers keep the
 /// decoded prefix before the first malformed byte and stop at the first NUL byte.
 pub(crate) fn decode_utf8_prefix_until_nul(bytes: &[u8]) -> String {
-    decode_utf8_prefix_until_nul_with_encoded_bytes(bytes).0
+    let end = bytes.iter().position(|byte| *byte == 0);
+    let bytes = &bytes[..end.unwrap_or(bytes.len())];
+    // Well-formed text decodes to itself.
+    std::str::from_utf8(bytes).map_or_else(
+        |_| decode_utf8_prefix_until_nul_with_encoded_bytes(bytes).0,
+        str::to_owned,
+    )
 }
 
 pub(crate) fn decode_utf8_prefix_until_nul_with_encoded_bytes(bytes: &[u8]) -> (String, Vec<u8>) {
@@ -501,6 +519,77 @@ mod tests {
             decode_utf8_prefix_until_nul_with_encoded_bytes(b"a\xc0\xaf\xed\xa0\x80");
         assert_eq!(text, "a/\u{fffd}");
         assert_eq!(bytes, b"a/\xed\xa0\x80");
+    }
+
+    /// Text taken whole when it is well formed decodes as the scalar decoder
+    /// reads it, whatever the bytes are.
+    #[test]
+    fn utf8_prefix_decoder_agrees_with_the_scalar_decoder() {
+        let pieces: [&[u8]; 12] = [
+            b"a",
+            b"dir/",
+            "\u{e9}".as_bytes(),
+            "\u{65e5}".as_bytes(),
+            "\u{fffe}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            "\u{10ffff}".as_bytes(),
+            b"\0",
+            b"\xff",
+            b"\xe2",
+            b"\xc0\xaf",
+            b"\xed\xa0\x80",
+        ];
+        let mut state = 7u32;
+        for _ in 0..2_000 {
+            let mut text = Vec::new();
+            for _ in 0..6 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.extend_from_slice(pieces[(state >> 16) as usize % pieces.len()]);
+            }
+            assert_eq!(
+                decode_utf8_prefix_until_nul(&text),
+                decode_utf8_prefix_until_nul_with_encoded_bytes(&text).0,
+                "{text:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_takes_two_reads_and_no_byte_past_its_end() {
+        use crate::header::window::testing::Probe;
+
+        let mut data = build_header(1, 0, &[0; 20]);
+        let end = data.len() as u64;
+        data.extend_from_slice(&[0xee; 50]);
+        let mut probe = Probe::new(&data);
+        let raw = read_raw_header(&mut probe).unwrap().unwrap();
+        assert_eq!(raw.body.len() as u64 + 5, end);
+        assert_eq!((probe.reads, probe.position()), (2, end));
+    }
+
+    /// A header cut anywhere, over a reader that returns whole requests or a
+    /// byte at a time.
+    #[test]
+    fn a_cut_header_ends_the_same_way_however_it_is_read() {
+        use crate::header::window::testing::Probe;
+
+        // A size field of two bytes.
+        let data = build_header(1, 0, &[0; 200]);
+        for cut in 0..data.len() {
+            for chunk in [1, usize::MAX] {
+                let mut probe = Probe::new(&data[..cut]);
+                probe.chunk = chunk;
+                let result = read_raw_header(&mut probe);
+                match cut {
+                    0..4 => assert!(matches!(result, Ok(None)), "{cut}: {result:?}"),
+                    _ => assert!(
+                        matches!(result, Err(RarError::TruncatedHeader { .. })),
+                        "{cut}: {result:?}"
+                    ),
+                }
+                assert_eq!(probe.position(), cut as u64);
+            }
+        }
     }
 
     fn build_header(header_type: u64, header_flags: u64, type_body: &[u8]) -> Vec<u8> {
