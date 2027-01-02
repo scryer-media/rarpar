@@ -480,8 +480,8 @@ jobs:
       - name: Check par2-rs and par3-rs for wasm32-unknown-unknown
         # Compile checks only: the target has no filesystem, so nothing here
         # can run. par2-rs is checked as a consumer that names no feature
-        # gets it and on the RustCrypto backend; par3-rs with and without
-        # its wasm SIMD feature.
+        # gets it, on the RustCrypto backend, and with simd128 and its wasm
+        # SIMD feature; par3-rs with and without its wasm SIMD feature.
         env:
           RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=.
         run: |
@@ -490,6 +490,8 @@ jobs:
           cargo check --locked -p par2-rs --no-default-features --features crypto-rust --target wasm32-unknown-unknown
           cargo check --locked -p par3-rs --target wasm32-unknown-unknown
           cargo check --locked -p par3-rs --features wasm-simd --target wasm32-unknown-unknown
+          RUSTFLAGS="$RUSTFLAGS -C target-feature=+simd128" \
+            cargo check --locked -p par2-rs --features wasm-simd --target wasm32-unknown-unknown
       - name: Check blake3-scryer-media and its tests for wasm
         # Every wasm target the par3-rs and par2-rs artifacts ship on. The
         # crate is the `blake3` crate there; this keeps the tests, the

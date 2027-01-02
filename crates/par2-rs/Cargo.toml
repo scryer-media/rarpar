@@ -2,7 +2,7 @@
 name = "par2-rs"
 description = "PAR2 parity verification and repair"
 readme = "README.md"
-version = "0.15.7"
+version = "0.15.8"
 edition.workspace = true
 rust-version = "1.94"
 license = "Apache-2.0"
@@ -43,6 +43,13 @@ slow-tests = []
 # Experimental PAR2 BLAKE3 digest extension. On by default; a consumer that
 # sets `default-features = false` gets it only by naming this feature.
 blake3 = ["dep:blake3", "dep:blake3-scryer-media", "blake3/rayon"]
+# For a wasm build compiled with `-C target-feature=+simd128` that has `blake3`
+# on: forwards blake3's `wasm32_simd`, which puts its wasm SIMD kernels into
+# the module. Cargo cannot key a feature on a `target_feature`, so such a
+# build names this as well; a wasm build without simd128 must leave it off,
+# because the kernels compile in unconditionally once it is on. Nothing
+# without `blake3`, and nothing off wasm32.
+wasm-simd = ["blake3?/wasm32_simd"]
 # Opt-in Apple-GPU (Metal) acceleration for repair and creation. Off by
 # default: repair may fall back to CPU, while creation follows its explicit
 # backend policy and admits Metal only when this feature is enabled on Apple

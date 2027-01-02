@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.15.8
+
+- New `wasm-simd` feature. It forwards blake3's `wasm32_simd`, which puts
+  blake3's wasm SIMD kernels into a wasm build; without it a `+simd128`
+  artifact hashes the BLAKE3 extension with the portable ones. A wasm build
+  compiled with `-C target-feature=+simd128` that has the `blake3` feature on
+  has to name `wasm-simd` as well, and the crate fails such a build that did
+  not, by checking blake3's reported SIMD degree at compile time. A wasm build
+  without simd128 must leave the feature off. Builds without `blake3`, and
+  native builds, are unaffected.
+
 ## 0.15.7
 
 - A set is refused with `Par2Error::ResourceLimitExceeded` when a file's last
