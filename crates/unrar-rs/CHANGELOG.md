@@ -36,6 +36,10 @@
   - RAR5 delta filters of one to four channels are decoded with NEON on
     AArch64.
   - The key cache for a member read across volumes is created on first use.
+  - A compressed member with less than 256 KiB of packed data is read
+    straight into the decoder's input buffer. The single-threaded RAR5
+    decoder keeps that buffer from one member to the next.
+  - `Entry` builds its `MemberInfo` on the first call that needs it.
   - A RAR5 header is read with two reads instead of three, and opening a
     member or volume makes fewer allocations.
 
